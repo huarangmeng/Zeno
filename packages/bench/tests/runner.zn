@@ -1,0 +1,501 @@
+//! Author API, lifecycle, and scripted clock runner tests.
+
+use alloc.shared.Shared
+use alloc.string.String
+use alloc.vec.Vec
+use bench.measure.{Bencher, FixtureLimits}
+use bench.runner.{RunOptions, runSuite}
+use bench.suite.{CaseSpec, Suite}
+use bench.types.{BenchError, Params}
+use std.sync.{AtomicUsize, Mutex}
+use std.test.{assertEq, assertTrue}
+
+// ---- Synchronous scalar iter case ----
+
+fun scalarRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let n: U64 = match params.int("n") {
+        Some(value) => if value > 0 { value as U64 } else { 1 },
+        None => 1,
+    }
+    return b.iter(
+        || {
+            var i: U64 = 0
+            var sum: U64 = 0
+            while i < n {
+                i += 1
+                sum = sum +% i
+            }
+            sum
+        },
+        |value| value,
+    )
+}
+
+// ---- Vec append-reserved batched case ----
+
+fun appendInput(fixture: Mutex<Vec<U64>>, input: Vec<U64>, n: USize) {
+    var out = fixture.lock()
+    var i: USize = 0
+    while i < n {
+        out.push(input.at(i))
+        i += 1
+    }
+}
+
+fun appendObserve(fixture: Mutex<Vec<U64>>) -> U64 {
+    let out = fixture.lock()
+    return out.len() as U64
+}
+
+fun appendVerify(fixture: Mutex<Vec<U64>>, input: Vec<U64>, n: USize) -> Bool {
+    let out = fixture.lock()
+    if out.len() != n {
+        return false
+    }
+    var i: USize = 0
+    while i < n {
+        if out.at(i) != input.at(i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fun appendRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let n: USize = match params.int("n") {
+        Some(value) => if value > 0 { value as USize } else { 1 },
+        None => 1,
+    }
+    var input = Vec::<U64>.withCapacity(n)
+    var i: USize = 0
+    while i < n {
+        input.push((i as U64) ^ b.seed())
+        i += 1
+    }
+    return b.iterBatched(
+        || Mutex.new(Vec::<U64>.withCapacity(n)),
+        |fixture| appendInput(fixture, input, n),
+        |fixture| appendObserve(fixture),
+        |fixture| appendVerify(fixture, input, n),
+        FixtureLimits.new(2, 0),
+    )
+}
+
+// ---- Fixture lifecycle case ----
+
+struct TrackedFixture {
+    destroyed: Shared<AtomicUsize>,
+    live: Shared<AtomicUsize>,
+    payload: U64,
+}
+
+impl TrackedFixture {
+    destroy {
+        let _ = self.live.fetchSub(1)
+        let _ = self.destroyed.fetchAdd(1)
+    }
+}
+
+fun trackedTouch(fixture: Mutex<TrackedFixture>) {
+    let value = fixture.lock()
+    let _ = value.payload
+}
+
+fun trackedObserve(fixture: Mutex<TrackedFixture>) -> U64 {
+    let value = fixture.lock()
+    return value.payload
+}
+
+fun trackedVerify(fixture: Mutex<TrackedFixture>) -> Bool {
+    let value = fixture.lock()
+    return value.payload == 11
+}
+
+fun trackedRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let _ = params
+    let created = Shared.new(AtomicUsize.new(0))
+    let destroyed = Shared.new(AtomicUsize.new(0))
+    let live = Shared.new(AtomicUsize.new(0))
+    let result = b.iterBatched(
+        || {
+            let _ = created.fetchAdd(1)
+            let _ = live.fetchAdd(1)
+            Mutex.new(TrackedFixture {
+                destroyed: destroyed.clone(),
+                live: live.clone(),
+                payload: 11,
+            })
+        },
+        |fixture| trackedTouch(fixture),
+        |fixture| trackedObserve(fixture),
+        |fixture| trackedVerify(fixture),
+        FixtureLimits.new(2, 0),
+    )
+    match result {
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+    if created.load() == 0 || created.load() != destroyed.load() || live.load() != 0 {
+        return Err(.VerifyFailed)
+    }
+    return Ok(())
+}
+
+// ---- Failure-path cases ----
+
+struct BoxedValue {
+    count: U64
+}
+
+fun fixtureTouch(fixture: Mutex<BoxedValue>) {
+    let value = fixture.lock()
+    let _ = value.count
+}
+
+fun fixtureObserve(fixture: Mutex<BoxedValue>) -> U64 {
+    let value = fixture.lock()
+    return value.count
+}
+
+fun verifyAccept(fixture: Mutex<BoxedValue>) -> Bool {
+    let value = fixture.lock()
+    return value.count == 1
+}
+
+fun verifyReject(fixture: Mutex<BoxedValue>) -> Bool {
+    let value = fixture.lock()
+    return value.count == 2
+}
+
+fun verifyFailRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let _ = params
+    return b.iterBatched(
+        || Mutex.new(BoxedValue { count: 1 }),
+        |fixture| fixtureTouch(fixture),
+        |fixture| fixtureObserve(fixture),
+        |fixture| verifyReject(fixture),
+        FixtureLimits.single(),
+    )
+}
+
+fun emptyRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let _ = b
+    let _ = params
+    return Ok(())
+}
+
+fun doubleRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let _ = params
+    match b.iter(|| 1u64, |value| value) {
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+    return b.iter(|| 1u64, |value| value)
+}
+
+// ---- Tests ----
+
+example scalarIterRunsAndProducesRawSamples {
+    var suite = Suite.new("runner")
+    var spec = CaseSpec.iter("scalar", "iteration", 1)
+    spec.params.setInt("n", 16)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 4
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 0
+    options.maxOperations = 64
+    options.useArithmeticClock(1000, 1000, 200)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.failures.len(), 0)
+    assertEq(report.samples.len(), 4)
+    assertEq(report.cases.len(), 1)
+    var i: USize = 0
+    while i < report.samples.len() {
+        let sample = report.samples.at(i)
+        assertTrue(sample.phase == .Measure)
+        assertTrue(sample.status == .Ok)
+        assertEq(sample.sample, i as U64)
+        assertEq(sample.operations, 1)
+        assertEq(sample.elapsedNs, 1000)
+        assertEq(sample.workAmount, 1)
+        assertTrue(sample.caseId.view() == "runner:scalar")
+        assertEq(sample.params.int("n"), Some(16))
+        i += 1
+    }
+}
+
+example batchedVecAppendReservedVerifiesAndMeasuresWork {
+    var suite = Suite.new("runner")
+    var spec = CaseSpec.batched("vec/append-reserved", "elements", 1)
+    spec.workParam = Some(String.from("n"))
+    spec.params.setInt("n", 64)
+    expect suite.add(move spec, appendRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 3
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 0
+    options.maxOperations = 8
+    options.useArithmeticClock(100, 1000, 200)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.failures.len(), 0)
+    assertEq(report.samples.len(), 3)
+    var i: USize = 0
+    while i < report.samples.len() {
+        let sample = report.samples.at(i)
+        assertEq(sample.operations, 1)
+        assertEq(sample.elapsedNs, 1000)
+        assertEq(sample.workAmount, 64)
+        assertTrue(sample.workUnit.view() == "elements")
+        assertTrue(sample.observation == 64)
+        i += 1
+    }
+}
+
+example fixtureDestructionCompletesBeforeCaseReturns {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.batched("fixture/lifecycle", "fixture", 1)
+    expect suite.add(move spec, trackedRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 3
+    options.targetSampleNanos = 4000
+    options.warmupNanos = 0
+    options.maxOperations = 8
+    options.useArithmeticClock(10, 1000, 400)
+    let report = runSuite(suite, options)
+    // trackedRun itself verifies created == destroyed and live == 0 after every callback.
+    // Calibration reaches 8 operations, so each sample runs four chunks of two fixtures.
+    assertTrue(report.status == .Complete)
+    assertEq(report.failures.len(), 0)
+    assertEq(report.samples.len(), 3)
+    var i: USize = 0
+    while i < report.samples.len() {
+        assertEq(report.samples.at(i).operations, 8)
+        assertEq(report.samples.at(i).observation, 88)
+        i += 1
+    }
+}
+
+example warmupExpandsOperationsAndRespectsBudget {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.iter("scalar", "iteration", 1)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 2
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 3000
+    options.maxOperations = 16
+    options.useArithmeticClock(1000, 1000, 400)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.samples.len(), 2)
+}
+
+example systemClockProducesPositiveRawMeasurements {
+    var suite = Suite.new("runner")
+    var spec = CaseSpec.iter("scalar-system", "iteration", 1)
+    spec.params.setInt("n", 64)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 3
+    options.targetSampleNanos = 2000000
+    options.warmupNanos = 0
+    options.maxOperations = 100000000
+    options.maxCaseNanos = 500000000
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.samples.len(), 3)
+    var i: USize = 0
+    while i < report.samples.len() {
+        assertTrue(report.samples.at(i).elapsedNs > 0)
+        i += 1
+    }
+}
+
+example scriptedClockRegressionFailsPreflight {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.iter("scalar", "iteration", 1)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 1000
+    options.maxOperations = 4
+    var ticks = Vec::<U64>.empty()
+    ticks.push(10)
+    ticks.push(5)
+    options.useScriptedClock(ticks.view())
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Failed)
+    assertEq(report.samples.len(), 0)
+    assertEq(report.failures.len(), 1)
+    assertTrue(report.failures.at(0).error.view() == "clock regressed")
+}
+
+example scriptedClockFailureFailsPreflight {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.iter("scalar", "iteration", 1)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 1000
+    options.maxOperations = 4
+    var ticks = Vec::<U64>.empty()
+    ticks.push(10)
+    ticks.push(20)
+    options.useScriptedClock(ticks.view())
+    options.scriptedFailIndex = Some(1)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Failed)
+    assertEq(report.samples.len(), 0)
+    assertTrue(report.failures.at(0).error.view() == "clock failed")
+}
+
+example zeroClockStopsCalibration {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.iter("scalar", "iteration", 1)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 1000
+    options.maxOperations = 4
+    options.useArithmeticClock(0, 0, 200)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Failed)
+    assertEq(report.samples.len(), 0)
+    assertTrue(report.failures.at(0).error.view() == "clock unresolved")
+}
+
+example caseBudgetExceededReturnsTimeout {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.iter("scalar", "iteration", 1)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 1000
+    options.maxOperations = 4
+    options.maxCaseNanos = 500
+    options.useArithmeticClock(1000, 1000, 50)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Failed)
+    assertEq(report.samples.len(), 0)
+    assertTrue(report.failures.at(0).error.view() == "case budget exceeded")
+}
+
+example calibrationWorkOverflowIsReported {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.iter("scalar", "iteration", 9223372036854775808)
+    expect suite.add(move spec, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 2000
+    options.maxOperations = 4
+    options.useArithmeticClock(1000, 1000, 50)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Failed)
+    assertEq(report.samples.len(), 0)
+    assertTrue(report.failures.at(0).error.view() == "counter overflow")
+}
+
+example verificationFailureIsReported {
+    var suite = Suite.new("runner")
+    let spec = CaseSpec.batched("verify-fail", "fixture", 1)
+    expect suite.add(move spec, verifyFailRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 1000
+    options.maxOperations = 4
+    options.useArithmeticClock(1000, 1000, 50)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Failed)
+    assertEq(report.samples.len(), 0)
+    assertTrue(report.failures.at(0).error.view() == "verification failed")
+}
+
+example missingAndMultipleMeasurementsAreReported {
+    var suite = Suite.new("runner")
+    let emptySpec = CaseSpec.iter("empty", "iteration", 1)
+    expect suite.add(move emptySpec, emptyRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 1
+    options.warmupNanos = 0
+    options.targetSampleNanos = 1000
+    options.maxOperations = 4
+    options.useArithmeticClock(1000, 1000, 100)
+    let emptyReport = runSuite(suite, options)
+    assertTrue(emptyReport.status == .Failed)
+    assertTrue(emptyReport.failures.at(0).error.view() == "case measured nothing")
+
+    var doubleSuite = Suite.new("runner")
+    let doubleSpec = CaseSpec.iter("double", "iteration", 1)
+    expect doubleSuite.add(move doubleSpec, doubleRun).isOk()
+    let doubleReport = runSuite(doubleSuite, options)
+    assertTrue(doubleReport.status == .Failed)
+    assertTrue(doubleReport.failures.at(0).error.view() == "case measured more than once")
+}
+
+example filterSelectsOnlyMatchingCases {
+    var suite = Suite.new("runner")
+    let first = CaseSpec.iter("keep-me", "iteration", 1)
+    let second = CaseSpec.iter("skip-me", "iteration", 1)
+    expect suite.add(move first, scalarRun).isOk()
+    expect suite.add(move second, scalarRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 2
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 0
+    options.maxOperations = 4
+    options.useArithmeticClock(1000, 1000, 100)
+    options.withFilter("keep")
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.cases.len(), 1)
+    assertTrue(report.cases.at(0).caseId.view() == "runner:keep-me")
+    assertEq(report.samples.len(), 2)
+}
+
+example failureInOneCaseKeepsOtherSamplesAsPartial {
+    var suite = Suite.new("runner")
+    let goodSpec = CaseSpec.iter("good", "iteration", 1)
+    let badSpec = CaseSpec.batched("bad", "fixture", 1)
+    expect suite.add(move goodSpec, scalarRun).isOk()
+    expect suite.add(move badSpec, verifyFailRun).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 2
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 0
+    options.maxOperations = 4
+    options.useArithmeticClock(1000, 1000, 200)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Partial)
+    assertEq(report.cases.len(), 2)
+    assertEq(report.samples.len(), 2)
+    assertEq(report.failures.len(), 1)
+    assertTrue(report.failures.at(0).caseId.view() == "runner:bad")
+    assertTrue(report.failures.at(0).error.view() == "verification failed")
+
+    var stopSuite = Suite.new("runner")
+    var firstSpec = CaseSpec.batched("a-bad", "fixture", 1)
+    var secondSpec = CaseSpec.iter("b-good", "iteration", 1)
+    expect stopSuite.add(move firstSpec, verifyFailRun).isOk()
+    expect stopSuite.add(move secondSpec, scalarRun).isOk()
+    var stopOptions = RunOptions.default()
+    stopOptions.sampleCount = 2
+    stopOptions.targetSampleNanos = 1000
+    stopOptions.warmupNanos = 0
+    stopOptions.maxOperations = 4
+    stopOptions.stopOnFailure = true
+    stopOptions.useArithmeticClock(1000, 1000, 100)
+    let stopReport = runSuite(stopSuite, stopOptions)
+    assertTrue(stopReport.status == .Failed)
+    assertEq(stopReport.samples.len(), 0)
+    assertEq(stopReport.failures.len(), 1)
+}

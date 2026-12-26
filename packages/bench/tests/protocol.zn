@@ -1,0 +1,366 @@
+//! Versioned sample/report file round-trip, tamper detection, and independent recomputation.
+
+use alloc.json.{JsonDecoder, parseJson}
+use alloc.string.String
+use alloc.vec.Vec
+use bench.analysis.summarizeReport
+use bench.measure.Bencher
+use bench.protocol.{
+    parseSampleLine, parseSamples, readRunDirectory, writeRunDirectory,
+}
+use bench.runner.{RunOptions, runSuite}
+use bench.suite.{CaseSpec, Suite}
+use bench.types.{
+    BenchError, BuildInfo, CaseDescriptor, CaseFailure, Params, ReportError, RunManifest, RunReport,
+    SampleRecord, makeCaseDescriptor,
+}
+use core.char.parseU64
+use std.fs.{readToString, writeText}
+use std.path.PathBuf
+use std.temp.TempDir
+use std.test.{assertEq, assertTrue}
+
+fun protocolScalar(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let n: U64 = match params.int("n") {
+        Some(value) => if value > 0 { value as U64 } else { 1 },
+        None => 1,
+    }
+    return b.iter(
+        || {
+            var i: U64 = 0
+            var sum: U64 = 0
+            while i < n {
+                i += 1
+                sum = sum +% i
+            }
+            sum
+        },
+        |value| value,
+    )
+}
+
+fun reportErrorCode(error: ReportError) -> I64 {
+    match error {
+        .Io => return 1
+        .Syntax => return 2
+        .Invalid => return 3
+        .UnsupportedVersion => return 4
+        .Overflow => return 5
+    }
+}
+
+fun expectReportError(result: Result<RunReport, ReportError>, expected: ReportError) {
+    match result {
+        Err(error) => assertTrue(error == expected),
+        Ok(_) => assertTrue(false),
+    }
+}
+
+fun rawNsPerOpFromLine(line: Text) -> Option<F64> {
+    let value = match parseJson(line) {
+        Ok(value) => move value,
+        Err(_) => return None,
+    }
+    var dec = match JsonDecoder.fromValue(move value) {
+        Ok(decoder) => move decoder,
+        Err(_) => return None,
+    }
+    let elapsedText = match dec.takeString("elapsed_ns") {
+        Ok(text) => move text,
+        Err(_) => return None,
+    }
+    let elapsed = match parseU64(elapsedText.view()) {
+        Ok(value) => move value,
+        Err(_) => return None,
+    }
+    let operationsText = match dec.takeString("operations") {
+        Ok(text) => move text,
+        Err(_) => return None,
+    }
+    let operations = match parseU64(operationsText.view()) {
+        Ok(value) => move value,
+        Err(_) => return None,
+    }
+    if operations == 0 {
+        return None
+    }
+    return Some(F64.truncate(elapsed) / F64.truncate(operations))
+}
+
+fun independentMedianFromText(text: Text) -> F64 {
+    var values = Vec::<F64>.empty()
+    let bytes = text.asBytes()
+    var lineStart: USize = 0
+    var i: USize = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes.at(i) == 10 {
+            if i > lineStart {
+                let line = text.slice(lineStart, i)
+                match rawNsPerOpFromLine(line) {
+                    Some(value) => values.push(value),
+                    None => {}
+                }
+            }
+            lineStart = i + 1
+        }
+        i += 1
+    }
+    if values.len() == 0 {
+        return 0.0
+    }
+    var j: USize = 1
+    while j < values.len() {
+        var k = j
+        while k > 0 && values.at(k) < values.at(k - 1) {
+            values.swap(k, k - 1)
+            k -= 1
+        }
+        j += 1
+    }
+    let count = values.len()
+    if count % 2 == 1 {
+        return values.at(count / 2)
+    }
+    return (values.at(count / 2 - 1) + values.at(count / 2)) / 2.0
+}
+
+fun constructedReport() -> RunReport {
+    let descriptor = makeCaseDescriptor(
+        "constructed:case",
+        1,
+        .Iter,
+        .ResetPerIteration,
+        .Once,
+        "iteration",
+        1,
+        None,
+        Params.withInt("n", 2),
+    )
+    var cases = Vec::<CaseDescriptor>.empty()
+    let copiedDescriptor = descriptor.copyOf()
+    cases.push(move copiedDescriptor)
+    var samples = Vec::<SampleRecord>.empty()
+    var i: U64 = 0
+    while i < 3 {
+        let elapsed: U64 = if i == 0 { 100 } else if i == 1 { 300 } else { 200 }
+        var sample = SampleRecord {
+            caseId: descriptor.caseId.clone(),
+            revision: 1,
+            params: descriptor.params.copyOf(),
+            replicate: 0,
+            sample: i,
+            phase: .Measure,
+            operations: 2,
+            elapsedNs: elapsed,
+            workUnit: String.from("iteration"),
+            workAmount: 2,
+            observation: 7,
+            status: .Ok,
+        }
+        samples.push(move sample)
+        i += 1
+    }
+    return RunReport {
+        status: .Complete,
+        manifest: RunManifest {
+            build: BuildInfo.unknown(),
+            seed: 42,
+            warmupNanos: 0,
+            targetSampleNanos: 1000,
+            sampleCount: 3,
+            maxOperations: 16,
+            replicates: 1,
+        },
+        cases: move cases,
+        samples: move samples,
+        failures: Vec::<CaseFailure>.empty(),
+    }
+}
+
+example runnerReportRoundTripsThroughVersionedFiles {
+    var suite = Suite.new("protocol")
+    var spec = CaseSpec.iter("scalar", "iteration", 1)
+    spec.params.setInt("n", 8)
+    expect suite.add(move spec, protocolScalar).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 3
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 0
+    options.maxOperations = 16
+    options.seed = 99
+    options.useArithmeticClock(1000, 1000, 100)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.samples.len(), 3)
+
+    let dir = match TempDir.create("bench-protocol") {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let dirText = String.from(dir.path())
+    match writeRunDirectory(dirText.view(), report) {
+        Ok(_) => {}
+        Err(error) => assertEq(reportErrorCode(error), 0),
+    }
+    let loaded = match readRunDirectory(dirText.view()) {
+        Ok(value) => move value,
+        Err(error) => {
+            assertEq(reportErrorCode(error), 0)
+            return
+        }
+    }
+    assertTrue(loaded.status == .Complete)
+    assertEq(loaded.manifest.seed, 99)
+    assertEq(loaded.cases.len(), 1)
+    assertEq(loaded.cases.at(0).caseId.view(), "protocol:scalar")
+    assertEq(loaded.samples.len(), 3)
+    assertEq(loaded.failures.len(), 0)
+    var i: USize = 0
+    while i < loaded.samples.len() {
+        let original = report.samples.at(i)
+        let decoded = loaded.samples.at(i)
+        assertTrue(decoded.caseId.view() == original.caseId.view())
+        assertEq(decoded.revision, original.revision)
+        assertEq(decoded.replicate, original.replicate)
+        assertEq(decoded.sample, original.sample)
+        assertEq(decoded.operations, original.operations)
+        assertEq(decoded.elapsedNs, original.elapsedNs)
+        assertEq(decoded.workAmount, original.workAmount)
+        assertEq(decoded.observation, original.observation)
+        assertTrue(decoded.params.int("n") == Some(8))
+        i += 1
+    }
+}
+
+example rawSamplesRecomputeMedianIndependently {
+    let report = constructedReport()
+    let dir = match TempDir.create("bench-recompute") {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let dirText = String.from(dir.path())
+    match writeRunDirectory(dirText.view(), report) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let path = PathBuf.from(dirText.view()).join("samples.jsonl")
+    let text = match readToString(path.asText()) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    assertEq(text.view().len() > 0, true)
+    let independentMedian = independentMedianFromText(text.view())
+    assertEq(independentMedian, 100.0)
+
+    let loaded = match readRunDirectory(dirText.view()) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let summaries = match summarizeReport(loaded) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    assertEq(summaries.len(), 1)
+    assertEq(summaries.at(0).replicates.len(), 1)
+    assertEq(summaries.at(0).replicates.at(0).medianNsPerOp, independentMedian)
+    assertEq(summaries.at(0).replicates.at(0).madNsPerOp, 50.0)
+    assertEq(summaries.at(0).replicates.at(0).sampleCount, 3)
+}
+
+example tamperedSamplesAreRejected {
+    let report = constructedReport()
+    let dir = match TempDir.create("bench-tamper") {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let dirText = String.from(dir.path())
+    match writeRunDirectory(dirText.view(), report) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let path = PathBuf.from(dirText.view()).join("samples.jsonl")
+    let original = match readToString(path.asText()) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    var changed = String.from(original.view())
+    changed.push(" ")
+    match writeText(path.asText(), changed.view()) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    expectReportError(readRunDirectory(dirText.view()), .Invalid)
+}
+
+example malformedAndUnsupportedProtocolFilesAreRejected {
+    let report = constructedReport()
+    let syntaxDir = match TempDir.create("bench-syntax") {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let syntaxPath = String.from(syntaxDir.path())
+    match writeRunDirectory(syntaxPath.view(), report) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let runPath = PathBuf.from(syntaxPath.view()).join("run.json")
+    match writeText(runPath.asText(), "{{not json") {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    expectReportError(readRunDirectory(syntaxPath.view()), .Syntax)
+
+    let versionDir = match TempDir.create("bench-version") {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let versionPath = String.from(versionDir.path())
+    let versionRunPath = PathBuf.from(versionPath.view()).join("run.json")
+    match writeText(versionRunPath.asText(), "{{\"schema\":\"zeno.bench.report/2\"}}") {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    expectReportError(readRunDirectory(versionPath.view()), .UnsupportedVersion)
+
+    let sampleVersion = parseSampleLine("{{\"schema\":\"zeno.bench.sample/2\"}}")
+    match sampleVersion {
+        Err(error) => assertTrue(error == .UnsupportedVersion),
+        Ok(_) => assertTrue(false),
+    }
+    let badSample = parseSampleLine("{{bad")
+    match badSample {
+        Err(error) => assertTrue(error == .Syntax),
+        Ok(_) => assertTrue(false),
+    }
+    match parseSamples("{{\"schema\":\"zeno.bench.sample/1\"}}\n") {
+        Err(error) => assertTrue(error == .Invalid),
+        Ok(_) => assertTrue(false),
+    }
+}

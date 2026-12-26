@@ -1,0 +1,412 @@
+//! Local synchronous runner: discovery, preflight, warmup, calibration, sampling.
+
+use alloc.string.String
+use alloc.vec.Vec
+use bench.measure.{Bencher, ClockSource, PendingSample}
+use bench.suite.{CaseEntry, CaseRun, Suite, matchesFilter}
+use bench.types.{
+    BenchError, BuildInfo, CaseDescriptor, CaseFailure, ClockError, Phase, ReportStatus, RunManifest,
+    RunReport, SampleRecord, SampleStatus, TimingMode, Params, checkedAdd,
+}
+
+/// Options for one local run. Defaults target roughly 10 ms per sample and 30 samples.
+pub struct RunOptions {
+    pub filter: String
+    pub hasFilter: Bool
+    pub sampleCount: U64
+    pub targetSampleNanos: U64
+    pub warmupNanos: U64
+    pub maxOperations: U64
+    pub maxCaseNanos: U64
+    pub seed: U64
+    pub replicate: U64
+    pub replicateCount: U64
+    pub stopOnFailure: Bool
+    pub scripted: Option<Vec<U64>>
+    pub scriptedFailIndex: Option<USize>
+    pub buildInfo: BuildInfo
+}
+
+impl RunOptions {
+    pub fun default() -> RunOptions {
+        return RunOptions {
+            filter: String.empty(),
+            hasFilter: false,
+            sampleCount: 30,
+            targetSampleNanos: 10000000,
+            warmupNanos: 10000000,
+            maxOperations: 100000000,
+            maxCaseNanos: 0,
+            seed: 0x243f6a8885a308d3,
+            replicate: 0,
+            replicateCount: 1,
+            stopOnFailure: false,
+            scripted: None,
+            scriptedFailIndex: None,
+            buildInfo: BuildInfo.unknown(),
+        }
+    }
+
+    pub fun withFilter(mut self, filter: Text) {
+        self.filter = String.from(filter)
+        self.hasFilter = true
+    }
+
+    pub fun useArithmeticClock(mut self, start: U64, step: U64, count: USize) {
+        var values = Vec::<U64>.withCapacity(count)
+        var current = start
+        var i: USize = 0
+        while i < count {
+            values.push(current)
+            current = current +% step
+            i += 1
+        }
+        self.scripted = Some(move values)
+        self.scriptedFailIndex = None
+    }
+
+    pub fun useScriptedClock(mut self, values: Slice<U64>) {
+        var stored = Vec::<U64>.withCapacity(values.len())
+        var i: USize = 0
+        while i < values.len() {
+            stored.push(values.at(i))
+            i += 1
+        }
+        self.scripted = Some(move stored)
+        self.scriptedFailIndex = None
+    }
+}
+
+pub fun benchErrorLabel(error: BenchError) -> Text {
+    match error {
+        .ClockFailed => return "clock failed"
+        .ClockRegressed => return "clock regressed"
+        .ClockExhausted => return "clock exhausted"
+        .ClockUnresolved => return "clock unresolved"
+        .Overflow => return "counter overflow"
+        .Timeout => return "case budget exceeded"
+        .InvalidOperations => return "invalid operations"
+        .InvalidLimits => return "invalid fixture limits"
+        .InvalidConfig => return "invalid runner options"
+        .VerifyFailed => return "verification failed"
+        .ObservationMismatch => return "observation mismatch"
+        .MissingMeasurement => return "case measured nothing"
+        .MultipleMeasurements => return "case measured more than once"
+    }
+}
+
+fun mixSeed(value: U64) -> U64 {
+    var mixed = value
+    mixed = mixed ^ (mixed >> 30)
+    mixed = mixed *% 0xbf58476d1ce4e5b9
+    mixed = mixed ^ (mixed >> 27)
+    mixed = mixed *% 0x94d049bb133111eb
+    return mixed ^ (mixed >> 31)
+}
+
+fun keySeed(base: U64, key: Text, replicate: U64) -> U64 {
+    var hash: U64 = 14695981039346656037
+    for byte in key.asBytes() {
+        hash ^= byte as U64
+        hash = hash *% 1099511628211
+    }
+    return mixSeed(base ^ mixSeed(hash) ^ mixSeed(replicate +% 1))
+}
+
+fun makeClock(options: RunOptions) -> Result<ClockSource, ClockError> {
+    match options.scripted {
+        Some(values) => {
+            match options.scriptedFailIndex {
+                Some(index) => return Ok(ClockSource.scriptedFailing(values.view(), index)),
+                None => return Ok(ClockSource.scripted(values.view())),
+            }
+        }
+        None => return ClockSource.system(),
+    }
+}
+
+fun clockErrorToBench(error: ClockError) -> BenchError {
+    match error {
+        .Failed => return .ClockFailed
+        .Regressed => return .ClockRegressed
+        .Exhausted => return .ClockExhausted
+    }
+}
+
+fun budgetAdd(charged: U64, elapsed: U64, limit: U64) -> Result<U64, BenchError> {
+    let total = checkedAdd(charged, elapsed)?
+    if limit > 0 && total > limit {
+        return Err(.Timeout)
+    }
+    return Ok(total)
+}
+
+fun invoke(
+    b: Bencher,
+    run: CaseRun,
+    descriptor: CaseDescriptor,
+    phase: Phase,
+    operations: U64,
+    replicate: U64,
+    sampleIndex: U64,
+) -> Result<PendingSample, BenchError> {
+    b.configure(phase, operations, replicate, sampleIndex)
+    let outcome = run(b, descriptor.params)
+    match outcome {
+        Ok(_) => return b.takeSample(),
+        Err(error) => return Err(error),
+    }
+}
+
+fun runReplicate(
+    run: CaseRun,
+    descriptor: CaseDescriptor,
+    options: RunOptions,
+    replicate: U64,
+) -> Result<Vec<SampleRecord>, BenchError> {
+    if options.sampleCount == 0 || options.replicateCount == 0 || options.maxOperations == 0 {
+        return Err(.InvalidConfig)
+    }
+    let clock = match makeClock(options) {
+        Ok(value) => move value,
+        Err(error) => return Err(clockErrorToBench(error)),
+    }
+    let seed = keySeed(options.seed, descriptor.key.view(), replicate)
+    let b = Bencher.create(seed, descriptor.resolvedWorkPerOp(), move clock)
+    var charged: U64 = 0
+
+    // Preflight validates the workload and reset contract before any timing is accepted.
+    let preflight = invoke(b, run, descriptor, .Preflight, 1, replicate, 0)?
+    charged = budgetAdd(charged, preflight.elapsedNs, options.maxCaseNanos)?
+
+    // Warmup is discarded from reported samples. Operation counts grow so fast
+    // workloads reach the warmup budget in logarithmically many rounds.
+    var warmupSpent: U64 = 0
+    var warmupRounds: USize = 0
+    var warmupOps: U64 = 1
+    while warmupSpent < options.warmupNanos && warmupRounds < 1024 {
+        let warm = invoke(b, run, descriptor, .Warmup, warmupOps, replicate, 0)?
+        if !warm.resolved {
+            return Err(.ClockUnresolved)
+        }
+        charged = budgetAdd(charged, warm.elapsedNs, options.maxCaseNanos)?
+        warmupSpent = checkedAdd(warmupSpent, warm.elapsedNs)?
+        warmupRounds += 1
+        if warmupSpent < options.warmupNanos && warmupOps < options.maxOperations {
+            if warmupOps > options.maxOperations / 2 {
+                warmupOps = options.maxOperations
+            } else {
+                warmupOps = warmupOps * 2
+            }
+        }
+    }
+    if warmupSpent < options.warmupNanos {
+        return Err(.ClockUnresolved)
+    }
+
+    // Calibrate operation count so a sample targets targetSampleNanos.
+    var currentOps: U64 = 1
+    var calibrated: U64 = 0
+    var rounds: USize = 0
+    while rounds < 64 {
+        let sample = invoke(b, run, descriptor, .Calibrate, currentOps, replicate, 0)?
+        charged = budgetAdd(charged, sample.elapsedNs, options.maxCaseNanos)?
+        if !sample.resolved || sample.elapsedNs == 0 {
+            if currentOps >= options.maxOperations {
+                return Err(.ClockUnresolved)
+            }
+            if currentOps > options.maxOperations / 2 {
+                currentOps = options.maxOperations
+            } else {
+                currentOps = currentOps * 2
+            }
+            rounds += 1
+            continue
+        }
+        if sample.elapsedNs >= options.targetSampleNanos || currentOps >= options.maxOperations {
+            calibrated = currentOps
+            break
+        }
+        let quotient = options.targetSampleNanos / sample.elapsedNs
+        let remainder = options.targetSampleNanos % sample.elapsedNs
+        var factor = quotient
+        if remainder > 0 {
+            factor += 1
+        }
+        if factor < 2 {
+            factor = 2
+        }
+        var next = currentOps
+        if factor > options.maxOperations / currentOps {
+            next = options.maxOperations
+        } else {
+            next = currentOps * factor
+        }
+        if next > options.maxOperations {
+            next = options.maxOperations
+        }
+        if next <= currentOps {
+            calibrated = currentOps
+            break
+        }
+        currentOps = next
+        rounds += 1
+    }
+    if calibrated == 0 {
+        return Err(.ClockUnresolved)
+    }
+
+    var samples = Vec::<SampleRecord>.withCapacity(options.sampleCount as USize)
+    var index: U64 = 0
+    while index < options.sampleCount {
+        let measured = invoke(b, run, descriptor, .Measure, calibrated, replicate, index)?
+        charged = budgetAdd(charged, measured.elapsedNs, options.maxCaseNanos)?
+        if !measured.resolved || measured.elapsedNs == 0 {
+            return Err(.ClockUnresolved)
+        }
+        let record = SampleRecord {
+            caseId: descriptor.caseId.clone(),
+            revision: descriptor.revision,
+            params: descriptor.params.copyOf(),
+            replicate: replicate,
+            sample: index,
+            phase: .Measure,
+            operations: measured.operations,
+            elapsedNs: measured.elapsedNs,
+            workUnit: descriptor.workUnit.clone(),
+            workAmount: measured.workAmount,
+            observation: measured.observation,
+            status: .Ok,
+        }
+        samples.push(move record)
+        index += 1
+    }
+    return Ok(move samples)
+}
+
+fun runCase(
+    run: CaseRun,
+    descriptor: CaseDescriptor,
+    options: RunOptions,
+) -> Result<Vec<SampleRecord>, BenchError> {
+    var allSamples = Vec::<SampleRecord>.empty()
+    var r: U64 = 0
+    while r < options.replicateCount {
+        let replicate = options.replicate + r
+        let samples = runReplicate(run, descriptor, options, replicate)?
+        var i: USize = 0
+        while i < samples.len() {
+            allSamples.push(samples.at(i).copyOf())
+            i += 1
+        }
+        r += 1
+    }
+    return Ok(move allSamples)
+}
+
+/// Discovers, filters, and runs cases. Failed cases never keep partial samples.
+pub fun runSuite(suite: Suite, options: RunOptions) -> RunReport {
+    let allDescriptors = suite.descriptors()
+    var selected = Vec::<CaseDescriptor>.withCapacity(allDescriptors.len())
+    var selectedKeys = Vec::<String>.withCapacity(allDescriptors.len())
+    var i: USize = 0
+    while i < allDescriptors.len() {
+        let descriptor = allDescriptors.at(i)
+        if matchesFilter(descriptor, options.filter.view(), options.hasFilter) {
+            selected.push(descriptor.copyOf())
+            selectedKeys.push(descriptor.key.clone())
+        }
+        i += 1
+    }
+
+    let manifest = RunManifest {
+        build: options.buildInfo.copyOf(),
+        seed: options.seed,
+        warmupNanos: options.warmupNanos,
+        targetSampleNanos: options.targetSampleNanos,
+        sampleCount: options.sampleCount,
+        maxOperations: options.maxOperations,
+        replicates: options.replicateCount,
+    }
+
+    var report = RunReport {
+        status: .Complete,
+        manifest: move manifest,
+        cases: Vec::<CaseDescriptor>.empty(),
+        samples: Vec::<SampleRecord>.empty(),
+        failures: Vec::<CaseFailure>.empty(),
+    }
+    i = 0
+    while i < selected.len() {
+        report.cases.push(selected.at(i).copyOf())
+        i += 1
+    }
+
+    if selected.len() == 0 {
+        let missing = CaseFailure {
+            caseId: String.from("*"),
+            revision: 0,
+            params: Params.empty(),
+            error: String.from("no cases matched"),
+        }
+        report.failures.push(move missing)
+        report.status = .Failed
+        return move report
+    }
+
+    let entries = suite.entries()
+    var succeeded: USize = 0
+    i = 0
+    while i < selected.len() {
+        let descriptor = selected.at(i)
+        var entryIndex: USize = 0
+        var foundEntry = false
+        while entryIndex < entries.len() {
+            if entries.at(entryIndex).descriptor.key.view() == descriptor.key.view() {
+                foundEntry = true
+                break
+            }
+            entryIndex += 1
+        }
+        if !foundEntry {
+            report.failures.push(CaseFailure {
+                caseId: descriptor.caseId.clone(),
+                revision: descriptor.revision,
+                params: descriptor.params.copyOf(),
+                error: String.from("case entry missing"),
+            })
+        } else {
+            match runCase(entries.at(entryIndex).run, descriptor, options) {
+                Ok(samples) => {
+                    var s: USize = 0
+                    while s < samples.len() {
+                        report.samples.push(samples.at(s).copyOf())
+                        s += 1
+                    }
+                    succeeded += 1
+                }
+                Err(error) => {
+                    report.failures.push(CaseFailure {
+                        caseId: descriptor.caseId.clone(),
+                        revision: descriptor.revision,
+                        params: descriptor.params.copyOf(),
+                        error: String.from(benchErrorLabel(error)),
+                    })
+                    if options.stopOnFailure {
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if report.failures.len() == 0 {
+        report.status = .Complete
+    } else if succeeded > 0 {
+        report.status = .Partial
+    } else {
+        report.status = .Failed
+    }
+    return move report
+}

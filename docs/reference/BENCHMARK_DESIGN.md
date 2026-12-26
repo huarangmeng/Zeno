@@ -1,6 +1,6 @@
 # Zeno Benchmark：库、执行协议与性能比较的顶层设计
 
-**状态：目标设计，待实现。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]` 和 `zeno check <pkg> --benchmark`；本文新增的包、API、命令、产物格式与门禁均为提案。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
+**状态：层次 A 已实现，其余为目标设计。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]`、`zeno check <pkg> --benchmark`，以及 `packages/bench/` 中的作者库、本机同步 runner、版本化样本/报告读写与离线汇总/比较分析（层次 A 验收）。`iterBatched` 的 fixture 目前通过 `Mutex<T>` 独占租借适配现行可调用签名，校验在停表后逐批执行。`zeno bench` 驱动、子进程隔离、正式基线/门禁命令及层次 B/C/D 仍为提案。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
 
 ## 1. 总决策：把“如何测”与“如何作出结论”分开
 

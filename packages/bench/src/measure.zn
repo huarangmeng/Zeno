@@ -1,0 +1,448 @@
+//! Measurement primitives, monotonic/scripted clocks, and lifecycle boundaries.
+
+use alloc.string.String
+use alloc.vec.Vec
+use std.sync.Mutex
+use std.time.Instant
+use bench.types.{
+    BenchError, ClockError, Phase, checkedAdd, checkedMul,
+}
+
+/// Production monotonic clock anchored at runner start.
+@Derive(Eq, Debug)
+pub copy struct SystemClock {
+    origin: Instant
+}
+
+impl SystemClock {
+    pub fun new() -> Result<SystemClock, ClockError> {
+        match Instant.tryNow() {
+            Ok(origin) => return Ok(SystemClock { origin: origin }),
+            Err(_) => return Err(.Failed),
+        }
+    }
+
+    /// Returns monotonic nanoseconds since [new]. Failures and regressions are reported.
+    pub fun read(self) -> Result<U64, ClockError> {
+        let now = match Instant.tryNow() {
+            Ok(value) => value,
+            Err(_) => return Err(.Failed),
+        }
+        if now < self.origin {
+            return Err(.Regressed)
+        }
+        match self.origin.tryElapsed() {
+            Ok(duration) => return Ok(duration.nanos),
+            Err(_) => return Err(.Failed),
+        }
+    }
+}
+
+/// Deterministic clock for protocol and error-path tests.
+pub struct ScriptedClock {
+    values: Vec<U64>
+    index: USize
+    failAt: Option<USize>
+}
+
+impl ScriptedClock {
+    pub fun empty() -> ScriptedClock {
+        return ScriptedClock { values: Vec::<U64>.empty(), index: 0, failAt: None }
+    }
+
+    pub fun fromValues(values: Slice<U64>) -> ScriptedClock {
+        var stored = Vec::<U64>.withCapacity(values.len())
+        var i: USize = 0
+        while i < values.len() {
+            stored.push(values.at(i))
+            i += 1
+        }
+        return ScriptedClock { values: move stored, index: 0, failAt: None }
+    }
+
+    pub fun failingAt(values: Slice<U64>, failIndex: USize) -> ScriptedClock {
+        var clock = ScriptedClock.fromValues(values)
+        clock.failAt = Some(failIndex)
+        return move clock
+    }
+
+    /// Generates `count` ticks `start + i * step` with checked arithmetic.
+    pub fun arithmetic(start: U64, step: U64, count: USize) -> ScriptedClock {
+        var values = Vec::<U64>.withCapacity(count)
+        var current = start
+        var i: USize = 0
+        while i < count {
+            values.push(current)
+            let next = current +% step
+            if next < current { break }
+            current = next
+            i += 1
+        }
+        return ScriptedClock { values: move values, index: 0, failAt: None }
+    }
+
+    pub fun read(mut self) -> Result<U64, ClockError> {
+        let current = self.index
+        if current == 18446744073709551615 {
+            return Err(.Exhausted)
+        }
+        match self.failAt {
+            Some(index) => {
+                if index == current {
+                    self.index += 1
+                    return Err(.Failed)
+                }
+            }
+            None => {}
+        }
+        if current >= self.values.len() {
+            return Err(.Exhausted)
+        }
+        self.index += 1
+        return Ok(self.values.at(current))
+    }
+}
+
+/// Clock selected by the local runner or a test.
+pub struct ClockSource {
+    useSystem: Bool
+    system: SystemClock
+    scripted: ScriptedClock
+}
+
+impl ClockSource {
+    pub fun system() -> Result<ClockSource, ClockError> {
+        match SystemClock.new() {
+            Ok(system) => {
+                return Ok(ClockSource {
+                    useSystem: true,
+                    system: system,
+                    scripted: ScriptedClock.empty(),
+                })
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    pub fun scripted(values: Slice<U64>) -> ClockSource {
+        return ClockSource {
+            useSystem: false,
+            system: SystemClock { origin: Instant.now() },
+            scripted: ScriptedClock.fromValues(values),
+        }
+    }
+
+    pub fun scriptedFailing(values: Slice<U64>, failIndex: USize) -> ClockSource {
+        return ClockSource {
+            useSystem: false,
+            system: SystemClock { origin: Instant.now() },
+            scripted: ScriptedClock.failingAt(values, failIndex),
+        }
+    }
+
+    pub fun arithmetic(start: U64, step: U64, count: USize) -> ClockSource {
+        return ClockSource {
+            useSystem: false,
+            system: SystemClock { origin: Instant.now() },
+            scripted: ScriptedClock.arithmetic(start, step, count),
+        }
+    }
+
+    fun read(mut self) -> Result<U64, ClockError> {
+        if self.useSystem {
+            return self.system.read()
+        }
+        return self.scripted.read()
+    }
+}
+
+/// Active fixture limits for [Bencher.iterBatched].
+/// `maxFixtureBytes == 0` means the author did not supply a byte estimate;
+/// the runner then keeps the default single active fixture recommendation.
+@Derive(Eq, Debug)
+pub copy struct FixtureLimits {
+    pub maxLiveFixtures: USize
+    pub maxFixtureBytes: U64
+}
+
+impl FixtureLimits {
+    pub fun single() -> FixtureLimits {
+        return FixtureLimits { maxLiveFixtures: 1, maxFixtureBytes: 0 }
+    }
+
+    pub fun new(maxLiveFixtures: USize, maxFixtureBytes: U64) -> FixtureLimits {
+        return FixtureLimits { maxLiveFixtures: maxLiveFixtures, maxFixtureBytes: maxFixtureBytes }
+    }
+}
+
+/// One measured sample before descriptor identity is attached.
+@Derive(Eq, Debug)
+pub copy struct PendingSample {
+    pub elapsedNs: U64
+    pub operations: U64
+    pub workAmount: U64
+    pub observation: U64
+    pub resolved: Bool
+}
+
+@Derive(Eq, Debug)
+copy struct DirectiveConfig {
+    phase: Phase
+    operations: U64
+    replicate: U64
+    sampleIndex: U64
+    workPerOp: U64
+}
+
+struct BencherState {
+    phase: Phase
+    operations: U64
+    replicate: U64
+    sampleIndex: U64
+    workPerOp: U64
+    directiveStarted: Bool
+    pending: Option<PendingSample>
+    clock: ClockSource
+}
+
+/// Author-facing measurement handle. Configuration is immutable for one callback
+/// invocation; the interior mutex only protects runner configuration and the captured sample.
+pub struct Bencher {
+    seed: U64
+    state: Mutex<BencherState>
+}
+
+impl Bencher {
+    pkg fun create(seed: U64, workPerOp: U64, move clock: ClockSource) -> Bencher {
+        return Bencher {
+            seed: seed,
+            state: Mutex.new(BencherState {
+                phase: .Preflight,
+                operations: 1,
+                replicate: 0,
+                sampleIndex: 0,
+                workPerOp: workPerOp,
+                directiveStarted: false,
+                pending: None,
+                clock: move clock,
+            }),
+        }
+    }
+
+    /// Runner-only configuration step before invoking a case callback.
+    pkg fun configure(
+        self,
+        phase: Phase,
+        operations: U64,
+        replicate: U64,
+        sampleIndex: U64,
+    ) {
+        var state = self.state.lock()
+        state.phase = phase
+        state.operations = operations
+        state.replicate = replicate
+        state.sampleIndex = sampleIndex
+        state.directiveStarted = false
+        state.pending = None
+    }
+
+    /// Runner-only extraction of the one sample recorded by the last callback.
+    pkg fun takeSample(self) -> Result<PendingSample, BenchError> {
+        var state = self.state.lock()
+        match state.pending {
+            Some(sample) => {
+                state.pending = None
+                return Ok(sample)
+            }
+            None => return Err(.MissingMeasurement),
+        }
+    }
+
+    pub fun seed(self) -> U64 {
+        return self.seed
+    }
+
+    pub fun operations(self) -> U64 {
+        let state = self.state.lock()
+        return state.operations
+    }
+
+    pub fun phase(self) -> Phase {
+        let state = self.state.lock()
+        return state.phase
+    }
+
+    pub fun replicate(self) -> U64 {
+        let state = self.state.lock()
+        return state.replicate
+    }
+
+    pub fun sampleIndex(self) -> U64 {
+        let state = self.state.lock()
+        return state.sampleIndex
+    }
+
+    fun beginDirective(self) -> Result<DirectiveConfig, BenchError> {
+        var state = self.state.lock()
+        if state.directiveStarted {
+            return Err(.MultipleMeasurements)
+        }
+        state.directiveStarted = true
+        return Ok(DirectiveConfig {
+            phase: state.phase,
+            operations: state.operations,
+            replicate: state.replicate,
+            sampleIndex: state.sampleIndex,
+            workPerOp: state.workPerOp,
+        })
+    }
+
+    fun readClock(self) -> Result<U64, BenchError> {
+        var state = self.state.lock()
+        match state.clock.read() {
+            Ok(ticks) => return Ok(ticks)
+            Err(error) => {
+                match error {
+                    .Failed => return Err(.ClockFailed)
+                    .Regressed => return Err(.ClockRegressed)
+                    .Exhausted => return Err(.ClockExhausted)
+                }
+            }
+        }
+    }
+
+    fun record(
+        self,
+        elapsedNs: U64,
+        operations: U64,
+        workAmount: U64,
+        observation: U64,
+        resolved: Bool,
+    ) -> Result<Unit, BenchError> {
+        var state = self.state.lock()
+        state.pending = Some(PendingSample {
+            elapsedNs: elapsedNs,
+            operations: operations,
+            workAmount: workAmount,
+            observation: observation,
+            resolved: resolved,
+        })
+        return Ok(())
+    }
+
+    /// Measures `b.operations()` iterations in one timed region. Every returned value
+    /// is observed and then destroyed inside the region; observation errors propagate.
+    pub fun iter<T: Escapable, F: Fn<fun() -> T>, O: Fn<fun(T) -> U64>>(
+        self,
+        op: F,
+        observe: O,
+    ) -> Result<Unit, BenchError> {
+        let config = self.beginDirective()?
+        if config.operations == 0 {
+            return Err(.InvalidOperations)
+        }
+        let workAmount = checkedMul(config.operations, config.workPerOp)?
+        let start = self.readClock()?
+        var observation: U64 = 0
+        var i: U64 = 0
+        while i < config.operations {
+            let value = op()
+            let part = observe(value)
+            observation = checkedAdd(observation, part)?
+            i += 1
+        }
+        let end = self.readClock()?
+        if end < start {
+            return Err(.ClockRegressed)
+        }
+        let elapsed = end - start
+        return self.record(elapsed, config.operations, workAmount, observation, elapsed > 0)
+    }
+
+    /// Measures `b.operations()` fixtures. Setup, verification, and destruction are outside
+    /// the timed region. Each fixture is an exclusive [Mutex] lease because current Zeno
+    /// callable signatures do not accept mutable closure parameters.
+    pub fun iterBatched<
+        T: Escapable,
+        S: Fn<fun() -> Mutex<T>>,
+        O: Fn<fun(Mutex<T>)>,
+        V: Fn<fun(Mutex<T>) -> U64>,
+        C: Fn<fun(Mutex<T>) -> Bool>,
+    >(
+        self,
+        setup: S,
+        op: O,
+        observe: V,
+        verify: C,
+        limits: FixtureLimits,
+    ) -> Result<Unit, BenchError> {
+        let config = self.beginDirective()?
+        if config.operations == 0 {
+            return Err(.InvalidOperations)
+        }
+        if limits.maxLiveFixtures == 0 {
+            return Err(.InvalidLimits)
+        }
+        let workAmount = checkedMul(config.operations, config.workPerOp)?
+        let limit: U64 = limits.maxLiveFixtures as U64
+        var remaining = config.operations
+        var totalElapsed: U64 = 0
+        var observation: U64 = 0
+        var allResolved = true
+        while remaining > 0 {
+            var chunk = remaining
+            if chunk > limit {
+                chunk = limit
+            }
+            let count = chunk as USize
+            var fixtures = Vec::<Mutex<T>>.withCapacity(count)
+            var j: USize = 0
+            while j < count {
+                fixtures.push(setup())
+                j += 1
+            }
+            let start = self.readClock()?
+            j = 0
+            while j < count {
+                op(fixtures.at(j))
+                let part = observe(fixtures.at(j))
+                observation = checkedAdd(observation, part)?
+                j += 1
+            }
+            let end = self.readClock()?
+            if end < start {
+                return Err(.ClockRegressed)
+            }
+            let elapsed = end - start
+            if elapsed == 0 {
+                allResolved = false
+            }
+            totalElapsed = checkedAdd(totalElapsed, elapsed)?
+            j = 0
+            while j < count {
+                if !verify(fixtures.at(j)) {
+                    return Err(.VerifyFailed)
+                }
+                j += 1
+            }
+            remaining -= chunk
+        }
+        return self.record(
+            totalElapsed,
+            config.operations,
+            workAmount,
+            observation,
+            allResolved && totalElapsed > 0,
+        )
+    }
+}
+
+/// Allocation-free observation helper for byte buffers (FNV-1a 64-bit checksum).
+pub fun observeBytes(bytes: Bytes) -> U64 {
+    var hash: U64 = 14695981039346656037
+    for byte in bytes {
+        hash ^= byte as U64
+        hash = hash *% 1099511628211
+    }
+    return hash
+}

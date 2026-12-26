@@ -1,0 +1,610 @@
+//! Versioned sample/report files and deterministic serialization.
+
+use alloc.json.{JsonDecoder, JsonObject, JsonValue, jsonNull, jsonString, jsonU64, parseJson}
+use alloc.string.String
+use alloc.vec.Vec
+use core.char.parseU64
+use core.hash.Sha256
+use std.fs.{createDir, createDirAll, exists, readToString, writeAtomic}
+use std.path.PathBuf
+use bench.types.{
+    BuildInfo, CaseDescriptor, CaseFailure, Params, Phase, ReportError, ReportStatus, RunManifest,
+    RunReport, SampleRecord, SampleStatus, StatePolicy, TimingMode, VerifyPolicy, makeCaseDescriptor,
+    parsePhaseLabel, parseSampleStatusLabel, parseStatePolicyLabel, parseTimingModeLabel, parseVerifyPolicyLabel,
+}
+
+const sampleSchema: Text = "zeno.bench.sample/1"
+const reportSchema: Text = "zeno.bench.report/1"
+const samplesFileName: Text = "samples.jsonl"
+const reportFileName: Text = "run.json"
+
+pub fun currentSampleSchema() -> Text {
+    return sampleSchema
+}
+
+pub fun currentReportSchema() -> Text {
+    return reportSchema
+}
+
+fun sampleStatusLabel(status: SampleStatus) -> Text {
+    match status {
+        .Ok => return "ok"
+        .Unresolved => return "unresolved"
+    }
+}
+
+fun statusFromLabel(text: Text) -> Result<SampleStatus, ReportError> {
+    if text == "ok" {
+        return Ok(.Ok)
+    }
+    if text == "unresolved" {
+        return Ok(.Unresolved)
+    }
+    return Err(.Invalid)
+}
+
+fun reportStatusLabel(status: ReportStatus) -> Text {
+    match status {
+        .Complete => return "complete"
+        .Partial => return "partial"
+        .Failed => return "failed"
+    }
+}
+
+fun reportStatusFromLabel(text: Text) -> Result<ReportStatus, ReportError> {
+    if text == "complete" {
+        return Ok(.Complete)
+    }
+    if text == "partial" {
+        return Ok(.Partial)
+    }
+    if text == "failed" {
+        return Ok(.Failed)
+    }
+    return Err(.Invalid)
+}
+
+fun setRequired(mut obj: JsonObject, key: Text, move value: JsonValue) {
+    let _ = obj.set(key, move value)
+}
+
+pub fun serializeSample(sample: SampleRecord) -> String {
+    var obj = JsonObject.empty()
+    setRequired(mut obj, "schema", jsonString(sampleSchema))
+    setRequired(mut obj, "case", jsonString(sample.caseId.view()))
+    setRequired(mut obj, "revision", jsonU64(sample.revision as U64))
+    setRequired(mut obj, "params", sample.params.toJson())
+    setRequired(mut obj, "replicate", jsonString(String.fromFormat(sample.replicate).view()))
+    setRequired(mut obj, "sample", jsonString(String.fromFormat(sample.sample).view()))
+    setRequired(mut obj, "phase", jsonString(sample.phase.label()))
+    setRequired(mut obj, "operations", jsonString(String.fromFormat(sample.operations).view()))
+    setRequired(mut obj, "elapsed_ns", jsonString(String.fromFormat(sample.elapsedNs).view()))
+    var work = JsonObject.empty()
+    setRequired(
+        mut work,
+        sample.workUnit.view(),
+        jsonString(String.fromFormat(sample.workAmount).view()),
+    )
+    setRequired(mut obj, "work", JsonValue.Object(move work))
+    setRequired(mut obj, "status", jsonString(sampleStatusLabel(sample.status)))
+    setRequired(mut obj, "observation", jsonString(String.fromFormat(sample.observation).view()))
+    return JsonValue.Object(move obj).toJsonString()
+}
+
+/// Serializes one JSON object per line, each terminated by `\n`.
+pub fun serializeSamples(samples: Slice<SampleRecord>) -> String {
+    var out = String.empty()
+    var i: USize = 0
+    while i < samples.len() {
+        let line = serializeSample(samples.at(i))
+        out.push(line.view())
+        out.push("\n")
+        i += 1
+    }
+    return move out
+}
+
+fun decodeU64(value: JsonValue) -> Result<U64, ReportError> {
+    if value.asU64() is Some(number) {
+        return Ok(number)
+    }
+    if value.asString() is Some(text) {
+        match parseU64(text) {
+            Ok(number) => return Ok(number),
+            Err(_) => return Err(.Invalid),
+        }
+    }
+    return Err(.Invalid)
+}
+
+fun decodeI64(value: JsonValue) -> Result<I64, ReportError> {
+    if value.asI64() is Some(number) {
+        return Ok(number)
+    }
+    return Err(.Invalid)
+}
+
+fun takeRequiredU64(mut dec: JsonDecoder, key: Text) -> Result<U64, ReportError> {
+    let value = match dec.take(key) {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    return decodeU64(value)
+}
+
+fun takeRequiredString(mut dec: JsonDecoder, key: Text) -> Result<String, ReportError> {
+    match dec.takeString(key) {
+        Ok(text) => return Ok(move text),
+        Err(_) => return Err(.Invalid),
+    }
+}
+
+fun takeOptionalString(mut dec: JsonDecoder, key: Text) -> Result<Option<String>, ReportError> {
+    let value = match dec.takeOptional(key) {
+        Some(value) => move value,
+        None => return Ok(None),
+    }
+    match move value {
+        JsonValue.Null => return Ok(None),
+        JsonValue.String(text) => return Ok(Some(move text)),
+        _ => return Err(.Invalid),
+    }
+}
+
+fun takeOptionalU64(mut dec: JsonDecoder, key: Text) -> Result<Option<U64>, ReportError> {
+    let value = match dec.takeOptional(key) {
+        Some(value) => move value,
+        None => return Ok(None),
+    }
+    match move value {
+        JsonValue.Null => return Ok(None),
+        other => return Ok(Some(decodeU64(move other)?)),
+    }
+}
+
+fun decodeErrorToReport(error: ReportError) -> ReportError {
+    return error
+}
+
+fun paramsFromJson(move value: JsonValue) -> Result<Params, ReportError> {
+    let object = match value.intoObject() {
+        Ok(object) => move object,
+        Err(_) => return Err(.Invalid),
+    }
+    var params = Params.empty()
+    let view = object.view()
+    var i: USize = 0
+    while i < view.len() {
+        let key = view.keyAt(i)
+        let item = view.at(i)
+        match item.kind() {
+            .Number => {
+                let number = match item.asI64() {
+                    Some(number) => number,
+                    None => return Err(.Invalid),
+                }
+                params.setInt(key, number)
+            }
+            .String => {
+                let text = match item.asString() {
+                    Some(text) => text,
+                    None => return Err(.Invalid),
+                }
+                params.setText(key, text)
+            }
+            _ => return Err(.Invalid),
+        }
+        i += 1
+    }
+    return Ok(move params)
+}
+
+fun takeRequiredParams(mut dec: JsonDecoder, key: Text) -> Result<Params, ReportError> {
+    let value = match dec.take(key) {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    return paramsFromJson(move value)
+}
+
+fun descriptorFromJson(move value: JsonValue) -> Result<CaseDescriptor, ReportError> {
+    var dec = match JsonDecoder.fromValue(move value) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let caseId = takeRequiredString(mut dec, "case")?
+    let revisionNumber = takeRequiredU64(mut dec, "revision")?
+    if revisionNumber > 4294967295 {
+        return Err(.Overflow)
+    }
+    let timingText = takeRequiredString(mut dec, "timingMode")?
+    let timingMode = match parseTimingModeLabel(timingText.view()) {
+        Some(mode) => mode,
+        None => return Err(.Invalid),
+    }
+    let stateText = takeRequiredString(mut dec, "statePolicy")?
+    let statePolicy = match parseStatePolicyLabel(stateText.view()) {
+        Some(policy) => policy,
+        None => return Err(.Invalid),
+    }
+    let verifyText = takeRequiredString(mut dec, "verifyPolicy")?
+    let verifyPolicy = match parseVerifyPolicyLabel(verifyText.view()) {
+        Some(policy) => policy,
+        None => return Err(.Invalid),
+    }
+    let workUnit = takeRequiredString(mut dec, "workUnit")?
+    let workPerOp = takeRequiredU64(mut dec, "workPerOp")?
+    let workParam = takeOptionalString(mut dec, "workParam")?
+    let params = takeRequiredParams(mut dec, "params")?
+    return Ok(makeCaseDescriptor(
+        caseId.view(),
+        U32.truncate(revisionNumber),
+        timingMode,
+        statePolicy,
+        verifyPolicy,
+        workUnit.view(),
+        workPerOp,
+        workParam,
+        params,
+    ))
+}
+
+fun parseSampleValue(move value: JsonValue) -> Result<SampleRecord, ReportError> {
+    var dec = match JsonDecoder.fromValue(move value) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let schema = takeRequiredString(mut dec, "schema")?
+    if schema.view() != sampleSchema {
+        if schema.view().startsWith("zeno.bench.sample/") {
+            return Err(.UnsupportedVersion)
+        }
+        return Err(.Invalid)
+    }
+    let caseId = takeRequiredString(mut dec, "case")?
+    let revisionNumber = takeRequiredU64(mut dec, "revision")?
+    if revisionNumber > 4294967295 {
+        return Err(.Overflow)
+    }
+    let params = takeRequiredParams(mut dec, "params")?
+    let replicate = takeRequiredU64(mut dec, "replicate")?
+    let sample = takeRequiredU64(mut dec, "sample")?
+    let phaseText = takeRequiredString(mut dec, "phase")?
+    let phase = match parsePhaseLabel(phaseText.view()) {
+        Some(phase) => phase,
+        None => return Err(.Invalid),
+    }
+    let operations = takeRequiredU64(mut dec, "operations")?
+    let elapsedNs = takeRequiredU64(mut dec, "elapsed_ns")?
+    let workValue = match dec.take("work") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    let workObject = match workValue.intoObject() {
+        Ok(object) => move object,
+        Err(_) => return Err(.Invalid),
+    }
+    let workView = workObject.view()
+    if workView.len() != 1 {
+        return Err(.Invalid)
+    }
+    let workUnit = String.from(workView.keyAt(0))
+    let workAmount = decodeU64(workView.at(0))?
+    let statusText = takeRequiredString(mut dec, "status")?
+    let status = match parseSampleStatusLabel(statusText.view()) {
+        Some(status) => status,
+        None => return Err(.Invalid),
+    }
+    let observation: U64 = match takeOptionalU64(mut dec, "observation")? {
+        Some(value) => value,
+        None => 0 as U64,
+    }
+    return Ok(SampleRecord {
+        caseId: move caseId,
+        revision: U32.truncate(revisionNumber),
+        params: move params,
+        replicate: replicate,
+        sample: sample,
+        phase: phase,
+        operations: operations,
+        elapsedNs: elapsedNs,
+        workUnit: move workUnit,
+        workAmount: workAmount,
+        observation: observation,
+        status: status,
+    })
+}
+
+pub fun parseSampleLine(line: Text) -> Result<SampleRecord, ReportError> {
+    let value = match parseJson(line) {
+        Ok(value) => move value,
+        Err(_) => return Err(.Syntax),
+    }
+    return parseSampleValue(move value)
+}
+
+pub fun parseSamples(text: Text) -> Result<Vec<SampleRecord>, ReportError> {
+    var samples = Vec::<SampleRecord>.empty()
+    let bytes = text.asBytes()
+    var lineStart: USize = 0
+    var i: USize = 0
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes.at(i) == 10 {
+            var lineEnd = i
+            if lineEnd > lineStart && bytes.at(lineEnd - 1) == 13 {
+                lineEnd -= 1
+            }
+            if lineEnd > lineStart {
+                let line = text.slice(lineStart, lineEnd)
+                let sample = parseSampleLine(line)?
+                samples.push(move sample)
+            }
+            lineStart = i + 1
+        }
+        i += 1
+    }
+    return Ok(move samples)
+}
+
+fun manifestFromJson(move value: JsonValue) -> Result<RunManifest, ReportError> {
+    var dec = match JsonDecoder.fromValue(move value) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let buildValue = match dec.take("build") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    var buildDec = match JsonDecoder.fromValue(move buildValue) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let build = BuildInfo {
+        toolVersion: takeOptionalString(mut buildDec, "toolVersion")?,
+        targetTriple: takeOptionalString(mut buildDec, "targetTriple")?,
+        machine: takeOptionalString(mut buildDec, "machine")?,
+        os: takeOptionalString(mut buildDec, "os")?,
+        optimize: takeOptionalString(mut buildDec, "optimize")?,
+        lto: takeOptionalString(mut buildDec, "lto")?,
+        runtimeVariant: takeOptionalString(mut buildDec, "runtimeVariant")?,
+        allocator: takeOptionalString(mut buildDec, "allocator")?,
+        sourceRevision: takeOptionalString(mut buildDec, "sourceRevision")?,
+    }
+    let settingsValue = match dec.take("settings") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    var settingsDec = match JsonDecoder.fromValue(move settingsValue) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    return Ok(RunManifest {
+        build: move build,
+        seed: takeRequiredU64(mut settingsDec, "seed")?,
+        warmupNanos: takeRequiredU64(mut settingsDec, "warmupNanos")?,
+        targetSampleNanos: takeRequiredU64(mut settingsDec, "targetSampleNanos")?,
+        sampleCount: takeRequiredU64(mut settingsDec, "sampleCount")?,
+        maxOperations: takeRequiredU64(mut settingsDec, "maxOperations")?,
+        replicates: takeRequiredU64(mut settingsDec, "replicates")?,
+    })
+}
+
+fun parseFailure(move value: JsonValue) -> Result<CaseFailure, ReportError> {
+    var dec = match JsonDecoder.fromValue(move value) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let caseId = takeRequiredString(mut dec, "case")?
+    let revisionNumber = takeRequiredU64(mut dec, "revision")?
+    if revisionNumber > 4294967295 {
+        return Err(.Overflow)
+    }
+    let params = takeRequiredParams(mut dec, "params")?
+    let error = takeRequiredString(mut dec, "error")?
+    return Ok(CaseFailure {
+        caseId: move caseId,
+        revision: U32.truncate(revisionNumber),
+        params: move params,
+        error: move error,
+    })
+}
+
+fun parseDescriptorArray(move value: JsonValue) -> Result<Vec<CaseDescriptor>, ReportError> {
+    let items = match value.intoArray() {
+        Ok(items) => move items,
+        Err(_) => return Err(.Invalid),
+    }
+    var result = Vec::<CaseDescriptor>.withCapacity(items.len())
+    var iter = items.intoIter()
+    while true {
+        match iter.next() {
+            Some(item) => {
+                let descriptor = descriptorFromJson(move item)?
+                result.push(move descriptor)
+            }
+            None => break
+        }
+    }
+    return Ok(move result)
+}
+
+fun parseFailureArray(move value: JsonValue) -> Result<Vec<CaseFailure>, ReportError> {
+    let items = match value.intoArray() {
+        Ok(items) => move items,
+        Err(_) => return Err(.Invalid),
+    }
+    var result = Vec::<CaseFailure>.withCapacity(items.len())
+    var iter = items.intoIter()
+    while true {
+        match iter.next() {
+            Some(item) => {
+                let failure = parseFailure(move item)?
+                result.push(move failure)
+            }
+            None => break
+        }
+    }
+    return Ok(move result)
+}
+
+copy struct SamplesMeta {
+    file: String
+    count: U64
+    digest: String
+}
+
+fun parseSamplesMeta(move value: JsonValue) -> Result<SamplesMeta, ReportError> {
+    var dec = match JsonDecoder.fromValue(move value) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let file = takeRequiredString(mut dec, "file")?
+    let count = takeRequiredU64(mut dec, "count")?
+    let digest = takeRequiredString(mut dec, "digest")?
+    return Ok(SamplesMeta {
+        file: move file,
+        count: count,
+        digest: move digest,
+    })
+}
+
+pub fun reportToJson(
+    report: RunReport,
+    sampleCount: U64,
+    sampleDigest: Text,
+) -> JsonValue {
+    var obj = JsonObject.empty()
+    setRequired(mut obj, "schema", jsonString(reportSchema))
+    setRequired(mut obj, "status", jsonString(reportStatusLabel(report.status)))
+    setRequired(mut obj, "manifest", report.manifest.toJson())
+
+    var caseValues = Vec::<JsonValue>.withCapacity(report.cases.len())
+    var i: USize = 0
+    while i < report.cases.len() {
+        let value = report.cases.at(i).toJson()
+        caseValues.push(move value)
+        i += 1
+    }
+    setRequired(mut obj, "cases", JsonValue.Array(move caseValues))
+
+    var samples = JsonObject.empty()
+    setRequired(mut samples, "file", jsonString(samplesFileName))
+    setRequired(mut samples, "count", jsonString(String.fromFormat(sampleCount).view()))
+    setRequired(mut samples, "digest", jsonString(sampleDigest))
+    setRequired(mut obj, "samples", JsonValue.Object(move samples))
+
+    var failureValues = Vec::<JsonValue>.withCapacity(report.failures.len())
+    i = 0
+    while i < report.failures.len() {
+        let failure = report.failures.at(i)
+        var entry = JsonObject.empty()
+        setRequired(mut entry, "case", jsonString(failure.caseId.view()))
+        setRequired(mut entry, "revision", jsonU64(failure.revision as U64))
+        setRequired(mut entry, "params", failure.params.toJson())
+        setRequired(mut entry, "error", jsonString(failure.error.view()))
+        failureValues.push(JsonValue.Object(move entry))
+        i += 1
+    }
+    setRequired(mut obj, "failures", JsonValue.Array(move failureValues))
+    return JsonValue.Object(move obj)
+}
+
+pub fun writeRunDirectory(dir: Text, report: RunReport) -> Result<Unit, ReportError> {
+    let sampleText = serializeSamples(report.samples.view())
+    let digest = String.fromFormat(Sha256.digest(sampleText.asBytes()))
+    let count = report.samples.len() as U64
+    let runText = reportToJson(report, count, digest.view()).toJsonString()
+
+    if !exists(dir) {
+        match createDirAll(dir) {
+            Ok(_) => {}
+            Err(_) => {
+                // Containers such as /var on macOS may be symlinked components; when
+                // the parent exists, a direct directory creation avoids rejecting them.
+                match createDir(dir) {
+                    Ok(_) => {}
+                    Err(_) => return Err(.Io),
+                }
+            }
+        }
+    }
+    let base = PathBuf.from(dir)
+    let samplesPath = base.join(samplesFileName)
+    match writeAtomic(samplesPath.asText(), sampleText.asBytes()) {
+        Ok(_) => {}
+        Err(_) => return Err(.Io),
+    }
+    let reportPath = base.join(reportFileName)
+    match writeAtomic(reportPath.asText(), runText.asBytes()) {
+        Ok(_) => {}
+        Err(_) => return Err(.Io),
+    }
+    return Ok(())
+}
+
+pub fun readRunDirectory(dir: Text) -> Result<RunReport, ReportError> {
+    let base = PathBuf.from(dir)
+    let reportPath = base.join(reportFileName)
+    let reportText = match readToString(reportPath.asText()) {
+        Ok(text) => move text,
+        Err(_) => return Err(.Io),
+    }
+    let rootValue = match parseJson(reportText.view()) {
+        Ok(value) => move value,
+        Err(_) => return Err(.Syntax),
+    }
+    var dec = match JsonDecoder.fromValue(move rootValue) {
+        Ok(decoder) => move decoder,
+        Err(_) => return Err(.Invalid),
+    }
+    let schema = takeRequiredString(mut dec, "schema")?
+    if schema.view() != reportSchema {
+        if schema.view().startsWith("zeno.bench.report/") {
+            return Err(.UnsupportedVersion)
+        }
+        return Err(.Invalid)
+    }
+    let statusText = takeRequiredString(mut dec, "status")?
+    let status = reportStatusFromLabel(statusText.view())?
+    let manifestValue = match dec.take("manifest") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    let manifest = manifestFromJson(move manifestValue)?
+    let casesValue = match dec.take("cases") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    let cases = parseDescriptorArray(move casesValue)?
+    let samplesMetaValue = match dec.take("samples") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    let samplesMeta = parseSamplesMeta(move samplesMetaValue)?
+    let failuresValue = match dec.take("failures") {
+        Ok(value) => move value,
+        Err(_) => return Err(.Invalid),
+    }
+    let failures = parseFailureArray(move failuresValue)?
+
+    let samplesPath = base.join(samplesMeta.file.view())
+    let samplesText = match readToString(samplesPath.asText()) {
+        Ok(text) => move text,
+        Err(_) => return Err(.Io),
+    }
+    let computedDigest = String.fromFormat(Sha256.digest(samplesText.asBytes()))
+    if computedDigest.view() != samplesMeta.digest.view() {
+        return Err(.Invalid)
+    }
+    let samples = parseSamples(samplesText.view())?
+    if samples.len() as U64 != samplesMeta.count {
+        return Err(.Invalid)
+    }
+    return Ok(RunReport {
+        status: status,
+        manifest: move manifest,
+        cases: move cases,
+        samples: move samples,
+        failures: move failures,
+    })
+}

@@ -1,0 +1,696 @@
+//! Offline summary and paired log-ratio bootstrap comparison.
+
+use alloc.string.String
+use alloc.vec.Vec
+use bench.types.{
+    AnalysisError, BuildInfo, CaseDescriptor, Params, ReportStatus, RunReport, SampleRecord,
+    SampleStatus, Phase,
+}
+
+@Derive(Eq, Debug)
+pub copy enum ComparisonVerdict {
+    Incomparable,
+    Inconclusive,
+    Equivalent,
+    Improvement,
+    Regression,
+}
+
+pub fun comparisonVerdictLabel(verdict: ComparisonVerdict) -> Text {
+    match verdict {
+        .Incomparable => return "incomparable"
+        .Inconclusive => return "inconclusive"
+        .Equivalent => return "equivalent"
+        .Improvement => return "improvement"
+        .Regression => return "regression"
+    }
+}
+
+/// Per-replicate distribution of steady-state ns/op.
+pub struct ReplicateSummary {
+    pub replicate: U64
+    pub sampleCount: U64
+    pub medianNsPerOp: F64
+    pub madNsPerOp: F64
+}
+
+/// Recomputable case summary. Raw samples remain the source of truth.
+pub struct CaseSummary {
+    pub descriptor: CaseDescriptor
+    pub replicates: Vec<ReplicateSummary>
+    pub medianNsPerOp: F64
+    pub madNsPerOp: F64
+}
+
+/// Comparison policy. `threshold` and `equivalenceBand` are relative fractions;
+/// environment mismatches block comparison unless explicitly allowed by the experiment.
+pub copy struct ComparePolicy {
+    pub threshold: F64
+    pub equivalenceBand: F64
+    pub confidence: F64
+    pub bootstrapResamples: U64
+    pub minReplicates: U64
+    pub seed: U64
+    pub allowMachine: Bool
+    pub allowOs: Bool
+    pub allowToolchain: Bool
+    pub allowTarget: Bool
+    pub allowOptimize: Bool
+    pub allowLto: Bool
+    pub allowRuntimeVariant: Bool
+    pub allowAllocator: Bool
+}
+
+impl ComparePolicy {
+    pub fun default() -> ComparePolicy {
+        return ComparePolicy {
+            threshold: 0.05,
+            equivalenceBand: 0.02,
+            confidence: 0.95,
+            bootstrapResamples: 1000,
+            minReplicates: 2,
+            seed: 0x9e3779b97f4a7c15,
+            allowMachine: false,
+            allowOs: false,
+            allowToolchain: false,
+            allowTarget: false,
+            allowOptimize: false,
+            allowLto: false,
+            allowRuntimeVariant: false,
+            allowAllocator: false,
+        }
+    }
+}
+
+/// Verdict plus the evidence used to reach it. Ratios are geometric mean ratios
+/// (candidate / baseline) and are zero when no ratio was computed.
+pub struct ComparisonResult {
+    pub caseId: String
+    pub revision: U32
+    pub params: Params
+    pub verdict: ComparisonVerdict
+    pub reason: String
+    pub pairedReplicates: U64
+    pub ratio: F64
+    pub lowerRatio: F64
+    pub upperRatio: F64
+    pub method: String
+    pub confidence: F64
+    pub bootstrapResamples: U64
+    pub resamplingSeed: U64
+}
+
+fun copyF64(values: Slice<F64>) -> Vec<F64> {
+    var out = Vec::<F64>.withCapacity(values.len())
+    var i: USize = 0
+    while i < values.len() {
+        out.push(values.at(i))
+        i += 1
+    }
+    return move out
+}
+
+fun insertionSort(mut values: Vec<F64>) {
+    var i: USize = 1
+    while i < values.len() {
+        var j = i
+        while j > 0 && values.at(j) < values.at(j - 1) {
+            values.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun medianOf(move values: Vec<F64>) -> F64 {
+    if values.len() == 0 {
+        return 0.0
+    }
+    var sorted = move values
+    insertionSort(mut sorted)
+    let count = sorted.len()
+    if count % 2 == 1 {
+        return sorted.at(count / 2)
+    }
+    return (sorted.at(count / 2 - 1) + sorted.at(count / 2)) / 2.0
+}
+
+fun summarizeValues(values: Slice<F64>) -> (F64, F64) {
+    let median = medianOf(copyF64(values))
+    var deviations = Vec::<F64>.withCapacity(values.len())
+    var i: USize = 0
+    while i < values.len() {
+        var distance = values.at(i) - median
+        if distance < 0.0 {
+            distance = 0.0 - distance
+        }
+        deviations.push(distance)
+        i += 1
+    }
+    let mad = medianOf(move deviations)
+    return (median, mad)
+}
+
+fun optionalTextDiffers(a: Option<String>, b: Option<String>) -> Bool {
+    match a {
+        None => {
+            match b {
+                None => return false,
+                Some(_) => return true,
+            }
+        }
+        Some(left) => {
+            match b {
+                None => return true,
+                Some(right) => return left.view() != right.view(),
+            }
+        }
+    }
+}
+
+fun descriptorMatchesSample(descriptor: CaseDescriptor, sample: SampleRecord) -> Bool {
+    if descriptor.caseId.view() != sample.caseId.view() {
+        return false
+    }
+    if descriptor.revision != sample.revision {
+        return false
+    }
+    return descriptor.params.canonical().view() == sample.params.canonical().view()
+}
+
+fun findReplicate(replicates: Slice<ReplicateSummary>, replicate: U64) -> Option<USize> {
+    var i: USize = 0
+    while i < replicates.len() {
+        if replicates.at(i).replicate == replicate {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+
+fun buildReplicateSummary(
+    report: RunReport,
+    descriptor: CaseDescriptor,
+    replicate: U64,
+) -> Result<ReplicateSummary, AnalysisError> {
+    var values = Vec::<F64>.empty()
+    var i: USize = 0
+    while i < report.samples.len() {
+        let sample = report.samples.at(i)
+        if sample.replicate == replicate
+            && sample.phase == .Measure
+            && sample.status == .Ok
+            && descriptorMatchesSample(descriptor, sample) {
+            if sample.operations == 0 {
+                return Err(.InvalidSamples)
+            }
+            if sample.elapsedNs == 0 {
+                return Err(.InvalidSamples)
+            }
+            values.push(F64.truncate(sample.elapsedNs) / F64.truncate(sample.operations))
+        }
+        i += 1
+    }
+    let (median, mad) = summarizeValues(values.view())
+    return Ok(ReplicateSummary {
+        replicate: replicate,
+        sampleCount: values.len() as U64,
+        medianNsPerOp: median,
+        madNsPerOp: mad,
+    })
+}
+
+/// Recomputes per-replicate medians and MAD from raw measure samples.
+pub fun summarizeReport(report: RunReport) -> Result<Vec<CaseSummary>, AnalysisError> {
+    var summaries = Vec::<CaseSummary>.withCapacity(report.cases.len())
+    var c: USize = 0
+    while c < report.cases.len() {
+        let descriptor = report.cases.at(c)
+        var replicateIds = Vec::<U64>.empty()
+        var s: USize = 0
+        while s < report.samples.len() {
+            let sample = report.samples.at(s)
+            if sample.phase == .Measure
+                && sample.status == .Ok
+                && descriptorMatchesSample(descriptor, sample) {
+                if sample.operations == 0 || sample.elapsedNs == 0 {
+                    return Err(.InvalidSamples)
+                }
+                if findReplicateValue(replicateIds.view(), sample.replicate) == false {
+                    replicateIds.push(sample.replicate)
+                }
+            }
+            s += 1
+        }
+        // Deterministic replicate order.
+        var r: USize = 1
+        while r < replicateIds.len() {
+            var j = r
+            while j > 0 && replicateIds.at(j) < replicateIds.at(j - 1) {
+                replicateIds.swap(j, j - 1)
+                j -= 1
+            }
+            r += 1
+        }
+
+        var replicates = Vec::<ReplicateSummary>.withCapacity(replicateIds.len())
+        var medians = Vec::<F64>.withCapacity(replicateIds.len())
+        r = 0
+        while r < replicateIds.len() {
+            let replicate = replicateIds.at(r)
+            let summary = buildReplicateSummary(report, descriptor, replicate)?
+            medians.push(summary.medianNsPerOp)
+            var entry = ReplicateSummary {
+                replicate: summary.replicate,
+                sampleCount: summary.sampleCount,
+                medianNsPerOp: summary.medianNsPerOp,
+                madNsPerOp: summary.madNsPerOp,
+            }
+            replicates.push(move entry)
+            r += 1
+        }
+        let (overallMedian, overallMad) = summarizeValues(medians.view())
+        var caseSummary = CaseSummary {
+            descriptor: descriptor.copyOf(),
+            replicates: move replicates,
+            medianNsPerOp: overallMedian,
+            madNsPerOp: overallMad,
+        }
+        summaries.push(move caseSummary)
+        c += 1
+    }
+    return Ok(move summaries)
+}
+
+fun findReplicateValue(values: Slice<U64>, replicate: U64) -> Bool {
+    var i: USize = 0
+    while i < values.len() {
+        if values.at(i) == replicate {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fun validatePolicy(policy: ComparePolicy) -> Result<Unit, AnalysisError> {
+    if policy.threshold != policy.threshold || policy.threshold < 0.0 {
+        return Err(.InvalidConfig)
+    }
+    if policy.equivalenceBand != policy.equivalenceBand || policy.equivalenceBand < 0.0 {
+        return Err(.InvalidConfig)
+    }
+    if policy.confidence != policy.confidence || policy.confidence <= 0.0 || policy.confidence >= 1.0 {
+        return Err(.InvalidConfig)
+    }
+    if policy.bootstrapResamples == 0 || policy.minReplicates == 0 {
+        return Err(.InvalidConfig)
+    }
+    return Ok(())
+}
+
+fun nextRandom(mut state: U64) -> U64 {
+    state = state +% 0x9e3779b97f4a7c15
+    var z = state
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    return z ^ (z >> 31)
+}
+
+/// Pure-arithmetic natural logarithm; caller guarantees positive finite input.
+fun lnF64(value: F64) -> F64 {
+    var mantissa = value
+    var exponent: I32 = 0
+    while mantissa > 2.0 && exponent < 1100 {
+        mantissa = mantissa / 2.0
+        exponent += 1
+    }
+    while mantissa < 1.0 && exponent > -1100 {
+        mantissa = mantissa * 2.0
+        exponent -= 1
+    }
+    let z = (mantissa - 1.0) / (mantissa + 1.0)
+    let zSquared = z * z
+    var term = z
+    var sum = z
+    var denominator = 3.0
+    var i: USize = 0
+    while i < 32 {
+        term = term * zSquared
+        sum = sum + term / denominator
+        denominator = denominator + 2.0
+        i += 1
+    }
+    return F64.truncate(exponent) * 0.6931471805599453 + 2.0 * sum
+}
+
+/// Pure-arithmetic exponential; used only for display-friendly ratio bounds.
+fun expF64(value: F64) -> F64 {
+    let ln2 = 0.6931471805599453
+    let halfLn2 = 0.34657359027997264
+    var reduced = value
+    var factor: F64 = 1.0
+    var guard: USize = 0
+    while reduced > halfLn2 && guard < 1200 {
+        reduced = reduced - ln2
+        factor = factor * 2.0
+        guard += 1
+    }
+    while reduced < 0.0 - halfLn2 && guard < 2400 {
+        reduced = reduced + ln2
+        factor = factor * 0.5
+        guard += 1
+    }
+    var term: F64 = 1.0
+    var sum: F64 = 1.0
+    var n: USize = 1
+    while n < 48 {
+        term = term * reduced / F64.truncate(n)
+        sum = sum + term
+        n += 1
+    }
+    return sum * factor
+}
+
+fun quantileSorted(sorted: Slice<F64>, probability: F64) -> F64 {
+    if sorted.len() == 0 {
+        return 0.0
+    }
+    if probability <= 0.0 {
+        return sorted.at(0)
+    }
+    if probability >= 1.0 {
+        return sorted.at(sorted.len() - 1)
+    }
+    let position = probability * F64.truncate((sorted.len() - 1) as U64)
+    let index = USize.truncate(position)
+    return sorted.at(index)
+}
+
+fun environmentMismatch(
+    baseline: BuildInfo,
+    candidate: BuildInfo,
+    policy: ComparePolicy,
+) -> Option<String> {
+    if !policy.allowMachine && optionalTextDiffers(baseline.machine, candidate.machine) {
+        return Some(String.from("environment changed: machine"))
+    }
+    if !policy.allowOs && optionalTextDiffers(baseline.os, candidate.os) {
+        return Some(String.from("environment changed: os"))
+    }
+    if !policy.allowToolchain && optionalTextDiffers(baseline.toolVersion, candidate.toolVersion) {
+        return Some(String.from("environment changed: toolchain"))
+    }
+    if !policy.allowTarget && optionalTextDiffers(baseline.targetTriple, candidate.targetTriple) {
+        return Some(String.from("environment changed: target"))
+    }
+    if !policy.allowOptimize && optionalTextDiffers(baseline.optimize, candidate.optimize) {
+        return Some(String.from("environment changed: optimize"))
+    }
+    if !policy.allowLto && optionalTextDiffers(baseline.lto, candidate.lto) {
+        return Some(String.from("environment changed: lto"))
+    }
+    if !policy.allowRuntimeVariant && optionalTextDiffers(baseline.runtimeVariant, candidate.runtimeVariant) {
+        return Some(String.from("environment changed: runtimeVariant"))
+    }
+    if !policy.allowAllocator && optionalTextDiffers(baseline.allocator, candidate.allocator) {
+        return Some(String.from("environment changed: allocator"))
+    }
+    return None
+}
+
+fun makeResult(
+    summary: CaseSummary,
+    verdict: ComparisonVerdict,
+    move reason: String,
+    pairedReplicates: U64,
+    ratio: F64,
+    lowerRatio: F64,
+    upperRatio: F64,
+    policy: ComparePolicy,
+) -> ComparisonResult {
+    return ComparisonResult {
+        caseId: summary.descriptor.caseId.clone(),
+        revision: summary.descriptor.revision,
+        params: summary.descriptor.params.copyOf(),
+        verdict: verdict,
+        reason: move reason,
+        pairedReplicates: pairedReplicates,
+        ratio: ratio,
+        lowerRatio: lowerRatio,
+        upperRatio: upperRatio,
+        method: String.from("paired-log-ratio-bootstrap/1"),
+        confidence: policy.confidence,
+        bootstrapResamples: policy.bootstrapResamples,
+        resamplingSeed: policy.seed,
+    }
+}
+
+fun compareSummaries(
+    baseline: CaseSummary,
+    candidate: CaseSummary,
+    baselineStatus: ReportStatus,
+    candidateStatus: ReportStatus,
+    baselineBuild: BuildInfo,
+    candidateBuild: BuildInfo,
+    policy: ComparePolicy,
+) -> ComparisonResult {
+    if baselineStatus != .Complete || candidateStatus != .Complete {
+        return makeResult(
+            summaryCopy(baseline),
+            .Incomparable,
+            String.from("report is not complete"),
+            0,
+            0.0,
+            0.0,
+            0.0,
+            policy,
+        )
+    }
+    if baseline.descriptor.key.view() != candidate.descriptor.key.view() {
+        return makeResult(
+            summaryCopy(baseline),
+            .Incomparable,
+            String.from("experiment definition changed"),
+            0,
+            0.0,
+            0.0,
+            0.0,
+            policy,
+        )
+    }
+    match environmentMismatch(baselineBuild, candidateBuild, policy) {
+        Some(reason) => {
+            return makeResult(
+                summaryCopy(baseline),
+                .Incomparable,
+                move reason,
+                0,
+                0.0,
+                0.0,
+                0.0,
+                policy,
+            )
+        }
+        None => {}
+    }
+
+    var logRatios = Vec::<F64>.empty()
+    var i: USize = 0
+    while i < baseline.replicates.len() {
+        let baselineReplicate = baseline.replicates.at(i)
+        match findReplicate(candidate.replicates.view(), baselineReplicate.replicate) {
+            Some(candidateIndex) => {
+                let candidateReplicate = candidate.replicates.at(candidateIndex)
+                if baselineReplicate.medianNsPerOp <= 0.0 || candidateReplicate.medianNsPerOp <= 0.0 {
+                    return makeResult(
+                        summaryCopy(baseline),
+                        .Inconclusive,
+                        String.from("invalid per-replicate median"),
+                        0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        policy,
+                    )
+                }
+                let ratio = candidateReplicate.medianNsPerOp / baselineReplicate.medianNsPerOp
+                logRatios.push(lnF64(ratio))
+            }
+            None => {}
+        }
+        i += 1
+    }
+    let paired = logRatios.len() as U64
+    if paired < policy.minReplicates {
+        return makeResult(
+            summaryCopy(baseline),
+            .Inconclusive,
+            String.from("insufficient paired replicates"),
+            paired,
+            0.0,
+            0.0,
+            0.0,
+            policy,
+        )
+    }
+    var meanLog: F64 = 0.0
+    i = 0
+    while i < logRatios.len() {
+        meanLog = meanLog + logRatios.at(i)
+        i += 1
+    }
+    meanLog = meanLog / F64.truncate(paired)
+
+    var bootstrap = Vec::<F64>.withCapacity(policy.bootstrapResamples as USize)
+    var state = policy.seed
+    var resample: U64 = 0
+    while resample < policy.bootstrapResamples {
+        var sum: F64 = 0.0
+        var pick: U64 = 0
+        while pick < paired {
+            let random = nextRandom(mut state)
+            let index = (random % paired) as USize
+            sum = sum + logRatios.at(index)
+            pick += 1
+        }
+        bootstrap.push(sum / F64.truncate(paired))
+        resample += 1
+    }
+    insertionSort(mut bootstrap)
+    let alpha = (1.0 - policy.confidence) / 2.0
+    let lowerLog = quantileSorted(bootstrap.view(), alpha)
+    let upperLog = quantileSorted(bootstrap.view(), 1.0 - alpha)
+    let logThreshold = lnF64(1.0 + policy.threshold)
+    let logBand = lnF64(1.0 + policy.equivalenceBand)
+
+    var verdict = ComparisonVerdict.Inconclusive
+    var reason = String.from("interval crosses decision boundary")
+    if lowerLog > logThreshold {
+        verdict = .Regression
+        reason = String.from("interval above regression threshold")
+    } else if upperLog < 0.0 - logThreshold {
+        verdict = .Improvement
+        reason = String.from("interval below improvement threshold")
+    } else if lowerLog >= 0.0 - logBand && upperLog <= logBand {
+        verdict = .Equivalent
+        reason = String.from("interval inside equivalence band")
+    }
+    let result = makeResult(
+        summaryCopy(baseline),
+        verdict,
+        move reason,
+        paired,
+        expF64(meanLog),
+        expF64(lowerLog),
+        expF64(upperLog),
+        policy,
+    )
+    return move result
+}
+
+fun summaryCopy(value: CaseSummary) -> CaseSummary {
+    var replicates = Vec::<ReplicateSummary>.withCapacity(value.replicates.len())
+    var i: USize = 0
+    while i < value.replicates.len() {
+        let entry = value.replicates.at(i)
+        var copied = ReplicateSummary {
+            replicate: entry.replicate,
+            sampleCount: entry.sampleCount,
+            medianNsPerOp: entry.medianNsPerOp,
+            madNsPerOp: entry.madNsPerOp,
+        }
+        replicates.push(move copied)
+        i += 1
+    }
+    return CaseSummary {
+        descriptor: value.descriptor.copyOf(),
+        replicates: move replicates,
+        medianNsPerOp: value.medianNsPerOp,
+        madNsPerOp: value.madNsPerOp,
+    }
+}
+
+fun summariesCorrespond(left: CaseSummary, right: CaseSummary) -> Bool {
+    if left.descriptor.caseId.view() != right.descriptor.caseId.view() {
+        return false
+    }
+    return left.descriptor.params.canonical().view() == right.descriptor.params.canonical().view()
+}
+
+/// Compares every baseline case against its candidate counterpart by case identity
+/// (case ID plus canonical params); revision and experiment-definition changes are
+/// reported as incomparable rather than silently paired.
+pub fun compareReports(
+    baseline: RunReport,
+    candidate: RunReport,
+    policy: ComparePolicy,
+) -> Result<Vec<ComparisonResult>, AnalysisError> {
+    validatePolicy(policy)?
+    let baselineSummaries = summarizeReport(baseline)?
+    let candidateSummaries = summarizeReport(candidate)?
+    var results = Vec::<ComparisonResult>.empty()
+    var usedCandidate = Vec::<Bool>.empty()
+    var i: USize = 0
+    while i < candidateSummaries.len() {
+        usedCandidate.push(false)
+        i += 1
+    }
+    i = 0
+    while i < baselineSummaries.len() {
+        let baselineSummary = baselineSummaries.at(i)
+        var found = false
+        var j: USize = 0
+        while j < candidateSummaries.len() {
+            if !usedCandidate.at(j) && summariesCorrespond(baselineSummary, candidateSummaries.at(j)) {
+                usedCandidate.atMut(j) = true
+                found = true
+                let result = compareSummaries(
+                    summaryCopy(baselineSummary),
+                    summaryCopy(candidateSummaries.at(j)),
+                    baseline.status,
+                    candidate.status,
+                    baseline.manifest.build,
+                    candidate.manifest.build,
+                    policy,
+                )
+                results.push(move result)
+                break
+            }
+            j += 1
+        }
+        if !found {
+            let result = makeResult(
+                summaryCopy(baselineSummary),
+                .Incomparable,
+                String.from("candidate is missing this case"),
+                0,
+                0.0,
+                0.0,
+                0.0,
+                policy,
+            )
+            results.push(move result)
+        }
+        i += 1
+    }
+    i = 0
+    while i < candidateSummaries.len() {
+        if !usedCandidate.at(i) {
+            let result = makeResult(
+                summaryCopy(candidateSummaries.at(i)),
+                .Incomparable,
+                String.from("baseline is missing this case"),
+                0,
+                0.0,
+                0.0,
+                0.0,
+                policy,
+            )
+            results.push(move result)
+        }
+        i += 1
+    }
+    return Ok(move results)
+}

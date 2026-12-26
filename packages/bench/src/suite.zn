@@ -1,0 +1,307 @@
+//! Explicit benchmark registration, parameter expansion, and deterministic discovery.
+
+use alloc.string.String
+use alloc.vec.Vec
+use bench.measure.Bencher
+use bench.types.{
+    BenchError, CaseDescriptor, ParamValue, Params, SuiteError, StatePolicy, TimingMode,
+    VerifyPolicy, makeCaseDescriptor,
+}
+
+/// A synchronous benchmark callback. `b` carries the immutable configuration and
+/// measurement entry points; case state stays local to this callback.
+pub type CaseRun = fun(Bencher, Params) -> Result<Unit, BenchError>
+
+/// Registration description before package name and parameters are folded into identity.
+pub struct CaseSpec {
+    pub name: String
+    pub revision: U32
+    pub timingMode: TimingMode
+    pub statePolicy: StatePolicy
+    pub verifyPolicy: VerifyPolicy
+    pub workUnit: String
+    pub workPerOp: U64
+    pub workParam: Option<String>
+    pub params: Params
+}
+
+impl CaseSpec {
+    /// Describes an `iter` case. Work defaults to the benchmark's operation count.
+    pub fun iter(name: Text, workUnit: Text, workPerOp: U64) -> CaseSpec {
+        return CaseSpec {
+            name: String.from(name),
+            revision: 1,
+            timingMode: .Iter,
+            statePolicy: .ResetPerIteration,
+            verifyPolicy: .Once,
+            workUnit: String.from(workUnit),
+            workPerOp: workPerOp,
+            workParam: None,
+            params: Params.empty(),
+        }
+    }
+
+    /// Describes an `iterBatched` case whose fixture is reset per sample.
+    pub fun batched(name: Text, workUnit: Text, workPerOp: U64) -> CaseSpec {
+        return CaseSpec {
+            name: String.from(name),
+            revision: 1,
+            timingMode: .Batched,
+            statePolicy: .ResetPerSample,
+            verifyPolicy: .Once,
+            workUnit: String.from(workUnit),
+            workPerOp: workPerOp,
+            workParam: None,
+            params: Params.empty(),
+        }
+    }
+}
+
+/// Registered case: descriptor plus the callable that measures one sample.
+pub struct CaseEntry {
+    pub descriptor: CaseDescriptor
+    pub run: CaseRun
+}
+
+/// One parameter axis expanded by [Suite.addMatrix].
+pub struct ParamAxis {
+    pub name: String
+    pub values: Vec<ParamValue>
+}
+
+impl ParamAxis {
+    pub fun ints(name: Text, values: Slice<I64>) -> ParamAxis {
+        var stored = Vec::<ParamValue>.withCapacity(values.len())
+        var i: USize = 0
+        while i < values.len() {
+            stored.push(ParamValue.Integer(values.at(i)))
+            i += 1
+        }
+        return ParamAxis { name: String.from(name), values: move stored }
+    }
+
+    pub fun texts(name: Text, values: Slice<Text>) -> ParamAxis {
+        var stored = Vec::<ParamValue>.withCapacity(values.len())
+        var i: USize = 0
+        while i < values.len() {
+            stored.push(ParamValue.Text(String.from(values.at(i))))
+            i += 1
+        }
+        return ParamAxis { name: String.from(name), values: move stored }
+    }
+}
+
+const defaultMaxCases: USize = 4096
+const maxMatrixCases: USize = 256
+const maxMatrixAxes: USize = 8
+
+/// Owns explicit registrations. Registration only records descriptors; it runs no workload.
+pub struct Suite {
+    package: String
+    entries: Vec<CaseEntry>
+    maxCases: USize
+}
+
+impl Suite {
+    pub fun new(package: Text) -> Suite {
+        return Suite {
+            package: String.from(package),
+            entries: Vec::<CaseEntry>.empty(),
+            maxCases: defaultMaxCases,
+        }
+    }
+
+    pub fun withMaxCases(package: Text, maxCases: USize) -> Suite {
+        return Suite {
+            package: String.from(package),
+            entries: Vec::<CaseEntry>.empty(),
+            maxCases: maxCases,
+        }
+    }
+
+    pub fun len(self) -> USize {
+        return self.entries.len()
+    }
+
+    pub fun entries(self) -> Slice<CaseEntry> {
+        return self.entries.view()
+    }
+
+    /// Returns descriptors sorted by stable case identity.
+    pub fun descriptors(self) -> Vec<CaseDescriptor> {
+        var result = Vec::<CaseDescriptor>.withCapacity(self.entries.len())
+        var i: USize = 0
+        while i < self.entries.len() {
+            result.push(self.entries.at(i).descriptor.copyOf())
+            i += 1
+        }
+        result.sortBy(|a, b| a.key.view().cmp(b.key.view()))
+        return move result
+    }
+
+    fun validateSpec(spec: CaseSpec, params: Params) -> Result<Unit, SuiteError> {
+        if spec.name.len() == 0 || spec.workUnit.len() == 0 {
+            return Err(.EmptyField)
+        }
+        if spec.workPerOp == 0 && spec.workParam is None {
+            return Err(.InvalidWorkParam)
+        }
+        if spec.workParam is Some(name) {
+            if name.len() == 0 {
+                return Err(.InvalidWorkParam)
+            }
+            match params.int(name.view()) {
+                Some(value) => {
+                    if value <= 0 {
+                        return Err(.InvalidWorkParam)
+                    }
+                }
+                None => return Err(.InvalidWorkParam)
+            }
+        }
+        return Ok(())
+    }
+
+    /// Adds one case and rejects duplicate typed identities.
+    pub fun add(mut self, move spec: CaseSpec, move run: CaseRun) -> Result<Unit, SuiteError> {
+        if self.entries.len() >= self.maxCases {
+            return Err(.TooManyCases)
+        }
+        Suite.validateSpec(spec, spec.params)?
+        let caseId = String.fromFormat("{self.package}:{spec.name}")
+        let descriptor = makeCaseDescriptor(
+            caseId.view(),
+            spec.revision,
+            spec.timingMode,
+            spec.statePolicy,
+            spec.verifyPolicy,
+            spec.workUnit.view(),
+            spec.workPerOp,
+            spec.workParam,
+            spec.params,
+        )
+        var i: USize = 0
+        while i < self.entries.len() {
+            if self.entries.at(i).descriptor.key.view() == descriptor.key.view() {
+                return Err(.DuplicateCase)
+            }
+            i += 1
+        }
+        let entry = CaseEntry { descriptor: move descriptor, run: move run }
+        self.entries.push(move entry)
+        return Ok(())
+    }
+
+    /// Expands the Cartesian product of `axes` and registers each distinct case.
+    /// All cases are built before any entry is committed.
+    pub fun addMatrix<F: Fn<fun(Params) -> CaseRun>>(
+        mut self,
+        spec: CaseSpec,
+        axes: Slice<ParamAxis>,
+        factory: F,
+    ) -> Result<USize, SuiteError> {
+        if axes.len() > maxMatrixAxes {
+            return Err(.TooManyAxes)
+        }
+        var total: USize = 1
+        var a: USize = 0
+        while a < axes.len() {
+            let axis = axes.at(a)
+            if axis.name.len() == 0 {
+                return Err(.EmptyField)
+            }
+            if axis.values.len() == 0 {
+                return Err(.EmptyAxis)
+            }
+            if total > maxMatrixCases / axis.values.len() {
+                return Err(.MatrixTooLarge)
+            }
+            total = total * axis.values.len()
+            a += 1
+        }
+
+        var combinations = Vec::<Params>.withCapacity(1)
+        combinations.push(spec.params.copyOf())
+        a = 0
+        while a < axes.len() {
+            let axis = axes.at(a)
+            var next = Vec::<Params>.withCapacity(combinations.len() * axis.values.len())
+            var c: USize = 0
+            while c < combinations.len() {
+                let base = combinations.at(c)
+                var v: USize = 0
+                while v < axis.values.len() {
+                    var expanded = base.copyOf()
+                    expanded.setValue(axis.name.view(), axis.values.at(v).copyOf())
+                    next.push(move expanded)
+                    v += 1
+                }
+                c += 1
+            }
+            combinations = move next
+            a += 1
+        }
+
+        var pending = Vec::<CaseEntry>.withCapacity(combinations.len())
+        if total > maxMatrixCases || self.entries.len() > self.maxCases ||
+            self.maxCases - self.entries.len() < total {
+            return Err(.TooManyCases)
+        }
+        var i: USize = 0
+        while i < combinations.len() {
+            let params = combinations.at(i)
+            Suite.validateSpec(spec, params)?
+            let caseId = String.fromFormat("{self.package}:{spec.name}")
+            let descriptor = makeCaseDescriptor(
+                caseId.view(),
+                spec.revision,
+                spec.timingMode,
+                spec.statePolicy,
+                spec.verifyPolicy,
+                spec.workUnit.view(),
+                spec.workPerOp,
+                spec.workParam,
+                params.copyOf(),
+            )
+            var duplicate = false
+            var e: USize = 0
+            while e < self.entries.len() {
+                if self.entries.at(e).descriptor.key.view() == descriptor.key.view() {
+                    duplicate = true
+                    break
+                }
+                e += 1
+            }
+            var p: USize = 0
+            while !duplicate && p < pending.len() {
+                if pending.at(p).descriptor.key.view() == descriptor.key.view() {
+                    duplicate = true
+                    break
+                }
+                p += 1
+            }
+            if duplicate {
+                return Err(.DuplicateCase)
+            }
+            let run = factory(params)
+            let entry = CaseEntry { descriptor: move descriptor, run: move run }
+            pending.push(move entry)
+            i += 1
+        }
+        while pending.len() > 0 {
+            match pending.pop() {
+                Some(entry) => self.entries.push(move entry),
+                None => {}
+            }
+        }
+        return Ok(total)
+    }
+}
+
+/// Returns true when `filter` is a case-sensitive substring of the qualified case ID.
+pub fun matchesFilter(descriptor: CaseDescriptor, filter: Text, hasFilter: Bool) -> Bool {
+    if !hasFilter || filter.len() == 0 {
+        return true
+    }
+    return descriptor.caseId.view().find(filter).isSome()
+}
