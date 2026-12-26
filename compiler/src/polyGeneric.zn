@@ -1,0 +1,369 @@
+//! Stage 4 Dev Polymorphic Generics (`TypeDesc` / `WitnessTable` descriptors +
+//! universal sound MIR-level structural equivalence fingerprinting).
+//!
+//! In Dev mode (unless `--dev-mono` / `ZENO_DEV_MONO=1` or `--release` is set),
+//! monomorphized instances of both stdlib containers (`Vec`, `Box`, `Option`,
+//! `Result`, `Shared`, `Mutex`, `Slice`, `raw`, `mem`) and user-defined generic
+//! functions/methods (`Stack<T>`, `Pair<A, B>`, `identity<T>`, etc.) collapse onto
+//! canonical shared machine-code bodies (`zeno.gshare.<h>` / `zeno.poly.<h>`)
+//! whenever their ABI, exact layout/padding, drop glue (`TypeDesc`), trait dispatch
+//! (`Witness`), and lowered MIR semantics are provably identical.
+
+use zeno.hir.{HirBuiltinTypeRole, HirConstKind, HirDeclId, HirPrimitiveKind, HirTypeId}
+use zeno.mir.{
+    MirAggregateKind, MirBuiltin, MirLocalKind, MirOwnershipKind, MirProjectionKind,
+    MirRvalueKind, MirStmtKind, MirTerminatorKind,
+}
+use zeno.stableId.shortFingerprintText
+
+/// Runtime/codegen layout & drop descriptor (`TypeDesc`) for a concrete type
+/// participating in Stage 4 Dev polymorphic generic sharing.
+pub struct TypeDescEntry {
+    pub typeId: HirTypeId
+    pub typeKey: String
+    pub sizeBytes: USize
+    pub alignBytes: USize
+    pub dropSymbol: String
+    pub descSymbol: String
+}
+
+/// Interface dispatch descriptor (`Witness`) pairing a concrete type key with
+/// its resolved interface method symbols.
+pub struct WitnessEntry {
+    pub ifaceDeclId: HirDeclId
+    pub targetTypeKey: String
+    pub methodSymbols: Vec<String>
+    pub witnessSymbol: String
+}
+
+/// Telemetry counters summarizing Stage 4 Dev polymorphic generic deduplication.
+pub copy struct PolyGenericStats {
+    pub totalMonoFns: USize
+    pub directInlineSkipped: USize
+    pub stdlibSharedFns: USize
+    pub stdlibSharedBuckets: USize
+    pub userPolySharedFns: USize
+    pub userPolyBuckets: USize
+    pub collapsedFns: USize
+    pub emittedMonoFns: USize
+    pub typeDescCount: USize
+    pub witnessCount: USize
+}
+
+pub fun emptyPolyGenericStats() -> PolyGenericStats {
+    return PolyGenericStats {
+        totalMonoFns: 0,
+        directInlineSkipped: 0,
+        stdlibSharedFns: 0,
+        stdlibSharedBuckets: 0,
+        userPolySharedFns: 0,
+        userPolyBuckets: 0,
+        collapsedFns: 0,
+        emittedMonoFns: 0,
+        typeDescCount: 0,
+        witnessCount: 0,
+    }
+}
+
+/// Computes the deterministic `TypeDesc` canonical symbol for a concrete layout + drop behavior.
+pub fun buildTypeDescSymbol(
+    sizeBytes: USize,
+    alignBytes: USize,
+    dropSymbol: Text,
+    layoutKey: Text,
+) -> String {
+    var key = String.withCapacity(64 + dropSymbol.len() + layoutKey.len())
+    key.push("tdesc1|sz=")
+    key.pushFormat(sizeBytes)
+    key.push("|al=")
+    key.pushFormat(alignBytes)
+    key.push("|drop=")
+    key.push(if dropSymbol.len() > 0 { dropSymbol } else { "none" })
+    key.push("|st=")
+    key.push(layoutKey)
+    var sym = String.from("zeno.tdesc.")
+    sym.push(shortFingerprintText(key.view()).view())
+    return move sym
+}
+
+/// Computes the deterministic `Witness` canonical symbol for `(interface, typeKey, methods)`.
+pub fun buildWitnessSymbol(
+    ifaceName: Text,
+    targetTypeKey: Text,
+    methodSymbols: Vec<String>,
+) -> String {
+    var key = String.withCapacity(64 + ifaceName.len() + targetTypeKey.len())
+    key.push("wit1|if=")
+    key.push(ifaceName)
+    key.push("|ty=")
+    key.push(targetTypeKey)
+    for i in 0..methodSymbols.len() {
+        key.push("|m")
+        key.pushFormat(i)
+        key.push("=")
+        key.push(methodSymbols.at(i).view())
+    }
+    var sym = String.from("zeno.witness.")
+    sym.push(shortFingerprintText(key.view()).view())
+    return move sym
+}
+
+/// Builds the canonical Stage 4 polymorphic shared symbol (`zeno.poly.<hash>`).
+pub fun makePolyShareSymbol(keyText: Text) -> String {
+    var sym = String.from("zeno.poly.")
+    sym.push(shortFingerprintText(keyText).view())
+    return move sym
+}
+
+/// Formats a compact diagnostic telemetry line for `--explain-rebuild` / `--timings`.
+pub fun formatPolyGenericStats(stats: PolyGenericStats) -> String {
+    var out = String.withCapacity(160)
+    out.push("zeno poly-generic total=")
+    out.pushFormat(stats.totalMonoFns)
+    out.push(" emitted=")
+    out.pushFormat(stats.emittedMonoFns)
+    out.push(" collapsed=")
+    out.pushFormat(stats.collapsedFns)
+    out.push(" stdlib_shared=")
+    out.pushFormat(stats.stdlibSharedFns)
+    out.push(" user_poly=")
+    out.pushFormat(stats.userPolySharedFns)
+    out.push(" inline_skipped=")
+    out.pushFormat(stats.directInlineSkipped)
+    out.push(" tdescs=")
+    out.pushFormat(stats.typeDescCount)
+    out.push(" witnesses=")
+    out.pushFormat(stats.witnessCount)
+    return move out
+}
+
+/// Distinguishes every primitive kind (preserving signed vs unsigned and int vs float
+/// semantics so `I32`/`U32` or `I64`/`F64` NEVER collide under polymorphic sharing).
+@Pure @NoAlloc @NoPanic @Total
+pub fun primitiveSemanticTag(kind: HirPrimitiveKind) -> Text {
+    match kind {
+        .Unit => return "Unit"
+        .Never => return "Never"
+        .Bool => return "Bool"
+        .Char => return "Char"
+        .I8 => return "I8"
+        .I16 => return "I16"
+        .I32 => return "I32"
+        .I64 => return "I64"
+        .ISize => return "ISize"
+        .U8 => return "U8"
+        .U16 => return "U16"
+        .U32 => return "U32"
+        .U64 => return "U64"
+        .USize => return "USize"
+        .F32 => return "F32"
+        .F64 => return "F64"
+    }
+    return "Prim?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun builtinRoleTag(role: HirBuiltinTypeRole) -> Text {
+    match role {
+        .None => return ""
+        .Text => return "Text"
+        .Slice => return "Slice"
+        .MutSlice => return "MutSlice"
+        .Box => return "Box"
+        .Shared => return "Shared"
+        .Mutex => return "Mutex"
+        .MutexGuard => return "MutexGuard"
+        .Vec => return "Vec"
+        .Buffer => return "Buffer"
+        .Option => return "Option"
+        .Result => return "Result"
+        .Scope => return "Scope"
+        .Table => return "Table"
+        .Thread => return "Thread"
+        .File => return "File"
+        .ForeignPointer => return "ForeignPointer"
+        .Interior => return "Interior"
+        .Atomic => return "Atomic"
+        .AtomicBool => return "AtomicBool"
+        .AtomicU32 => return "AtomicU32"
+        .AtomicUsize => return "AtomicUsize"
+        .ThreadHandle => return "ThreadHandle"
+    }
+    return "Role?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirLocalKindTag(kind: MirLocalKind) -> Text {
+    match kind {
+        .Return => return "R"
+        .Parameter => return "P"
+        .User => return "U"
+        .Temporary => return "T"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirOwnershipTag(kind: MirOwnershipKind) -> Text {
+    match kind {
+        .Copy => return "C"
+        .Owned => return "O"
+        .SharedBorrow => return "S"
+        .MutableBorrow => return "M"
+        .Raw => return "W"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirProjKindTag(kind: MirProjectionKind) -> Text {
+    match kind {
+        .Deref => return "D"
+        .Field => return "F"
+        .ContainerValue => return "V"
+        .Index => return "I"
+        .ConstantIndex => return "K"
+        .Downcast => return "E"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirStmtKindTag(kind: MirStmtKind) -> Text {
+    match kind {
+        .Assign => return "A"
+        .StorageLive => return "L"
+        .StorageDead => return "D"
+        .SetDropFlag => return "F"
+        .Deinit => return "X"
+        .Suspend => return "S"
+        .Nop => return "N"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirRvalueKindTag(kind: MirRvalueKind) -> Text {
+    match kind {
+        .Use => return "U"
+        .Unary => return "Un"
+        .Binary => return "Bi"
+        .Borrow => return "Br"
+        .SingletonView => return "Sv"
+        .Aggregate => return "Ag"
+        .Cast => return "Ca"
+        .Len => return "Ln"
+        .SizeOf => return "Sz"
+        .AlignOf => return "Al"
+        .OffsetOf => return "Of"
+        .Discriminant => return "Di"
+        .StaticAddr => return "Sa"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirAggKindTag(kind: MirAggregateKind) -> Text {
+    match kind {
+        .Tuple => return "Tu"
+        .Array => return "Ar"
+        .Struct => return "St"
+        .EnumVariant => return "En"
+        .Closure => return "Cl"
+        .NamedCallable => return "Nc"
+        .ForeignCallable => return "Fc"
+        .DynFatPtr => return "Df"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirTermKindTag(kind: MirTerminatorKind) -> Text {
+    match kind {
+        .Goto => return "G"
+        .SwitchInt => return "Sw"
+        .Call => return "C"
+        .IndirectCall => return "Ic"
+        .DynamicCall => return "Dc"
+        .Return => return "R"
+        .Drop => return "Dr"
+        .Panic => return "Pa"
+        .Oom => return "Oo"
+        .Unreachable => return "Ur"
+        .AwaitCheck => return "Aw"
+        .AsyncFinish => return "Af"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun mirBuiltinTag(b: MirBuiltin) -> Text {
+    match b {
+        .None => return "0"
+        .InteriorPointer => return "1"
+        .AtomicLoad => return "2"
+        .AtomicStore => return "3"
+        .AtomicFetchAdd => return "4"
+        .AtomicFetchSub => return "5"
+        .AtomicFetchXor => return "6"
+        .AtomicExchange => return "7"
+        .AtomicCompareExchange => return "8"
+    }
+    return "?"
+}
+
+@Pure @NoAlloc @NoPanic @Total
+pub fun hirConstKindTag(kind: HirConstKind) -> Text {
+    match kind {
+        .Unit => return "U"
+        .Bool => return "B"
+        .Int => return "I"
+        .UInt => return "N"
+        .Float => return "F"
+        .Char => return "C"
+        .String => return "S"
+    }
+    return "?"
+}
+
+example polyTypeDescAndWitnessDeterminism {
+    // Identical layout + no-drop yields identical TypeDesc symbol.
+    let tdA = buildTypeDescSymbol(16, 8, "", "S(16,8;0@i64;8@i64)")
+    let tdB = buildTypeDescSymbol(16, 8, "", "S(16,8;0@i64;8@i64)")
+    let tdDrop = buildTypeDescSymbol(16, 8, "app.Drop16.destroy", "S(16,8;0@i64;8@i64)")
+    let tdPad = buildTypeDescSymbol(16, 8, "", "S(16,8;0@i8;8@i64)")
+    expect tdA.view() == tdB.view()
+    expect tdA.view().startsWith("zeno.tdesc.")
+    expect tdA.view() != tdDrop.view()
+    expect tdA.view() != tdPad.view()
+
+    // Witness table hashes interface + target type + resolved method symbols.
+    var m1 = Vec::<String>.withCapacity(1)
+    m1.push(String.from("app.ImplA.hash"))
+    var m2 = Vec::<String>.withCapacity(1)
+    m2.push(String.from("app.ImplB.hash"))
+    let w1 = buildWitnessSymbol("core.hash.Hash", "S(16,8;0@I64;8@I64)", m1)
+    let w2 = buildWitnessSymbol("core.hash.Hash", "S(16,8;0@I64;8@I64)", m2)
+    expect w1.view().startsWith("zeno.witness.")
+    expect w1.view() != w2.view()
+}
+
+example polySemanticTagSoundness {
+    // Signed vs unsigned and int vs float MUST strictly diverge.
+    expect primitiveSemanticTag(.I32) != primitiveSemanticTag(.U32)
+    expect primitiveSemanticTag(.I64) != primitiveSemanticTag(.U64)
+    expect primitiveSemanticTag(.I64) != primitiveSemanticTag(.F64)
+    expect primitiveSemanticTag(.ISize) != primitiveSemanticTag(.USize)
+
+    var stats = emptyPolyGenericStats()
+    stats.totalMonoFns = 48
+    stats.emittedMonoFns = 8
+    stats.collapsedFns = 40
+    stats.stdlibSharedFns = 24
+    stats.userPolySharedFns = 16
+    stats.typeDescCount = 6
+    let line = formatPolyGenericStats(stats)
+    expect line.view().contains("total=48")
+    expect line.view().contains("emitted=8")
+    expect line.view().contains("collapsed=40")
+}

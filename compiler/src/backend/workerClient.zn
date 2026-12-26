@@ -8,12 +8,16 @@
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use core.mem.replace
 use std.env
-use std.fs.{FileKind, metadata}
+use std.fs.{FileKind, createDirAll, exists, metadata, readToString, removeFile, writeAtomic}
 use std.path.PathBuf
-use std.process.{Child, Command}
+use std.process.{Child, Command, processId}
+use std.sync.AtomicUsize
+use std.time.{Duration, Instant, SystemTime, sleep, wallUnixNanos}
+use zeno.cache.store.canonicalPathOrRaw
 use zeno.cli.options.CliOptions
 use zeno.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
 use zeno.driver.dependencyGraph.pathJoin
+use zeno.stableId.Digest256
 
 pub fun resolveBackendWorkerPath(options: CliOptions) -> String {
     match env.var("ZENO_BACKEND_WORKER") {
@@ -322,8 +326,153 @@ pub fun shutdownBackendWorker(mut session: BackendWorkerSession) {
     session.active = false
 }
 
-/// Compiles a batch of dirty LLVM IR CGUs in parallel inside a single
-/// `zeno-backend-worker --serve` process (0 `clang` spawns).
+fun workerMailboxBaseDir() -> String {
+    match env.var("ZENO_WORKER_MAILBOX_DIR") {
+        Some(d) => { if d.len() > 0 { return canonicalPathOrRaw(d.view()) } }
+        None => {}
+    }
+    match env.var("ZENO_DAEMON_DIR") {
+        Some(d) => { if d.len() > 0 { return canonicalPathOrRaw(d.view()) } }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(h) => { if h.len() > 0 { return pathJoin(h.view(), ".zeno/daemon") } }
+        None => {}
+    }
+    return canonicalPathOrRaw("out/.zeno-daemon")
+}
+
+pub fun residentWorkerMailboxDir(workerPath: Text, kind: Text) -> String {
+    let canonPath = canonicalPathOrRaw(workerPath)
+    var size: U64 = 0
+    var mtime: U64 = 0
+    match metadata(canonPath.view()) {
+        Ok(info) => {
+            size = info.size
+            mtime = info.modifiedUnixSecs
+        }
+        Err(_) => {}
+    }
+    var d = Digest256.new()
+    d.updateField("ZENO_WORKER_MBOX_V1")
+    d.updateField(canonPath.view())
+    d.updateU64(size)
+    d.updateU64(mtime)
+    d.updateField(kind)
+    let hex = d.finishHex()
+    var name = String.from("worker_")
+    name.push(kind)
+    name.push("_")
+    name.push(hex.view().slice(0, 12))
+    let base = workerMailboxBaseDir()
+    return pathJoin(base.view(), name.view())
+}
+
+fun isWorkerLockFresh(mboxDir: Text, expectedKind: Text) -> Bool {
+    let lockPath = pathJoin(mboxDir, "worker.lock")
+    let text = match readToString(lockPath.view()) {
+        Ok(s) => move s
+        Err(_) => return false
+    }
+    let val = match parseJson(text.view()) {
+        Ok(v) => move v
+        Err(_) => return false
+    }
+    let kind = jText(val, "kind").unwrapOr(String.empty())
+    if kind.view() != expectedKind {
+        return false
+    }
+    let hb = jU64(val, "heartbeatUnixSecs").unwrapOr(0)
+    if hb == 0 {
+        return false
+    }
+    let now = SystemTime.now().unixSecs()
+    return !(now >= hb && (now - hb) > 8)
+}
+
+fun ensureResidentWorkerMailbox(workerPath: Text, isJit: Bool) -> Option<String> {
+    match env.var("ZENO_WORKER_ONESHOT") {
+        Some(v) => { if v.view() == "1" { return None } }
+        None => {}
+    }
+    let kind: Text = if isJit { "jit" } else { "compile" }
+    let dir = residentWorkerMailboxDir(workerPath, kind)
+    if isWorkerLockFresh(dir.view(), kind) {
+        return Some(move dir)
+    }
+    let _ = createDirAll(pathJoin(dir.view(), "inbox").view())
+    let _ = createDirAll(pathJoin(dir.view(), "outbox").view())
+    var cmd = Command.new(workerPath)
+    cmd.arg(if isJit { "--jit-mailbox" } else { "--mailbox" })
+    cmd.arg(dir.view())
+    cmd.arg("--idle-secs=180")
+    match cmd.spawn() {
+        Ok(child) => {
+            // Drop Child -> procAbandon detaches resident worker cleanly.
+            let _ = move child
+        }
+        Err(_) => return None
+    }
+    let start = Instant.now()
+    while start.elapsed().asMillis() < 2000 {
+        if isWorkerLockFresh(dir.view(), kind) {
+            return Some(move dir)
+        }
+        let _ = sleep(Duration.fromMillis(8))
+    }
+    return None
+}
+
+static WORKER_MBOX_REQ_SEQ: AtomicUsize = AtomicUsize.new(0)
+
+fun sendWorkerMailboxRpc(mboxDir: Text, reqJson: Text, timeoutMs: U64) -> Option<JsonValue> {
+    let inboxDir = pathJoin(mboxDir, "inbox")
+    let outboxDir = pathJoin(mboxDir, "outbox")
+    let seq = WORKER_MBOX_REQ_SEQ.fetchAdd(1)
+    var reqKey = String.withCapacity(48)
+    reqKey.pushFormat(processId())
+    reqKey.push("_")
+    reqKey.pushFormat(seq)
+    reqKey.push("_")
+    let nanos = match wallUnixNanos() {
+        Ok(n) => n
+        Err(_) => Instant.now().elapsed().nanos
+    }
+    reqKey.pushFormat(nanos)
+    var reqName = String.from(reqKey.view())
+    reqName.push(".req")
+    let reqPath = pathJoin(inboxDir.view(), reqName.view())
+    var resName = String.from(reqKey.view())
+    resName.push(".res")
+    let resPath = pathJoin(outboxDir.view(), resName.view())
+    if writeAtomic(reqPath.view(), reqJson.asBytes()) is Err(_) {
+        return None
+    }
+    let start = Instant.now()
+    loop {
+        if exists(resPath.view()) {
+            match readToString(resPath.view()) {
+                Ok(text) => {
+                    let _ = removeFile(resPath.view())
+                    match parseJson(text.view()) {
+                        Ok(v) => return Some(move v)
+                        Err(_) => return None
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if start.elapsed().asMillis() >= timeoutMs {
+            let _ = removeFile(reqPath.view())
+            return None
+        }
+        let _ = sleep(Duration.fromMillis(2))
+    }
+}
+
+/// Compiles a batch of dirty LLVM IR CGUs in parallel inside a resident
+/// `zeno-backend-worker` process (reusing already-loaded `libLLVM`, falling back
+/// to one-shot `--serve` if mailbox is unavailable).
 pub fun compileIrBatchViaWorker(
     workerPath: Text,
     jobs: Vec<WorkerIrJob>,
@@ -332,24 +481,12 @@ pub fun compileIrBatchViaWorker(
     pic: Bool,
     workers: USize,
 ) -> WorkerBatchOutcome {
-    var session = spawnBackendWorker(workerPath, "--serve")
-    if !session.active {
-        return WorkerBatchOutcome {
-            ok: false,
-            wallNs: 0,
-            cacheWritten: 0,
-            error: String.from("cannot spawn zeno-backend-worker"),
-            units: Vec::<WorkerUnitTiming>.withCapacity(0),
-        }
-    }
     let thinLto = usesThinLto(compile, triple)
     let optName = workerOptLevelName(compile.optimization)
-    let id = session.nextId
-    session.nextId += 1
 
     var w = JsonTextWriter.compact(256 + jobs.len() * 192)
     w.beginObject()
-    w.putU64("id", id)
+    w.putU64("id", 1)
     w.putString("method", "compile_batch")
     w.putString("triple", triple)
     w.putString("optLevel", optName)
@@ -374,8 +511,27 @@ pub fun compileIrBatchViaWorker(
     w.endObject()
     let reqJson = w.finish()
 
-    let respOpt = sendJsonRpc(mut session, reqJson.view())
-    shutdownBackendWorker(mut session)
+    var respOpt: Option<JsonValue> = None
+    match ensureResidentWorkerMailbox(workerPath, false) {
+        Some(mboxDir) => {
+            respOpt = sendWorkerMailboxRpc(mboxDir.view(), reqJson.view(), 300000)
+        }
+        None => {}
+    }
+    if respOpt.isNone() {
+        var session = spawnBackendWorker(workerPath, "--serve")
+        if !session.active {
+            return WorkerBatchOutcome {
+                ok: false,
+                wallNs: 0,
+                cacheWritten: 0,
+                error: String.from("cannot spawn zeno-backend-worker"),
+                units: Vec::<WorkerUnitTiming>.withCapacity(0),
+            }
+        }
+        respOpt = sendJsonRpc(mut session, reqJson.view())
+        shutdownBackendWorker(mut session)
+    }
 
     let resp = match move respOpt {
         Some(v) => move v
@@ -430,6 +586,74 @@ pub fun compileIrBatchViaWorker(
 
 /// Runs a test harness LLVM IR module via a persistent `--jit-serve` session
 /// (fork-isolated MCJIT in-process, zero clang, zero system linker `ld`).
+/// Runs a test harness LLVM IR module via a resident `--jit-mailbox` worker
+/// (or falls back to an existing `--jit-serve` pipe session).
+pub fun runJitRequestResidentOrSession(
+    workerPath: Text,
+    mut session: BackendWorkerSession,
+    irPath: Text,
+    runtimeLib: Text,
+    args: Vec<String>,
+) -> WorkerJitOutcome {
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putU64("id", 1)
+    w.putString("method", "jit_run")
+    w.putString("irPath", irPath)
+    w.putString("runtimeLib", runtimeLib)
+    w.field("args")
+    w.beginArray()
+    for i in 0..args.len() {
+        w.string(args.at(i).view())
+    }
+    w.endArray()
+    w.endObject()
+    let reqJson = w.finish()
+    var respOpt: Option<JsonValue> = None
+    match ensureResidentWorkerMailbox(workerPath, true) {
+        Some(mboxDir) => {
+            respOpt = sendWorkerMailboxRpc(mboxDir.view(), reqJson.view(), 300000)
+        }
+        None => {}
+    }
+    if respOpt.isNone() {
+        if !session.active {
+            session = spawnBackendWorker(workerPath, "--jit-serve")
+        }
+        if session.active {
+            respOpt = sendJsonRpc(mut session, reqJson.view())
+        }
+    }
+    let resp = match move respOpt {
+        Some(v) => move v
+        None => {
+            return WorkerJitOutcome {
+                ok: false,
+                exitCode: 2,
+                hasSignal: false,
+                signal: 0,
+                totalNs: 0,
+                stdoutText: String.empty(),
+                stderrText: String.empty(),
+                error: String.from("JIT backend worker closed unexpectedly"),
+            }
+        }
+    }
+    let ok = jBool(resp, "ok")
+    let code = I32.truncate(jI64(resp, "exitCode").unwrapOr(2))
+    let sig = I32.truncate(jI64(resp, "signal").unwrapOr(0))
+    return WorkerJitOutcome {
+        ok: ok,
+        exitCode: code,
+        hasSignal: sig != 0,
+        signal: sig,
+        totalNs: jU64(resp, "totalNs").unwrapOr(0),
+        stdoutText: jText(resp, "stdout").unwrapOr(String.empty()),
+        stderrText: jText(resp, "stderr").unwrapOr(String.empty()),
+        error: jText(resp, "error").unwrapOr(String.empty()),
+    }
+}
+
 pub fun runJitRequestOnSession(
     mut session: BackendWorkerSession,
     irPath: Text,

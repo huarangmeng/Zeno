@@ -10,12 +10,13 @@
 
 use core.hash.Wyhash64
 use core.traits.Ordering
+use std.io.eprintln
 use zeno.arena.SsaScratch
 use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode, abiAggregateDirectLimit}
 use zeno.backend.layoutTable.LayoutTable
 use zeno.diag.Diagnostic
 use zeno.hir.{
-    HirAbi, HirAccessMode, HirAnnotation, HirBuiltinTypeRole, HirDecl, HirDeclId,
+    HirAbi, HirAccessMode, HirAnnotation, HirBuiltinTypeRole, HirConstKind, HirDecl, HirDeclId,
     HirDeclKind, HirExprKind, HirFieldDecl, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind,
     HirGenericParam, HirLayoutKind, HirLocalInfo, HirModule, HirParam, HirPrimitiveKind,
     HirSourcePath, HirStmt, HirType, HirTypeDestructor, HirTypeId, HirTypeKind, HirVariantDecl,
@@ -27,7 +28,18 @@ use zeno.llvm.state.{LlvmTables,
     emptyEmittedFunctionState, noSymbolIndex,
 }
 use zeno.manifest.zeroSpan
-use zeno.mir.{MirFnId, MirModule, defaultLlvmEmitOptions, noMirBlock, noMirFn, noMirLocal}
+use zeno.mir.{
+    MirAggregateKind, MirBasicBlock, MirFnId, MirFunction, MirLocalKind, MirModule, MirOperand,
+    MirOperandKind, MirPlace, MirProjectionKind, MirRvalueKind, MirStmt, MirStmtKind,
+    MirTerminatorKind, defaultLlvmEmitOptions, noMirBlock, noMirFn, noMirLocal,
+    returnTerminatorId,
+}
+use zeno.polyGeneric.{
+    PolyGenericStats, buildTypeDescSymbol, buildWitnessSymbol, builtinRoleTag,
+    emptyPolyGenericStats, formatPolyGenericStats, hirConstKindTag, makePolyShareSymbol,
+    mirAggKindTag, mirBuiltinTag, mirLocalKindTag, mirOwnershipTag, mirProjKindTag,
+    mirRvalueKindTag, mirStmtKindTag, mirTermKindTag, primitiveSemanticTag,
+}
 use zeno.stableId.shortFingerprintText
 
 /// Canonical codegen equivalence key for a monomorphized generic instance.
@@ -220,6 +232,23 @@ impl LlvmEmitter {
             return self.readTables().sharedSymbolByFn.at(fnId as USize).view()
         }
         return ""
+    }
+
+    pub fun polyThunkTargetForFn(self, fnId: HirFnId) -> Text {
+        if fnId != noHirFn && (fnId as USize) < self.readTables().polyThunkTargetByFn.len() {
+            return self.readTables().polyThunkTargetByFn.at(fnId as USize).view()
+        }
+        return ""
+    }
+
+    pub fun abiReturnTypeForPolyThunk(self, fnId: HirFnId, fallback: HirTypeId) -> HirTypeId {
+        if fnId != noHirFn && (fnId as USize) < self.readTables().polyThunkCanonFn.len() {
+            let canon = self.readTables().polyThunkCanonFn.at(fnId as USize)
+            if canon != noHirFn && (canon as USize) < self.readTables().hir.functions.len() {
+                return self.readTables().hir.function(canon).returnType
+            }
+        }
+        return fallback
     }
 
     /// Returns the return type to use in LLVM `sret(...)` attributes so the
@@ -688,7 +717,7 @@ impl LlvmEmitter {
         }
 
         // --------------------------------------------------------------------
-        // Category 4: `core.option.Option.{isSome,isNone}` and `core.result.Result.{isOk,isErr}`
+        // Category 4: `core.option.Option.*` and `core.result.Result.*`
         // --------------------------------------------------------------------
         if (baseQn == "core.option.Option.isSome" || baseQn == "core.option.Option.isNone" ||
             baseQn == "core.result.Result.isOk" || baseQn == "core.result.Result.isErr") &&
@@ -700,6 +729,35 @@ impl LlvmEmitter {
             k.pushFormat(self.typeSize(enumType))
             k.push("|al=")
             k.pushFormat(self.typeAlign(enumType))
+            k.push("|")
+            k.push(self.abiSignatureKey(fnId).view())
+            return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+        }
+        if self.readTables().options.enablePolyGenerics &&
+            (baseQn == "core.option.Option.unwrap" || baseQn == "core.option.Option.unwrapOr" ||
+            baseQn == "core.option.Option.expect" || baseQn == "core.result.Result.unwrap" ||
+            baseQn == "core.result.Result.unwrapOr" || baseQn == "core.result.Result.expect") &&
+            func.params.len() >= 1 {
+            let enumType = self.resolveAliasType(func.params.at(0).typeId)
+            let retType = self.resolveAliasType(func.returnType)
+            var k = String.from("v1|enum_val|")
+            k.push(templateId)
+            k.push("|esz=")
+            k.pushFormat(self.typeSize(enumType))
+            k.push("|eal=")
+            k.pushFormat(self.typeAlign(enumType))
+            k.push("|epb=")
+            k.pushFormat(self.enumPayloadBaseOffset(enumType))
+            k.push("|ep0=")
+            k.pushFormat(self.enumPayloadFieldOffset(enumType, 0, 0))
+            k.push("|ep1=")
+            k.pushFormat(self.enumPayloadFieldOffset(enumType, 1, 0))
+            k.push("|edrop=")
+            k.push(self.dropBehaviorKey(enumType).view())
+            k.push("|rst=")
+            k.push(self.structuralLayoutKeyDepth(retType, 0).view())
+            k.push("|rdrop=")
+            k.push(self.dropBehaviorKey(retType).view())
             k.push("|")
             k.push(self.abiSignatureKey(fnId).view())
             return LlvmEmitter.makeGenericShareKey(templateId, k.view())
@@ -742,26 +800,701 @@ impl LlvmEmitter {
             return LlvmEmitter.makeGenericShareKey(templateId, k.view())
         }
 
+        // --------------------------------------------------------------------
+        // Category 6: Stage 4 `alloc.shared.Shared.*` and `std.sync.Mutex.*`
+        // --------------------------------------------------------------------
+        if self.readTables().options.enablePolyGenerics && baseQn.startsWith("alloc.shared.Shared.") {
+            var sharedType = noHirType
+            if func.params.len() >= 1 && self.typeRoleOf(func.params.at(0).typeId) == .Shared {
+                sharedType = self.resolveAliasType(func.params.at(0).typeId)
+            } else if self.typeRoleOf(func.returnType) == .Shared {
+                sharedType = self.resolveAliasType(func.returnType)
+            }
+            if sharedType != noHirType {
+                let elemType = self.containerElementType(sharedType)
+                if elemType != noHirType {
+                    let allocKey = self.allocatorArgKey(sharedType, 1)
+                    if leafView == "strongCount" || leafView == "dataPointer" || leafView == "clone" {
+                        var k = String.from("v1|shared_hdr|")
+                        k.push(templateId)
+                        k.push("|alloc=")
+                        k.push(allocKey.view())
+                        k.push("|")
+                        k.push(self.abiSignatureKey(fnId).view())
+                        return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                    }
+                    if leafView == "new" || leafView == "newIn" || leafView == "tryNewIn" ||
+                        leafView == "allocateIn" || leafView == "tryUnwrap" || leafView == "destroy" {
+                        var k = String.from("v1|shared_val|")
+                        k.push(templateId)
+                        k.push("|sz=")
+                        k.pushFormat(self.typeSize(elemType))
+                        k.push("|al=")
+                        k.pushFormat(self.typeAlign(elemType))
+                        k.push("|st=")
+                        k.push(self.structuralLayoutKeyDepth(elemType, 0).view())
+                        k.push("|drop=")
+                        k.push(self.dropBehaviorKey(elemType).view())
+                        k.push("|alloc=")
+                        k.push(allocKey.view())
+                        k.push("|retst=")
+                        k.push(self.structuralLayoutKeyDepth(func.returnType, 0).view())
+                        k.push("|")
+                        k.push(self.abiSignatureKey(fnId).view())
+                        return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                    }
+                }
+            }
+        }
+        if self.readTables().options.enablePolyGenerics &&
+            (baseQn.startsWith("std.sync.Mutex.") || baseQn.startsWith("std.sync.MutexGuard.")) {
+            var containerType = noHirType
+            if func.params.len() >= 1 &&
+                (self.typeRoleOf(func.params.at(0).typeId) == .Mutex ||
+                self.typeRoleOf(func.params.at(0).typeId) == .MutexGuard) {
+                containerType = self.resolveAliasType(func.params.at(0).typeId)
+            } else if self.typeRoleOf(func.returnType) == .Mutex ||
+                self.typeRoleOf(func.returnType) == .MutexGuard {
+                containerType = self.resolveAliasType(func.returnType)
+            }
+            if containerType != noHirType {
+                let elemType = self.containerElementType(containerType)
+                if elemType != noHirType {
+                    if leafView == "lock" || leafView == "tryLock" || leafView == "unlock" ||
+                        leafView == "new" || leafView == "tryNew" || leafView == "destroy" {
+                        var k = String.from("v1|mutex|")
+                        k.push(templateId)
+                        k.push("|csz=")
+                        k.pushFormat(self.typeSize(containerType))
+                        k.push("|cal=")
+                        k.pushFormat(self.typeAlign(containerType))
+                        k.push("|sz=")
+                        k.pushFormat(self.typeSize(elemType))
+                        k.push("|al=")
+                        k.pushFormat(self.typeAlign(elemType))
+                        k.push("|st=")
+                        k.push(self.structuralLayoutKeyDepth(elemType, 0).view())
+                        k.push("|drop=")
+                        k.push(self.dropBehaviorKey(elemType).view())
+                        k.push("|retst=")
+                        k.push(self.structuralLayoutKeyDepth(func.returnType, 0).view())
+                        k.push("|")
+                        k.push(self.abiSignatureKey(fnId).view())
+                        return LlvmEmitter.makeGenericShareKey(templateId, k.view())
+                    }
+                }
+            }
+        }
+
         return ineligibleGenericKey()
     }
 
-    /// Populates `addrTakenFns`, `directInlineSkippedFns`, `sharedCanonFn`, and
-    /// `sharedSymbolByFn` deterministically once per emitter after layout computation.
+    /// Sound structural + semantic type key for Stage 4 universal MIR polymorphic
+    /// sharing. Erases nominal struct/enum names while strictly preserving:
+    /// - Primitive signedness and int-vs-float distinction (`I32` != `U32` != `F32`)
+    /// - Exact size, alignment, field byte offsets, enum discriminant/payload offsets
+    /// - Builtin type roles (`Vec`, `Box`, `Shared`, `Text`, `Atomic`, etc.)
+    /// - Drop glue behavior (`TypeDesc`) at every nesting level
+    fun semanticTypeKeyDepth(self, typeId: HirTypeId, depth: USize) -> String {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || (resolved as USize) >= self.readTables().hir.types.len() {
+            return String.from("void")
+        }
+        let ty = self.readTables().hir.typeAt(resolved)
+        if ty.kind == .Primitive {
+            return String.from(primitiveSemanticTag(ty.primitive))
+        }
+        if ty.kind == .Pointer {
+            var out = String.from(if ty.isMutable { "*mut:" } else { "*const:" })
+            out.pushFormat(self.typeSize(ty.innerType))
+            out.push(",")
+            out.pushFormat(self.typeAlign(ty.innerType))
+            return move out
+        }
+        if ty.kind == .Slice || ty.kind == .MutSlice {
+            var out = String.from(if ty.kind == .MutSlice { "MSl(" } else { "Sl(" })
+            let elem = self.containerElementType(resolved)
+            out.pushFormat(self.typeSize(elem))
+            out.push(",")
+            out.pushFormat(self.typeAlign(elem))
+            out.push(",")
+            out.push(self.dropBehaviorKey(elem).view())
+            if depth < 3 {
+                out.push(",")
+                out.push(self.semanticTypeKeyDepth(elem, depth + 1).view())
+            }
+            out.push(")")
+            return move out
+        }
+        if ty.kind == .Function {
+            return hirCanonicalTypeText(self.readTables().hir, resolved)
+        }
+        if ty.kind == .DynInterface {
+            var out = String.from("Dyn(")
+            out.pushFormat(ty.declId)
+            out.push(")")
+            return move out
+        }
+        if depth >= 4 {
+            var out = String.from("D(")
+            out.pushFormat(self.typeSize(resolved))
+            out.push(",")
+            out.pushFormat(self.typeAlign(resolved))
+            out.push(",")
+            out.push(self.structuralLayoutKeyDepth(resolved, 0).view())
+            out.push(",")
+            out.push(self.dropBehaviorKey(resolved).view())
+            out.push(")")
+            return move out
+        }
+        if ty.kind == .Array {
+            var out = String.from("[")
+            out.pushFormat(ty.arrayLength)
+            out.push("x")
+            out.push(self.semanticTypeKeyDepth(self.arrayElementType(resolved), depth + 1).view())
+            out.push("]")
+            return move out
+        }
+        if ty.kind == .Tuple {
+            var out = String.from("T(")
+            out.pushFormat(self.typeSize(resolved))
+            out.push(",")
+            out.pushFormat(self.typeAlign(resolved))
+            out.push(",")
+            out.push(self.dropBehaviorKey(resolved).view())
+            for i in 0..ty.elements.len() {
+                out.push(";")
+                if (resolved as USize) < self.readTables().layout.entries.len() &&
+                    i < self.readTables().layout.entries.at(resolved as USize).fieldOffsets.len() {
+                    out.pushFormat(self.readTables().layout.entries.at(resolved as USize).fieldOffsets.at(i))
+                    out.push("@")
+                }
+                out.push(self.semanticTypeKeyDepth(ty.elements.at(i), depth + 1).view())
+            }
+            out.push(")")
+            return move out
+        }
+        if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < self.readTables().hir.decls.len() {
+            let decl = self.readTables().hir.decl(ty.declId)
+            let roleTag = builtinRoleTag(decl.builtinRole)
+            if decl.kind == .Enum {
+                var out = String.from("E(")
+                if roleTag.len() > 0 {
+                    out.push(roleTag)
+                    out.push(",")
+                }
+                out.pushFormat(self.typeSize(resolved))
+                out.push(",")
+                out.pushFormat(self.typeAlign(resolved))
+                out.push(",")
+                out.pushFormat(self.enumPayloadBaseOffset(resolved))
+                out.push(",")
+                out.push(self.dropBehaviorKey(resolved).view())
+                out.push(",v=")
+                out.pushFormat(decl.variants.len())
+                for v in 0..decl.variants.len() {
+                    let variant = decl.variants.at(v)
+                    out.push("|")
+                    out.pushFormat(v)
+                    out.push(":")
+                    out.pushFormat(variant.fields.len())
+                    for f in 0..variant.fields.len() {
+                        out.push(",")
+                        out.pushFormat(self.enumPayloadFieldOffset(resolved, v, f))
+                        out.push("@")
+                        let ft = self.variantFieldTypeConcrete(resolved, v, f)
+                        out.push(self.semanticTypeKeyDepth(ft, depth + 1).view())
+                    }
+                }
+                out.push(")")
+                return move out
+            }
+            if decl.kind == .Struct {
+                var out = String.from("S(")
+                if roleTag.len() > 0 {
+                    out.push(roleTag)
+                    out.push(",")
+                }
+                out.pushFormat(self.typeSize(resolved))
+                out.push(",")
+                out.pushFormat(self.typeAlign(resolved))
+                if decl.layoutKind == .Packed {
+                    out.push(",P")
+                }
+                out.push(",")
+                out.push(self.dropBehaviorKey(resolved).view())
+                for f in 0..decl.fields.len() {
+                    out.push(";")
+                    if (resolved as USize) < self.readTables().layout.entries.len() &&
+                        f < self.readTables().layout.entries.at(resolved as USize).fieldOffsets.len() {
+                        out.pushFormat(self.readTables().layout.entries.at(resolved as USize).fieldOffsets.at(f))
+                        out.push("@")
+                    }
+                    let ft = self.concreteFieldTypeAt(resolved, f)
+                    out.push(self.semanticTypeKeyDepth(ft, depth + 1).view())
+                }
+                out.push(")")
+                return move out
+            }
+        }
+        return hirCanonicalTypeText(self.readTables().hir, resolved)
+    }
+
+    fun placeSemanticType(self, mirFn: MirFunction, place: MirPlace) -> HirTypeId {
+        if place.local == noMirLocal || (place.local as USize) >= mirFn.locals.len() {
+            return noHirType
+        }
+        var cur = mirFn.locals.at(place.local as USize).typeId()
+        let count = place.projectionCount()
+        for i in 0..count {
+            let proj = mirFn.projectionAt(place, i)
+            if proj.typeId() != noHirType {
+                cur = proj.typeId()
+            } else if proj.kind == .Deref || proj.kind == .ContainerValue {
+                let elem = self.containerElementType(cur)
+                if elem != noHirType {
+                    cur = elem
+                }
+            }
+        }
+        return cur
+    }
+
+    fun appendPlacePolyKey(self, mut out: String, mirFn: MirFunction, place: MirPlace) {
+        out.push("L")
+        out.pushFormat(place.local)
+        var curTy = if place.local != noMirLocal && (place.local as USize) < mirFn.locals.len() {
+            mirFn.locals.at(place.local as USize).typeId()
+        } else {
+            noHirType
+        }
+        let count = place.projectionCount()
+        for i in 0..count {
+            let proj = mirFn.projectionAt(place, i)
+            out.push(".")
+            out.push(mirProjKindTag(proj.kind))
+            if proj.kind == .Field {
+                out.pushFormat(proj.fieldIndex)
+                let resolved = self.resolveAliasType(curTy)
+                if resolved != noHirType && (resolved as USize) < self.readTables().layout.entries.len() &&
+                    (proj.fieldIndex as USize) < self.readTables().layout.entries.at(resolved as USize).fieldOffsets.len() {
+                    out.push("@")
+                    out.pushFormat(self.readTables().layout.entries.at(resolved as USize).fieldOffsets.at(proj.fieldIndex as USize))
+                }
+            } else if proj.kind == .Downcast {
+                out.pushFormat(proj.variantIndex)
+                out.push("@")
+                out.pushFormat(self.enumPayloadBaseOffset(curTy))
+            } else if proj.kind == .Index {
+                out.pushFormat(proj.indexLocal)
+            } else if proj.kind == .ConstantIndex {
+                out.pushFormat(proj.constOffset)
+            }
+            if proj.typeId() != noHirType {
+                curTy = proj.typeId()
+                out.push(":")
+                out.push(self.semanticTypeKeyDepth(curTy, 0).view())
+            }
+        }
+    }
+
+    fun resolveEffectiveCalleePolySymbol(
+        self,
+        callerFnId: HirFnId,
+        calleeFnId: HirFnId,
+        allowSelfRec: Bool,
+    ) -> String {
+        if calleeFnId == noHirFn || (calleeFnId as USize) >= self.readTables().hir.functions.len() {
+            return String.from("<invalid>")
+        }
+        if allowSelfRec && calleeFnId == callerFnId {
+            return String.from("<self>")
+        }
+        if self.isDirectInlineSkippedFn(calleeFnId) {
+            var s = String.from("<inline-vec:")
+            s.pushFormat(self.directLoweredVecMethodKind(calleeFnId))
+            s.push(">")
+            return move s
+        }
+        let shared = self.sharedSymbolForFn(calleeFnId)
+        if shared.len() > 0 {
+            return String.from(shared)
+        }
+        return self.originalFunctionSymbolOfHir(calleeFnId)
+    }
+
+    fun appendOperandPolyKey(
+        self,
+        mut out: String,
+        mirFn: MirFunction,
+        callerFnId: HirFnId,
+        op: MirOperand,
+        allowSelfRec: Bool,
+    ) {
+        match op.kind {
+            .Copy => {
+                out.push("cp(")
+                self.appendPlacePolyKey(mut out, mirFn, op.place)
+                out.push(")")
+            }
+            .Move => {
+                out.push("mv(")
+                self.appendPlacePolyKey(mut out, mirFn, op.place)
+                out.push(")")
+            }
+            .Constant => {
+                let cv = mirFn.constValue(op.constId())
+                out.push("k(")
+                out.push(hirConstKindTag(cv.kind))
+                out.push(":")
+                out.push(self.semanticTypeKeyDepth(cv.typeId(), 0).view())
+                out.push("=")
+                match cv.kind {
+                    .Unit => out.push("()")
+                    .Bool => out.push(if cv.boolValue { "1" } else { "0" })
+                    .Int => out.pushFormat(cv.intValue)
+                    .UInt => out.pushFormat(cv.uintValue)
+                    .Float => out.push(self.floatToValueString(cv.floatValue).view())
+                    .Char => out.pushFormat(cv.charValue)
+                    .String => {
+                        let s = mirFn.constString(cv)
+                        out.pushFormat(s.len())
+                        out.push(":")
+                        out.push(shortFingerprintText(s).view())
+                    }
+                }
+                out.push(")")
+            }
+            .Function => {
+                out.push("fn(")
+                out.push(self.resolveEffectiveCalleePolySymbol(callerFnId, op.fnId(), allowSelfRec).view())
+                out.push(")")
+            }
+        }
+    }
+
+    /// Stage 4 universal sound MIR structural equivalence key for any monomorphized
+    /// user or stdlib generic function. Two instances produce the same `zeno.poly.<h>`
+    /// symbol if and only if their ABI, every local's exact layout/signedness/drop glue,
+    /// every MIR instruction/projection offset/constant, and every resolved callee
+    /// match identically.
+    pub fun computeMirPolyKey(
+        self,
+        fnId: HirFnId,
+        mirFnId: MirFnId,
+        allowSelfRec: Bool,
+    ) -> GenericCodegenKey {
+        if fnId == noHirFn || (fnId as USize) >= self.readTables().hir.functions.len() ||
+            mirFnId == noMirFn || (mirFnId as USize) >= self.readTables().mir.functions.len() {
+            return ineligibleGenericKey()
+        }
+        if !self.hirFnIsMonoInstance(fnId) {
+            return ineligibleGenericKey()
+        }
+        if (fnId as USize) < self.readTables().addrTakenFns.len() &&
+            self.readTables().addrTakenFns.at(fnId as USize) {
+            return ineligibleGenericKey()
+        }
+        let func = self.readTables().hir.function(fnId)
+        if func.isExtern || !func.hasBody || func.isAsync || func.hasExportedSymbol ||
+            func.isInterfaceMethod || self.usesDirectCAbi(fnId) ||
+            func.abi == HirAbi.C || func.abi == HirAbi.BridgeC {
+            return ineligibleGenericKey()
+        }
+        let mirFn = self.readTables().mir.function(mirFnId)
+        if mirFn.isExtern || mirFn.isAsync || mirFn.blocks.len() == 0 {
+            return ineligibleGenericKey()
+        }
+        let baseQn = stripMonoSuffix(func.qualifiedName.view())
+        let templateId: Text = if func.defId.len() > 0 { func.defId.view() } else { baseQn }
+
+        var k = String.withCapacity(512)
+        k.push("poly2|")
+        k.push(templateId)
+        k.push("|")
+        k.push(self.abiSignatureKey(fnId).view())
+        k.push("|ret=")
+        k.push(self.semanticTypeKeyDepth(func.returnType, 0).view())
+        k.push("|rptr=")
+        k.push(if self.hirReturnsPointer(fnId) { "1" } else { "0" })
+        k.push("|eb=")
+        k.pushFormat(mirFn.entryBlock)
+        k.push("|nl=")
+        k.pushFormat(mirFn.locals.len())
+        for li in 0..mirFn.locals.len() {
+            let loc = mirFn.locals.at(li)
+            k.push(";l")
+            k.pushFormat(li)
+            k.push(":")
+            k.push(mirLocalKindTag(loc.kind))
+            k.push(mirOwnershipTag(loc.ownership))
+            k.push(if loc.mutableStorage { "m" } else { "i" })
+            k.push(if loc.passByPtr { "p" } else { "v" })
+            if loc.hasDropFlag {
+                k.push("d")
+                k.pushFormat(loc.dropFlag)
+            }
+            k.push(":")
+            k.push(self.semanticTypeKeyDepth(loc.typeId(), 0).view())
+            k.push(":")
+            k.push(self.dropBehaviorKey(loc.typeId()).view())
+        }
+        k.push("|df=")
+        k.pushFormat(mirFn.dropFlags.len())
+        for di in 0..mirFn.dropFlags.len() {
+            let df = mirFn.dropFlags.at(di)
+            k.push(";")
+            k.pushFormat(df.local)
+            k.push(if df.initiallySet { "=1" } else { "=0" })
+        }
+        k.push("|nb=")
+        k.pushFormat(mirFn.blocks.len())
+        for bi in 0..mirFn.blocks.len() {
+            let bb = mirFn.blocks.at(bi)
+            k.push("|B")
+            k.pushFormat(bi)
+            k.push(if bb.isCleanup { "c[" } else { "[" })
+            for si in 0..bb.statements.len() {
+                let st = bb.statements.at(si)
+                k.push(mirStmtKindTag(st.kind))
+                match st.kind {
+                    .Assign => {
+                        k.push(mirRvalueKindTag(st.rvalueKind))
+                        k.pushFormat(st.subOp)
+                        k.push("(")
+                        self.appendPlacePolyKey(mut k, mirFn, st.destination)
+                        k.push("=")
+                        match st.rvalueKind {
+                            .Use => {
+                                self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(st.payloadId), allowSelfRec)
+                            }
+                            .Unary => {
+                                self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(st.payloadId), allowSelfRec)
+                                k.push("->")
+                                k.push(self.semanticTypeKeyDepth(st.targetType(), 0).view())
+                            }
+                            .Binary => {
+                                let bp = mirFn.binaryPayload(st.payloadId)
+                                self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(bp.lhs), allowSelfRec)
+                                k.push(",")
+                                self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(bp.rhs), allowSelfRec)
+                                k.push("->")
+                                k.push(self.semanticTypeKeyDepth(st.targetType(), 0).view())
+                            }
+                            .Borrow | .SingletonView => {
+                                self.appendPlacePolyKey(mut k, mirFn, mirFn.placePayload(st.payloadId))
+                                k.push("->")
+                                k.push(self.semanticTypeKeyDepth(st.targetType(), 0).view())
+                            }
+                            .Aggregate => {
+                                let agg = mirFn.aggregatePayloads.at(st.payloadId as USize)
+                                k.push(mirAggKindTag(agg.kind))
+                                k.push(":")
+                                k.pushFormat(agg.variantIndex)
+                                k.push(":")
+                                k.pushFormat(agg.discriminant)
+                                if agg.kind == .DynFatPtr || agg.kind == .NamedCallable || agg.kind == .ForeignCallable {
+                                    k.push("#d")
+                                    k.pushFormat(agg.declId())
+                                }
+                                k.push(":")
+                                k.push(self.semanticTypeKeyDepth(agg.targetType(), 0).view())
+                                k.push("<")
+                                for fi in 0..agg.fieldCount() {
+                                    if fi > 0 { k.push(",") }
+                                    let op = mirFn.operands.at((agg.fieldStart as USize) + fi)
+                                    self.appendOperandPolyKey(mut k, mirFn, fnId, op, allowSelfRec)
+                                }
+                                k.push(">")
+                            }
+                            .Cast | .Len | .Discriminant => {
+                                self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(st.payloadId), allowSelfRec)
+                                k.push("->")
+                                k.push(self.semanticTypeKeyDepth(st.targetType(), 0).view())
+                            }
+                            .SizeOf => {
+                                k.pushFormat(self.typeSize(st.targetType()))
+                            }
+                            .AlignOf => {
+                                k.pushFormat(self.typeAlign(st.targetType()))
+                            }
+                            .OffsetOf => {
+                                let resolved = self.resolveAliasType(st.targetType())
+                                let fIdx = st.offsetFieldIndex()
+                                if resolved != noHirType && (resolved as USize) < self.readTables().layout.entries.len() &&
+                                    fIdx < self.readTables().layout.entries.at(resolved as USize).fieldOffsets.len() {
+                                    k.pushFormat(self.readTables().layout.entries.at(resolved as USize).fieldOffsets.at(fIdx))
+                                } else {
+                                    k.pushFormat(fIdx)
+                                }
+                            }
+                            .StaticAddr => {
+                                k.push("stat#")
+                                k.pushFormat(st.declId())
+                            }
+                        }
+                        k.push(")")
+                    }
+                    .StorageLive | .StorageDead => {
+                        k.pushFormat(st.local())
+                    }
+                    .SetDropFlag => {
+                        k.pushFormat(st.local())
+                        k.push(":")
+                        k.pushFormat(st.dropFlag())
+                        k.push(if st.flagValue() { "=1" } else { "=0" })
+                    }
+                    .Deinit => {
+                        self.appendPlacePolyKey(mut k, mirFn, st.destination)
+                    }
+                    .Suspend => {
+                        return ineligibleGenericKey()
+                    }
+                    .Nop => {}
+                }
+                k.push(";")
+            }
+            let term = bb.terminator
+            k.push("T")
+            k.push(mirTermKindTag(term.kind))
+            k.push(mirBuiltinTag(term.builtin))
+            k.push(":")
+            k.pushFormat(term.next)
+            if term.hasCleanup {
+                k.push("/c")
+                k.pushFormat(term.cleanup)
+            }
+            match term.kind {
+                .Goto | .Return | .Unreachable => {}
+                .AwaitCheck | .AsyncFinish => {
+                    return ineligibleGenericKey()
+                }
+                .SwitchInt => {
+                    let sw = mirFn.switchPayloads.at(term.payloadId as USize)
+                    k.push("(")
+                    self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(sw.discriminant), allowSelfRec)
+                    k.push(";o=")
+                    k.pushFormat(sw.otherwise)
+                    for ti in 0..sw.targetCount() {
+                        let t = mirFn.switchTargets.at((sw.targetStart as USize) + ti)
+                        k.push(",")
+                        k.pushFormat(t.value)
+                        k.push("->")
+                        k.pushFormat(t.target)
+                    }
+                    k.push(")")
+                }
+                .Call | .IndirectCall | .DynamicCall => {
+                    let cp = mirFn.callPayloads.at(term.payloadId as USize)
+                    k.push("(")
+                    self.appendOperandPolyKey(mut k, mirFn, fnId, mirFn.operandAt(cp.callee), allowSelfRec)
+                    if cp.dispatchFn() != noHirFn {
+                        k.push("@")
+                        k.push(self.resolveEffectiveCalleePolySymbol(fnId, cp.dispatchFn(), allowSelfRec).view())
+                    }
+                    k.push(":slot=")
+                    k.pushFormat(cp.vtableSlot)
+                    if cp.calleeType() != noHirType {
+                        k.push(":ct=")
+                        k.push(self.semanticTypeKeyDepth(cp.calleeType(), 0).view())
+                    }
+                    k.push("(")
+                    for ai in 0..cp.argCount() {
+                        if ai > 0 { k.push(",") }
+                        let argOp = mirFn.operands.at((cp.argStart as USize) + ai)
+                        self.appendOperandPolyKey(mut k, mirFn, fnId, argOp, allowSelfRec)
+                    }
+                    k.push(")")
+                    if cp.hasDestination {
+                        k.push("->")
+                        self.appendPlacePolyKey(mut k, mirFn, cp.destination)
+                    }
+                    k.push(")")
+                }
+                .Drop => {
+                    let dp = mirFn.dropPayloads.at(term.payloadId as USize)
+                    k.push("(")
+                    self.appendPlacePolyKey(mut k, mirFn, dp.dropPlace)
+                    if dp.hasDropFlag {
+                        k.push(":df=")
+                        k.pushFormat(dp.dropFlag)
+                    }
+                    let dropTy = self.placeSemanticType(mirFn, dp.dropPlace)
+                    k.push(":")
+                    k.push(self.dropBehaviorKey(dropTy).view())
+                    k.push(")")
+                }
+                .Panic | .Oom => {
+                    let pp = mirFn.panicPayloads.at(term.payloadId as USize)
+                    k.push("(")
+                    let msg = mirFn.resolveText(pp.messageId)
+                    k.push(shortFingerprintText(msg).view())
+                    for ai in 0..pp.argCount() {
+                        k.push(",")
+                        let argOp = mirFn.operands.at((pp.argStart as USize) + ai)
+                        self.appendOperandPolyKey(mut k, mirFn, fnId, argOp, allowSelfRec)
+                    }
+                    k.push(")")
+                }
+            }
+            k.push("]")
+        }
+        let sym = makePolyShareSymbol(k.view())
+        return GenericCodegenKey {
+            eligible: true,
+            templateId: String.from(templateId),
+            keyText: move k,
+            sharedSymbol: move sym,
+        }
+    }
+
+    /// Populates `addrTakenFns`, `directInlineSkippedFns`, `sharedCanonFn`,
+    /// `sharedSymbolByFn`, `polyThunkTargetByFn`, `polyThunkCanonFn`, and `polyStats`
+    /// deterministically once per emitter after layout computation.
     pub fun prepareGenericCodegenSharing(mut self) {
         let fnCount = self.readTables().hir.functions.len()
         self.building.addrTakenFns.clear()
         self.building.directInlineSkippedFns.clear()
         self.building.sharedCanonFn.clear()
         self.building.sharedSymbolByFn.clear()
+        self.building.polyThunkTargetByFn.clear()
+        self.building.polyThunkCanonFn.clear()
+        self.building.polyStats = emptyPolyGenericStats()
         self.building.addrTakenFns.reserve(fnCount)
         self.building.directInlineSkippedFns.reserve(fnCount)
         self.building.sharedCanonFn.reserve(fnCount)
         self.building.sharedSymbolByFn.reserve(fnCount)
+        self.building.polyThunkTargetByFn.reserve(fnCount)
+        self.building.polyThunkCanonFn.reserve(fnCount)
         for i in 0..fnCount {
             self.building.addrTakenFns.push(false)
             self.building.directInlineSkippedFns.push(false)
             self.building.sharedCanonFn.push(U32.truncate(i as U64))
             self.building.sharedSymbolByFn.push(String.empty())
+            self.building.polyThunkTargetByFn.push(String.empty())
+            self.building.polyThunkCanonFn.push(U32.truncate(i as U64))
+        }
+
+        let hasReachable = self.readTables().mir.reachable.len() == fnCount
+        var stats = emptyPolyGenericStats()
+        for fi in 0..fnCount {
+            if hasReachable && !self.readTables().mir.reachable.at(fi) {
+                continue
+            }
+            let fnId = U32.truncate(fi as U64)
+            if self.hirFnIsMonoInstance(fnId) {
+                stats.totalMonoFns += 1
+            }
+        }
+
+        // Escape hatch: `--dev-mono` / `ZENO_DEV_MONO=1` disables all generic sharing.
+        if self.readTables().options.devMono {
+            stats.emittedMonoFns = stats.totalMonoFns
+            self.building.polyStats = stats
+            if self.readTables().options.tracePolyStats && stats.totalMonoFns > 0 {
+                eprintln(formatPolyGenericStats(stats).view())
+            }
+            return
         }
 
         // 1. Identify any function whose address is taken via FuncRef or vtable.
@@ -774,6 +1507,7 @@ impl LlvmEmitter {
         for ii in 0..self.readTables().hir.impls.len() {
             let rec = self.readTables().hir.impls.at(ii)
             if rec.hasInterface {
+                stats.witnessCount += 1
                 for mi in 0..rec.methods.len() {
                     let mFn = rec.methods.at(mi)
                     if mFn != noHirFn && (mFn as USize) < fnCount {
@@ -783,13 +1517,13 @@ impl LlvmEmitter {
             }
         }
 
-        // 2. Mark direct-inline-lowered Vec accessors and group shared generics.
+        // 2. Layer 1 (HIR+Layout deterministic): Mark direct-inline-lowered Vec accessors
+        //    and group certified stdlib generics (`zeno.gshare.<h>`).
         var keyMap = SharedKeyMap.new(256)
         var fnToBucket = Vec::<USize>.withCapacity(fnCount)
         for _ in 0..fnCount {
             fnToBucket.push(noSymbolIndex)
         }
-        let hasReachable = self.readTables().mir.reachable.len() == fnCount
         for fi in 0..fnCount {
             if hasReachable && !self.readTables().mir.reachable.at(fi) {
                 continue
@@ -797,6 +1531,7 @@ impl LlvmEmitter {
             let fnId = U32.truncate(fi as U64)
             if !self.readTables().addrTakenFns.at(fi) && self.directLoweredVecMethodKind(fnId) != 0 {
                 let _ = self.building.directInlineSkippedFns.replaceAt(fi, true)
+                stats.directInlineSkipped += 1
                 continue
             }
             let key = self.computeGenericCodegenKey(fnId)
@@ -813,9 +1548,7 @@ impl LlvmEmitter {
             let _ = fnToBucket.replaceAt(fi, bucketIdx)
         }
 
-        // 3. Assign each member of an equivalence class to its canonical representative.
-        //    Only rewrite symbols when the bucket has >= 2 members OR in separate-package
-        //    mode (so upstream packages export canonical shared symbols for reuse).
+        // 3. Assign each Layer-1 equivalence class to its canonical representative.
         let shareSingletons = self.isSeparateMode()
         var bucketCounts = Vec::<USize>.withCapacity(keyMap.buckets.len())
         for _ in 0..keyMap.buckets.len() {
@@ -825,6 +1558,14 @@ impl LlvmEmitter {
             let bi = fnToBucket.at(fnId)
             if bi != noSymbolIndex {
                 let _ = bucketCounts.replaceAt(bi, bucketCounts.at(bi) + 1)
+            }
+        }
+        for bi in 0..bucketCounts.len() {
+            let cnt = bucketCounts.at(bi)
+            if cnt >= 2 {
+                stats.stdlibSharedBuckets += 1
+                stats.stdlibSharedFns += cnt
+                stats.collapsedFns += cnt - 1
             }
         }
         for fnId in 0..fnCount {
@@ -838,6 +1579,144 @@ impl LlvmEmitter {
             let bucket = keyMap.buckets.at(bi)
             let _ = self.building.sharedCanonFn.replaceAt(fnId, bucket.canonFnId)
             let _ = self.building.sharedSymbolByFn.replaceAt(fnId, String.from(bucket.sharedSymbol.view()))
+        }
+
+        // 4. Layer 2 (Stage 4 Dev Polymorphic Generics): 2-iteration fixed-point
+        //    universal MIR structural deduplication across ALL remaining user & stdlib
+        //    monomorphized generic functions (`zeno.poly.<hash>`).
+        if self.readTables().options.enablePolyGenerics && self.readTables().mir.functions.len() > 0 {
+            var hirToMir = Vec::<MirFnId>.withCapacity(fnCount)
+            for _ in 0..fnCount {
+                hirToMir.push(noMirFn)
+            }
+            for mi in 0..self.readTables().mir.functions.len() {
+                let hf = self.readTables().mir.functions.at(mi).hirFn
+                if hf != noHirFn && (hf as USize) < fnCount {
+                    let _ = hirToMir.replaceAt(hf as USize, U32.truncate(mi as U64))
+                }
+            }
+            // In single-unit full-MIR mode we rename directly (`sharedSymbolByFn`, zero thunks).
+            // In multi-unit / separate-package mode we emit 1 canonical `weak_odr zeno.poly.<h>`
+            // body per CGU + tiny 2-line forwarding thunks under original symbols so clean CGUs
+            // remain 100% link-compatible across incremental rebuilds.
+            let directPolyRename = self.readTables().options.unitCount <= 1 && !self.isSeparateMode()
+            let maxPolyRounds: USize = if directPolyRename { 2 } else { 1 }
+            var polyRound: USize = 0
+            while polyRound < maxPolyRounds {
+                var polyMap = SharedKeyMap.new(256)
+                var polyFnToBucket = Vec::<USize>.withCapacity(fnCount)
+                for _ in 0..fnCount {
+                    polyFnToBucket.push(noSymbolIndex)
+                }
+                for fi in 0..fnCount {
+                    if hasReachable && !self.readTables().mir.reachable.at(fi) {
+                        continue
+                    }
+                    if self.readTables().directInlineSkippedFns.at(fi) {
+                        continue
+                    }
+                    if self.readTables().sharedSymbolByFn.at(fi).len() > 0 {
+                        continue
+                    }
+                    if self.readTables().polyThunkTargetByFn.at(fi).len() > 0 {
+                        continue
+                    }
+                    let mirFnId = hirToMir.at(fi)
+                    if mirFnId == noMirFn {
+                        continue
+                    }
+                    let fnId = U32.truncate(fi as U64)
+                    let key = self.computeMirPolyKey(fnId, mirFnId, directPolyRename)
+                    if !key.eligible {
+                        continue
+                    }
+                    let instId = self.readTables().hir.function(fnId).instanceId.view()
+                    var bucketKey = String.from(key.keyText.view())
+                    if !directPolyRename {
+                        // Scope multi-unit thunk buckets strictly per CGU so clean
+                        // full-module builds and incremental dirty-CGU builds emit
+                        // bit-for-bit identical IR for every unit.
+                        let uid = self.targetUnitForHirFn(fnId)
+                        if uid == noSymbolIndex {
+                            continue
+                        }
+                        bucketKey.push("|u=")
+                        bucketKey.pushFormat(uid)
+                    }
+                    let bi = polyMap.findOrInsert(
+                        bucketKey.view(),
+                        key.sharedSymbol.view(),
+                        fnId,
+                        instId,
+                    )
+                    let _ = polyFnToBucket.replaceAt(fi, bi)
+                }
+                var pCounts = Vec::<USize>.withCapacity(polyMap.buckets.len())
+                for _ in 0..polyMap.buckets.len() {
+                    pCounts.push(0)
+                }
+                for fi in 0..fnCount {
+                    let bi = polyFnToBucket.at(fi)
+                    if bi != noSymbolIndex {
+                        let _ = pCounts.replaceAt(bi, pCounts.at(bi) + 1)
+                    }
+                }
+                var newlyShared: USize = 0
+                for bi in 0..pCounts.len() {
+                    let cnt = pCounts.at(bi)
+                    if cnt >= 2 {
+                        stats.userPolyBuckets += 1
+                        stats.userPolySharedFns += cnt
+                        stats.collapsedFns += cnt - 1
+                    }
+                }
+                for fi in 0..fnCount {
+                    let bi = polyFnToBucket.at(fi)
+                    if bi == noSymbolIndex || pCounts.at(bi) < 2 {
+                        continue
+                    }
+                    let bucket = polyMap.buckets.at(bi)
+                    if directPolyRename {
+                        let _ = self.building.sharedCanonFn.replaceAt(fi, bucket.canonFnId)
+                        let _ = self.building.sharedSymbolByFn.replaceAt(fi, String.from(bucket.sharedSymbol.view()))
+                    } else {
+                        let _ = self.building.polyThunkCanonFn.replaceAt(fi, bucket.canonFnId)
+                        let _ = self.building.polyThunkTargetByFn.replaceAt(fi, String.from(bucket.sharedSymbol.view()))
+                    }
+                    newlyShared += 1
+                }
+                if newlyShared == 0 {
+                    break
+                }
+                polyRound += 1
+            }
+            // Count distinct TypeDesc descriptors across active concrete types.
+            var tdMap = SharedKeyMap.new(64)
+            let tyCount = self.readTables().hir.types.len()
+            for ti in 0..tyCount {
+                let tid: HirTypeId = U32.truncate(ti as U64)
+                let ty = self.readTables().hir.typeAt(tid)
+                if ty.kind == .Named {
+                    let sz = self.typeSize(tid)
+                    let al = self.typeAlign(tid)
+                    let dropSym = if self.typeNeedsDrop(tid) { self.dropGlueSymbol(tid) } else { String.empty() }
+                    let st = self.structuralLayoutKeyDepth(tid, 0)
+                    let tdSym = buildTypeDescSymbol(sz, al, dropSym.view(), st.view())
+                    let _ = tdMap.findOrInsert(tdSym.view(), tdSym.view(), noHirFn, "")
+                }
+            }
+            stats.typeDescCount = tdMap.buckets.len()
+        }
+
+        let totalRemoved = stats.collapsedFns + stats.directInlineSkipped
+        stats.emittedMonoFns = if stats.totalMonoFns >= totalRemoved {
+            stats.totalMonoFns - totalRemoved
+        } else {
+            0
+        }
+        self.building.polyStats = stats
+        if self.readTables().options.tracePolyStats && stats.totalMonoFns > 0 {
+            eprintln(formatPolyGenericStats(stats).view())
         }
     }
 }
@@ -1088,6 +1967,9 @@ example genericCodegenKeySoundnessAndSharing {
             directInlineSkippedFns: Vec::<Bool>.withCapacity(0),
             sharedCanonFn: Vec::<HirFnId>.withCapacity(0),
             sharedSymbolByFn: Vec::<String>.withCapacity(0),
+            polyThunkTargetByFn: Vec::<String>.withCapacity(0),
+            polyThunkCanonFn: Vec::<HirFnId>.withCapacity(0),
+            polyStats: emptyPolyGenericStats(),
             canonicalTypeIds: Vec::<USize>.withCapacity(0),
             canonicalArrayEntries: Vec::<CanonicalTypeEntry>.withCapacity(0),
             canonicalNamedEntries: Vec::<CanonicalTypeEntry>.withCapacity(0),

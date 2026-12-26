@@ -11,12 +11,19 @@ use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use alloc.shared.Shared
 use std.buffered.BufReader
 use std.env
-use std.fs.{readBytes, removeFile, writeAtomic}
+use std.fs.{
+    createDir, createDirAll, readBytes, readDir, readToString, removeDirAll, removeFile, rename,
+    writeAtomic,
+}
 use std.io.{eprint, eprintln, print, println, stdin}
+use std.process.processId
 use std.sync.{Mutex, MutexGuard}
 use std.task.{Executor, Task, TaskError, offload}
-use std.time.Instant
+use std.time.{Duration, Instant, SystemTime, sleep}
 use zeno.cache.store.writeObjectBlob
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.resolve.loader.sortStrings
+use zeno.session.run.parseUsizeDigits
 use zeno.hir.HirTrustLevel
 use zeno.intern.StringInterner
 use zeno.mir.{MirSwitchTarget, encodeBinaryOp}
@@ -231,6 +238,379 @@ fun parseJobSpec(v: JsonValue, defaultTriple: Text, defaultOpt: Text, defaultThi
     }
 }
 
+fun handleServeRequest(val: JsonValue) -> (String, Bool) {
+    let reqId = jsonU64(val, "id").unwrapOr(0)
+    let method = jsonText(val, "method").unwrapOr(String.empty())
+    let m = method.view()
+
+    if m == "shutdown" {
+        var w = JsonTextWriter.compact(64)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", true)
+        w.putString("status", "stopping")
+        w.endObject()
+        return (w.finish(), true)
+    }
+
+    if m == "probe" {
+        let triple = defaultTargetTripleText()
+        var w = JsonTextWriter.compact(192)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", true)
+        w.putString("engine", "libllvm-inproc")
+        w.putString("defaultTriple", triple.view())
+        w.endObject()
+        return (w.finish(), false)
+    }
+
+    if m == "compile_ir" {
+        let job = parseJobSpec(val, "", "O0", false, false)
+        let res = executeSingleIrJob(job)
+        var w = JsonTextWriter.compact(192)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", res.ok)
+        w.putU64("unitId", res.unitId)
+        w.putU64("bytesWritten", res.bytesWritten as U64)
+        w.putU64("cacheWritten", res.cacheWritten as U64)
+        w.putU64("compileNs", res.compileNanos)
+        if res.error.len() > 0 {
+            w.putString("error", res.error.view())
+        }
+        w.endObject()
+        return (w.finish(), false)
+    }
+
+    if m == "compile_zmir" {
+        let wirePath = jsonText(val, "wirePath").unwrapOr(String.empty())
+        let outPath = jsonText(val, "outPath").unwrapOr(String.empty())
+        let pic = jsonBool(val, "pic")
+        let rawWire = match readBytes(wirePath.view()) {
+            Ok(b) => move b
+            Err(_) => {
+                var w = JsonTextWriter.compact(128)
+                w.beginObject()
+                w.putU64("id", reqId)
+                w.putBool("ok", false)
+                w.putString("error", "cannot read ZMirWire file")
+                w.endObject()
+                return (w.finish(), false)
+            }
+        }
+        let out = compileZMirWireToObject(move rawWire, pic)
+        var ok = out.ok
+        var errMsg = String.from(out.error.view())
+        var bytesWritten: USize = 0
+        if ok && outPath.len() > 0 {
+            match writeAtomic(outPath.view(), out.outputBytes.view()) {
+                Ok(_) => { bytesWritten = out.outputBytes.len() }
+                Err(_) => {
+                    ok = false
+                    errMsg = String.from("cannot write ZMirWire object file")
+                }
+            }
+        }
+        var w = JsonTextWriter.compact(192)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", ok)
+        w.putU64("bytesWritten", bytesWritten as U64)
+        w.putU64("compileNs", out.compileNanos)
+        if errMsg.len() > 0 {
+            w.putString("error", errMsg.view())
+        }
+        w.endObject()
+        return (w.finish(), false)
+    }
+
+    if m == "compile_batch" {
+        let start = Instant.now()
+        let defaultTriple = jsonText(val, "triple").unwrapOr(String.empty())
+        let defaultOpt = jsonText(val, "optLevel").unwrapOr(String.from("O0"))
+        let defaultThinLto = jsonBool(val, "thinLto")
+        let defaultPic = jsonBool(val, "pic")
+        let reqWorkers = jsonU64(val, "workers").unwrapOr(8) as USize
+        var jobs = Vec::<CompileJobSpec>.withCapacity(16)
+        match val.asObject() {
+            Some(obj) => {
+                match obj.indexOf("jobs") {
+                    Some(jIdx) => {
+                        match obj.at(jIdx).asArray() {
+                            Some(arr) => {
+                                for i in 0..arr.len() {
+                                    jobs.push(parseJobSpec(
+                                        arr.at(i),
+                                        defaultTriple.view(),
+                                        defaultOpt.view(),
+                                        defaultThinLto,
+                                        defaultPic,
+                                    ))
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+
+        var results = Vec::<CompileJobResult>.withCapacity(jobs.len())
+        if jobs.len() <= 1 || reqWorkers <= 1 {
+            for i in 0..jobs.len() {
+                let j = jobs.at(i)
+                results.push(executeSingleIrJob(CompileJobSpec {
+                    unitId: j.unitId,
+                    irPath: String.from(j.irPath.view()),
+                    outPath: String.from(j.outPath.view()),
+                    cacheDir: String.from(j.cacheDir.view()),
+                    objectKey: String.from(j.objectKey.view()),
+                    triple: String.from(j.triple.view()),
+                    optLevel: String.from(j.optLevel.view()),
+                    thinLto: j.thinLto,
+                    pic: j.pic,
+                    emitBitcode: j.emitBitcode,
+                    removeIr: j.removeIr,
+                }))
+            }
+        } else {
+            var workers = reqWorkers
+            if workers > jobs.len() { workers = jobs.len() }
+            if workers > 32 { workers = 32 }
+            if workers == 0 { workers = 1 }
+            match Executor.withWorkerCounts(1, workers) {
+                Ok(pool) => {
+                    match pool.run(runCompileBatchAsync(move jobs)) {
+                        Ok(Ok(resVec)) => { results = move resVec }
+                        _ => {}
+                    }
+                }
+                Err(_) => {
+                    for i in 0..jobs.len() {
+                        let j = jobs.at(i)
+                        results.push(executeSingleIrJob(CompileJobSpec {
+                            unitId: j.unitId,
+                            irPath: String.from(j.irPath.view()),
+                            outPath: String.from(j.outPath.view()),
+                            cacheDir: String.from(j.cacheDir.view()),
+                            objectKey: String.from(j.objectKey.view()),
+                            triple: String.from(j.triple.view()),
+                            optLevel: String.from(j.optLevel.view()),
+                            thinLto: j.thinLto,
+                            pic: j.pic,
+                            emitBitcode: j.emitBitcode,
+                            removeIr: j.removeIr,
+                        }))
+                    }
+                }
+            }
+        }
+
+        var allOk = true
+        var firstErr = String.empty()
+        var totalCacheWrite: USize = 0
+        for ri in 0..results.len() {
+            let r = results.at(ri)
+            totalCacheWrite += r.cacheWritten
+            if !r.ok && allOk {
+                allOk = false
+                firstErr = String.from(r.error.view())
+            }
+        }
+        var w = JsonTextWriter.compact(256 + results.len() * 64)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", allOk)
+        w.putU64("count", results.len() as U64)
+        w.putU64("cacheWritten", totalCacheWrite as U64)
+        w.putU64("wallNs", start.elapsed().nanos)
+        if firstErr.len() > 0 {
+            w.putString("error", firstErr.view())
+        }
+        w.field("results")
+        w.beginArray()
+        for ri in 0..results.len() {
+            let r = results.at(ri)
+            w.beginObject()
+            w.putU64("unitId", r.unitId)
+            w.putBool("ok", r.ok)
+            w.putU64("compileNs", r.compileNanos)
+            w.putU64("cacheWritten", r.cacheWritten as U64)
+            if r.error.len() > 0 {
+                w.putString("error", r.error.view())
+            }
+            w.endObject()
+        }
+        w.endArray()
+        w.endObject()
+        return (w.finish(), false)
+    }
+
+    var w = JsonTextWriter.compact(96)
+    w.beginObject()
+    w.putU64("id", reqId)
+    w.putBool("ok", false)
+    w.putString("error", "unknown worker method")
+    w.endObject()
+    return (w.finish(), false)
+}
+
+fun writeWorkerLockFile(dir: Text, kind: Text, reqs: U64) {
+    var w = JsonTextWriter.compact(128)
+    w.beginObject()
+    w.putU64("pid", processId())
+    w.putString("kind", kind)
+    w.putU64("heartbeatUnixSecs", SystemTime.now().unixSecs())
+    w.putU64("requestsServed", reqs)
+    w.endObject()
+    let lockPath = pathJoin(dir, "worker.lock")
+    let _ = writeAtomic(lockPath.view(), w.finish().asBytes())
+}
+
+fun isExistingWorkerLockFresh(dir: Text, expectedKind: Text, selfPid: U64) -> Bool {
+    let lockPath = pathJoin(dir, "worker.lock")
+    let text = match readToString(lockPath.view()) {
+        Ok(s) => move s
+        Err(_) => return false
+    }
+    let val = match parseJson(text.view()) {
+        Ok(v) => move v
+        Err(_) => return false
+    }
+    let pid = jsonU64(val, "pid").unwrapOr(0)
+    if pid == 0 || pid == selfPid {
+        return false
+    }
+    let kind = jsonText(val, "kind").unwrapOr(String.empty())
+    if kind.view() != expectedKind {
+        return false
+    }
+    let hb = jsonU64(val, "heartbeatUnixSecs").unwrapOr(0)
+    if hb == 0 {
+        return false
+    }
+    let now = SystemTime.now().unixSecs()
+    return !(now >= hb && (now - hb) > 8)
+}
+
+fun runMailboxLoop(dir: Text, isJit: Bool, idleSecs: U64) -> I32 {
+    let inboxDir = pathJoin(dir, "inbox")
+    let outboxDir = pathJoin(dir, "outbox")
+    if createDirAll(inboxDir.view()) is Err(_) || createDirAll(outboxDir.view()) is Err(_) {
+        return 2
+    }
+    let kind: Text = if isJit { "jit" } else { "compile" }
+    let selfPid = processId()
+    // Atomic POSIX mkdir leader election so concurrent cold-start spawns keep
+    // exactly one resident worker per `(workerBinary, kind)` mailbox directory.
+    let leaderDir = pathJoin(dir, "leader.d")
+    if createDir(leaderDir.view()) is Err(_) {
+        // Another worker may already hold leadership (or crashed leaving stale leader.d).
+        let waitStart = Instant.now()
+        while waitStart.elapsed().asMillis() < 250 {
+            if isExistingWorkerLockFresh(dir, kind, selfPid) {
+                return 0
+            }
+            let _ = sleep(Duration.fromMillis(10))
+        }
+        // Stale leader directory from a dead process: reclaim it atomically.
+        let _ = removeDirAll(leaderDir.view())
+        if createDir(leaderDir.view()) is Err(_) {
+            return 0
+        }
+    }
+    var reqsServed: U64 = 0
+    var lastActivity = SystemTime.now().unixSecs()
+    var lastHeartbeat = lastActivity
+    writeWorkerLockFile(dir, kind, reqsServed)
+
+    loop {
+        let now = SystemTime.now().unixSecs()
+        if idleSecs > 0 && now >= lastActivity && (now - lastActivity) >= idleSecs {
+            break
+        }
+        if now >= lastHeartbeat + 1 || now < lastHeartbeat {
+            lastHeartbeat = now
+            writeWorkerLockFile(dir, kind, reqsServed)
+        }
+        var reqFiles = Vec::<String>.withCapacity(4)
+        match readDir(inboxDir.view()) {
+            Ok(entries) => {
+                for ei in 0..entries.len() {
+                    let name = entries.at(ei).name.view()
+                    if name.endsWith(".req") {
+                        reqFiles.push(String.from(name))
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if reqFiles.len() == 0 {
+            let _ = sleep(Duration.fromMillis(2))
+            continue
+        }
+        sortStrings(mut reqFiles)
+        var stopNow = false
+        for ri in 0..reqFiles.len() {
+            let fileName = reqFiles.at(ri).view()
+            let reqPath = pathJoin(inboxDir.view(), fileName)
+            let reqKey = fileName.slice(0, fileName.len() - 4)
+            // Atomically claim the request file via POSIX rename before reading
+            // so no two workers can ever process the same request concurrently.
+            var claimName = String.from(reqKey)
+            claimName.push(".busy.")
+            claimName.pushFormat(selfPid)
+            let claimPath = pathJoin(inboxDir.view(), claimName.view())
+            if rename(reqPath.view(), claimPath.view()) is Err(_) {
+                continue
+            }
+            let rawText = match readToString(claimPath.view()) {
+                Ok(t) => move t
+                Err(_) => {
+                    let _ = removeFile(claimPath.view())
+                    continue
+                }
+            }
+            let _ = removeFile(claimPath.view())
+            var respText = String.from("{{\"ok\":false,\"error\":\"invalid JSON\"}}")
+            match parseJson(rawText.view()) {
+                Ok(val) => {
+                    if isJit {
+                        let (out, stop) = handleJitRequest(val)
+                        respText = move out
+                        if stop { stopNow = true }
+                    } else {
+                        let (out, stop) = handleServeRequest(val)
+                        respText = move out
+                        if stop { stopNow = true }
+                    }
+                }
+                Err(_) => {}
+            }
+            reqsServed += 1
+            lastActivity = SystemTime.now().unixSecs()
+            lastHeartbeat = lastActivity
+            writeWorkerLockFile(dir, kind, reqsServed)
+            var resName = String.from(reqKey)
+            resName.push(".res")
+            let resPath = pathJoin(outboxDir.view(), resName.view())
+            let _ = writeAtomic(resPath.view(), respText.asBytes())
+            if stopNow {
+                break
+            }
+        }
+        if stopNow {
+            break
+        }
+    }
+    let _ = removeFile(pathJoin(dir, "worker.lock").view())
+    let _ = removeDirAll(leaderDir.view())
+    return 0
+}
+
 fun runServeLoop() -> I32 {
     var reader = BufReader.new(stdin())
     loop {
@@ -251,229 +631,11 @@ fun runServeLoop() -> I32 {
                 continue
             }
         }
-        let reqId = jsonU64(val, "id").unwrapOr(0)
-        let method = jsonText(val, "method").unwrapOr(String.empty())
-        let m = method.view()
-
-        if m == "shutdown" {
-            var w = JsonTextWriter.compact(64)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", true)
-            w.putString("status", "stopping")
-            w.endObject()
-            println(w.finish().view())
+        let (resp, shouldStop) = handleServeRequest(val)
+        println(resp.view())
+        if shouldStop {
             break
         }
-
-        if m == "probe" {
-            let triple = defaultTargetTripleText()
-            var w = JsonTextWriter.compact(192)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", true)
-            w.putString("engine", "libllvm-inproc")
-            w.putString("defaultTriple", triple.view())
-            w.endObject()
-            println(w.finish().view())
-            continue
-        }
-
-        if m == "compile_ir" {
-            let job = parseJobSpec(val, "", "O0", false, false)
-            let res = executeSingleIrJob(job)
-            var w = JsonTextWriter.compact(192)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", res.ok)
-            w.putU64("unitId", res.unitId)
-            w.putU64("bytesWritten", res.bytesWritten as U64)
-            w.putU64("cacheWritten", res.cacheWritten as U64)
-            w.putU64("compileNs", res.compileNanos)
-            if res.error.len() > 0 {
-                w.putString("error", res.error.view())
-            }
-            w.endObject()
-            println(w.finish().view())
-            continue
-        }
-
-        if m == "compile_zmir" {
-            let wirePath = jsonText(val, "wirePath").unwrapOr(String.empty())
-            let outPath = jsonText(val, "outPath").unwrapOr(String.empty())
-            let pic = jsonBool(val, "pic")
-            let rawWire = match readBytes(wirePath.view()) {
-                Ok(b) => move b
-                Err(_) => {
-                    var w = JsonTextWriter.compact(128)
-                    w.beginObject()
-                    w.putU64("id", reqId)
-                    w.putBool("ok", false)
-                    w.putString("error", "cannot read ZMirWire file")
-                    w.endObject()
-                    println(w.finish().view())
-                    continue
-                }
-            }
-            let out = compileZMirWireToObject(move rawWire, pic)
-            var ok = out.ok
-            var errMsg = String.from(out.error.view())
-            var bytesWritten: USize = 0
-            if ok && outPath.len() > 0 {
-                match writeAtomic(outPath.view(), out.outputBytes.view()) {
-                    Ok(_) => { bytesWritten = out.outputBytes.len() }
-                    Err(_) => {
-                        ok = false
-                        errMsg = String.from("cannot write ZMirWire object file")
-                    }
-                }
-            }
-            var w = JsonTextWriter.compact(192)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", ok)
-            w.putU64("bytesWritten", bytesWritten as U64)
-            w.putU64("compileNs", out.compileNanos)
-            if errMsg.len() > 0 {
-                w.putString("error", errMsg.view())
-            }
-            w.endObject()
-            println(w.finish().view())
-            continue
-        }
-
-        if m == "compile_batch" {
-            let start = Instant.now()
-            let defaultTriple = jsonText(val, "triple").unwrapOr(String.empty())
-            let defaultOpt = jsonText(val, "optLevel").unwrapOr(String.from("O0"))
-            let defaultThinLto = jsonBool(val, "thinLto")
-            let defaultPic = jsonBool(val, "pic")
-            let reqWorkers = jsonU64(val, "workers").unwrapOr(8) as USize
-            var jobs = Vec::<CompileJobSpec>.withCapacity(16)
-            match val.asObject() {
-                Some(obj) => {
-                    match obj.indexOf("jobs") {
-                        Some(jIdx) => {
-                            match obj.at(jIdx).asArray() {
-                                Some(arr) => {
-                                    for i in 0..arr.len() {
-                                        jobs.push(parseJobSpec(
-                                            arr.at(i),
-                                            defaultTriple.view(),
-                                            defaultOpt.view(),
-                                            defaultThinLto,
-                                            defaultPic,
-                                        ))
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                None => {}
-            }
-
-            var results = Vec::<CompileJobResult>.withCapacity(jobs.len())
-            if jobs.len() <= 1 || reqWorkers <= 1 {
-                for i in 0..jobs.len() {
-                    let j = jobs.at(i)
-                    results.push(executeSingleIrJob(CompileJobSpec {
-                        unitId: j.unitId,
-                        irPath: String.from(j.irPath.view()),
-                        outPath: String.from(j.outPath.view()),
-                        cacheDir: String.from(j.cacheDir.view()),
-                        objectKey: String.from(j.objectKey.view()),
-                        triple: String.from(j.triple.view()),
-                        optLevel: String.from(j.optLevel.view()),
-                        thinLto: j.thinLto,
-                        pic: j.pic,
-                        emitBitcode: j.emitBitcode,
-                        removeIr: j.removeIr,
-                    }))
-                }
-            } else {
-                var workers = reqWorkers
-                if workers > jobs.len() { workers = jobs.len() }
-                if workers > 32 { workers = 32 }
-                if workers == 0 { workers = 1 }
-                match Executor.withWorkerCounts(1, workers) {
-                    Ok(pool) => {
-                        match pool.run(runCompileBatchAsync(move jobs)) {
-                            Ok(Ok(resVec)) => { results = move resVec }
-                            _ => {}
-                        }
-                    }
-                    Err(_) => {
-                        for i in 0..jobs.len() {
-                            let j = jobs.at(i)
-                            results.push(executeSingleIrJob(CompileJobSpec {
-                                unitId: j.unitId,
-                                irPath: String.from(j.irPath.view()),
-                                outPath: String.from(j.outPath.view()),
-                                cacheDir: String.from(j.cacheDir.view()),
-                                objectKey: String.from(j.objectKey.view()),
-                                triple: String.from(j.triple.view()),
-                                optLevel: String.from(j.optLevel.view()),
-                                thinLto: j.thinLto,
-                                pic: j.pic,
-                                emitBitcode: j.emitBitcode,
-                                removeIr: j.removeIr,
-                            }))
-                        }
-                    }
-                }
-            }
-
-            var allOk = true
-            var firstErr = String.empty()
-            var totalCacheWrite: USize = 0
-            for ri in 0..results.len() {
-                let r = results.at(ri)
-                totalCacheWrite += r.cacheWritten
-                if !r.ok && allOk {
-                    allOk = false
-                    firstErr = String.from(r.error.view())
-                }
-            }
-            var w = JsonTextWriter.compact(256 + results.len() * 64)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", allOk)
-            w.putU64("count", results.len() as U64)
-            w.putU64("cacheWritten", totalCacheWrite as U64)
-            w.putU64("wallNs", start.elapsed().nanos)
-            if firstErr.len() > 0 {
-                w.putString("error", firstErr.view())
-            }
-            w.field("results")
-            w.beginArray()
-            for ri in 0..results.len() {
-                let r = results.at(ri)
-                w.beginObject()
-                w.putU64("unitId", r.unitId)
-                w.putBool("ok", r.ok)
-                w.putU64("compileNs", r.compileNanos)
-                w.putU64("cacheWritten", r.cacheWritten as U64)
-                if r.error.len() > 0 {
-                    w.putString("error", r.error.view())
-                }
-                w.endObject()
-            }
-            w.endArray()
-            w.endObject()
-            println(w.finish().view())
-            continue
-        }
-
-        var w = JsonTextWriter.compact(96)
-        w.beginObject()
-        w.putU64("id", reqId)
-        w.putBool("ok", false)
-        w.putString("error", "unknown worker method")
-        w.endObject()
-        println(w.finish().view())
     }
     return 0
 }
@@ -489,6 +651,60 @@ fun lossyUtf8(bytes: Bytes) -> String {
         }
     }
     return move out
+}
+
+fun handleJitRequest(val: JsonValue) -> (String, Bool) {
+    let reqId = jsonU64(val, "id").unwrapOr(0)
+    let method = jsonText(val, "method").unwrapOr(String.empty())
+    if method.view() == "shutdown" {
+        var w = JsonTextWriter.compact(64)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", true)
+        w.endObject()
+        return (w.finish(), true)
+    }
+    if method.view() != "jit_run" {
+        var w = JsonTextWriter.compact(96)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", false)
+        w.putString("error", "expected jit_run or shutdown")
+        w.endObject()
+        return (w.finish(), false)
+    }
+    let irPath = jsonText(val, "irPath").unwrapOr(String.empty())
+    let rtLib = jsonText(val, "runtimeLib").unwrapOr(String.empty())
+    let jitArgs = jsonStringArray(val, "args")
+    let irBytes = match readBytes(irPath.view()) {
+        Ok(b) => move b
+        Err(_) => {
+            var w = JsonTextWriter.compact(128)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", false)
+            w.putString("error", "cannot read IR file for JIT")
+            w.endObject()
+            return (w.finish(), false)
+        }
+    }
+    let res = jitRunIrBufferIsolated(irBytes.view(), rtLib.view(), jitArgs)
+    let stdoutStr = lossyUtf8(res.stdoutBytes.view())
+    let stderrStr = lossyUtf8(res.stderrBytes.view())
+    var w = JsonTextWriter.compact(256 + stdoutStr.len() + stderrStr.len())
+    w.beginObject()
+    w.putU64("id", reqId)
+    w.putBool("ok", res.ok)
+    w.putI64("exitCode", res.exitCode as I64)
+    w.putI64("signal", res.signal as I64)
+    w.putU64("totalNs", res.totalNanos)
+    w.putString("stdout", stdoutStr.view())
+    w.putString("stderr", stderrStr.view())
+    if res.error.len() > 0 {
+        w.putString("error", res.error.view())
+    }
+    w.endObject()
+    return (w.finish(), false)
 }
 
 /// Single-threaded persistent MCJIT test server (strictly 1 thread so `fork()` is 100% POSIX-safe).
@@ -512,60 +728,11 @@ fun runJitServeLoop() -> I32 {
                 continue
             }
         }
-        let reqId = jsonU64(val, "id").unwrapOr(0)
-        let method = jsonText(val, "method").unwrapOr(String.empty())
-        if method.view() == "shutdown" {
-            var w = JsonTextWriter.compact(64)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", true)
-            w.endObject()
-            println(w.finish().view())
+        let (resp, shouldStop) = handleJitRequest(val)
+        println(resp.view())
+        if shouldStop {
             break
         }
-        if method.view() != "jit_run" {
-            var w = JsonTextWriter.compact(96)
-            w.beginObject()
-            w.putU64("id", reqId)
-            w.putBool("ok", false)
-            w.putString("error", "expected jit_run or shutdown")
-            w.endObject()
-            println(w.finish().view())
-            continue
-        }
-        let irPath = jsonText(val, "irPath").unwrapOr(String.empty())
-        let rtLib = jsonText(val, "runtimeLib").unwrapOr(String.empty())
-        let jitArgs = jsonStringArray(val, "args")
-        let irBytes = match readBytes(irPath.view()) {
-            Ok(b) => move b
-            Err(_) => {
-                var w = JsonTextWriter.compact(128)
-                w.beginObject()
-                w.putU64("id", reqId)
-                w.putBool("ok", false)
-                w.putString("error", "cannot read IR file for JIT")
-                w.endObject()
-                println(w.finish().view())
-                continue
-            }
-        }
-        let res = jitRunIrBufferIsolated(irBytes.view(), rtLib.view(), jitArgs)
-        let stdoutStr = lossyUtf8(res.stdoutBytes.view())
-        let stderrStr = lossyUtf8(res.stderrBytes.view())
-        var w = JsonTextWriter.compact(256 + stdoutStr.len() + stderrStr.len())
-        w.beginObject()
-        w.putU64("id", reqId)
-        w.putBool("ok", res.ok)
-        w.putI64("exitCode", res.exitCode as I64)
-        w.putI64("signal", res.signal as I64)
-        w.putU64("totalNs", res.totalNanos)
-        w.putString("stdout", stdoutStr.view())
-        w.putString("stderr", stderrStr.view())
-        if res.error.len() > 0 {
-            w.putString("error", res.error.view())
-        }
-        w.endObject()
-        println(w.finish().view())
     }
     return 0
 }
@@ -711,6 +878,26 @@ pub fun main() -> I32 {
         w.endObject()
         println(w.finish().view())
         return 0
+    }
+    if mode == "--mailbox" || mode == "--jit-mailbox" {
+        if args.len() < 3 {
+            eprintln("error: --mailbox requires a directory path")
+            return 2
+        }
+        let dir = args.at(2).view()
+        var idleSecs: U64 = 300
+        var i: USize = 3
+        while i < args.len() {
+            let a = args.at(i).view()
+            if a == "--idle-secs" && i + 1 < args.len() {
+                i += 1
+                idleSecs = parseUsizeDigits(args.at(i).view()).unwrapOr(300) as U64
+            } else if a.startsWith("--idle-secs=") {
+                idleSecs = parseUsizeDigits(a.dropFirst(12)).unwrapOr(300) as U64
+            }
+            i += 1
+        }
+        return runMailboxLoop(dir, mode == "--jit-mailbox", idleSecs)
     }
     if mode == "--serve" {
         return runServeLoop()

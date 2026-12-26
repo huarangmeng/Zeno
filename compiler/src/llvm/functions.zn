@@ -317,6 +317,18 @@ impl LlvmEmitter {
                     if self.isDirectInlineSkippedFn(mirFn.hirFn) {
                         continue
                     }
+                    let polyTarget = String.from(self.polyThunkTargetForFn(mirFn.hirFn))
+                    if polyTarget.len() > 0 {
+                        if self.recordDeclaredSymbol(polyTarget.view()) {
+                            self.emitFunctionWithSymbol(mirIdx, polyTarget.view(), true)
+                        }
+                        let emittedSym = self.functionSymbolOfMir(mirIdx)
+                        if self.recordDeclaredSymbol(emittedSym.view()) {
+                            self.recordEmittedFnSymbol(mirFn.hirFn, emittedSym.view())
+                            self.emitPolyThunk(mirIdx, emittedSym.view(), polyTarget.view())
+                        }
+                        continue
+                    }
                     let emittedSym = self.functionSymbolOfMir(mirIdx)
                     if !self.recordDeclaredSymbol(emittedSym.view()) {
                         continue
@@ -547,9 +559,131 @@ impl LlvmEmitter {
     }
 
     pub fun emitFunction(mut self, mirFnId: MirFnId) {
+        self.emitFunctionWithSymbol(mirFnId, "", false)
+    }
+
+    pub fun emitPolyThunk(mut self, mirFnId: MirFnId, thunkSym: Text, targetSym: Text) {
+        let mirFn = self.readTables().mir.function(mirFnId)
+        let returnLocal = self.findReturnLocal(mirFn)
+        var returnType = noHirType
+        if returnLocal != noMirLocal {
+            returnType = mirFn.local(returnLocal).typeId()
+        }
+        var returnsPtr = false
+        if mirFn.hirFn != noHirFn && self.hirReturnsPointer(mirFn.hirFn) {
+            returnsPtr = true
+        }
+        let returnMode = self.returnAbiMode(returnType, returnsPtr, false)
+        let returnsSret = returnMode == .Sret
+        var retText = self.returnTypeString(returnType)
+        if returnsPtr {
+            retText = String.from("ptr")
+        } else if returnsSret {
+            retText = String.from("void")
+        }
+        let dylibVis = self.readTables().options.devDylib
+        let isSeparate = self.isSeparateMode()
+        var out = String.withCapacity(256)
+        var weakOdr = false
+        if isSeparate {
+            out.push(if dylibVis { "define weak_odr " } else { "define weak_odr hidden " })
+            weakOdr = true
+        } else {
+            out.push(if dylibVis { "define " } else { "define hidden " })
+        }
+        out.push(retText.view())
+        out.push(" ")
+        out.push(llvmGlobalRef(thunkSym).view())
+        out.push("(")
+        var callArgs = String.withCapacity(128)
+        var wroteParam = false
+        if returnsSret {
+            out.push("ptr ")
+            out.push(self.sretAttributeText(returnType).view())
+            out.push(" %sret")
+            let targetRetType = self.abiReturnTypeForPolyThunk(mirFn.hirFn, returnType)
+            callArgs.push("ptr ")
+            callArgs.push(self.sretAttributeText(targetRetType).view())
+            callArgs.push(" %sret")
+            wroteParam = true
+        }
+        let hirParamCount = if mirFn.hirFn != noHirFn && (mirFn.hirFn as USize) < self.readTables().hir.functions.len() {
+            self.readTables().hir.function(mirFn.hirFn).params.len()
+        } else {
+            0
+        }
+        var paramIndex: USize = 0
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind == MirLocalKind.Parameter {
+                var access = HirAccessMode.Read
+                if paramIndex < hirParamCount {
+                    access = self.readTables().hir.function(mirFn.hirFn).params.at(paramIndex).access
+                } else if local.passByPtr {
+                    access = HirAccessMode.BorrowMutable
+                }
+                let localTy = local.typeId()
+                let mode = self.paramAbiMode(access, localTy, false)
+                if wroteParam {
+                    out.push(", ")
+                    callArgs.push(", ")
+                }
+                if mode == .ByVal || mode == .Ptr || mode == .Indirect {
+                    out.push("ptr ")
+                    callArgs.push("ptr ")
+                } else {
+                    let ty = self.typeString(localTy)
+                    out.push(ty.view())
+                    out.push(" ")
+                    callArgs.push(ty.view())
+                    callArgs.push(" ")
+                }
+                out.push("%arg")
+                out.pushFormat(paramIndex)
+                callArgs.push("%arg")
+                callArgs.pushFormat(paramIndex)
+                paramIndex += 1
+                wroteParam = true
+            }
+        }
+        out.push(")")
+        if weakOdr {
+            self.appendWeakOdrComdat(thunkSym, mut out)
+        }
+        out.push(" {{\nentry:\n")
+        if retText.view() == "void" {
+            out.push("  call void ")
+            out.push(llvmGlobalRef(targetSym).view())
+            out.push("(")
+            out.push(callArgs.view())
+            out.push(")\n  ret void\n}}\n\n")
+        } else {
+            out.push("  %r = call ")
+            out.push(retText.view())
+            out.push(" ")
+            out.push(llvmGlobalRef(targetSym).view())
+            out.push("(")
+            out.push(callArgs.view())
+            out.push(")\n  ret ")
+            out.push(retText.view())
+            out.push(" %r\n}}\n\n")
+        }
+        self.functionOut.push(out.view())
+    }
+
+    pub fun emitFunctionWithSymbol(
+        mut self,
+        mirFnId: MirFnId,
+        symbolOverride: Text,
+        forceWeakOdr: Bool,
+    ) {
         let mirFn = self.readTables().mir.function(mirFnId)
         let span = mirFn.fnSpan()
-        let symbol = self.functionSymbolOfMir(mirFnId)
+        let symbol = if symbolOverride.len() > 0 {
+            String.from(symbolOverride)
+        } else {
+            self.functionSymbolOfMir(mirFnId)
+        }
         let symbolRef = llvmGlobalRef(symbol.view())
         let returnLocal = self.findReturnLocal(mirFn)
         var returnType = noHirType
@@ -609,7 +743,10 @@ impl LlvmEmitter {
         )
         let dylibVis = self.readTables().options.devDylib
         var weakOdr = false
-        if isExported {
+        if forceWeakOdr {
+            header.push(if dylibVis { "define weak_odr " } else { "define weak_odr hidden " })
+            weakOdr = true
+        } else if isExported {
             header.push("define ")
         } else if (self.readTables().options.unitCount > 1 || self.isSeparateMode()) && isSharedGeneric {
             header.push(if dylibVis { "define weak_odr " } else { "define weak_odr hidden " })
@@ -629,7 +766,11 @@ impl LlvmEmitter {
         var wroteParam = false
         if returnsSret {
             header.push("ptr ")
-            let abiRetType = self.abiReturnTypeForFn(mirFn.hirFn, returnType)
+            let abiRetType = if forceWeakOdr {
+                self.abiReturnTypeForPolyThunk(mirFn.hirFn, returnType)
+            } else {
+                self.abiReturnTypeForFn(mirFn.hirFn, returnType)
+            }
             header.push(self.sretAttributeText(abiRetType).view())
             header.push(" %sret")
             wroteParam = true
