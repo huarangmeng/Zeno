@@ -17,7 +17,7 @@ def main():
 
     def check(path):
         bad = path.parent.name == "compile-fail"
-        p = subprocess.run([compiler, "check", path, "--format", "json"],
+        p = subprocess.run([compiler, "check", path, "--json"],
                            cwd=root, capture_output=True, text=True, timeout=120)
         if p.returncode != int(bad):
             raise RuntimeError((path, p.returncode, p.stdout, p.stderr))

@@ -20,7 +20,7 @@ use std.temp.TempDir
 use zeno.backend.link.{
     buildDevLinkArgsWithLinker, computeDevLinkInputFingerprint, devLinkSignatureHex,
     executableOutputPath, resolveClangPath, resolveLinkCommandBinary, resolveRuntimeArtifact,
-    shouldUseDevDylib, writeLinkOutputReceipt,
+    shouldUseDevDylib, stableAbsoluteLinkPath, writeLinkOutputReceipt,
 }
 use zeno.cache.codec.{
     BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk,
@@ -30,8 +30,9 @@ use zeno.cache.store.{
     isValidHex64, linkPlanPath, maybeAutoPruneCacheWithHint, objectsDir, restoreObjectBlob,
     snapshotsDir, writeBytesAtomicSafe,
 }
+use zeno.backend.workerClient.{shouldUseBackendWorker, shouldUseJitForTest}
 use zeno.cli.options.{
-    BackendKind, CheckMode, CliOptions, backendKindName, isDevMonoEnabled,
+    CliOptions, isDevMonoEnabled,
 }
 use zeno.driver.compileConfig.{CompileConfig, compileCacheTag}
 use zeno.driver.dependencyGraph.pathJoin
@@ -113,18 +114,14 @@ fun buildModeTag(options: CliOptions, manifest: Manifest) -> String {
     mode.push(profileTagSnap(manifest.target.profile))
     mode.push("-")
     mode.push(options.emitKind.view())
-    if options.backend.checkMode == CheckMode.Lazy {
-        mode.push("-lazy")
-    } else if options.backend.checkMode == CheckMode.Eager {
-        mode.push("-eager")
-    }
     if options.linker.len() > 0 {
         mode.push("-ld-")
         mode.push(options.linker.view())
     }
-    if options.backend.backend != BackendKind.Auto {
-        mode.push("-be-")
-        mode.push(backendKindName(options.backend.backend))
+    if shouldUseBackendWorker(options, manifest.target.triple.view()) {
+        mode.push("-be-worker")
+    } else {
+        mode.push("-be-clang")
     }
     if options.extraLinkArgs.len() > 0 {
         var ld = Digest256.new()
@@ -140,6 +137,9 @@ fun buildModeTag(options: CliOptions, manifest: Manifest) -> String {
     }
     if isDevMonoEnabled(options) && !options.releaseProfile {
         mode.push("-devmono")
+    }
+    if options.testCommand && shouldUseJitForTest(options, manifest.target.triple.view()) {
+        mode.push("-jit")
     }
     if options.hasTestFilter || options.testExact || options.testList {
         mode.push("-test-")
@@ -647,20 +647,51 @@ fun relinkFromLinkPlan(
     }
     let isV3 = lines.at(0) == "ZLN3"
     let storedLinkSig = lines.at(1)
-    let objCount = lines.len() - 2
+    var storedLinkArgs = Vec::<String>.withCapacity(0)
+    var objStart: USize = 2
+    while objStart < lines.len() && lines.at(objStart).startsWith("@arg\t") {
+        storedLinkArgs.push(String.from(lines.at(objStart).dropFirst(5)))
+        objStart += 1
+    }
+    if objStart >= lines.len() {
+        return false
+    }
+    let objCount = lines.len() - objStart
     if objCount == 0 || objCount > 1024 {
         return false
     }
     let actualDest = executableOutputPath(dest, triple, false)
-    let linkArgs = buildDevLinkArgsWithLinker(
-        triple,
-        profile,
-        runtimePath,
-        actualDest.view(),
-        compile,
-        cacheDir,
-        explicitLinker,
-    )
+    let stableDest = stableAbsoluteLinkPath(actualDest.view())
+    var linkArgs = Vec::<String>.withCapacity(0)
+    if storedLinkArgs.len() > 0 {
+        var destMatches = false
+        for ai in 0..storedLinkArgs.len() {
+            let a = storedLinkArgs.at(ai).view()
+            if a == "-o" && ai + 1 < storedLinkArgs.len() {
+                let targetOut = storedLinkArgs.at(ai + 1).view()
+                if targetOut == actualDest.view() || targetOut == stableDest.view() {
+                    destMatches = true
+                }
+            }
+            if (a.endsWith(".dylib") || a.endsWith(".so") || a.endsWith(".a")) && !exists(a) {
+                return false
+            }
+        }
+        if !destMatches {
+            return false
+        }
+        linkArgs = move storedLinkArgs
+    } else {
+        linkArgs = buildDevLinkArgsWithLinker(
+            triple,
+            profile,
+            runtimePath,
+            actualDest.view(),
+            compile,
+            cacheDir,
+            explicitLinker,
+        )
+    }
     let expectedLinkSig = devLinkSignatureHex(clangPath, linkArgs)
     if storedLinkSig != expectedLinkSig.view() {
         return false
@@ -686,7 +717,7 @@ fun relinkFromLinkPlan(
     var orderedStoreDirs = Vec::<String>.withCapacity(objCount)
     var orderedObjectKeys = Vec::<String>.withCapacity(objCount)
     for i in 0..objCount {
-        let entryLine = lines.at(i + 2)
+        let entryLine = lines.at(i + objStart)
         var storeDir: Text = cacheDir
         var key: Text = entryLine
         if isV3 {
@@ -911,7 +942,7 @@ pub fun probeBuildSnapshot(
         }
         // Output missing or modified: attempt pure-Zeno relink from verified link plan + objects.
         let canRelink = (mode.view().startsWith("dev-") || mode.view().startsWith("release-")) &&
-            mode.view().endsWith("-bin") && !isSymlink
+            options.emitKind.view() == "bin" && !options.testCommand && !isSymlink
         if canRelink && prior.linkPlanDigest.len() == 64 {
             let lpPath = linkPlanPath(cacheDir, reqKey.view())
             match readBytes(lpPath.view()) {

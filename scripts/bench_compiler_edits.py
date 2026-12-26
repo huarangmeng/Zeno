@@ -111,14 +111,13 @@ def main():
             dest = directory / "program"
             st = directory / "stats.json"
             cmd = [exes[slot], "build", project, "--jobs", str(jobs[slot]), "--cache-dir",
-                   directory / "cache", "--stats-json", st, "-o", dest]
+                   directory / "cache", "-o", dest]
             if args.trace:
                 cmd.append("--timings")
             probe = HostProbe() if args.probe_host else None
             if probe:
                 probe.start()
-            child_env = env if not args.variant_emitters else dict(
-                env, ZENO_EXPERIMENT_DUAL_EMIT=str(args.variant_emitters[slot] - 1))
+            child_env = dict(env, ZENO_STATS_JSON=str(st))
             peak_kib = None
             try:
                 start = time.perf_counter_ns()

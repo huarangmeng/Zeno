@@ -622,7 +622,7 @@ build_standalone_cli() {
     mkdir -p "$(dirname "$output")"
     (
         cd "$ROOT"
-        ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
+        ZENO_DEBUG_DEV_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
             ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --cache-dir "$cache" -o "$output"
     )

@@ -201,15 +201,15 @@ def test_dev_build_equivalence(zeno: Path, worker: Path, tmp: Path, env: dict[st
 
     t0 = time.perf_counter()
     rw = run_cmd(
-        [str(zeno), "build", str(app), "-Z", "backend=worker", "--explain-rebuild", "--cache-dir", str(cache_w), "-o", str(out_w)],
-        env=env,
+        [str(zeno), "build", str(app), "--explain-rebuild", "--cache-dir", str(cache_w), "-o", str(out_w)],
+        env=dict(env, ZENO_DEBUG_DEV_STATIC="1"),
     )
     t_worker_cold = (time.perf_counter() - t0) * 1000
     assert rw.returncode == 0, (rw.returncode, rw.stdout, rw.stderr)
     assert "zeno worker-backend root_units=" in rw.stderr, rw.stderr
 
     rwd = run_cmd(
-        [str(zeno), "build", str(app), "-Z", "backend=worker", "-Z", "dev-link=dylib", "--explain-rebuild", "--cache-dir", str(cache_w), "-o", str(out_wd)],
+        [str(zeno), "build", str(app), "--explain-rebuild", "--cache-dir", str(cache_w), "-o", str(out_wd)],
         env=env,
     )
     assert rwd.returncode == 0, (rwd.returncode, rwd.stdout, rwd.stderr)
@@ -217,8 +217,8 @@ def test_dev_build_equivalence(zeno: Path, worker: Path, tmp: Path, env: dict[st
 
     t0 = time.perf_counter()
     rc = run_cmd(
-        [str(zeno), "build", str(app), "-Z", "backend=clang", "--cache-dir", str(cache_c), "-o", str(out_c)],
-        env=env,
+        [str(zeno), "build", str(app), "--cache-dir", str(cache_c), "-o", str(out_c)],
+        env=dict(env, ZENO_DEBUG_BACKEND="clang", ZENO_DEBUG_DEV_STATIC="1"),
     )
     t_clang_cold = (time.perf_counter() - t0) * 1000
     assert rc.returncode == 0, (rc.returncode, rc.stdout, rc.stderr)
@@ -242,14 +242,14 @@ def test_release_opt_equivalence(zeno: Path, tmp: Path, env: dict[str, str]) -> 
     out_c = tmp / "rel_clang"
 
     rw = run_cmd(
-        [str(zeno), "build", str(app), "-O2", "-fno-lto", "-Z", "backend=worker", "--cache-dir", str(cache), "-o", str(out_w)],
+        [str(zeno), "build", str(app), "-O2", "-fno-lto", "--cache-dir", str(cache), "-o", str(out_w)],
         env=env,
     )
     assert rw.returncode == 0, (rw.returncode, rw.stdout, rw.stderr)
 
     rc = run_cmd(
-        [str(zeno), "build", str(app), "-O2", "-fno-lto", "-Z", "backend=clang", "--cache-dir", str(cache), "-o", str(out_c)],
-        env=env,
+        [str(zeno), "build", str(app), "-O2", "-fno-lto", "--cache-dir", str(cache), "-o", str(out_c)],
+        env=dict(env, ZENO_DEBUG_BACKEND="clang"),
     )
     assert rc.returncode == 0, (rc.returncode, rc.stdout, rc.stderr)
 
@@ -266,16 +266,16 @@ def test_jit_tests_and_panic_isolation(zeno: Path, tmp: Path, env: dict[str, str
     _, app = create_workspace(ws)
     cache = tmp / "jit_cache"
 
-    # Warm cache once before fair warm --jit vs --no-jit comparison
-    assert run_cmd([str(zeno), "test", str(app), "-Z", "test-exec=jit", "--cache-dir", str(cache)], env=env).returncode == 0
+    # Warm cache once before fair warm default-JIT vs bin comparison
+    assert run_cmd([str(zeno), "test", str(app), "--cache-dir", str(cache)], env=env).returncode == 0
 
-    # Warm passing JIT test run after 1-line edit
+    # Warm passing default-JIT test run after 1-line edit
     m0 = app / "src" / "mod0.zn"
     m0_orig = m0.read_text(encoding="utf-8")
     m0.write_text(m0_orig.replace("+ 0", "+ 0 + 0"), encoding="utf-8")
     t0 = time.perf_counter()
     rj = run_cmd(
-        [str(zeno), "test", str(app), "-Z", "test-exec=jit", "--explain-rebuild", "--cache-dir", str(cache)],
+        [str(zeno), "test", str(app), "--explain-rebuild", "--cache-dir", str(cache)],
         env=env,
     )
     t_jit = (time.perf_counter() - t0) * 1000
@@ -285,18 +285,18 @@ def test_jit_tests_and_panic_isolation(zeno: Path, tmp: Path, env: dict[str, str
 
     # Filtered JIT test run
     rf = run_cmd(
-        [str(zeno), "test", str(app), "-Z", "test-exec=jit", "--filter", "testSecond", "--cache-dir", str(cache)],
+        [str(zeno), "test", str(app), "--filter", "testSecond", "--cache-dir", str(cache)],
         env=env,
     )
     assert rf.returncode == 0, (rf.returncode, rf.stdout, rf.stderr)
     assert "1 passed; 0 failed" in rf.stdout, rf.stdout
 
-    # Baseline warm --no-jit run after 1-line edit
+    # Baseline warm bin run after 1-line edit (ZENO_DEBUG_TEST_BIN=1)
     m0.write_text(m0_orig.replace("+ 0", "+ 0 + 0 + 0"), encoding="utf-8")
     t0 = time.perf_counter()
     rn = run_cmd(
-        [str(zeno), "test", str(app), "-Z", "test-exec=bin", "--cache-dir", str(cache)],
-        env=env,
+        [str(zeno), "test", str(app), "--cache-dir", str(cache)],
+        env=dict(env, ZENO_DEBUG_TEST_BIN="1"),
     )
     t_nojit = (time.perf_counter() - t0) * 1000
     assert rn.returncode == 0 and "2 passed; 0 failed" in rn.stdout, (rn.returncode, rn.stdout, rn.stderr)
@@ -310,7 +310,7 @@ def test_jit_tests_and_panic_isolation(zeno: Path, tmp: Path, env: dict[str, str
         encoding="utf-8",
     )
     rfail = run_cmd(
-        [str(zeno), "test", str(app), "-Z", "test-exec=jit", "--cache-dir", str(cache)],
+        [str(zeno), "test", str(app), "--cache-dir", str(cache)],
         env=env,
     )
     assert rfail.returncode == 1, (rfail.returncode, rfail.stdout, rfail.stderr)
@@ -334,19 +334,19 @@ def test_daemon_worker_warm_edit(zeno: Path, tmp: Path, env: dict[str, str]) -> 
         assert st.returncode == 0, (st.returncode, st.stdout, st.stderr)
 
         b1 = run_cmd(
-            [str(zeno), "build", str(app), "-Z", "daemon=on", "-Z", "backend=worker", "-Z", "dev-link=dylib", "--cache-dir", str(cache), "-o", str(out_bin)],
+            [str(zeno), "build", str(app), "--cache-dir", str(cache), "-o", str(out_bin)],
             env=env,
         )
         assert b1.returncode == 0, (b1.returncode, b1.stdout, b1.stderr)
         ex1 = run_cmd([str(out_bin)], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, cwd=Path("/tmp"))
         assert ex1.returncode == 0 and ex1.stdout.strip() == "total=280", (ex1.returncode, ex1.stdout)
 
-        # Edit single module body and rebuild warm via daemon + worker + dylib
+        # Edit single module body and rebuild warm via default always-on daemon + worker + dylib
         m0 = app / "src" / "mod0.zn"
         m0.write_text(m0.read_text(encoding="utf-8").replace("+ 0", "+ 100"), encoding="utf-8")
         t0 = time.perf_counter()
         b2 = run_cmd(
-            [str(zeno), "build", str(app), "-Z", "daemon=on", "-Z", "backend=worker", "-Z", "dev-link=dylib", "--cache-dir", str(cache), "-o", str(out_bin)],
+            [str(zeno), "build", str(app), "--cache-dir", str(cache), "-o", str(out_bin)],
             env=env,
         )
         t_warm = (time.perf_counter() - t0) * 1000
@@ -368,23 +368,24 @@ def test_warm_edit_worker_vs_clang_benchmark(zeno: Path, tmp: Path, env: dict[st
     out_c = tmp / "bench_c"
 
     # Warm caches first
-    assert run_cmd([str(zeno), "build", str(app), "-Z", "backend=worker", "-Z", "dev-link=dylib", "--cache-dir", str(cache_w), "-o", str(out_w)], env=env).returncode == 0
-    assert run_cmd([str(zeno), "build", str(app), "-Z", "backend=clang", "--cache-dir", str(cache_c), "-o", str(out_c)], env=env).returncode == 0
+    clang_env = dict(env, ZENO_DEBUG_BACKEND="clang", ZENO_DEBUG_DEV_STATIC="1")
+    assert run_cmd([str(zeno), "build", str(app), "--cache-dir", str(cache_w), "-o", str(out_w)], env=env).returncode == 0
+    assert run_cmd([str(zeno), "build", str(app), "--cache-dir", str(cache_c), "-o", str(out_c)], env=clang_env).returncode == 0
 
     m1 = app / "src" / "mod1.zn"
     orig = m1.read_text(encoding="utf-8")
 
-    # Edit and time worker+dylib
+    # Edit and time default (daemon + worker + dylib)
     m1.write_text(orig.replace("+ 10", "+ 11"), encoding="utf-8")
     t0 = time.perf_counter()
-    rw = run_cmd([str(zeno), "build", str(app), "-Z", "backend=worker", "-Z", "dev-link=dylib", "--cache-dir", str(cache_w), "-o", str(out_w)], env=env)
+    rw = run_cmd([str(zeno), "build", str(app), "--cache-dir", str(cache_w), "-o", str(out_w)], env=env)
     tw_ms = (time.perf_counter() - t0) * 1000
     assert rw.returncode == 0, rw.stderr
 
     # Edit and time clang static
     m1.write_text(orig.replace("+ 10", "+ 12"), encoding="utf-8")
     t0 = time.perf_counter()
-    rc = run_cmd([str(zeno), "build", str(app), "-Z", "backend=clang", "--cache-dir", str(cache_c), "-o", str(out_c)], env=env)
+    rc = run_cmd([str(zeno), "build", str(app), "--cache-dir", str(cache_c), "-o", str(out_c)], env=clang_env)
     tc_ms = (time.perf_counter() - t0) * 1000
     assert rc.returncode == 0, rc.stderr
 

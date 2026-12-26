@@ -1,7 +1,10 @@
-//! Per-workspace resident compilation daemon (`zenod`) for Stage 2.
+//! Per-workspace resident compilation daemon (`zenod`).
 //!
-//! Pure-Zeno implementation (zero `trust`, zero C/Rust FFI) providing:
+//! Pure-Zeno implementation (zero `trust`, zero C/Rust FFI) — always enabled by
+//! default for `check`, `build`, `test`, and `api` (transparently auto-started
+//! per workspace and auto-exits when idle or when the workspace is removed):
 //! - Deterministic per-workspace endpoint discovery (`~/.zeno/daemon/<key16>/` or `$ZENO_DAEMON_DIR`)
+//! - Atomic directory leader election (`leader.d`) & atomic `rename` request claiming
 //! - Memory-resident `FileSummaryCache` + `ModuleSummaryCache` with bounded memory budget
 //! - Background file watching + monotonic `Revision` tracking
 //! - Low-priority speculative prewarm of changed `.zn` files that yields immediately
@@ -9,7 +12,6 @@
 //! - Two complementary IPC transports:
 //!   1. Stdio NDJSON (`zeno daemon stdio <workspace>`) for IDE/tool persistent connections
 //!   2. Atomic filesystem mailbox (`zeno daemon start <workspace>`) for thin CLI clients
-//!      (`--daemon` / `ZENO_DAEMON=1`, always bypassed via `--no-daemon`)
 
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use alloc.shared.Shared
@@ -18,12 +20,13 @@ use core.traits.Ordering
 use std.buffered.BufReader
 use std.env
 use std.fs.{
-    FileKind, createDirAll, exists, metadata, readDir, readToString, removeFile, writeAtomic,
-    writeText,
+    FileKind, createDir, createDirAll, exists, metadata, readDir, readToString, removeDirAll,
+    removeFile, rename, writeAtomic, writeText,
 }
 use std.io.{eprint, eprintln, print, println, stdin}
+use std.path.PathBuf
 use std.process.{Command, processId}
-use std.sync.{AtomicBool, Mutex, MutexGuard}
+use std.sync.{AtomicBool, AtomicUsize, Mutex, MutexGuard}
 use std.temp.TempDir
 use std.thread.Thread
 use std.time.{Duration, Instant, SystemTime, sleep, wallUnixNanos}
@@ -31,8 +34,7 @@ use zeno.ast.{Annotation, AstArena, DocComment, ItemId, SourceFile, UseDecl}
 use zeno.cache.store.{cachedToolContentDigest, canonicalPathOrRaw}
 use zeno.cli.contextCmd.editorContext
 use zeno.cli.options.{
-    CheckMode, CliOptions, DaemonMode, DevGenericsMode, DevLinkMode, DiagnosticFormat,
-    cloneCliOptions, defaultCliOptions, parseFormatValue, usageError,
+    CliOptions, DiagnosticFormat, cloneCliOptions, defaultCliOptions, usageError,
 }
 use zeno.cli.parseArgs.parseCommandArgs
 use zeno.cli.previewCmd.runPreviewCommand
@@ -77,8 +79,15 @@ pub fun daemonBaseDir() -> String {
     return canonicalPathOrRaw("out/.zeno-daemon")
 }
 
+fun envVarOrEmpty(name: Text) -> String {
+    match env.var(name) {
+        Some(v) => return move v
+        None => return String.empty()
+    }
+}
+
 /// Computes the deterministic per-workspace daemon endpoint directory keyed on
-/// `(canonicalWorkspaceRoot, compilerDigest, cacheDirOverride)`.
+/// `(canonicalWorkspaceRoot, compilerDigest, cacheDirOverride, toolchainEnv)`.
 pub fun daemonEndpointDir(
     workspaceRoot: Text,
     compilerDigest: Text,
@@ -91,13 +100,46 @@ pub fun daemonEndpointDir(
         String.empty()
     }
     var d = Digest256.new()
-    d.updateField("ZENOD_ENDPOINT_V1")
+    d.updateField("ZENOD_ENDPOINT_V2")
     d.updateField(canonWs.view())
     d.updateField(compilerDigest)
     d.updateField(canonCache.view())
+    d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
+    d.updateField(envVarOrEmpty("ZENO_STDLIB_FROM_SOURCE").view())
+    d.updateField(envVarOrEmpty("ZENO_BACKEND_WORKER").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_BACKEND").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_STATIC").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_MONO").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_TEST_BIN").view())
     let key = d.finishHex()
     let base = daemonBaseDir()
     return pathJoin(base.view(), key.view().slice(0, 16))
+}
+
+fun daemonLeaderDir(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "leader.d")
+}
+
+fun isPathAbsoluteText(path: Text) -> Bool {
+    if path.len() == 0 {
+        return false
+    }
+    if path.byteAt(0) == 47 || path.byteAt(0) == 92 {
+        return true
+    }
+    if path.len() >= 2 && path.byteAt(1) == 58 {
+        return true
+    }
+    return false
+}
+
+fun absolutizeAgainstCwd(path: Text, cwd: Text) -> String {
+    if path.len() == 0 || isPathAbsoluteText(path) || cwd.len() == 0 {
+        return String.from(path)
+    }
+    return pathJoin(cwd, path)
 }
 
 fun daemonLockPath(endpointDir: Text) -> String {
@@ -583,6 +625,13 @@ fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
             ctrl.stopRequested.store(true)
             break
         }
+        // Exit immediately if the workspace or endpoint directory was deleted (e.g. temp test dir).
+        if !ctrl.foregroundBusy.load() &&
+            (!pathIsDirectory(ctrl.workspaceRoot.view()) ||
+             (ctrl.useMailboxLock && !pathIsDirectory(ctrl.endpointDir.view()))) {
+            ctrl.stopRequested.store(true)
+            break
+        }
 
         // Poll workspace files when foreground is idle
         if !ctrl.foregroundBusy.load() {
@@ -629,6 +678,10 @@ fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
 
         // Periodic heartbeat into daemon.lock (every 1s)
         if ctrl.useMailboxLock && (now >= lastHeartbeat + 1 || now < lastHeartbeat) {
+            if !pathIsDirectory(ctrl.endpointDir.view()) {
+                ctrl.stopRequested.store(true)
+                break
+            }
             lastHeartbeat = now
             let g3 = ctrl.state.lock()
             let curRev = g3.revision
@@ -694,7 +747,7 @@ fun applyCliArgsToOptions(command: Text, rawArgs: Vec<String>, base: CliOptions)
         opts.clangPath = String.from(base.clangPath.view())
         opts.hasClang = true
     }
-    opts.daemon.mode = DaemonMode.Off
+    opts.inDaemon = true
     if command == "test" {
         opts.testCommand = true
     }
@@ -734,6 +787,7 @@ fun executeDaemonRequest(
     ctrl: Shared<DaemonControl>,
     mut cache: ResidentWorkspaceCache,
     captureOutput: Bool,
+    stderrLogPath: Text,
 ) -> DaemonExecResult {
     touchActivity(ctrl.clone())
     let method = jsonTextField(value, "method").unwrapOr(String.empty())
@@ -848,31 +902,53 @@ fun executeDaemonRequest(
     }
     match jsonTextField(value, "format") {
         Some(fmt) => {
-            match parseFormatValue(fmt.view()) {
-                Some(parsedFmt) => { options.format = parsedFmt }
-                None => {}
+            if fmt.view() == "json" {
+                options.format = DiagnosticFormat.Json
+            } else if fmt.view() == "text" {
+                options.format = DiagnosticFormat.Text
             }
         }
         None => {}
+    }
+    if jsonBoolField(value, "json").unwrapOr(false) {
+        options.format = DiagnosticFormat.Json
     }
     if jsonBoolField(value, "release").unwrapOr(false) {
         options.releaseProfile = true
         options.compile = releaseCompileConfig()
     }
-    if jsonBoolField(value, "lazy").unwrapOr(false) {
-        options.backend.checkMode = CheckMode.Lazy
+    match jsonTextField(value, "statsJson") {
+        Some(sj) => {
+            if sj.len() > 0 { options.statsJsonPath = move sj }
+        }
+        None => {}
     }
-    if jsonBoolField(value, "devDylib").unwrapOr(false) {
-        options.backend.devLink = DevLinkMode.Dylib
+    match jsonTextField(value, "clang") {
+        Some(cl) => {
+            if cl.len() > 0 {
+                options.clangPath = move cl
+                options.hasClang = true
+            }
+        }
+        None => {}
     }
-    if jsonBoolField(value, "devMono").unwrapOr(false) {
-        options.backend.devGenerics = DevGenericsMode.Mono
+    match jsonTextField(value, "cacheDir") {
+        Some(cd) => {
+            if cd.len() > 0 && options.cacheDir.len() == 0 {
+                options.cacheDir = move cd
+            }
+        }
+        None => {}
     }
     match jsonTextField(value, "linker") {
         Some(ld) => {
-            if ld.len() > 0 { options.linker = move ld }
+            if ld.len() > 0 && options.linker.len() == 0 { options.linker = move ld }
         }
         None => {}
+    }
+    options.inDaemon = true
+    if captureOutput && stderrLogPath.len() > 0 {
+        options.stderrLogPath = String.from(stderrLogPath)
     }
     match jsonTextField(value, "filter") {
         Some(flt) => {
@@ -1085,7 +1161,7 @@ pub fun runDaemonStdio(options: CliOptions) -> I32 {
         match parseJson(trimmed) {
             Ok(val) => {
                 let reqId = jsonU64Field(val, "id").unwrapOr(jsonU64Field(val, "version").unwrapOr(0))
-                let res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, false)
+                let res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, false, "")
                 if res.stdoutText.len() > 0 {
                     print(res.stdoutText.view())
                 }
@@ -1151,6 +1227,35 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
     let outboxDir = daemonOutboxDir(epDir.view())
     if createDirAll(inboxDir.view()) is Err(_) || createDirAll(outboxDir.view()) is Err(_) {
         return 2
+    }
+    // Atomic leader election via `leader.d` directory creation so concurrent
+    // cold-start clients never leave two overlapping daemons on the same mailbox.
+    let leaderDir = daemonLeaderDir(epDir.view())
+    var acquiredLeader = createDir(leaderDir.view()).isOk()
+    if !acquiredLeader {
+        let existingLock = readDaemonLock(epDir.view())
+        if isLockAlive(existingLock, compDig.view()) {
+            return 0
+        }
+        var stale = false
+        match metadata(leaderDir.view()) {
+            Ok(info) => {
+                let now = SystemTime.now().unixSecs()
+                if now >= info.modifiedUnixSecs && (now - info.modifiedUnixSecs) > 3 {
+                    stale = true
+                }
+            }
+            Err(_) => {
+                stale = true
+            }
+        }
+        if stale {
+            let _ = removeDirAll(leaderDir.view())
+            acquiredLeader = createDir(leaderDir.view()).isOk()
+        }
+        if !acquiredLeader {
+            return 0
+        }
     }
     let initialSnap = collectWorkspaceWatchSnapshot(wsRoot.view())
     let initialCount = initialSnap.len()
@@ -1218,14 +1323,25 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
             let fileName = reqFiles.at(ri).view()
             let reqPath = pathJoin(inboxDir.view(), fileName)
             let reqId = fileName.slice(0, fileName.len() - 4)
-            let rawText = match readToString(reqPath.view()) {
+            var busyName = String.from(reqId)
+            busyName.push(".busy.")
+            busyName.pushFormat(processId())
+            let busyPath = pathJoin(inboxDir.view(), busyName.view())
+            if rename(reqPath.view(), busyPath.view()) is Err(_) {
+                continue
+            }
+            let rawText = match readToString(busyPath.view()) {
                 Ok(t) => move t
                 Err(_) => {
-                    let _ = removeFile(reqPath.view())
+                    let _ = removeFile(busyPath.view())
                     continue
                 }
             }
-            let _ = removeFile(reqPath.view())
+            let _ = removeFile(busyPath.view())
+            var errLogName = String.from(reqId)
+            errLogName.push(".err")
+            let errLogPath = pathJoin(outboxDir.view(), errLogName.view())
+            let _ = removeFile(errLogPath.view())
             var res = DaemonExecResult {
                 exitCode: 2,
                 revision: readRevision(ctrl.clone()),
@@ -1236,7 +1352,7 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
             }
             match parseJson(rawText.view()) {
                 Ok(val) => {
-                    res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, true)
+                    res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, true, errLogPath.view())
                 }
                 Err(_) => {}
             }
@@ -1267,12 +1383,18 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
         Err(_) => {}
     }
     let _ = removeFile(daemonLockPath(epDir.view()).view())
+    let _ = removeDirAll(leaderDir.view())
     return 0
 }
 
+static DAEMON_REQ_SEQ: AtomicUsize = AtomicUsize.new(0)
+
 fun makeUniqueReqId() -> String {
-    var out = String.withCapacity(40)
+    let seq = DAEMON_REQ_SEQ.fetchAdd(1)
+    var out = String.withCapacity(48)
     out.pushFormat(processId())
+    out.push("_")
+    out.pushFormat(seq)
     out.push("_")
     let nanos = match wallUnixNanos() {
         Ok(n) => n
@@ -1290,7 +1412,27 @@ struct MailboxClientReply {
     stderrText: String
 }
 
-fun sendMailboxRequest(endpointDir: Text, requestJson: Text, timeoutMs: U64) -> MailboxClientReply {
+fun drainStreamedStderr(errPath: Text, mut offset: USize) {
+    if !exists(errPath) {
+        return
+    }
+    match readToString(errPath) {
+        Ok(text) => {
+            if text.len() > offset {
+                eprint(text.view().dropFirst(offset))
+                offset = text.len()
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fun sendMailboxRequest(
+    endpointDir: Text,
+    requestJson: Text,
+    timeoutMs: U64,
+    streamStderr: Bool,
+) -> MailboxClientReply {
     let inboxDir = daemonInboxDir(endpointDir)
     let outboxDir = daemonOutboxDir(endpointDir)
     if !pathIsDirectory(inboxDir.view()) || !pathIsDirectory(outboxDir.view()) {
@@ -1305,16 +1447,27 @@ fun sendMailboxRequest(endpointDir: Text, requestJson: Text, timeoutMs: U64) -> 
     var resName = String.from(reqId.view())
     resName.push(".res")
     let resPath = pathJoin(outboxDir.view(), resName.view())
+    var errName = String.from(reqId.view())
+    errName.push(".err")
+    let errPath = pathJoin(outboxDir.view(), errName.view())
     if writeAtomic(reqPath.view(), requestJson.asBytes()) is Err(_) {
         return MailboxClientReply {
             ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
         }
     }
+    var errOffset: USize = 0
     let start = Instant.now()
     loop {
+        if streamStderr {
+            drainStreamedStderr(errPath.view(), mut errOffset)
+        }
         if exists(resPath.view()) {
             match readToString(resPath.view()) {
                 Ok(text) => {
+                    if streamStderr {
+                        drainStreamedStderr(errPath.view(), mut errOffset)
+                    }
+                    let _ = removeFile(errPath.view())
                     let _ = removeFile(resPath.view())
                     match parseJson(text.view()) {
                         Ok(val) => {
@@ -1340,10 +1493,23 @@ fun sendMailboxRequest(endpointDir: Text, requestJson: Text, timeoutMs: U64) -> 
                 Err(_) => {}
             }
         }
-        if start.elapsed().asMillis() >= timeoutMs {
+        let elapsedMs = start.elapsed().asMillis()
+        if elapsedMs >= timeoutMs {
             let _ = removeFile(reqPath.view())
+            let _ = removeFile(errPath.view())
             return MailboxClientReply {
                 ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
+            }
+        }
+        // Fast fail-open if the daemon died mid-request so the caller falls back cleanly.
+        if elapsedMs > 10000 && (elapsedMs % 500) < 10 {
+            let lockNow = readDaemonLock(endpointDir)
+            if !isLockAlive(lockNow, "") {
+                let _ = removeFile(reqPath.view())
+                let _ = removeFile(errPath.view())
+                return MailboxClientReply {
+                    ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
+                }
             }
         }
         let _ = sleep(Duration.fromMillis(3))
@@ -1373,7 +1539,7 @@ fun spawnBackgroundDaemon(options: CliOptions, wsRoot: Text) -> Bool {
     var memArg = String.from("--max-mem-mb=")
     memArg.pushFormat(options.daemon.maxMemMb)
     cmd.arg(memArg.view())
-    match cmd.spawn() {
+    match cmd.spawnDetached() {
         Ok(child) => {
             // Dropping `Child` calls `procAbandon`, detaching the daemon cleanly.
             let _ = move child
@@ -1402,44 +1568,134 @@ fun ensureDaemonRunning(options: CliOptions, wsRoot: Text, compDig: Text, epDir:
     return false
 }
 
-/// Attempts to dispatch a CLI command (`check`, `build`, `test`, `api`) through the
-/// per-workspace `zenod` daemon when `-Z daemon=on` is selected.
-/// Returns `None` to fall back cleanly to in-process execution.
+fun isPathFlagName(arg: Text) -> Bool {
+    return arg == "-o" || arg == "--output" || arg == "--manifest" ||
+        arg == "--cache-dir" || arg == "--ir-manifest" || arg == "--report-json"
+}
+
+fun absolutizeFlagPrefix(arg: Text, prefix: Text, cwd: Text) -> Option<String> {
+    if !arg.startsWith(prefix) {
+        return None
+    }
+    let val = arg.dropFirst(prefix.len())
+    let absVal = absolutizeAgainstCwd(val, cwd)
+    var out = String.from(prefix)
+    out.push(absVal.view())
+    return Some(move out)
+}
+
+/// Dispatches CLI commands (`check`, `build`, `test`, `api`) through the
+/// always-on per-workspace `zenod` daemon (auto-starting it transparently).
+/// Returns `None` only when already running inside `zenod` or if the daemon
+/// cannot be started in the current environment.
 pub fun tryDispatchViaDaemon(
     command: Text,
     options: CliOptions,
     rawArgs: Vec<String>,
 ) -> Option<I32> {
-    if options.daemon.mode != DaemonMode.On {
+    if options.inDaemon {
         return None
     }
     if command != "check" && command != "build" && command != "test" && command != "api" {
+        return None
+    }
+    // Standalone single `.zn` files have no package workspace to watch; run them
+    // directly (still using the resident `zeno-backend-worker`) so parallel
+    // single-file runs do not serialize on a shared parent-directory daemon.
+    if options.hasInput && options.input.view().endsWith(".zn") && !options.hasManifest {
         return None
     }
     let wsRoot = projectRootForOptions(options)
     if !pathIsDirectory(wsRoot.view()) {
         return None
     }
+    let cwd = match env.currentDir() {
+        Ok(dir) => String.from(dir.asText())
+        Err(_) => String.empty()
+    }
     let compDig = resolveCompilerDigestForDaemon(options)
     let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), options.cacheDir.view())
     if !ensureDaemonRunning(options, wsRoot.view(), compDig.view(), epDir.view()) {
         return None
     }
-    var w = JsonTextWriter.compact(256)
+    var w = JsonTextWriter.compact(384)
     w.beginObject()
     w.putString("method", command)
+    let statsJsonEnv = envVarOrEmpty("ZENO_STATS_JSON")
+    if statsJsonEnv.len() > 0 {
+        let absSj = absolutizeAgainstCwd(statsJsonEnv.view(), cwd.view())
+        w.putString("statsJson", absSj.view())
+    }
+    let clangEnv = envVarOrEmpty("ZENO_LLVM_CLANG")
+    if clangEnv.len() > 0 {
+        w.putString("clang", clangEnv.view())
+    }
+    let linkerEnv = envVarOrEmpty("ZENO_LINKER")
+    if linkerEnv.len() > 0 {
+        w.putString("linker", linkerEnv.view())
+    }
+    let cacheEnv = envVarOrEmpty("ZENO_CACHE_DIR")
+    if cacheEnv.len() > 0 && options.cacheDir.len() == 0 {
+        let absCache = absolutizeAgainstCwd(cacheEnv.view(), cwd.view())
+        w.putString("cacheDir", absCache.view())
+    }
     w.field("args")
     w.beginArray()
-    // Forward arguments after `argv[0]` (`zeno`) and `argv[1]` (`command`),
-    // stripping `-Z daemon=...` so the daemon runs in-process without recursion.
     var i: USize = 2
+    var seenPositional = false
     while i < rawArgs.len() {
         let arg = rawArgs.at(i).view()
-        if arg == "-Z" && i + 1 < rawArgs.len() && rawArgs.at(i + 1).view().startsWith("daemon=") {
+        if isPathFlagName(arg) && i + 1 < rawArgs.len() {
+            w.string(arg)
+            let absNext = absolutizeAgainstCwd(rawArgs.at(i + 1).view(), cwd.view())
+            w.string(absNext.view())
             i += 2
             continue
         }
-        if arg.startsWith("-Zdaemon=") {
+        match absolutizeFlagPrefix(arg, "--output=", cwd.view()) {
+            Some(v) => {
+                w.string(v.view())
+                i += 1
+                continue
+            }
+            None => {}
+        }
+        match absolutizeFlagPrefix(arg, "--manifest=", cwd.view()) {
+            Some(v) => {
+                w.string(v.view())
+                i += 1
+                continue
+            }
+            None => {}
+        }
+        match absolutizeFlagPrefix(arg, "--cache-dir=", cwd.view()) {
+            Some(v) => {
+                w.string(v.view())
+                i += 1
+                continue
+            }
+            None => {}
+        }
+        match absolutizeFlagPrefix(arg, "--ir-manifest=", cwd.view()) {
+            Some(v) => {
+                w.string(v.view())
+                i += 1
+                continue
+            }
+            None => {}
+        }
+        match absolutizeFlagPrefix(arg, "--report-json=", cwd.view()) {
+            Some(v) => {
+                w.string(v.view())
+                i += 1
+                continue
+            }
+            None => {}
+        }
+        if !arg.startsWith("-") && !seenPositional {
+            seenPositional = true
+            let absInput = absolutizeAgainstCwd(arg, cwd.view())
+            w.string(absInput.view())
             i += 1
             continue
         }
@@ -1449,7 +1705,7 @@ pub fun tryDispatchViaDaemon(
     w.endArray()
     w.endObject()
     let reqJson = w.finish()
-    let reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000)
+    let reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000, true)
     if !reply.ok {
         return None
     }
@@ -1517,7 +1773,7 @@ pub fun runDaemonCommand(options: CliOptions) -> I32 {
             println("{{\"status\":\"stopped\"}}")
             return 1
         }
-        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"status\"}}", 3000)
+        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"status\"}}", 3000, false)
         if reply.ok {
             print(reply.stdoutText.view())
             return reply.exitCode
@@ -1533,7 +1789,7 @@ pub fun runDaemonCommand(options: CliOptions) -> I32 {
             println("{{\"status\":\"stopped\"}}")
             return 0
         }
-        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"shutdown\"}}", 3000)
+        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"shutdown\"}}", 3000, false)
         if reply.ok {
             print(reply.stdoutText.view())
         } else {

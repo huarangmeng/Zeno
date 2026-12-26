@@ -28,8 +28,8 @@ elif [[ "$(uname -s)" == Darwin ]]; then
         CFLAGS+=(-isysroot "$SDK_PATH")
     fi
 fi
-ZENO_RUNTIME_DIR="$(dirname "$RUNTIME_LIB")" "$COMPILER" build "$SCRIPT_DIR" --emit obj \
-    --clang "$CLANG_BIN" --cache-dir "$BUILD_DIR/cache" -o "$BUILD_DIR/api.o"
+ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$(dirname "$RUNTIME_LIB")" "$COMPILER" build "$SCRIPT_DIR" --emit obj \
+    --cache-dir "$BUILD_DIR/cache" -o "$BUILD_DIR/api.o"
 "$CLANG_BIN" -std=c11 -O2 ${CFLAGS[@]+"${CFLAGS[@]}"} "$SCRIPT_DIR/caller.c" "$BUILD_DIR/api.o" "$RUNTIME_LIB" \
     ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} -o "$BUILD_DIR/test.exe"
 (cd "$BUILD_DIR" && ./test.exe)

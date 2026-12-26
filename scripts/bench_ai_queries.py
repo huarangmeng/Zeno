@@ -105,7 +105,7 @@ def main():
             symbol = "zeno.main." + (name if i % 2 == 0 else "main")
             query = dict(context=["--function", symbol, "--json"], outline=["zeno.main"],
                          search=[name if i % 2 == 0 else "main.main"],
-                         check=["--format", "json"])
+                         check=["--json"])
             # Rotate request order to avoid always giving one lane first access.
             for kind in KINDS[i % 4:] + KINDS[:i % 4]:
                 raw, ms, rss = run(kind, query[kind], "cli-" + kind)

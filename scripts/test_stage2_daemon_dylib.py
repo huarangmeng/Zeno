@@ -227,15 +227,14 @@ def test_daemon_mailbox_and_cli(zeno: Path, tmp: Path) -> None:
         assert s1_obj["status"] == "running", s1_obj
         rev_before = s1_obj["revision"]
 
-        # Check parity: -Z daemon=on vs -Z daemon=off
-        c_daemon = run_cmd([str(zeno), "check", str(app_dir), "-Z", "daemon=on", "--cache-dir", str(cache)], env=env)
-        c_direct = run_cmd([str(zeno), "check", str(app_dir), "-Z", "daemon=off", "--cache-dir", str(cache)], env=env)
-        assert c_daemon.returncode == 0 and c_direct.returncode == 0, (c_daemon.stderr, c_direct.stderr)
+        # Check via always-on daemon (no flags required!)
+        c_daemon = run_cmd([str(zeno), "check", str(app_dir), "--cache-dir", str(cache)], env=env)
+        assert c_daemon.returncode == 0, c_daemon.stderr
 
-        # Build via -Z daemon=on
+        # Build via always-on daemon
         out_bin = tmp / "mbox_app"
         b_daemon = run_cmd(
-            [str(zeno), "build", str(app_dir), "-Z", "daemon=on", "--cache-dir", str(cache), "-o", str(out_bin)],
+            [str(zeno), "build", str(app_dir), "--cache-dir", str(cache), "-o", str(out_bin)],
             env=env,
         )
         assert b_daemon.returncode == 0, (b_daemon.returncode, b_daemon.stdout, b_daemon.stderr)
@@ -257,9 +256,9 @@ def test_daemon_mailbox_and_cli(zeno: Path, tmp: Path) -> None:
                     break
         assert rev_after > rev_before, f"expected file watcher revision bump ({rev_before} -> {rev_after})"
 
-        # Rebuild via -Z daemon=on and verify updated output
+        # Rebuild via always-on daemon and verify updated output
         b2 = run_cmd(
-            [str(zeno), "build", str(app_dir), "-Z", "daemon=on", "--cache-dir", str(cache), "-o", str(out_bin)],
+            [str(zeno), "build", str(app_dir), "--cache-dir", str(cache), "-o", str(out_bin)],
             env=env,
         )
         assert b2.returncode == 0, (b2.returncode, b2.stdout, b2.stderr)
@@ -287,9 +286,9 @@ def test_dev_dylib_split(zeno: Path, tmp: Path) -> None:
     out_dylib = tmp / "app_dylib"
     out_static = tmp / "app_static"
 
-    # Cold -Z dev-link=dylib build
+    # Cold default Dev build (auto dev-dylib!)
     r1 = run_cmd(
-        [str(zeno), "build", str(app_dir), "-Z", "dev-link=dylib", "--explain-rebuild", "--cache-dir", str(cache), "-o", str(out_dylib)],
+        [str(zeno), "build", str(app_dir), "--explain-rebuild", "--cache-dir", str(cache), "-o", str(out_dylib)],
         env=env,
     )
     assert r1.returncode == 0, (r1.returncode, r1.stdout, r1.stderr)
@@ -301,16 +300,16 @@ def test_dev_dylib_split(zeno: Path, tmp: Path) -> None:
     assert any("libzeno_runtime_" in p.name for p in dylibs), dylibs
     assert any("libzeno_pkg_dep_" in p.name for p in dylibs), dylibs
 
-    # Execute --dev-dylib binary from an unrelated cwd with NO LD_LIBRARY_PATH/DYLD_LIBRARY_PATH
+    # Execute default Dev dylib binary from an unrelated cwd with NO LD_LIBRARY_PATH/DYLD_LIBRARY_PATH
     clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     ex1 = run_cmd([str(out_dylib)], env=clean_env, cwd=Path("/tmp"))
     assert ex1.returncode == 0 and ex1.stdout.strip() == "val=25", (ex1.returncode, ex1.stdout, ex1.stderr)
 
-    # Edit root app only -> rebuild --dev-dylib must reuse 100% of upstream dylibs (built=0)
+    # Edit root app only -> rebuild must reuse 100% of upstream dylibs (built=0)
     main_zn = app_dir / "src" / "main.zn"
     main_zn.write_text(main_zn.read_text(encoding="utf-8").replace("compute(10)", "compute(42)"), encoding="utf-8")
     r2 = run_cmd(
-        [str(zeno), "build", str(app_dir), "-Z", "dev-link=dylib", "--explain-rebuild", "--cache-dir", str(cache), "-o", str(out_dylib)],
+        [str(zeno), "build", str(app_dir), "--explain-rebuild", "--cache-dir", str(cache), "-o", str(out_dylib)],
         env=env,
     )
     assert r2.returncode == 0, (r2.returncode, r2.stdout, r2.stderr)
@@ -318,10 +317,11 @@ def test_dev_dylib_split(zeno: Path, tmp: Path) -> None:
     ex2 = run_cmd([str(out_dylib)], env=clean_env, cwd=Path("/tmp"))
     assert ex2.returncode == 0 and ex2.stdout.strip() == "val=89", (ex2.returncode, ex2.stdout, ex2.stderr)
 
-    # Static fallback parity (-Z dev-link=static)
+    # Static fallback parity (internal ZENO_DEBUG_DEV_STATIC=1)
+    static_env = dict(env, ZENO_DEBUG_DEV_STATIC="1")
     r_static = run_cmd(
-        [str(zeno), "build", str(app_dir), "-Z", "dev-link=static", "--cache-dir", str(cache), "-o", str(out_static)],
-        env=env,
+        [str(zeno), "build", str(app_dir), "--cache-dir", str(cache), "-o", str(out_static)],
+        env=static_env,
     )
     assert r_static.returncode == 0, (r_static.returncode, r_static.stdout, r_static.stderr)
     ex_static = run_cmd([str(out_static)], env=clean_env, cwd=Path("/tmp"))

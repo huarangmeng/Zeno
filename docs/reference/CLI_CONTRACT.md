@@ -24,7 +24,7 @@
 检查单个 `.zn` 文件（按隔离 hosted 模块检查，适配 `tests/spec/compile-*`）或一个 Zeno 包/工作区：
 
 ```sh
-zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--format text|json] [--json]
+zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--json]
 zeno check <dir> --benchmark
 ```
 
@@ -42,8 +42,7 @@ zeno check <dir> --benchmark
 zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
   [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] \
   [--emit llvm-ir|ir-manifest|obj|bc|bin] [--ir-manifest <manifest-path>] [-o <output-path>] \
-  [--linker auto|mold|wild|lld|default] [--link-arg <arg>] [--clang <clang-path>] \
-  [-Z <key>=<value>] [--format text|json] [--json]
+  [--linker auto|mold|wild|lld|default] [--link-arg <arg>] [--json]
 ```
 
 编译配置（编译器 `CompileConfig`，CLI 与内部引擎共用同一解析实现）：
@@ -69,15 +68,8 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 - `--emit obj` 输出原生目标文件（`-O0` / Release `-O3`，不带 ThinLTO，适配静态归档 `libzeno-runtime.a` 与 C FFI）；`--emit bc` 输出 ThinLTO LLVM Bitcode（`.bc`，用于运行时 `libzeno-runtime.bc` 等跨包内联产物）；
 - Dev 使用 LLVM 低延迟配置（`-O0`）并严格链接 `libzeno-runtime.a`；全部宿主目标（macOS/Linux/Windows）的 `--release` 统一使用 `-O3` + ThinLTO（`-flto=thin`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache`，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none` / Windows GNU `-Wl,--no-insert-timestamp` / Windows MSVC `-Wl,/Brepro`；Linux 与 Windows 自动附加 `-fuse-ld=lld`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`out/{bootstrap,release,dev}` 探测）；
 - 安装版从可执行文件定位 `toolchain.toml`，只使用所选 `targets/<triple>/runtime/`；不跨目标搜索宿主运行时。常规 `build` 与 `check` 可直接读取 `targets/<triple>/packages/`，`--cache-dir` 只改变可写缓存位置。`ZENO_STDLIB_FROM_SOURCE=1` 禁用已安装的标准包以验证源码构建；配合新建的空缓存可测量完全冷编译。
-- 编译器可通过 `--clang` 或环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径；链接器通过 `--linker auto|mold|wild|lld|default`（或 `ZENO_LINKER`）与 `--link-arg <arg>` 控制（Linux/Windows ThinLTO 自动保证使用 `lld`）。
-- 底层后端/常驻/开发模式调优统一收口至 `-Z <key>=<value>`（支持 `-Z key=val` 或 `-Zkey=val`，均纳入对应缓存键且按子命令严格校验）：
-  - `-Z backend=auto|worker|clang`：控制对象编译后端；`auto` 在 Dev 非 ThinLTO 且存在 `zeno-backend-worker` 时走常驻进程内 `libLLVM` Worker，`clang` 强制外部 `clang`。
-  - `-Z dev-link=static|dylib`：Dev 模式下选择静态链接（默认）或将运行时与各上游包拆分为动态库（`.dylib`/`.so`）缓存链接。
-  - `-Z dev-generics=poly|mono`：Dev 模式下选择多态泛型共享（默认 `poly`）或完整单态化（`mono`）；`--release` 始终全单态化用户泛型。
-  - `-Z test-exec=auto|jit|bin`：`zeno test` 执行通道；`jit` 启用常驻 `zeno-backend-worker` 的单线程 fork 隔离 MCJIT 执行器（零系统链接）。
-  - `-Z check-mode=auto|eager|lazy`：语义检查调度；`lazy` 在 Dev 构建中沿可达闭包优先检查，`check` 与 `--release` 始终执行全量检查。
-  - `-Z daemon=auto|on|off`：控制是否通过工作区常驻服务 `zenod` 路由 `check`/`build`/`test`/`api`（默认 `off`；CI 与自举走无守护冷路径）。
-  - `-Z worker=resident|oneshot`：控制 `zeno-backend-worker` 使用常驻邮箱复用（默认）或单次进程执行。
+- 编译器可通过环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径（macOS 默认自动探测 Homebrew LLVM 23）；链接器通过 `--linker auto|mold|wild|lld|default`（或 `ZENO_LINKER`）与 `--link-arg <arg>` 控制（Linux/Windows ThinLTO 自动保证使用 `lld`）。
+- **零开关极速默认路径**：`check`/`build`/`test`/`api` 始终透明接入按工作区隔离的常驻编译服务 `zenod`（自动拉起、工作区删除或空闲 `300s` 自动退出）；Dev 构建自动启用常驻 `zeno-backend-worker`（进程内 `libLLVM-23`）、多态泛型代码共享（`polyGeneric`）与多包动态库拆分缓存（单文件与 `--release` 自动静态链接）；`zeno test` 在 Dev 宿主环境下默认走常驻 MCJIT 执行器（缺失 Worker 或 `--release`/Windows 时自动回退测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
 
 ### 2.3 `zeno test`
 
@@ -85,7 +77,7 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 
 ```sh
 zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact] [--list] \
-  [--report-json <path>] [-Z <key>=<value>] [--format text|json] [--json]
+  [--report-json <path>] [--json]
 ```
 
 - 按[测试范围](TESTING.md#标准库日常改动按行为选测)使用 `--filter` / `--exact` 筛选用例。
@@ -96,8 +88,8 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 - `--list` 只运行到测试发现阶段，按稳定顺序每行输出一个完整测试名；不生成 LLVM IR、不调用 clang/链接器，退出码 `0`。
 - 测试 harness 是独立构建产物：缓存在 `<buildRoot>/test/<package>.harness[.exe]`，并配套记录顺序测试清单 `<harness>.tests`。快照回执覆盖清单、锁文件、`src/`、`tests/`、内建 `std.test`、编译器/工具链/运行时身份以及 `--filter`/`--exact` 选择。快照未变且 harness 校验通过时，直接执行缓存二进制（零解析/检查/代码生成/链接任务）；源码或选择变化时重新构建 harness。
 - 每个测试开始/结束时向 stderr 写入保留事件标记 `__ZENO_TEST_BEGIN__:<fnId>:<fullName>` 与 `__ZENO_TEST_END__:<fnId>`。正常路径在单个进程内顺序执行全部测试；`expect` 失败、普通 panic 或终止信号导致进程中止时，驱动依据最后启动的测试精确定位失败项并记录消息、位置与终止原因，然后通过内部参数 `--zeno-test-start=<n>`/`--zeno-test-end=<n>` 续跑剩余测试（不依赖栈展开或每测一进程），保证全部失败都被报告且不跳过后续测试。区间选择由 `std.test` 的 `pkg` 级辅助直接读取进程 argv，零分配且不引入宿主环境/String 依赖。
-- `--format text` 输出简洁文本报告：`running N tests`、逐条 `test <fullName> ... ok|FAILED`、失败详情块（测试声明位置、panic 首行、源码位置、信号/退出码、`replay: zeno test <pkg> --exact <fullName>`）与 `test result: ... X passed; Y failed; Z skipped in Nms` 汇总；诊断仍输出到 stderr。`--format json`（或 `--json`）在全部通过时保持 stdout 为空，失败时按诊断协议输出 JSON Lines（含失败消息与详情 note），文本报告不写入 stdout。
-- `--report-json <path>` 原子写出稳定的机器报告（`schemaVersion: 1`）：`package`、`status`（`ok`/`failed`）、`summary`（`total`/`passed`/`failed`/`skipped`/`durationMs`）以及按发现顺序排序的 `tests[]`（`name`/`module`/`file`/`line`/`status`，失败项附 `failure`：`kind`（`assertion`/`panic`/`signal`）、`message`、`detail`）。报告文件与 `--format json` 的诊断流互不污染；`durationMs` 是报告中唯一随运行变化的字段。
+- 默认文本模式输出简洁测试报告：`running N tests`、逐条 `test <fullName> ... ok|FAILED`、失败详情块（测试声明位置、panic 首行、源码位置、信号/退出码、`replay: zeno test <pkg> --exact <fullName>`）与 `test result: ... X passed; Y failed; Z skipped in Nms` 汇总；诊断仍输出到 stderr。`--json` 在全部通过时保持 stdout 为空，失败时按诊断协议输出 JSON Lines（含失败消息与详情 note），文本报告不写入 stdout。
+- `--report-json <path>` 原子写出稳定的机器报告（`schemaVersion: 1`）：`package`、`status`（`ok`/`failed`）、`summary`（`total`/`passed`/`failed`/`skipped`/`durationMs`）以及按发现顺序排序的 `tests[]`（`name`/`module`/`file`/`line`/`status`，失败项附 `failure`：`kind`（`assertion`/`panic`/`signal`）、`message`、`detail`）。报告文件与 `--json` 的诊断流互不污染；`durationMs` 是报告中唯一随运行变化的字段。
 - 任一测试失败返回退出码 `1`；用法错误返回 `2`；内部错误返回 `3`。`std.test` 断言快速路径不分配内存，仅在失败路径通过 `Debug` 格式化值。
 
 ### 2.4 `zeno benchmark`
@@ -107,7 +99,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 ```sh
 zeno benchmark <pkg> [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
   [-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]
-zeno benchmark compare <baseline-dir> <candidate-dir> [--format json|text] \
+zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
   [--gate never|regression|non-equivalent|strict] [--threshold <ratio>] [--band <ratio>] \
   [--confidence <level>] [--bootstrap <count>] [--min-replicates <count>] [--seed <u64>] \
   [--allow-machine] [--allow-os] [--allow-toolchain] [--allow-target] \
@@ -126,17 +118,18 @@ zeno benchmark promote <run-dir> <baseline-dir> [--force]
 用于直接校验 [tests/spec/manifest-*](../../tests/spec) 与 [tests/spec/package-fail](../../tests/spec/package-fail)：
 
 ```sh
-zeno manifest-check <path/to/Manifest.toml> [--diagnostic-format text|json]
-zeno package-check <package-root-dir> [--frozen] [--diagnostic-format text|json]
+zeno manifest-check <path/to/Manifest.toml> [--json]
+zeno package-check <package-root-dir> [--frozen] [--json]
 ```
 
+- `manifest-check`、`package-check`、`layout-check`、`incremental-check` 为内部规格测试子命令（已从用户 `--help` 隐藏，仅供 `run_spec_tests.py` 调用）；
 - `manifest-check` 仅校验单个 TOML 清单的语法、字段、目标能力与授权策略，不读取源码；
 - `package-check` 校验清单、本地依赖图、`Zeno.lock` 一致性与传递授权（远程未实现项报 `E9002`）。
 
 ### 2.6 `zeno api`
 
 ```sh
-zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text|json]
+zeno api [--update | --check] [--manifest <Zeno.toml>] [--json]
 ```
 
 - `--update`：按确定性字典序重新生成 `Zeno.api`；
@@ -147,9 +140,9 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--diagnostic-format text
 在指定源码位置查询“这里允许写什么”：
 
 ```sh
-zeno context <file.zn | dir> --hole <name> [--json | --format json]
-zeno context <file.zn | dir> --at <file>:<byte> [--json | --format json]
-zeno context <file.zn | dir> --function <name> [--json | --format json]
+zeno context <file.zn | dir> --hole <name> [--json]
+zeno context <file.zn | dir> --at <file>:<byte> [--json]
+zeno context <file.zn | dir> --function <name> [--json]
 zeno context <file.zn | dir> --hole <name> --max-candidates <N> --json
 zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 ```
@@ -159,7 +152,7 @@ zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 - `--function <name>` 按简单名或限定名定位自由函数及 `Type.method` 方法（如 `labelView` 或 `Vec.tryPush`；同名多处返回 `ambiguous`），返回该函数的返回类型（保留函数与所属 `impl` 的真实泛型参数名，如 `Vec<T, A>`、`Result<Unit, (AllocError, T)>`）、参数权限、显式约束/效果、返回来源与按 `defId`/单态化反向调用边到达的示例，`target.kind` 为 `"function"`；查询函数时同时展开包级 `tests/**` 黑盒示例，对带 `tests/**` 的 `freestanding` 库包按 hosted profile 检查测试包（与 `zeno test` 一致），方法无直接调用边到达时保守回退到包级示例并在 `unknowns` 说明。
 - `--max-candidates <N>` 限制候选数量（默认 `8`，允许 `1..256`）；预算不足时 `coverage.search` 为 `"truncated"` 并在 `unknowns` 说明，核心上下文（期望类型、可用变量、事实、硬约束、返回来源）不受影响。
 - `--overlay <path>=<draft-file>` 用只读内存草稿替换一个源文件，优先于磁盘内容；可用于编辑器中尚未保存的修改。查询以只读方式复用摘要/查询缓存及上游包产物，草稿不发布摘要缓存、不修改源文件或 `Zeno.api`。
-- `--json`（等价 `--format json`）输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`（含权限与 `reason`）、`facts`/`factTexts`（每条含 `kind`、`reason` 与来源位置）、`lostFacts`（失效事实、失效原因与失效位置）、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`（按解析后的 `defId` 反向调用图线性裁剪到确实到达目标或其单态实例的示例）、`behavior`（逐条列出相关示例的断言条件——覆盖顶层与 `match`/`if`/`for`/`while` 嵌套块中的 `expect` 及 `std.test` 的 `assertEq`/`assertNe`/`assertTrue`/`assertFalse`/`assertApproxEq`/`fail`——以及按目标、接收者与匹配绑定裁剪后的构造输入 `setup`、依赖函数、源码位置、`line` 与 `status: "not_run"`；函数查询同样按目标裁剪相关断言与构造输入，`--function` 同名歧义返回 `queryStatus: "ambiguous"` 与 `matches`；查询不执行项目代码，未运行与未证明不会标成通过，缺少断言时在 `unknowns` 说明）、`behaviorLimits`（证据边界提示，例如示例中同一接收者重复 `.clone()` 时提示增加两个独立资源才能区分返回句柄身份）、`candidates`/`alternatives`（后者含 `expression`、`status`、`source`、`requires`、`effects`、`imports`、`calls` 声明摘要）、`coverage`、`unknowns`、`diagnostics`。候选由目标类型、返回来源、可用值与事实按正式类型合一和前置条件推导，不依赖方法名特例。`snapshotId` 由 `check`、`context`、`preview` 共用的快照入口计算，覆盖生产源码、`tests/**` 内容与 `Zeno.api`（预检还纳入候选内存覆盖层），`check --stats-json` 的 `snapshot_id` 字段与之一致。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
+- `--json` 输出单行协议对象，含 `schemaVersion`、`tool`、`queryStatus`、`sourceStatus`（`complete`/`incomplete`/`invalid`）、`snapshotId`、`target`、`symbol`、`expected`/`expectedReason`/`actual`、`available`（含权限与 `reason`）、`facts`/`factTexts`（每条含 `kind`、`reason` 与来源位置）、`lostFacts`（失效事实、失效原因与失效位置）、`constraints`/`effects`/`derivedEffects`/`returnSources`、`evidence`、`examples`（按解析后的 `defId` 反向调用图线性裁剪到确实到达目标或其单态实例的示例）、`behavior`（逐条列出相关示例的断言条件——覆盖顶层与 `match`/`if`/`for`/`while` 嵌套块中的 `expect` 及 `std.test` 的 `assertEq`/`assertNe`/`assertTrue`/`assertFalse`/`assertApproxEq`/`fail`——以及按目标、接收者与匹配绑定裁剪后的构造输入 `setup`、依赖函数、源码位置、`line` 与 `status: "not_run"`；函数查询同样按目标裁剪相关断言与构造输入，`--function` 同名歧义返回 `queryStatus: "ambiguous"` 与 `matches`；查询不执行项目代码，未运行与未证明不会标成通过，缺少断言时在 `unknowns` 说明）、`behaviorLimits`（证据边界提示，例如示例中同一接收者重复 `.clone()` 时提示增加两个独立资源才能区分返回句柄身份）、`candidates`/`alternatives`（后者含 `expression`、`status`、`source`、`requires`、`effects`、`imports`、`calls` 声明摘要）、`coverage`、`unknowns`、`diagnostics`。候选由目标类型、返回来源、可用值与事实按正式类型合一和前置条件推导，不依赖方法名特例。`snapshotId` 由 `check`、`context`、`preview` 共用的快照入口计算，覆盖生产源码、`tests/**` 内容与 `Zeno.api`（预检还纳入候选内存覆盖层），与 `ZENO_STATS_JSON` 中的 `snapshot_id` 字段一致。正常源程序取得上下文退出码为 `0`；合法草稿但含 `hole` 时 `sourceStatus` 为 `incomplete` 且仍返回 `0`，正常 `check` 仍报 `E0311`。
 - 退出码：成功或合法草稿取得上下文 `0`；目标不存在/歧义/无表达式、解析失败等 `1`；选项用法错误 `2`；内部错误 `3`。
 
 `--function` 与 `--at` 的 JSON 结果还提供 `declarations`：参数、返回类型与泛型约束引用的具名类型（含枚举分支），以及实际调用的函数或方法签名。位置查询按调用位置过滤。每项带实例身份、限定名、文件和字节范围，可据此展开源码；不会递归列出整个接收者的方法表。
@@ -177,7 +170,7 @@ zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 在隔离快照中预检一组补丁“会影响到谁”，默认不运行项目代码：
 
 ```sh
-zeno preview <pkg-dir> --edits <edits.json> [--json | --format json] [--run-affected]
+zeno preview <pkg-dir> --edits <edits.json> [--json] [--run-affected]
 ```
 
 - `edits.json` 结构为 `{"baseSnapshotId":"<snapshotId>","edits":[{"path":"<workspace-relative>","startByte":0,"endByte":1,"replacement":"..."}]}`。所有区间均相对同一原始基线版本（UTF-8 字节半开区间）；拒绝过期 `baseSnapshotId`、越界、重叠编辑和落在多字节 UTF-8 字符内部的边界，返回 `status: "rejected"` 与退出码 `1`。
@@ -196,12 +189,12 @@ zeno preview <pkg-dir> --edits <edits.json> [--json | --format json] [--run-affe
 每次执行 `build`/`check`/`api`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并按缓存域自动落盘：`build` 写入 `<buildRoot>/stats/build-last.{json,txt}`（默认 `<root>/build/stats/`），`check`/`api`/`test` 写入 `<queryRoot>/stats/query-last.{json,txt}`（默认全局 `~/.zeno/cache/stats/`）：
 
 ```sh
-zeno stats [path] [--scope build|query] [--cache-dir <dir>] [--format json|text]
-zeno cache status [path] [--scope all|build|query] [--cache-dir <dir>] [--format json|text]
-zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <dir>] [--format json|text]
+zeno stats [path] [--scope build|query] [--cache-dir <dir>] [--json]
+zeno cache status [path] [--scope all|build|query] [--cache-dir <dir>] [--json]
+zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <dir>] [--json]
 ```
 
-- 任意编译命令均可附加 `--stats`（在 `stderr` 输出简洁文本摘要）、`--stats-json <path>`（或环境变量 `ZENO_STATS_JSON`）写出完整 `schema_version: 1` JSON，或 `--timings` 输出分阶段耗时与单行 `zeno stats <json>`；均不污染 `--format json` 的 `stdout` 诊断流。
+- 任意编译命令均可附加 `--timings`（向 `stderr` 输出分阶段耗时、单行 `zeno stats <json>` 与人类可读编译统计表）或 `--explain-rebuild`；脚本/CI 可通过环境变量 `ZENO_STATS_JSON=<path>` 原子写出完整 `schema_version: 1` JSON；均不污染 `--json` 的 `stdout` 诊断流。
 - 关键指标涵盖 `files_discovered`、`files_parsed`、`files_summary_reused`、`modules_resolved`、`modules_summary_reused`、`declarations_rebuilt`、`declarations_reused`、`functions_checked`、`functions_reused`、`functions_materialized`（与语义检查数严格区分）、`instances_created`、`instances_reused`、`queries_loaded`、`queries_validated`、`cache_bytes_read`、`cache_bytes_written`、`cache_shards_read`、`cache_shards_written`、`cache_chunks_reused`、`package_summaries_reused`、`packages_compiled`、`packages_reused`、`package_objects_compiled`、`package_objects_reused`、`objects_compiled`、`objects_reused`、`link_time` 以及完整 `stages_ns`（含 `package_compile`）。
 - `zeno cache status` 分域报告**构建缓存**（`<root>/build/` 的 `snapshots`/`artifact`/`objects`/`links`/`deps`/`stats` 及默认模式下发现的上游 `<pkg>/build/`）与**查询缓存**（`~/.zeno/cache/` 或 `<override>/query/` 的 `snapshots`/`package-artifacts`/`module-summaries`/`file-index`/`query-index`/`query-data`/`dependency-index`/`stats`）；`zeno cache prune` 支持 `--scope all|build|query` 按配额（默认 2048 MB，可通过 `--max-mb` 或 `ZENO_CACHE_MAX_MB` 配置）从最旧不可变数据块开始执行 LRU 清理。
 
@@ -238,20 +231,19 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 管理按工作区隔离的纯 Zeno 常驻编译服务 `zenod`：
 
 ```sh
-zeno daemon <start|status|stop|stdio> [workspace] [--idle-secs <N>] [--max-mem-mb <N>] \
-  [--cache-dir <dir>] [--jobs N] [--background]
+zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 ```
 
-- `start` 启动工作区常驻守护进程（按 `(workspaceRoot, compilerDigest, target)` 隔离端点，默认空闲 `900s` 自动退出、内存上限 `2048 MB`，维护后台文件监听、单调 `revision` 与常驻文件/模块摘要缓存）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止；`stdio` 以标准输入/输出单行 JSON-RPC 帧交互。
+- 常驻服务 `zenod` 由 `check`/`build`/`test`/`api` 始终透明自动拉起（按 `(workspaceRoot, compilerDigest, cacheDir, toolchainEnv)` 隔离端点，通过原子目录选主避免并发双启，默认空闲 `300s` 或工作区目录被删除时自动退出，内存上限 `2048 MB`，维护后台文件监听、单调 `revision` 与常驻文件/模块摘要缓存）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止（内部同时支持 `start` 与 `stdio`）。
 
 ## 3. 输出流与诊断 JSON Lines 契约
 
 诊断的 `suggestions[]` 给出可复查的下一步。当前建议为 `applicability: "needs_review"`，`reason` 引用本次错误，`evidence` 先列主位置再列相关标签的位置，`action` 描述要检查的操作，`edits: []` 表示没有可自动应用的替换。没有相应建议时返回空数组。未解析的裸函数调用可在标签中列出根包内全部同名公开函数，不自动选择导入。
 
-- **`--format text`（默认）**：
+- **默认文本模式**：
   - 人类可读诊断输出到 **`stderr`**；
   - 正常命令输出（如 `zeno api --update` 变更摘要、编译产物路径）输出到 `stdout`。
-- **`--format json`（或 `--json`）**：
+- **`--json`**：
   - 每条诊断为单行 JSON 对象（JSON Lines），按[诊断协议](COMPILATION.md#诊断协议)的 `schemaVersion: 1` 格式输出到 **`stdout`**；
   - 严格按 `(package, file, primarySpan.startByte, code)` 稳定排序；
   - 零诊断时 `stdout` 为空且退出码为 `0`；
@@ -265,15 +257,15 @@ zeno daemon <start|status|stop|stdio> [workspace] [--idle-secs <N>] [--max-mem-m
 
 | 目录 | 调用方式 | 期望行为 |
 | --- | --- | --- |
-| `tests/spec/compile-pass/*.zn` | `zeno test <file.zn> --format json` | 退出码 `0`、零错误诊断且所有 `example` 的 `expect` 通过 |
-| `tests/spec/compile-fail/*.zn` | `zeno check <file.zn> --format json` | 退出码 `1`；每个含 `// expected-error[E....]` 的行必须匹配同文件同行同错误码的 JSON 诊断，不得以其他错误或 ICE 蒙混通过 |
-| `tests/spec/manifest-pass/*.toml` | `zeno manifest-check <file.toml> --format json` | 退出码 `0`、零错误诊断 |
-| `tests/spec/manifest-fail/*.toml` | `zeno manifest-check <file.toml> --format json` | 退出码 `1`；每个含 `# expected-error[E....]` 的行必须匹配同行同错误码的 JSON 诊断 |
-| `tests/spec/package-fail/<case>/` | `zeno package-check <case-dir> --format json` | 退出码 `1`；匹配目录内 `Zeno.toml` 或 `Zeno.lock` 中 `# expected-error[E....]` 标记的错误码与行号 |
-| `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --format json` / `zeno incremental-check --format json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
+| `tests/spec/compile-pass/*.zn` | `zeno test <file.zn> --json` | 退出码 `0`、零错误诊断且所有 `example` 的 `expect` 通过 |
+| `tests/spec/compile-fail/*.zn` | `zeno check <file.zn> --json` | 退出码 `1`；每个含 `// expected-error[E....]` 的行必须匹配同文件同行同错误码的 JSON 诊断，不得以其他错误或 ICE 蒙混通过 |
+| `tests/spec/manifest-pass/*.toml` | `zeno manifest-check <file.toml> --json` | 退出码 `0`、零错误诊断 |
+| `tests/spec/manifest-fail/*.toml` | `zeno manifest-check <file.toml> --json` | 退出码 `1`；每个含 `# expected-error[E....]` 的行必须匹配同行同错误码的 JSON 诊断 |
+| `tests/spec/package-fail/<case>/` | `zeno package-check <case-dir> --json` | 退出码 `1`；匹配目录内 `Zeno.toml` 或 `Zeno.lock` 中 `# expected-error[E....]` 标记的错误码与行号 |
+| `tests/spec/codegen-*`、`incremental-*` | `zeno layout-check --json` / `zeno incremental-check --json` | 校验 TOML 内 `[expect.layout]`、`[expect.mir]`、`[expect]` 断言 |
 | `tests/spec/context-query/<case>/` | 按目录内 `case.json` 的 `steps` 逐条运行 `zeno context ... --json`；`capture` 可保存某字段，后续步骤用 `sameAsCaptured` 断言一致 | 校验退出码、`queryStatus`/`sourceStatus`、目标类型与事实、失效事实、可用性、候选、草稿覆盖、跨命令快照一致性及歧义/无目标结果；`unchanged` 列出的源文件保持字节不变 |
 | `tests/spec/patch-preview/<case>/` | 按目录内 `case.json` 的 `steps` 运行 `zeno preview ... --json [--run-affected]`；支持 `capture`、`sameAsCaptured` 与 `notSameAsCaptured` | 校验公开契约差异、受影响调用方、建议/执行测试、示例依赖与差分发现、拒绝过期/重叠/越界/非 UTF-8 边界编辑、公开摘要 `E0312` 失败项及工作区文件不变 |
-| `compiler/`、`lib/zeno/{core,runtime,alloc,std}/` | `zeno test <pkg> --format json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
+| `compiler/`、`lib/zeno/{core,runtime,alloc,std}/` | `zeno test <pkg> --json` | 五个包的 `package-tests` 分类：运行 `src/` 白盒 `example` 与同级 `tests/**/*.zn` 黑盒测试，退出码 `0`、零错误诊断 |
 | `examples/*.zn` | `zeno test <file.zn>`（`hello.zn` 额外执行 `zeno build` 并运行二进制核对 stdout） | 普通示例退出码 `0`；延期示例要求 `check` 通过、`test` 报告同行同码的延期诊断 |
 
 ---

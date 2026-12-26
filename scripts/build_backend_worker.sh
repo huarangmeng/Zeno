@@ -46,9 +46,10 @@ fi
 echo "==> Building pure-Zeno zeno-backend-worker (LLVM $LLVM_VER at $LLVM_LIBDIR)"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_LLVM_CLANG="$LLVM_CLANG" \
+ZENO_DEBUG_BACKEND=clang \
+ZENO_DEBUG_DEV_STATIC=1 \
   "$ZENO_BIN" build packages/backend-worker \
   -O2 -fno-lto \
-  -Z backend=clang \
   --link-arg "-L$LLVM_LIBDIR" \
   --link-arg "$LLVM_LIB_FLAG" \
   --link-arg "-Wl,-rpath,$LLVM_LIBDIR" \

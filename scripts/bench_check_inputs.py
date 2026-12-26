@@ -25,7 +25,7 @@ def main():
         root = Path(tmp)
         project = root / "compiler"
         shutil.copytree(args.project, project, ignore=shutil.ignore_patterns("build", "out"))
-        source = project / "src/main.zn"
+        source = project / "src/cli/parseArgs.zn"
         original = source.read_text()
         marker = "unknown option '"
         if original.count(marker) != 1:
@@ -36,11 +36,12 @@ def main():
                 work = root / f"{jobs}-{idx}"
                 work.mkdir(exist_ok=True)
                 stats = work / "stats.json"
+                run_env = dict(env, ZENO_STATS_JSON=str(stats))
                 cmd = [exes[idx], "check", project, "--jobs", str(jobs), "--cache-dir",
-                       work / "cache", "--stats-json", stats]
+                       work / "cache"]
                 for phase in ("edit", "noop"):
                     start = time.perf_counter_ns()
-                    subprocess.run(cmd, cwd=work, env=env, check=True, capture_output=True)
+                    subprocess.run(cmd, cwd=work, env=run_env, check=True, capture_output=True)
                     elapsed = time.perf_counter_ns() - start
                     s = json.loads(stats.read_text())
                     if (s["cache_hit_kind"] == "check-hit") != (phase == "noop"):

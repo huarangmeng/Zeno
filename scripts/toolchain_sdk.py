@@ -49,9 +49,10 @@ def build(exe, project, work, release, source, export=False, base_env=None):
                ZENO_EXPORT_TEMPLATES="1" if export else "0")
     stats = work / "stats.json"
     binary = work / "program"
+    env["ZENO_STATS_JSON"] = str(stats)
     start = time.perf_counter_ns()
     invoke([exe, "build", project, *(["--release"] if release else []),
-            "--cache-dir", cache, "--stats-json", stats, "-o", binary], work, env)
+            "--cache-dir", cache, "-o", binary], work, env)
     elapsed = time.perf_counter_ns() - start
     return elapsed, json.loads(stats.read_text()), binary
 

@@ -6,20 +6,19 @@ Zeno 编译器是一个用 Zeno 编写的原生程序。理解它要区分两件
 
 ```mermaid
 flowchart TD
-    Input["源码、清单、锁文件、目标和工具链"] --> Daemon{"-Z daemon=on / zenod 常驻服务？"}
-    Daemon -->|"常驻命中内存摘要与代次"| Probe{"构建快照和输出是否有效？"}
-    Daemon -->|"独立进程（默认）"| Probe
+    Input["源码、清单、锁文件、目标和工具链"] --> Daemon["常驻编译服务 zenod（默认自动拉起，命中内存摘要与代次）"]
+    Daemon --> Probe{"构建快照和输出是否有效？"}
     Probe -->|"有效"| Done["返回已有产物"]
     Probe -->|"输入未变，仅需修复输出"| Relink["尝试用已验证对象重新链接"]
-    Probe -->|"需要编译"| Packages["准备依赖包接口与可用对象 / Dev 动态库"]
+    Probe -->|"需要编译"| Packages["准备依赖包接口与缓存 Dev 动态库 / 对象"]
     Relink -->|"无法恢复"| Packages
-    Packages --> Front["根包前端：ItemTree / 摘要恢复，检查声明与函数体（-Z check-mode=lazy 可达优先），形成 HIR"]
+    Packages --> Front["根包前端：ItemTree / 摘要恢复，全量增量检查声明与函数体，形成 HIR"]
     Front --> Plan["计算可达项、规划代码生成单元、Dev 多态泛型去重 (polyGeneric)"]
-    Plan -->|"脏单元"| Back["物化/复用 BodyMir → MIR/SSA → LLVM IR / ZMirWire → 常驻 zeno-backend-worker (libLLVM) 或 clang"]
+    Plan -->|"脏单元"| Back["物化/复用 BodyMir → MIR/SSA → LLVM IR / ZMirWire → 常驻 zeno-backend-worker (libLLVM)"]
     Plan -->|"干净单元"| Objects["复用已验证对象"]
-    Back --> Link["极速链接器 (mold/wild/lld/ld) 按稳定序链接根包、上游对象/dylib 与运行时（-Z test-exec=jit 走 MCJIT 免链接）"]
+    Back --> Link["极速链接器 (mold/wild/lld/ld) 按稳定序链接根包、上游 dylib 与运行时（Dev test 默认走 MCJIT 免链接）"]
     Objects --> Link
-    Packages -->|"上游对象 / dylib 就绪"| Link
+    Packages -->|"上游 dylib / 对象就绪"| Link
 ```
 
 快照命中发生在解析前。未命中只表示不能沿用整个结果，不意味着要全量重编：驱动还可以复用包接口、文件与模块摘要、函数检查结果和对象。反过来，改动后若有序链接输入不变，且已有输出也通过校验，仍可免链接。
@@ -29,10 +28,10 @@ flowchart TD
 | 表示 | 已经知道什么 | 下一层如何使用 |
 |---|---|---|
 | AST / `ItemTree` | 源码写了哪些声明、表达式、模式和注解；`ItemTree` 抽取声明骨架并剥离函数体与源码偏移 | 名字解析与模块摘要优先消费 `ItemTree`；私有函数体修改不使声明骨架失效，未改模块直接恢复摘要。 |
-| HIR（类型化的高层表示） | 引用对应哪个声明、表达式具有什么类型，以及所有权、借用、返回来源、效果与契约检查所得的事实 | 语义分析采用扁平栈与无堆热路径确定泛型实例和可达项。`-Z check-mode=lazy` 可在 Dev 构建按可达闭包优先检查，`check`/`--release` 始终全量检查。 |
+| HIR（类型化的高层表示） | 引用对应哪个声明、表达式具有什么类型，以及所有权、借用、返回来源、效果与契约检查所得的事实 | 语义分析采用扁平栈与无堆热路径确定泛型实例和可达项。过滤测试按可达闭包懒检查，`check`/`build`/`--release` 全量增量检查。 |
 | MIR / SSA MIR / `ZMirWire` | 显式控制流、赋值、调用、分支与清理边；支持按函数持久化 `BodyMir`（`ZBM1`）、原生块参数 SSA MIR（`ssaMir.zn`）与紧凑二进制 `ZMirWire`（`ZMW1`） | 中端验证控制流、静态化 DropFlag、执行 Dev 多态泛型去重（`polyGeneric.zn`）；后端按目标布局和 ABI 发射 LLVM IR 或直降二进制 `ZMirWire`。 |
 
-Dev 默认使用 `-O0`、多态泛型代码共享（`-Z dev-generics=mono` 可切回全单态化），优先路由至纯 Zeno 常驻后端 `zeno-backend-worker`（进程内 `libLLVM-23`，缺失或 `-Z backend=clang` 时自动回退 `clang`），并支持包级动态库拆分（`-Z dev-link=dylib`）与 fork 隔离 MCJIT 测试执行（`-Z test-exec=jit`）。Release 预设为全平台（macOS / Linux / Windows）统一的 `-O3` + ThinLTO（Linux/Windows 自动选用 `lld`）、完整单态化用户泛型并严格链接 `libzeno-runtime.bc`。编译器拥有的 `CompileConfig` 支持 `-O0/-O1/-O2/-O3/-Os/-Oz` 与 `-flto=thin`/`-fno-lto` 独立覆盖，并纳入后端参数与缓存键。Zeno 的借用、效果、析构规则和布局在进入后端前已完全确定；`compiler/` 本体保持零 `trust`，仅外置工具包 `packages/backend-worker/` 通过 `trust extern "C"` 调用 `libLLVM` C API。
+Dev 始终自动启用 `-O0`、多态泛型代码共享、常驻编译服务 `zenod`、纯 Zeno 常驻后端 `zeno-backend-worker`（进程内 `libLLVM-23`，缺失或 Windows/ThinLTO 时自动回退 `clang`）、多包动态库拆分缓存（单文件自动静态）与 fork 隔离 MCJIT 测试执行。Release 预设为全平台（macOS / Linux / Windows）统一的 `-O3` + ThinLTO（Linux/Windows 自动选用 `lld`）、完整单态化用户泛型并严格链接 `libzeno-runtime.bc`。编译器拥有的 `CompileConfig` 支持 `-O0/-O1/-O2/-O3/-Os/-Oz` 与 `-flto=thin`/`-fno-lto` 独立覆盖，并纳入后端参数与缓存键。Zeno 的借用、效果、析构规则和布局在进入后端前已完全确定；`compiler/` 本体保持零 `trust`，仅外置工具包 `packages/backend-worker/` 通过 `trust extern "C"` 调用 `libLLVM` C API。
 
 ## 四种可复用的结果
 

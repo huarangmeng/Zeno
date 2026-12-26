@@ -654,8 +654,7 @@ def run_structured_case(
         compiler,
         subcommand,
         compiler_arg(toml_path, root),
-        "--format",
-        "json",
+        "--json",
     ]
     result = run_command(argv, root, timeout)
     record, parsed = make_structured_command_record(subcommand, result)
@@ -742,8 +741,7 @@ def run_diag_command(
         compiler,
         subcommand,
         compiler_arg(target, root),
-        "--format",
-        "json",
+        "--json",
     ]
     result = run_command(argv, root, timeout)
     return make_command_record(subcommand, result, parse_json)

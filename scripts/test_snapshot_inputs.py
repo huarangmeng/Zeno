@@ -21,10 +21,11 @@ def main():
         mainfile.write_text("pub fun main() -> I32 { return 42 }\n")
         stats = root / "stats.json"
         cache = root / "cache"
-        cmd = [exe, "check", root, "--cache-dir", cache, "--stats-json", stats]
+        cmd = [exe, "check", root, "--cache-dir", cache]
+        env = dict(os.environ, ZENO_STATS_JSON=str(stats))
 
         def check(ok):
-            r = subprocess.run(cmd, cwd=root, capture_output=True, timeout=90)
+            r = subprocess.run(cmd, cwd=root, env=env, capture_output=True, timeout=90)
             assert (r.returncode == 0) == ok, (r.returncode, r.stderr, r.stdout)
             return json.loads(stats.read_text())
 
@@ -44,7 +45,7 @@ def main():
         other = src / "later.zn"
         previous = {p: p.read_bytes() for p in cache.rglob("*.zsnap")}
         assert previous
-        with subprocess.Popen([*cmd, "--timings"], cwd=root, text=True,
+        with subprocess.Popen([*cmd, "--timings"], cwd=root, env=env, text=True,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
             changed = False
             for line in proc.stderr:

@@ -35,7 +35,7 @@ def main():
         root = Path(tmp)
         project = root / "compiler"
         shutil.copytree(args.project, project, ignore=shutil.ignore_patterns("build", "out"))
-        f = project / "src/main.zn"
+        f = project / "src/cli/parseArgs.zn"
         source = f.read_text()
         marker = "unknown option '"
         if source.count(marker) != 1:
@@ -52,10 +52,12 @@ def main():
                 program = w / ("program.exe" if os.name == "nt" else "program")
                 manifest = w / "ir.txt"
                 stats = w / "stats.json"
-                extra = ["--stats-json", stats] if args.stats_out else []
+                run_env = dict(os.environ)
+                if args.stats_out:
+                    run_env["ZENO_STATS_JSON"] = str(stats)
                 start = time.perf_counter_ns()
                 subprocess.run([exe, "build", project, "--jobs", "8", "--cache-dir", w / "cache",
-                                "--ir-manifest", manifest, "-o", program, *extra], cwd=w, check=True)
+                                "--ir-manifest", manifest, "-o", program], cwd=w, env=run_env, check=True)
                 wall_ns = time.perf_counter_ns() - start
                 if args.stats_out:
                     values = json.loads(stats.read_text())
