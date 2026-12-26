@@ -2532,7 +2532,7 @@ def release_o3_thinlto_runtime_bitcode(zeno: Path, root: Path):
     obj_hdr = obj_path.read_bytes()[:4]
     assert obj_hdr not in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b"), f"--emit obj must be native, got {obj_hdr!r}"
 
-    # 3. Release binary links cleanly (using sibling libzeno-runtime.bc on macOS/Linux) and runs.
+    # 3. Release binary links cleanly (using sibling libzeno-runtime.bc on all hosts) and runs.
     out_bin = root / "relApp.bin"
     run([zeno, "build", app, "--release", "-o", out_bin])
     res = run([out_bin])
@@ -2543,24 +2543,23 @@ def release_o3_thinlto_runtime_bitcode(zeno: Path, root: Path):
     assert "rechecked=0 objects=0 links=0" in r2.stderr and "cache=build-hit" in r2.stderr, r2.stderr
 
     # 5. Strict Release ThinLTO contract: missing libzeno-runtime.bc MUST fail (no silent fallback to .a).
-    if sys.platform != "win32":
-        a_only = root / "rt_a_only"
-        a_only.mkdir()
-        rt_dir_env = os.environ.get("ZENO_RUNTIME_DIR")
-        rt_a_candidates = []
-        if rt_dir_env:
-            rt_a_candidates.append(Path(rt_dir_env) / "libzeno-runtime.a")
-        rt_a_candidates.extend([zeno.parent / "libzeno-runtime.a", ROOT / "out/bootstrap/libzeno-runtime.a"])
-        rt_a = next(p for p in rt_a_candidates if p.is_file())
-        shutil.copy2(rt_a, a_only / "libzeno-runtime.a")
-        env_a_only = os.environ.copy()
-        env_a_only["ZENO_RUNTIME_DIR"] = str(a_only)
-        r_missing = run(
-            [zeno, "build", app, "--release", "-o", root / "relApp.missing.bin"],
-            expected=1,
-            env=env_a_only,
-        )
-        assert "missing release runtime bitcode 'libzeno-runtime.bc'" in r_missing.stderr, r_missing.stderr
+    a_only = root / "rt_a_only"
+    a_only.mkdir()
+    rt_dir_env = os.environ.get("ZENO_RUNTIME_DIR")
+    rt_a_candidates = []
+    if rt_dir_env:
+        rt_a_candidates.append(Path(rt_dir_env) / "libzeno-runtime.a")
+    rt_a_candidates.extend([zeno.parent / "libzeno-runtime.a", ROOT / "out/bootstrap/libzeno-runtime.a"])
+    rt_a = next(p for p in rt_a_candidates if p.is_file())
+    shutil.copy2(rt_a, a_only / "libzeno-runtime.a")
+    env_a_only = os.environ.copy()
+    env_a_only["ZENO_RUNTIME_DIR"] = str(a_only)
+    r_missing = run(
+        [zeno, "build", app, "--release", "-o", root / "relApp.missing.bin"],
+        expected=1,
+        env=env_a_only,
+    )
+    assert "missing release runtime bitcode 'libzeno-runtime.bc'" in r_missing.stderr, r_missing.stderr
 
 
 def main():

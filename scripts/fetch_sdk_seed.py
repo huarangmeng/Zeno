@@ -15,17 +15,17 @@ REPO = "huarangmeng/Zeno"
 HOSTS = {("Darwin", "arm64"): "aarch64-apple-darwin",
          ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
          ("Windows", "AMD64"): "x86_64-pc-windows-gnu"}
-OLD = {"aarch64-apple-darwin": "zeno-aarch64-darwin.tar.gz",
-       "x86_64-unknown-linux-gnu": "zeno-linux-x86_64.tar.gz",
-       "x86_64-pc-windows-gnu": "zeno-x86_64-windows-gnu.tar.gz"}
+ASSETS = {"aarch64-apple-darwin": "zeno-sdk-aarch64-apple-darwin.tar.gz",
+          "x86_64-unknown-linux-gnu": "zeno-sdk-x86_64-unknown-linux-gnu.tar.gz",
+          "x86_64-pc-windows-gnu": "zeno-x86_64-windows-gnu.tar.gz"}
 
 
 def fetch(dest, tag, triple):
     if dest.exists():
         raise SystemExit(f"seed destination already exists: {dest}")
     valid_tag = re.compile(r"sdk-(?:seed|[0-9a-f]{40})")
-    if tag != "latest" and tag != "bootstrap-seed" and not valid_tag.fullmatch(tag):
-        raise SystemExit("expected latest, sdk-seed, sdk-<40-hex commit>, or bootstrap-seed")
+    if tag != "latest" and not valid_tag.fullmatch(tag):
+        raise SystemExit("expected latest, sdk-seed, or sdk-<40-hex commit>")
     endpoint = "latest" if tag == "latest" else "tags/" + tag
     curl = ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3"]
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -33,11 +33,10 @@ def fetch(dest, tag, triple):
         curl += ["-H", "Authorization: Bearer " + token]
     release = json.loads(subprocess.check_output(curl + [f"https://api.github.com/repos/{REPO}/releases/{endpoint}"]))
     actual = release["tag_name"]
-    legacy = actual == "bootstrap-seed"
-    if not legacy and not valid_tag.fullmatch(actual):
+    if not valid_tag.fullmatch(actual):
         raise SystemExit(f"not a seed release: {actual}")
     windows = triple == "x86_64-pc-windows-gnu"
-    asset = OLD[triple] if legacy or windows else f"zeno-sdk-{triple}.tar.gz"
+    asset = ASSETS[triple]
     info = next((a for a in release["assets"] if a["name"] == asset), None)
     if not info or not re.fullmatch(r"sha256:[0-9a-f]{64}", info.get("digest") or ""):
         raise SystemExit(f"release {actual} lacks verified asset {asset}")
@@ -53,7 +52,7 @@ def fetch(dest, tag, triple):
                 if not (m.isfile() or m.isdir()) or Path(m.name).is_absolute() or ".." in Path(m.name).parts:
                     raise SystemExit(f"invalid archive entry: {m.name}")
             tf.extractall(stage, filter="data")
-        if not legacy and not windows:
+        if not windows:
             target = stage/"targets"/triple
             for p in [stage/"toolchain.toml", target/"target.toml", stage/"bin/zeno-package"]:
                 if not p.is_file(): raise SystemExit(f"incomplete SDK: {p.name}")
@@ -84,7 +83,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("destination", type=Path)
     ap.add_argument("--tag", default=os.environ.get("ZENO_SEED_RELEASE", "latest"))
-    ap.add_argument("--target", choices=OLD, default=HOSTS.get((platform.system(), platform.machine())))
+    ap.add_argument("--target", choices=ASSETS, default=HOSTS.get((platform.system(), platform.machine())))
     args = ap.parse_args()
     if not args.target: ap.error("unsupported seed host")
     fetch(args.destination, args.tag, args.target)
