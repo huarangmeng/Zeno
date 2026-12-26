@@ -41,6 +41,9 @@ zeno check <dir> --benchmark
 ```sh
 zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
   [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] \
+  [--lazy|--eager] [--backend auto|worker|llvm|clang] \
+  [--linker auto|mold|wild|lld|default] [--link-arg <arg>] \
+  [--dev-dylib|--dev-static-link] [--dev-mono] [--daemon|--no-daemon] \
   [--emit llvm-ir|ir-manifest|obj|bc|bin] [--ir-manifest <manifest-path>] [-o <output-path>] \
   [--clang <clang-path>] [--diagnostic-format text|json]
 ```
@@ -69,6 +72,13 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 - Dev 使用 LLVM 低延迟配置（`-O0`）并严格链接 `libzeno-runtime.a`；全部宿主目标（macOS/Linux/Windows）的 `--release` 统一使用 `-O3` + ThinLTO（`-flto=thin`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache`，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none` / Windows GNU `-Wl,--no-insert-timestamp` / Windows MSVC `-Wl,/Brepro`；Linux 与 Windows 自动附加 `-fuse-ld=lld`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`out/{bootstrap,release,dev}` 探测）；
 - 安装版从可执行文件定位 `toolchain.toml`，只使用所选 `targets/<triple>/runtime/`；不跨目标搜索宿主运行时。常规 `build` 与 `check` 可直接读取 `targets/<triple>/packages/`，`--cache-dir` 只改变可写缓存位置。`ZENO_STDLIB_FROM_SOURCE=1` 禁用已安装的标准包以验证源码构建；配合新建的空缓存可测量完全冷编译。
 - 编译器可通过 `--clang` 或环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径。
+- 加速与后端控制选项（均纳入对应缓存键以防误复用）：
+  - `--lazy` / `--eager`：`--lazy` 沿可达闭包优先检查可达函数以加速开发迭代；`check` 与 `--release` 始终执行全量语义检查。
+  - `--backend auto|worker|llvm|clang`（或 `ZENO_BACKEND`）：控制对象编译后端。`auto` 在 Dev 非 ThinLTO 且存在 `zeno-backend-worker` 时自动走常驻进程内 `libLLVM` Worker（`ZENO_WORKER_ONESHOT=1` 可禁常驻邮箱）；`clang` 强制外部 `clang`。
+  - `--linker auto|mold|wild|lld|default`（或 `ZENO_LINKER`）与 `--link-arg <arg>`：选择链接器并透传额外链接参数；Linux/Windows ThinLTO 自动保证使用 `lld`。
+  - `--dev-dylib` / `--dev-static-link`（或 `ZENO_DEV_DYLIB=1`）：Dev 模式下将运行时与各上游包拆分为动态库（`.dylib`/`.so`）分别缓存链接，或强制静态链接。
+  - `--dev-mono`（或 `ZENO_DEV_MONO=1`）：Dev 模式下关闭阶段 4 多态泛型去重，回退完整单态化供排错与基准对照；`--release` 始终全单态化用户泛型。
+  - `--daemon` / `--no-daemon`（或 `ZENO_DAEMON=1`）：通过工作区常驻编译服务 `zenod` 执行命令，或强制无守护独立进程执行（自举与 CI 默认使用无守护路径）。
 
 ### 2.3 `zeno test`
 
@@ -76,8 +86,11 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 
 ```sh
 zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact] [--list] \
+  [--eager] [--jit|--no-jit] [--dev-mono] [--backend auto|worker|llvm|clang] \
   [--report-json <path>] [--affected] [--diagnostic-format text|json]
 ```
+
+- `--jit` / `--no-jit`（或 `ZENO_JIT=1`）：Dev 测试模式下启用常驻 `zeno-backend-worker` 的单线程 fork 隔离 MCJIT 执行器，跳过对象落盘与系统链接器；每个测试批次在子进程中隔离执行，panic/信号不污染常驻 Worker。
 
 - `--affected` 当前可解析，但不为普通包测试计算受影响用例集合。日常按[测试范围](TESTING.md#标准库日常改动按行为选测)选用 `--filter` / `--exact`。
 - 传入单文件 `.zn` 时：执行该文件内的所有 `example` 块。
@@ -223,6 +236,17 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 ### 2.12 `zeno fmt`
 
 `zeno fmt <源文件.zn>` 将格式化的源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1。当前规则是按圆括号、方括号及花括号的嵌套深度统一代码行缩进，不改写字面量或表达式。可执行的[惯用法速查](../../examples/idioms.zn)随 examples 进入 CI。
+
+### 2.13 `zeno daemon`
+
+管理按工作区隔离的纯 Zeno 常驻编译服务 `zenod`：
+
+```sh
+zeno daemon <start|status|stop|stdio> [workspace] [--idle-secs <N>] [--max-mem-mb <N>] \
+  [--cache-dir <dir>] [--jobs N] [--background]
+```
+
+- `start` 启动工作区常驻守护进程（按 `(workspaceRoot, compilerDigest, target)` 隔离端点，默认空闲 `900s` 自动退出、内存上限 `2048 MB`，维护后台文件监听、单调 `revision` 与常驻文件/模块摘要缓存）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止；`stdio` 以标准输入/输出单行 JSON-RPC 帧交互。
 
 ## 3. 输出流与诊断 JSON Lines 契约
 

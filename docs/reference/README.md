@@ -10,4 +10,4 @@
 | 编译与工具链 | [架构与实现](COMPILER_ARCHITECTURE.md) · [增量与缓存](COMPILATION.md) · [IR](IR.md) · [CLI](CLI_CONTRACT.md) |
 | 依赖与交付 | [清单](MANIFEST.md) · [包解析](PACKAGE.md) · [编译包](COMPILED_PACKAGES.md) |
 | 验收 | [测试](TESTING.md) · [性能](PERFORMANCE.md) |
-| 目标方案 | [编译器提速](COMPILER_OPTIMIZATION_PLAN.md) · [Benchmark](BENCHMARK_DESIGN.md) · [形式化验证](FORMAL_VERIFICATION.md) · [AI 语义工具](AI_UNDERSTANDING.md) |
+| 目标方案 | [Benchmark](BENCHMARK_DESIGN.md) · [形式化验证](FORMAL_VERIFICATION.md) · [AI 语义工具](AI_UNDERSTANDING.md) |

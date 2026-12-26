@@ -125,6 +125,10 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 - **跨平台 CI**（[工作流](../../.github/workflows/ci.yml)）：Linux x86_64、macOS arm64 与 Windows GNU 都从 GitHub 最新 Release 下载已校验的种子（含 `libzeno-runtime.a` 与 `libzeno-runtime.bc`），并利用该种子编译当前源码后以 `-O3` + ThinLTO 执行全量回归；Linux/macOS 同步验收 SDK 搬迁与无源码库，Linux 额外执行 Windows MSVC 编译与 ThinLTO Bitcode 检查。三个平台全部通过后，仅当前 `master` 的发布作业会覆盖滚动种子 Release `sdk-seed` 的三个平台资产与 `SHA256SUMS`（不逐提交新建 Release）；历史版本可用 `--tag sdk-<完整提交 SHA>` 固定。完整双不动点门禁由 `bootstrap-fixed-point` 作业每日定时或手动 `workflow_dispatch`（`full_bootstrap=true`）运行。
 
 - **双不动点门禁**（[verify_bootstrap.sh](../../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../../scripts/test_build_pipeline.py)；随后用引擎和当前运行时构建独立 CLI，并以该 CLI 执行测试与规格。通过后发布独立 CLI 为 `out/bootstrap/zeno`，附带 `out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。`--single-generation` 仅用种子编译当前源码一代并跳过双不动点复编，供 CI 快速验证使用。
+- **架构专项回归**：
+  - `scripts/test_stage2_daemon_dylib.py`：验收 `zenod` stdio/邮箱 IPC、后台文件监听、`--dev-dylib` 包级动态库拆分与极速链接器选择。
+  - `scripts/build_backend_worker.sh` + `scripts/test_stage3_worker_jit.py`：构建纯 Zeno `zeno-backend-worker` 并验收进程内 `libLLVM` 批量编译、`ZMirWire` 直接降级与 fork 隔离 MCJIT `zeno test --jit`。
+  - `scripts/test_stage4_poly_resident.py`：验收 Dev 多态泛型 IR 缩减、四模式运行等价（含符号算术、padding 与精确析构计数）、常驻邮箱 Worker 复用以及多单元增量构建。
 
 ## 单元测试框架
 
