@@ -33,8 +33,6 @@
 
 `zeno cache-read` 按阶段列出缓存的逻辑读取量；对象探测列出验证通过的根对象字节，后端的 `cache_read` 是恢复对象时另行读取的字节。两者都不是设备物理 IO 计数。旧版本未计入探测所读的对象，不宜直接用总计比较新旧版磁盘读放大。
 
-同一 SDK、同一总并发下，设置 `ZENO_EXPERIMENT_DUAL_EMIT=1` 可对照双生产者；默认使用单生产者。仅根包且至少四个工作线程和四个脏单元时才启用实验。分别比较整包冷构建、多个脏单元、单单元编辑的墙钟与进程树峰值内存。
-
 编辑器常驻内存可用 `scripts/bench_editor_session.py --compiler <sdk>/bin/zeno --runs 128 --output <samples.json>` 测量。macOS 上加 `--darwin-footprint` 可同时看到首轮、末轮及重启后的物理占用和进程生命周期峰值。RSS 包括仍驻留但可回收的页；判断泄漏时还应对照请求结束后的活跃堆分配。
 
 ## 控制代码膨胀

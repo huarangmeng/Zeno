@@ -369,7 +369,7 @@ DEV_TITLES=()
 DEV_LOGFILES=()
 
 if [[ "$SELF_CHECK" -eq 1 ]]; then
-    (cd "$ROOT" && "$ROOT/$OUT_BIN" check "$COMPILER_ARG" --changed) >"$DEV_LOGS/self_check.log" 2>&1 &
+    (cd "$ROOT" && "$ROOT/$OUT_BIN" check "$COMPILER_ARG") >"$DEV_LOGS/self_check.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 新编译器反向 check $COMPILER_ARG")
     DEV_LOGFILES+=("$DEV_LOGS/self_check.log")

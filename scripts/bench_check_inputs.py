@@ -36,7 +36,7 @@ def main():
                 work = root / f"{jobs}-{idx}"
                 work.mkdir(exist_ok=True)
                 stats = work / "stats.json"
-                cmd = [exes[idx], "check", project, "--changed", "--jobs", str(jobs), "--cache-dir",
+                cmd = [exes[idx], "check", project, "--jobs", str(jobs), "--cache-dir",
                        work / "cache", "--stats-json", stats]
                 for phase in ("edit", "noop"):
                     start = time.perf_counter_ns()

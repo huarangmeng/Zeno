@@ -48,7 +48,7 @@ ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_LLVM_CLANG="$LLVM_CLANG" \
   "$ZENO_BIN" build packages/backend-worker \
   -O2 -fno-lto \
-  --backend=clang \
+  -Z backend=clang \
   --link-arg "-L$LLVM_LIBDIR" \
   --link-arg "$LLVM_LIB_FLAG" \
   --link-arg "-Wl,-rpath,$LLVM_LIBDIR" \

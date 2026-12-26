@@ -48,24 +48,24 @@ def compare_requests(exe, package):
                 assert actual == expected, (version, method, actual, expected)
 
             try:
-                compare(1, "check", ["--changed"])
+                compare(1, "check", [])
                 compare(1, "context", ["--function", "main"], function="main")
                 src.write_text(bad)
-                compare(2, "check", ["--changed"])
+                compare(2, "check", [])
                 src.write_text(saved)
                 compare(3, "context", ["--function", "main"], function="main")
                 status, diagnostics = request(4, "check", path=str(src), text=bad)
                 assert status == 1 and diagnostics and src.read_text() == saved
                 status, rows = request(3, "check")
                 assert (status, rows) == (2, [])
-                compare(5, "check", ["--changed"])
+                compare(5, "check", [])
                 src.unlink()
-                compare(7, "check", ["--changed"])
+                compare(7, "check", [])
                 src.write_text(saved)
                 compare(8, "context", ["--function", "main"], function="main")
                 if package:
                     manifest.write_text(config + '[target]\nprofile = "invalid-profile"\n')
-                    compare(9, "check", ["--changed"])
+                    compare(9, "check", [])
                     assert request(9, "check")[0] != 0
                     manifest.write_text(config)
                     compare(10, "context", ["--function", "main"], function="main")

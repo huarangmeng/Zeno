@@ -21,7 +21,7 @@ def main():
         mainfile.write_text("pub fun main() -> I32 { return 42 }\n")
         stats = root / "stats.json"
         cache = root / "cache"
-        cmd = [exe, "check", root, "--changed", "--cache-dir", cache, "--stats-json", stats]
+        cmd = [exe, "check", root, "--cache-dir", cache, "--stats-json", stats]
 
         def check(ok):
             r = subprocess.run(cmd, cwd=root, capture_output=True, timeout=90)

@@ -95,7 +95,7 @@ def main():
             ("no_alloc", "noAllocTransitive", "closureBlockResult", "E0305"),
         ):
             failed = run("check", ROOT / f"tests/spec/compile-fail/{bad}.zn",
-                         "--diagnostic-format", "json", codes=(1,))
+                         "--format", "json", codes=(1,))
             ds = [json.loads(line) for line in failed.stdout.splitlines()]
             assert any(d["code"] == code and d["suggestions"] for d in ds), ds
             run("check", ROOT / f"tests/spec/compile-pass/{good}.zn")

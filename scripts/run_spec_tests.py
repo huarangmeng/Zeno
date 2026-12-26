@@ -4,8 +4,8 @@
 按 docs/reference/CLI_CONTRACT.md 的退出码、JSON Lines 诊断协议与 tests/spec 标记格式，
 通过 `--compiler <path>` 驱动任意一代 `zeno` 驱动执行：
 
-  - tests/spec/compile-pass/*.zn          zeno test   --diagnostic-format json
-  - tests/spec/compile-fail/*.zn          zeno check  --diagnostic-format json
+  - tests/spec/compile-pass/*.zn          zeno test   --format json
+  - tests/spec/compile-fail/*.zn          zeno check  --format json
   - tests/spec/panic/*.zn                 zeno build + 运行，核对 panic 消息
   - tests/spec/manifest-pass/*.toml       zeno manifest-check
   - tests/spec/manifest-fail/*.toml       zeno manifest-check
@@ -13,8 +13,8 @@
   - tests/spec/package-fail/<case>/       zeno package-check
   - tests/spec/codegen-*/<case>/*.toml     zeno layout-check --format json
   - tests/spec/incremental-*/<case>/*.toml zeno incremental-check --format json
-  - compiler/runtime/lib/zeno/*/tests/    zeno test <pkg> --diagnostic-format json
-  - packages/{cli,bench}/                  zeno test <pkg> --diagnostic-format json
+  - compiler/runtime/lib/zeno/*/tests/    zeno test <pkg> --format json
+  - packages/{cli,bench}/                  zeno test <pkg> --format json
   - examples/*.zn                         zeno test（hello.zn 额外 build + 运行核对）
 
 脚本只依赖 Python 3 标准库。默认从仓库根解析测试路径，也可用
@@ -742,7 +742,7 @@ def run_diag_command(
         compiler,
         subcommand,
         compiler_arg(target, root),
-        "--diagnostic-format",
+        "--format",
         "json",
     ]
     result = run_command(argv, root, timeout)

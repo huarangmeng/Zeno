@@ -104,11 +104,11 @@ def api_cases(zeno, root):
         src.write_text(before + "\n")
         run([zeno, "api", pkg, "--update"])
         run([zeno, "check", pkg])
-        run([zeno, "check", pkg, "--changed"])
+        run([zeno, "check", pkg])
         src.write_text(after + "\n")
         changed = run([zeno, "check", pkg, "--format", "json"], 1)
         assert "E0312" in changed.stdout, changed
-        assert run([zeno, "check", pkg, "--changed", "--format", "json"], 1).stdout == changed.stdout
+        assert run([zeno, "check", pkg, "--format", "json"], 1).stdout == changed.stdout
         run([zeno, "api", pkg, "--update"])
         assert fragment in (pkg / "Zeno.api").read_text()
         run([zeno, "check", pkg])
@@ -154,8 +154,8 @@ def api_cases(zeno, root):
         src.write_text(variant)
         changed_api = run([zeno, "check", pkg, "--format", "json"], 1)
         assert "E0312" in changed_api.stdout, variant
-        # --changed uses the body query cache and must still report the API change.
-        assert run([zeno, "check", pkg, "--changed", "--format", "json"], 1).stdout == changed_api.stdout
+        # Incremental check uses the body query cache and must still report the API change.
+        assert run([zeno, "check", pkg, "--format", "json"], 1).stdout == changed_api.stdout
     src.write_text(base_source)
     run([zeno, "check", pkg])
 
@@ -292,7 +292,7 @@ def builds(zeno, root):
                CALL_LOG=str(log))
     script.write_text('#!/bin/sh\necho call >> "$CALL_LOG"\nexec "$REAL_CLANG" "$@"\n')
     script.chmod(0o755)
-    args = [zeno, "build", src, "--changed", "--cache-dir", cache, "--timings",
+    args = [zeno, "build", src, "--cache-dir", cache, "--timings",
             "--explain-rebuild", "--format", "json", "--clang", script, "-o", dest]
     src.write_text('use std.io\nfun main() { io.println("one") }\n')
     first = run(args, env=env)
@@ -896,7 +896,7 @@ def check_build_bridge(zeno, root):
     src.write_text(source)
     build_args = [zeno, "build", src, "--jobs", "4", "--cache-dir", cache,
                   "--explain-rebuild", "--timings", "--format", "json", "-o", dest]
-    check_args = [zeno, "check", src, "--changed", "--cache-dir", cache,
+    check_args = [zeno, "check", src, "--cache-dir", cache,
                   "--explain-rebuild", "--format", "json"]
     # 1. Cold Dev multi-unit build populates both objects/ and query-index/ + query-data/.
     b1 = run(build_args)
@@ -938,7 +938,7 @@ def function_cache(zeno, root):
     src = root / "effects.zn"
     cache = root / "check cache"
     base = [zeno, "check", src, "--format", "json", "--cache-dir", cache]
-    args = [*base, "--changed", "--explain-rebuild"]
+    args = [*base, "--explain-rebuild"]
     # Row 1 + 4: Private body edit with early cutoff & inferred effect propagation.
     before = ("fun leaf(x: I32) -> I32 { return x }\n"
               "fun bridge(x: I32) -> I32 { return leaf(x) }\n"
@@ -1417,7 +1417,7 @@ def p3_incremental_summaries_and_dep_index(zeno, root):
     sj = root / "p3.stats.json"
 
     def check_stats(expected_rc=0):
-        r = run([zeno, "check", app, "--cache-dir", cache, "--changed",
+        r = run([zeno, "check", app, "--cache-dir", cache,
                  "--format", "json", "--stats-json", sj], expected_rc)
         return r, json.loads(sj.read_text())
 
@@ -1556,7 +1556,7 @@ def sharded_cache_corruption_isolation(zeno, root):
     sj = root / "shard.stats.json"
 
     def run_check():
-        run([zeno, "check", pkg, "--changed", "--cache-dir", cache,
+        run([zeno, "check", pkg, "--cache-dir", cache,
              "--format", "json", "--stats-json", sj])
         return json.loads(sj.read_text())
 
@@ -1619,7 +1619,7 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
     sj = root / "cross.stats.json"
 
     # Cold Project A populates `query/package-artifacts/` + `query/snapshots/` without touching `build/`.
-    run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
+    run([zeno, "check", proj_a, "--cache-dir", cache, "--stats-json", sj])
     sa1 = json.loads(sj.read_text())
     assert sa1["packages_compiled"] == 4 and sa1["files_discovered"] > 20, sa1
     assert sa1["files_parsed"] <= 6 and sa1["functions_checked"] == 1, sa1
@@ -1628,7 +1628,7 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
     assert not (cache / "build").exists()
 
     # Warm zero-change Project A must hit check snapshot directly (0 parsed, 0 checked, 0 written!).
-    run([zeno, "check", proj_a, "--changed", "--cache-dir", cache, "--stats-json", sj])
+    run([zeno, "check", proj_a, "--cache-dir", cache, "--stats-json", sj])
     sa2 = json.loads(sj.read_text())
     assert sa2["cache_hit_kind"] == "check-hit", sa2
     assert sa2["files_parsed"] == 0, sa2
@@ -1636,7 +1636,7 @@ def cross_project_package_summaries_and_check_snapshot(zeno, root):
     assert sa2["cache_bytes_written"] == 0, sa2
 
     # First-ever COLD compile of Project B must reuse `core`/`alloc`/`std` PackageArtifacts!
-    run([zeno, "check", proj_b, "--changed", "--cache-dir", cache, "--stats-json", sj])
+    run([zeno, "check", proj_b, "--cache-dir", cache, "--stats-json", sj])
     sb1 = json.loads(sj.read_text())
     assert sb1["packages_compiled"] == 0 and sb1["packages_reused"] == 4, sb1
     assert sb1["package_summaries_reused"] >= 4, sb1
@@ -2120,7 +2120,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     out_bin = ws / "myAppBin"
 
     # 1. Pure CLI check writes ONLY to global ~/.zeno/cache and NEVER creates any `<pkg>/build/`!
-    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    assert_run([local_zeno, "check", app_dir, "--stats-json", sj])
     assert (global_query / "query-index").is_dir()
     assert (global_query / "stats" / "query-last.json").is_file()
     assert len(list((global_query / "package-artifacts").rglob("*.zpa"))) >= 5
@@ -2174,9 +2174,9 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     assert assert_run([out_bin]).stdout == "42\n"
 
     # 5. Re-warm check snapshot, delete ONLY app/build -> `check --changed` still hits global query cache!
-    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    assert_run([local_zeno, "check", app_dir, "--stats-json", sj])
     shutil.rmtree(app_dir / "build")
-    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    assert_run([local_zeno, "check", app_dir, "--stats-json", sj])
     sc = json.loads(sj.read_text())
     assert sc["cache_hit_kind"] == "check-hit" and sc["files_parsed"] == 0, sc
 
@@ -2396,9 +2396,9 @@ def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
     # 5. Consecutive `zeno check --changed` edits on bigLib (semantic-only mode in global query cache)
     # First edit warms bigLib's global query package store; second edit hits it incrementally!
     (lib_dir / "src" / "m3.zn").write_text(render_mod(3, bias0=33))
-    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    assert_run([local_zeno, "check", app_dir, "--stats-json", sj])
     (lib_dir / "src" / "m8.zn").write_text(render_mod(8, bias0=88))
-    assert_run([local_zeno, "check", app_dir, "--changed", "--stats-json", sj])
+    assert_run([local_zeno, "check", app_dir, "--stats-json", sj])
     sc = json.loads(sj.read_text())
     assert sc["packages_compiled"] == 1 and sc["packages_reused"] == 4, sc
     assert sc["package_files_parsed"] == 1, sc

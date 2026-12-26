@@ -1,0 +1,811 @@
+//! Single shared CLI argument parser & per-command validator reused by
+//! `packages/cli`, `compiler` (bootstrap engine), and `zenod` daemon.
+//!
+//! Enforces strict per-command option whitelists and consolidates low-level
+//! backend / daemon / dev-codegen tuning under `-Z <key>=<value>`.
+
+use zeno.cli.options.{
+    BackendKind, CheckMode, CliOptions, DaemonMode, DevGenericsMode, DevLinkMode,
+    DiagnosticFormat, TestExecMode, WorkerLifetime, defaultCliOptions, parseFormatValue,
+    parseUsizeDigitsOption,
+}
+use zeno.driver.compileConfig.{
+    applyCompileFlag, applyPresetCompileConfig, compileFlagErrorMessage, isCompileFlag,
+    releaseCompileConfig,
+}
+
+pub struct ParsedCommandArgs {
+    pub ok: Bool
+    pub showHelp: Bool
+    pub error: String
+    pub options: CliOptions
+    pub checkBenchmark: Bool
+    pub checkFix: Bool
+    pub diffApi: Bool
+    pub diffEffects: Bool
+}
+
+fun parseErr(msg: Text) -> ParsedCommandArgs {
+    return ParsedCommandArgs {
+        ok: false,
+        showHelp: false,
+        error: String.from(msg),
+        options: defaultCliOptions(),
+        checkBenchmark: false,
+        checkFix: false,
+        diffApi: false,
+        diffEffects: false,
+    }
+}
+
+fun parseErrOption(option: Text, command: Text) -> ParsedCommandArgs {
+    var msg = String.from("option '")
+    msg.push(option)
+    msg.push("' is not valid for command '")
+    msg.push(command)
+    msg.push("'")
+    return parseErr(msg.view())
+}
+
+/// Applies a single `-Z <key>=<value>` tuning specification to `options`.
+pub fun applyZOption(mut options: CliOptions, spec: Text) -> Result<Unit, String> {
+    if spec == "backend=auto" {
+        options.backend.backend = .Auto
+        return Ok(())
+    }
+    if spec == "backend=worker" {
+        options.backend.backend = .Worker
+        return Ok(())
+    }
+    if spec == "backend=clang" {
+        options.backend.backend = .Clang
+        return Ok(())
+    }
+    if spec == "dev-link=static" {
+        options.backend.devLink = .Static
+        return Ok(())
+    }
+    if spec == "dev-link=dylib" {
+        options.backend.devLink = .Dylib
+        return Ok(())
+    }
+    if spec == "dev-generics=poly" {
+        options.backend.devGenerics = .Poly
+        return Ok(())
+    }
+    if spec == "dev-generics=mono" {
+        options.backend.devGenerics = .Mono
+        return Ok(())
+    }
+    if spec == "test-exec=auto" {
+        options.backend.testExec = .Auto
+        return Ok(())
+    }
+    if spec == "test-exec=jit" {
+        options.backend.testExec = .Jit
+        return Ok(())
+    }
+    if spec == "test-exec=bin" {
+        options.backend.testExec = .Bin
+        return Ok(())
+    }
+    if spec == "check-mode=auto" {
+        options.backend.checkMode = .Auto
+        return Ok(())
+    }
+    if spec == "check-mode=eager" {
+        options.backend.checkMode = .Eager
+        return Ok(())
+    }
+    if spec == "check-mode=lazy" {
+        options.backend.checkMode = .Lazy
+        return Ok(())
+    }
+    if spec == "daemon=auto" {
+        options.daemon.mode = .Auto
+        return Ok(())
+    }
+    if spec == "daemon=on" {
+        options.daemon.mode = .On
+        return Ok(())
+    }
+    if spec == "daemon=off" {
+        options.daemon.mode = .Off
+        return Ok(())
+    }
+    if spec == "worker=resident" {
+        options.backend.workerLifetime = .Resident
+        return Ok(())
+    }
+    if spec == "worker=oneshot" {
+        options.backend.workerLifetime = .Oneshot
+        return Ok(())
+    }
+    var msg = String.from("unknown or invalid -Z option '")
+    msg.push(spec)
+    msg.push("' (expected backend=auto|worker|clang, dev-link=static|dylib, dev-generics=poly|mono, test-exec=auto|jit|bin, check-mode=auto|eager|lazy, daemon=auto|on|off, or worker=resident|oneshot)")
+    return Err(move msg)
+}
+
+fun isSourceBuildOrTest(command: Text) -> Bool {
+    return command == "build" || command == "test"
+}
+
+fun isSourceCommand(command: Text) -> Bool {
+    return command == "check" || command == "build" || command == "test" || command == "api"
+}
+
+fun acceptsObservability(command: Text) -> Bool {
+    return isSourceCommand(command) || command == "daemon" || command == "editor-session" ||
+        command == "context" || command == "preview"
+}
+
+fun acceptsZOption(command: Text) -> Bool {
+    return isSourceCommand(command) || command == "daemon"
+}
+
+fun acceptsSecondaryPositional(command: Text) -> Bool {
+    return command == "cache" || command == "daemon" || command == "search" || command == "outline"
+}
+
+/// Parses arguments `args[startIndex..]` for `command` with strict per-command
+/// option validation.
+pub fun parseCommandArgs(
+    command: Text,
+    args: Vec<String>,
+    startIndex: USize,
+) -> ParsedCommandArgs {
+    var options = defaultCliOptions()
+    if args.len() > 0 && startIndex >= 2 {
+        options.programPath = String.from(args.at(0).view())
+    }
+    var hasOptimizationFlag = false
+    var hasLtoFlag = false
+    var checkBenchmark = false
+    var checkFix = false
+    var diffApi = false
+    var diffEffects = false
+
+    var index = startIndex
+    while index < args.len() {
+        let text = args.at(index).view()
+        if text == "--help" || text == "-h" {
+            return ParsedCommandArgs {
+                ok: true,
+                showHelp: true,
+                error: String.empty(),
+                options: move options,
+                checkBenchmark: false,
+                checkFix: false,
+                diffApi: false,
+                diffEffects: false,
+            }
+        } else if text == "--format" || text.startsWith("--format=") {
+            var valueText = String.empty()
+            if text.startsWith("--format=") {
+                valueText = String.from(text.dropFirst(9))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--format' requires a value")
+                }
+                index += 1
+                valueText = String.from(args.at(index).view())
+            }
+            match parseFormatValue(valueText.view()) {
+                Some(v) => { options.format = v }
+                None => return parseErr("invalid format; expected text or json")
+            }
+        } else if text == "--json" {
+            options.format = DiagnosticFormat.Json
+        } else if text == "-Z" || text.startsWith("-Z") {
+            if !acceptsZOption(command) {
+                return parseErrOption("-Z", command)
+            }
+            var spec = String.empty()
+            if text == "-Z" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '-Z' requires a key=value argument")
+                }
+                index += 1
+                spec = String.from(args.at(index).view())
+            } else {
+                spec = String.from(text.dropFirst(2))
+            }
+            match applyZOption(mut options, spec.view()) {
+                Ok(_) => {}
+                Err(msg) => return parseErr(msg.view())
+            }
+        } else if text == "--release" {
+            if !isSourceBuildOrTest(command) {
+                return parseErrOption("--release", command)
+            }
+            options.releaseProfile = true
+            options.compile = applyPresetCompileConfig(
+                releaseCompileConfig(),
+                options.compile,
+                hasOptimizationFlag,
+                hasLtoFlag,
+            )
+        } else if isCompileFlag(text) {
+            if !isSourceBuildOrTest(command) {
+                return parseErr("optimization and LTO flags require build or test")
+            }
+            match applyCompileFlag(options.compile, text) {
+                Ok(updated) => {
+                    options.compile = updated
+                    if text.startsWith("-O") {
+                        hasOptimizationFlag = true
+                    } else {
+                        hasLtoFlag = true
+                    }
+                }
+                Err(error) => return parseErr(compileFlagErrorMessage(error))
+            }
+        } else if text == "--emit" || text.startsWith("--emit=") {
+            if command != "build" {
+                return parseErrOption("--emit", command)
+            }
+            if text.startsWith("--emit=") {
+                options.emitKind = String.from(text.dropFirst(7))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--emit' requires a value")
+                }
+                index += 1
+                options.emitKind = String.from(args.at(index).view())
+            }
+            let ek = options.emitKind.view()
+            if ek != "bin" && ek != "llvm-ir" && ek != "ir-manifest" && ek != "obj" && ek != "bc" {
+                return parseErr("expected --emit bin|llvm-ir|ir-manifest|obj|bc")
+            }
+        } else if text == "--ir-manifest" || text.startsWith("--ir-manifest=") {
+            if command != "build" {
+                return parseErrOption("--ir-manifest", command)
+            }
+            if text.startsWith("--ir-manifest=") {
+                options.irManifestPath = String.from(text.dropFirst(14))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--ir-manifest' requires a value")
+                }
+                index += 1
+                options.irManifestPath = String.from(args.at(index).view())
+            }
+            if options.irManifestPath.len() == 0 {
+                return parseErr("empty --ir-manifest path")
+            }
+            options.hasIrManifest = true
+        } else if text == "-o" || text == "--output" || text.startsWith("--output=") {
+            if command != "build" && command != "check" {
+                return parseErrOption("-o", command)
+            }
+            if text.startsWith("--output=") {
+                options.output = String.from(text.dropFirst(9))
+                options.hasOutput = true
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '-o' requires a value")
+                }
+                index += 1
+                options.output = String.from(args.at(index).view())
+                options.hasOutput = true
+            }
+        } else if text == "--manifest" || text.startsWith("--manifest=") {
+            if !isSourceCommand(command) && command != "context" && command != "preview" {
+                return parseErrOption("--manifest", command)
+            }
+            if text.startsWith("--manifest=") {
+                options.manifestPath = String.from(text.dropFirst(11))
+                options.hasManifest = true
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--manifest' requires a value")
+                }
+                index += 1
+                options.manifestPath = String.from(args.at(index).view())
+                options.hasManifest = true
+            }
+        } else if text == "--jobs" || text.startsWith("--jobs=") {
+            var value = String.empty()
+            if text == "--jobs" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--jobs' requires a value")
+                }
+                index += 1
+                value = String.from(args.at(index).view())
+            } else {
+                value = String.from(text.dropFirst(7))
+            }
+            if value.len() > 2 {
+                return parseErr("expected --jobs 1..32")
+            }
+            let count = parseUsizeDigitsOption(value.view()).unwrapOr(0)
+            if count == 0 || count > 32 {
+                return parseErr("expected --jobs 1..32")
+            }
+            options.jobs = count
+        } else if text == "--timings" {
+            if !acceptsObservability(command) {
+                return parseErrOption("--timings", command)
+            }
+            options.timings = true
+        } else if text == "--stats" {
+            if !acceptsObservability(command) {
+                return parseErrOption("--stats", command)
+            }
+            options.stats = true
+        } else if text == "--stats-json" || text.startsWith("--stats-json=") {
+            if !acceptsObservability(command) {
+                return parseErrOption("--stats-json", command)
+            }
+            if text.startsWith("--stats-json=") {
+                options.statsJsonPath = String.from(text.dropFirst(13))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--stats-json' requires a value")
+                }
+                index += 1
+                options.statsJsonPath = String.from(args.at(index).view())
+            }
+            if options.statsJsonPath.len() == 0 {
+                return parseErr("empty --stats-json path")
+            }
+        } else if text == "--explain-rebuild" {
+            if !acceptsObservability(command) {
+                return parseErrOption("--explain-rebuild", command)
+            }
+            options.explain = true
+        } else if text == "--cache-dir" || text.startsWith("--cache-dir=") {
+            if text.startsWith("--cache-dir=") {
+                options.cacheDir = String.from(text.dropFirst(12))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--cache-dir' requires a value")
+                }
+                index += 1
+                options.cacheDir = String.from(args.at(index).view())
+            }
+            if options.cacheDir.len() == 0 {
+                return parseErr("empty cache directory")
+            }
+        } else if text == "--scope" || text.startsWith("--scope=") {
+            if command != "stats" && command != "cache" {
+                return parseErrOption("--scope", command)
+            }
+            var value = String.empty()
+            if text == "--scope" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--scope' requires a value")
+                }
+                index += 1
+                value = String.from(args.at(index).view())
+            } else {
+                value = String.from(text.dropFirst(8))
+            }
+            if value.view() != "all" && value.view() != "build" && value.view() != "query" {
+                return parseErr("expected --scope all|build|query")
+            }
+            options.cacheScope = move value
+            options.hasCacheScope = true
+        } else if text == "--max-mb" || text.startsWith("--max-mb=") {
+            if command != "cache" {
+                return parseErrOption("--max-mb", command)
+            }
+            var value = String.empty()
+            if text == "--max-mb" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--max-mb' requires a value")
+                }
+                index += 1
+                value = String.from(args.at(index).view())
+            } else {
+                value = String.from(text.dropFirst(9))
+            }
+            match parseUsizeDigitsOption(value.view()) {
+                Some(mb) => {
+                    options.cacheMaxMb = mb as U64
+                    options.hasCacheMaxMb = true
+                }
+                None => return parseErr("expected non-negative integer for --max-mb")
+            }
+        } else if text == "--filter" || text.startsWith("--filter=") {
+            if command != "test" {
+                return parseErrOption("--filter", command)
+            }
+            if text.startsWith("--filter=") {
+                options.testFilter = String.from(text.dropFirst(9))
+                options.hasTestFilter = true
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--filter' requires a value")
+                }
+                index += 1
+                options.testFilter = String.from(args.at(index).view())
+                options.hasTestFilter = true
+            }
+        } else if text == "--exact" {
+            if command != "test" {
+                return parseErrOption("--exact", command)
+            }
+            options.testExact = true
+        } else if text == "--list" {
+            if command != "test" {
+                return parseErrOption("--list", command)
+            }
+            options.testList = true
+        } else if text == "--report-json" || text.startsWith("--report-json=") {
+            if command != "test" {
+                return parseErrOption("--report-json", command)
+            }
+            if text.startsWith("--report-json=") {
+                options.reportJsonPath = String.from(text.dropFirst(14))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--report-json' requires a value")
+                }
+                index += 1
+                options.reportJsonPath = String.from(args.at(index).view())
+            }
+            options.hasReportJson = true
+            if options.reportJsonPath.len() == 0 {
+                return parseErr("empty --report-json path")
+            }
+        } else if text == "--linker" || text.startsWith("--linker=") {
+            if !isSourceBuildOrTest(command) {
+                return parseErrOption("--linker", command)
+            }
+            if text.startsWith("--linker=") {
+                options.linker = String.from(text.dropFirst(9))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--linker' requires a value")
+                }
+                index += 1
+                options.linker = String.from(args.at(index).view())
+            }
+            if options.linker.len() == 0 {
+                return parseErr("empty --linker value")
+            }
+        } else if text == "--link-arg" || text.startsWith("--link-arg=") {
+            if !isSourceBuildOrTest(command) {
+                return parseErrOption("--link-arg", command)
+            }
+            var val = String.empty()
+            if text.startsWith("--link-arg=") {
+                val = String.from(text.dropFirst(11))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--link-arg' requires a value")
+                }
+                index += 1
+                val = String.from(args.at(index).view())
+            }
+            if val.len() == 0 {
+                return parseErr("empty --link-arg value")
+            }
+            options.extraLinkArgs.push(move val)
+        } else if text == "--clang" || text.startsWith("--clang=") {
+            if !isSourceBuildOrTest(command) && command != "daemon" {
+                return parseErrOption("--clang", command)
+            }
+            if text.startsWith("--clang=") {
+                options.clangPath = String.from(text.dropFirst(8))
+                options.hasClang = true
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--clang' requires a value")
+                }
+                index += 1
+                options.clangPath = String.from(args.at(index).view())
+                options.hasClang = true
+            }
+        } else if text == "--background" {
+            if command != "daemon" {
+                return parseErrOption("--background", command)
+            }
+            options.daemon.background = true
+        } else if text == "--idle-secs" || text.startsWith("--idle-secs=") {
+            if command != "daemon" {
+                return parseErrOption("--idle-secs", command)
+            }
+            var value = String.empty()
+            if text == "--idle-secs" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--idle-secs' requires a value")
+                }
+                index += 1
+                value = String.from(args.at(index).view())
+            } else {
+                value = String.from(text.dropFirst(12))
+            }
+            match parseUsizeDigitsOption(value.view()) {
+                Some(secs) => { options.daemon.idleSecs = secs as U64 }
+                None => return parseErr("expected non-negative integer for --idle-secs")
+            }
+        } else if text == "--max-mem-mb" || text.startsWith("--max-mem-mb=") {
+            if command != "daemon" {
+                return parseErrOption("--max-mem-mb", command)
+            }
+            var value = String.empty()
+            if text == "--max-mem-mb" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--max-mem-mb' requires a value")
+                }
+                index += 1
+                value = String.from(args.at(index).view())
+            } else {
+                value = String.from(text.dropFirst(13))
+            }
+            match parseUsizeDigitsOption(value.view()) {
+                Some(mb) => { options.daemon.maxMemMb = mb as U64 }
+                None => return parseErr("expected positive integer for --max-mem-mb")
+            }
+        } else if text == "--fix" {
+            if command != "check" {
+                return parseErrOption("--fix", command)
+            }
+            checkFix = true
+        } else if text == "--benchmark" {
+            if command != "check" {
+                return parseErr("--benchmark requires check")
+            }
+            checkBenchmark = true
+        } else if text == "--update" {
+            if command != "api" {
+                return parseErrOption("--update", command)
+            }
+            options.update = true
+        } else if text == "--check" {
+            if command != "api" && command != "fmt" {
+                return parseErrOption("--check", command)
+            }
+            options.checkApi = true
+        } else if text == "--returns" || text == "--effect" || text == "--failure" {
+            if command != "search" {
+                return parseErrOption(text, command)
+            }
+            if index + 1 >= args.len() {
+                return parseErr("search filter requires a value")
+            }
+            index += 1
+            let value = args.at(index).view()
+            if value.len() == 0 || value.startsWith("--") {
+                return parseErr("empty search filter")
+            }
+            if text == "--returns" {
+                options.returnFilter = String.from(value)
+            } else if text == "--effect" {
+                options.effectFilter = String.from(value)
+            } else {
+                if value != "option" && value != "result" && value != "plain" {
+                    return parseErr("expected --failure option, result or plain")
+                }
+                options.failureFilter = String.from(value)
+            }
+        } else if text == "--module-graph" {
+            if command != "outline" {
+                return parseErrOption("--module-graph", command)
+            }
+            options.moduleGraph = true
+        } else if text == "--deps" {
+            if command != "search" && command != "outline" {
+                return parseErrOption("--deps", command)
+            }
+            options.discoveryDeps = true
+        } else if text == "--hole" || text.startsWith("--hole=") {
+            if command != "context" {
+                return parseErrOption("--hole", command)
+            }
+            if text.startsWith("--hole=") {
+                options.queryHole = String.from(text.dropFirst(7))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--hole' requires a value")
+                }
+                index += 1
+                options.queryHole = String.from(args.at(index).view())
+            }
+            options.hasQueryHole = true
+        } else if text == "--at" || text.startsWith("--at=") {
+            if command != "context" {
+                return parseErrOption("--at", command)
+            }
+            if text.startsWith("--at=") {
+                options.queryAt = String.from(text.dropFirst(5))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--at' requires a value")
+                }
+                index += 1
+                options.queryAt = String.from(args.at(index).view())
+            }
+            options.hasQueryAt = true
+        } else if text == "--function" || text.startsWith("--function=") {
+            if command != "context" {
+                return parseErrOption("--function", command)
+            }
+            if text.startsWith("--function=") {
+                options.queryFunction = String.from(text.dropFirst(11))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--function' requires a value")
+                }
+                index += 1
+                options.queryFunction = String.from(args.at(index).view())
+            }
+            options.hasQueryFunction = true
+        } else if text == "--max-candidates" || text.startsWith("--max-candidates=") {
+            if command != "context" {
+                return parseErrOption("--max-candidates", command)
+            }
+            var value = String.empty()
+            if text == "--max-candidates" {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--max-candidates' requires a value")
+                }
+                index += 1
+                value = String.from(args.at(index).view())
+            } else {
+                value = String.from(text.dropFirst(17))
+            }
+            match parseUsizeDigitsOption(value.view()) {
+                Some(count) => {
+                    if count == 0 || count > 256 {
+                        return parseErr("expected --max-candidates 1..256")
+                    }
+                    options.maxCandidates = count
+                    options.hasMaxCandidates = true
+                }
+                None => return parseErr("expected positive integer for --max-candidates")
+            }
+        } else if text == "--edits" || text.startsWith("--edits=") {
+            if command != "preview" {
+                return parseErrOption("--edits", command)
+            }
+            if text.startsWith("--edits=") {
+                options.editsPath = String.from(text.dropFirst(8))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--edits' requires a value")
+                }
+                index += 1
+                options.editsPath = String.from(args.at(index).view())
+            }
+            options.hasEdits = true
+        } else if text == "--api" {
+            if command != "diff" {
+                return parseErrOption("--api", command)
+            }
+            diffApi = true
+        } else if text == "--effects" {
+            if command != "diff" {
+                return parseErrOption("--effects", command)
+            }
+            diffEffects = true
+        } else if text == "--against" || text.startsWith("--against=") {
+            if command != "preview" && command != "diff" {
+                return parseErrOption("--against", command)
+            }
+            if text.startsWith("--against=") {
+                options.against = String.from(text.dropFirst(10))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("--against requires a baseline package directory")
+                }
+                index += 1
+                options.against = String.from(args.at(index).view())
+            }
+        } else if text == "--run-affected" {
+            if command != "preview" {
+                return parseErrOption("--run-affected", command)
+            }
+            options.runAffected = true
+        } else if text == "--overlay" || text.startsWith("--overlay=") {
+            if command != "context" {
+                return parseErrOption("--overlay", command)
+            }
+            if text.startsWith("--overlay=") {
+                options.overlayPath = String.from(text.dropFirst(10))
+            } else {
+                if index + 1 >= args.len() {
+                    return parseErr("option '--overlay' requires a value")
+                }
+                index += 1
+                options.overlayPath = String.from(args.at(index).view())
+            }
+            options.hasOverlay = true
+        } else if text == "--frozen" {
+            if command != "package-check" {
+                return parseErrOption("--frozen", command)
+            }
+            options.frozen = true
+        } else if text.len() > 0 && text.startsWith("-") {
+            var message = String.from("unknown option '")
+            message.push(text)
+            message.push("'")
+            return parseErr(message.view())
+        } else {
+            if !options.hasInput {
+                options.input = String.from(text)
+                options.hasInput = true
+            } else if acceptsSecondaryPositional(command) && !options.hasSecondaryInput {
+                options.secondaryInput = String.from(text)
+                options.hasSecondaryInput = true
+            } else {
+                return parseErr("unexpected extra positional argument")
+            }
+        }
+        index += 1
+    }
+    return ParsedCommandArgs {
+        ok: true,
+        showHelp: false,
+        error: String.empty(),
+        options: move options,
+        checkBenchmark: checkBenchmark,
+        checkFix: checkFix,
+        diffApi: diffApi,
+        diffEffects: diffEffects,
+    }
+}
+
+example parseArgsZFlagsAndCommandValidation {
+    // 1. Valid -Z tuning options (both spaced and attached forms)
+    var args = Vec::<String>.withCapacity(12)
+    args.push(String.from("zeno"))
+    args.push(String.from("build"))
+    args.push(String.from("app"))
+    args.push(String.from("-Z"))
+    args.push(String.from("backend=worker"))
+    args.push(String.from("-Zdev-link=dylib"))
+    args.push(String.from("-Z"))
+    args.push(String.from("dev-generics=mono"))
+    args.push(String.from("-Zdaemon=on"))
+    args.push(String.from("-Zworker=oneshot"))
+    let okRes = parseCommandArgs("build", args, 2)
+    expect okRes.ok
+    expect okRes.options.backend.backend == BackendKind.Worker
+    expect okRes.options.backend.devLink == DevLinkMode.Dylib
+    expect okRes.options.backend.devGenerics == DevGenericsMode.Mono
+    expect okRes.options.daemon.mode == DaemonMode.On
+    expect okRes.options.backend.workerLifetime == WorkerLifetime.Oneshot
+
+    // 2. Removed legacy flags MUST be rejected
+    var oldFmt = Vec::<String>.withCapacity(5)
+    oldFmt.push(String.from("zeno"))
+    oldFmt.push(String.from("check"))
+    oldFmt.push(String.from("app"))
+    oldFmt.push(String.from("--diagnostic-format"))
+    oldFmt.push(String.from("json"))
+    expect !parseCommandArgs("check", oldFmt, 2).ok
+
+    var oldChanged = Vec::<String>.withCapacity(4)
+    oldChanged.push(String.from("zeno"))
+    oldChanged.push(String.from("check"))
+    oldChanged.push(String.from("app"))
+    oldChanged.push(String.from("--changed"))
+    expect !parseCommandArgs("check", oldChanged, 2).ok
+
+    var oldDylib = Vec::<String>.withCapacity(4)
+    oldDylib.push(String.from("zeno"))
+    oldDylib.push(String.from("build"))
+    oldDylib.push(String.from("app"))
+    oldDylib.push(String.from("--dev-dylib"))
+    expect !parseCommandArgs("build", oldDylib, 2).ok
+
+    // 3. Per-command validation rejects mismatched options
+    var badCheck = Vec::<String>.withCapacity(4)
+    badCheck.push(String.from("zeno"))
+    badCheck.push(String.from("check"))
+    badCheck.push(String.from("app"))
+    badCheck.push(String.from("--release"))
+    expect !parseCommandArgs("check", badCheck, 2).ok
+
+    var badBuild = Vec::<String>.withCapacity(5)
+    badBuild.push(String.from("zeno"))
+    badBuild.push(String.from("build"))
+    badBuild.push(String.from("app"))
+    badBuild.push(String.from("--filter"))
+    badBuild.push(String.from("foo"))
+    expect !parseCommandArgs("build", badBuild, 2).ok
+}

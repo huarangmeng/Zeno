@@ -310,7 +310,7 @@ def test_stage4_poly_and_equivalence(work: Path):
         [str(ZENO), "build", str(proj), "--emit", "llvm-ir", "-o", str(ir_poly), "--explain-rebuild", "--cache-dir", str(work / "c_poly_ir")]
     )
     res_mono, dt_mono = run(
-        [str(ZENO), "build", str(proj), "--emit", "llvm-ir", "--dev-mono", "-o", str(ir_mono), "--explain-rebuild", "--cache-dir", str(work / "c_mono_ir")]
+        [str(ZENO), "build", str(proj), "--emit", "llvm-ir", "-Z", "dev-generics=mono", "-o", str(ir_mono), "--explain-rebuild", "--cache-dir", str(work / "c_mono_ir")]
     )
     poly_total, poly_shared = count_ir_definitions(ir_poly.read_text(encoding="utf-8"))
     mono_total, mono_shared = count_ir_definitions(ir_mono.read_text(encoding="utf-8"))
@@ -325,9 +325,9 @@ def test_stage4_poly_and_equivalence(work: Path):
 
     # 1b. 4-way runtime equivalence
     modes = [
-        ("dev_poly_worker_dylib", ["--dev-dylib", "--backend=worker", "--cache-dir", str(work / "c_mode_a")]),
-        ("dev_mono_static", ["--dev-mono", "--dev-static-link", "--cache-dir", str(work / "c_mode_b")]),
-        ("dev_poly_clang", ["--backend=clang", "--dev-static-link", "--cache-dir", str(work / "c_mode_c")]),
+        ("dev_poly_worker_dylib", ["-Z", "dev-link=dylib", "-Z", "backend=worker", "--cache-dir", str(work / "c_mode_a")]),
+        ("dev_mono_static", ["-Z", "dev-generics=mono", "-Z", "dev-link=static", "--cache-dir", str(work / "c_mode_b")]),
+        ("dev_poly_clang", ["-Z", "backend=clang", "-Z", "dev-link=static", "--cache-dir", str(work / "c_mode_c")]),
         ("release_o2", ["--release", "-O2", "--cache-dir", str(work / "c_mode_d")]),
     ]
     outputs = {}
@@ -349,7 +349,7 @@ def test_resident_worker_mailbox_reuse(work: Path):
     print("\n=== [2/3] Resident Backend Worker Mailbox Reuse (AOT + MCJIT) ===")
     mbox_base = work / "resident_mbox"
     mbox_base.mkdir(parents=True, exist_ok=True)
-    env = {"ZENO_WORKER_MAILBOX_DIR": str(mbox_base)}
+    env = {"ZENO_DAEMON_DIR": str(mbox_base)}
 
     proj = work / "poly_heavy"
     bin1 = work / "res_bin1"
@@ -357,11 +357,11 @@ def test_resident_worker_mailbox_reuse(work: Path):
 
     # Two separate AOT builds through resident compile worker
     _, dt_b1 = run(
-        [str(ZENO), "build", str(proj), "-o", str(bin1), "--backend=worker", "--jobs", "2", "--cache-dir", str(work / "c_res_1")],
+        [str(ZENO), "build", str(proj), "-o", str(bin1), "-Z", "backend=worker", "--jobs", "2", "--cache-dir", str(work / "c_res_1")],
         env=env,
     )
     _, dt_b2 = run(
-        [str(ZENO), "build", str(proj), "-o", str(bin2), "--backend=worker", "--jobs", "2", "--cache-dir", str(work / "c_res_2")],
+        [str(ZENO), "build", str(proj), "-o", str(bin2), "-Z", "backend=worker", "--jobs", "2", "--cache-dir", str(work / "c_res_2")],
         env=env,
     )
     compile_locks = list(mbox_base.glob("worker_compile_*/worker.lock"))
@@ -371,13 +371,13 @@ def test_resident_worker_mailbox_reuse(work: Path):
     assert c_lock["kind"] == "compile"
     assert c_lock["requestsServed"] >= 2, f"expected resident compile worker reuse (>=2 requests), got {c_lock}"
 
-    # Two separate `zeno test --jit` runs through resident JIT worker
+    # Two separate `zeno test -Z test-exec=jit` runs through resident JIT worker
     _, dt_j1 = run(
-        [str(ZENO), "test", str(proj), "--jit", "--cache-dir", str(work / "c_jit_1")],
+        [str(ZENO), "test", str(proj), "-Z", "test-exec=jit", "--cache-dir", str(work / "c_jit_1")],
         env=env,
     )
     _, dt_j2 = run(
-        [str(ZENO), "test", str(proj), "--jit", "--cache-dir", str(work / "c_jit_2")],
+        [str(ZENO), "test", str(proj), "-Z", "test-exec=jit", "--cache-dir", str(work / "c_jit_2")],
         env=env,
     )
     jit_locks = list(mbox_base.glob("worker_jit_*/worker.lock"))
@@ -406,7 +406,7 @@ def test_multi_unit_incremental_poly_thunks(work: Path):
 
     # Cold multi-unit build
     _, dt_cold = run(
-        [str(ZENO), "build", str(proj), "-o", str(bin_path), "--jobs", "4", "--dev-static-link", "--cache-dir", str(cache)]
+        [str(ZENO), "build", str(proj), "-o", str(bin_path), "--jobs", "4", "-Z", "dev-link=static", "--cache-dir", str(cache)]
     )
     out1, _ = run([str(bin_path)])
 
@@ -418,7 +418,7 @@ def test_multi_unit_incremental_poly_thunks(work: Path):
     main_file.write_text(edited, encoding="utf-8")
 
     _, dt_warm = run(
-        [str(ZENO), "build", str(proj), "-o", str(bin_path), "--jobs", "4", "--dev-static-link", "--cache-dir", str(cache)]
+        [str(ZENO), "build", str(proj), "-o", str(bin_path), "--jobs", "4", "-Z", "dev-link=static", "--cache-dir", str(cache)]
     )
     out2, _ = run([str(bin_path)])
     print(f"  multi-unit cold={dt_cold:.1f}ms warm-edit={dt_warm:.1f}ms")
