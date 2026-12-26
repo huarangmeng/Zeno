@@ -1,7 +1,6 @@
 """Measure first, continuous and restarted editor requests on saved source edits."""
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -78,8 +77,7 @@ def main():
                             elapsed = time.perf_counter_ns() - start
                             rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(proc.pid)]))
                             row = dict(method=method, iteration=i, wall_ns=elapsed, rss_kib=rss,
-                                       phase="restart" if restarted else "edit" if i else "first",
-                                       malloc_space_efficient=os.getenv("MallocSpaceEfficient"))
+                                       phase="restart" if restarted else "edit" if i else "first")
                             if args.darwin_footprint and i in (0, args.runs):
                                 row.update(darwin_footprint(proc.pid))
                             rows.append(row)
