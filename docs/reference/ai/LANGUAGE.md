@@ -34,7 +34,7 @@ fun useOffsets(byte: ByteOffset, char: CharOffset) -> I32 {
 }
 ```
 
-现在把最后一行改为 `return take(char, byte)` 就会产生类型错误。这个[小实验](../../../scripts/probe_ai_candidates.py)只说明交换已经带单位的值会被发现。若调用方到处手写 `ByteOffset { n: char.n }`，错误就转移到了构造点。应一并检查生产者、转换路径、迁移量和调用成本。跨 FFI 还应核对[布局](../LAYOUT.md)与 [ABI](../FFI.md)。
+现在把最后一行改为 `return take(char, byte)` 就会产生类型错误。这只说明交换已经带单位的值会被发现。若调用方到处手写 `ByteOffset { n: char.n }`，错误就转移到了构造点。应一并检查生产者、转换路径、迁移量和调用成本。跨 FFI 还应核对[布局](../LAYOUT.md)与 [ABI](../FFI.md)。
 
 若两个实参只是这一次调用中的不同角色，先试更清晰的操作名、参数次序与示例。`copy(from: src, to: dst)` 是**待评估的参数标签语法**，现行代码不能据此编写。只有在常见误用仍然存在时才进入[语言与工具的对照实验](EVALUATION.md#怎样区分语言和工具的收益)。评估标签必须包含改名兼容、格式化、调用点迁移和接口差异的成本。
 

@@ -1,9 +1,9 @@
-//! Persistent IPC client for `zeno-backend-worker` (Stage 3 in-process `libLLVM`
-//! codegen, direct `ZMirWire` lowering, and fork-isolated MCJIT test execution).
+//! Persistent IPC & in-process client for `zeno-daemon` (in-process `libLLVM`
+//! codegen, direct `ZMirWire` lowering, and owned fork-isolated MCJIT execution).
 //!
-//! Pure Zeno (zero `trust`): communicates with `zeno-backend-worker` over piped
-//! stdin/stdout NDJSON frames. Falls back cleanly to `clang` whenever the worker
-//! binary is absent or `--backend=clang` is selected.
+//! Pure Zeno (zero `trust`): prefers direct in-process `InprocBackendBridge`
+//! when running inside `zeno-daemon`, and falls back to piped NDJSON / mailbox
+//! IPC for standalone CLI invocations, or `clang` when `zeno-daemon` is absent.
 
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use core.mem.replace
@@ -13,6 +13,7 @@ use std.path.PathBuf
 use std.process.{Child, Command, processId}
 use std.sync.AtomicUsize
 use std.time.{Duration, Instant, SystemTime, sleep, wallUnixNanos}
+use zeno.backend.inprocBridge.{InprocBackendBridge, callInprocChannel}
 use zeno.cache.store.canonicalPathOrRaw
 use zeno.cli.options.CliOptions
 use zeno.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
@@ -20,6 +21,21 @@ use zeno.driver.dependencyGraph.pathJoin
 use zeno.stableId.Digest256
 
 pub fun resolveBackendWorkerPath(options: CliOptions) -> String {
+    match env.var("ZENO_DAEMON_BIN") {
+        Some(path) => {
+            if path.len() > 0 {
+                match metadata(path.view()) {
+                    Ok(info) => {
+                        if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                            return move path
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        None => {}
+    }
     match env.var("ZENO_BACKEND_WORKER") {
         Some(path) => {
             if path.len() > 0 {
@@ -41,11 +57,20 @@ pub fun resolveBackendWorkerPath(options: CliOptions) -> String {
             Some(parent) => {
                 let dir = parent.asText()
                 if dir.len() > 0 {
-                    let sibling = pathJoin(dir, "zeno-backend-worker")
-                    match metadata(sibling.view()) {
+                    let daemonSibling = pathJoin(dir, "zeno-daemon")
+                    match metadata(daemonSibling.view()) {
                         Ok(info) => {
                             if info.kind == FileKind.File || info.kind == FileKind.Symlink {
-                                return move sibling
+                                return move daemonSibling
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let legacySibling = pathJoin(dir, "zeno-backend-worker")
+                    match metadata(legacySibling.view()) {
+                        Ok(info) => {
+                            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                                return move legacySibling
                             }
                         }
                         Err(_) => {}
@@ -77,6 +102,9 @@ pub fun shouldUseBackendWorker(options: CliOptions, triple: Text) -> Bool {
         Some(v) => { if v.len() > 0 { return false } }
         None => {}
     }
+    if options.inprocBridge.isSome() {
+        return true
+    }
     return resolveBackendWorkerPath(options).len() > 0
 }
 
@@ -87,6 +115,9 @@ pub fun shouldUseJitForTest(options: CliOptions, triple: Text) -> Bool {
     match env.var("ZENO_DEBUG_TEST_BIN") {
         Some(v) => { if v.view() == "1" { return false } }
         None => {}
+    }
+    if options.inprocBridge.isSome() {
+        return true
     }
     return resolveBackendWorkerPath(options).len() > 0
 }
@@ -236,7 +267,7 @@ fun readLineFromSession(mut session: BackendWorkerSession) -> Option<String> {
     }
 }
 
-fun sendJsonRpc(mut session: BackendWorkerSession, payload: Text) -> Option<JsonValue> {
+pub fun sendJsonRpcText(mut session: BackendWorkerSession, payload: Text) -> Option<String> {
     var line = String.withCapacity(payload.len() + 1)
     line.push(payload)
     line.pushChar('\n')
@@ -261,6 +292,14 @@ fun sendJsonRpc(mut session: BackendWorkerSession, payload: Text) -> Option<Json
             session.active = false
             return None
         }
+    }
+    return Some(move respLine)
+}
+
+fun sendJsonRpc(mut session: BackendWorkerSession, payload: Text) -> Option<JsonValue> {
+    let respLine = match sendJsonRpcText(mut session, payload) {
+        Some(l) => move l
+        None => return None
     }
     match parseJson(respLine.view()) {
         Ok(v) => return Some(move v)
@@ -438,11 +477,13 @@ fun sendWorkerMailboxRpc(mboxDir: Text, reqJson: Text, timeoutMs: U64) -> Option
     }
 }
 
-/// Compiles a batch of dirty LLVM IR CGUs in parallel inside a resident
-/// `zeno-backend-worker` process (reusing already-loaded `libLLVM`, falling back
-/// to one-shot `--serve` if mailbox is unavailable).
+/// Compiles a batch of dirty LLVM IR CGUs in parallel inside `zeno-daemon`'s
+/// in-process `libLLVM` thread (zero extra process, zero mailbox IPC) when
+/// `inprocBridge` is present, falling back to `zeno-daemon --mailbox`/`--serve`
+/// for standalone single-file invocations.
 pub fun compileIrBatchViaWorker(
     workerPath: Text,
+    inprocBridge: Option<InprocBackendBridge>,
     jobs: Vec<WorkerIrJob>,
     triple: Text,
     compile: CompileConfig,
@@ -480,20 +521,36 @@ pub fun compileIrBatchViaWorker(
     let reqJson = w.finish()
 
     var respOpt: Option<JsonValue> = None
-    match ensureResidentWorkerMailbox(workerPath, false) {
-        Some(mboxDir) => {
-            respOpt = sendWorkerMailboxRpc(mboxDir.view(), reqJson.view(), 300000)
+    match inprocBridge {
+        Some(bridge) => {
+            match callInprocChannel(bridge.compileChan.clone(), reqJson.view()) {
+                Some(rawResp) => {
+                    match parseJson(rawResp.view()) {
+                        Ok(v) => { respOpt = Some(move v) }
+                        Err(_) => {}
+                    }
+                }
+                None => {}
+            }
         }
         None => {}
     }
-    if respOpt.isNone() {
+    if respOpt.isNone() && workerPath.len() > 0 {
+        match ensureResidentWorkerMailbox(workerPath, false) {
+            Some(mboxDir) => {
+                respOpt = sendWorkerMailboxRpc(mboxDir.view(), reqJson.view(), 300000)
+            }
+            None => {}
+        }
+    }
+    if respOpt.isNone() && workerPath.len() > 0 {
         var session = spawnBackendWorker(workerPath, "--serve")
         if !session.active {
             return WorkerBatchOutcome {
                 ok: false,
                 wallNs: 0,
                 cacheWritten: 0,
-                error: String.from("cannot spawn zeno-backend-worker"),
+                error: String.from("cannot spawn zeno-daemon"),
                 units: Vec::<WorkerUnitTiming>.withCapacity(0),
             }
         }
@@ -508,7 +565,7 @@ pub fun compileIrBatchViaWorker(
                 ok: false,
                 wallNs: 0,
                 cacheWritten: 0,
-                error: String.from("zeno-backend-worker closed unexpectedly"),
+                error: String.from("zeno-daemon closed unexpectedly"),
                 units: Vec::<WorkerUnitTiming>.withCapacity(0),
             }
         }
@@ -552,12 +609,12 @@ pub fun compileIrBatchViaWorker(
     }
 }
 
-/// Runs a test harness LLVM IR module via a persistent `--jit-serve` session
-/// (fork-isolated MCJIT in-process, zero clang, zero system linker `ld`).
-/// Runs a test harness LLVM IR module via a resident `--jit-mailbox` worker
-/// (or falls back to an existing `--jit-serve` pipe session).
+/// Runs a test harness LLVM IR module via `zeno-daemon`'s owned single-threaded
+/// MCJIT worker (zero extra mailbox) when `inprocBridge` is present, or falls
+/// back to a standalone `--jit-mailbox`/`--jit-serve` session.
 pub fun runJitRequestResidentOrSession(
     workerPath: Text,
+    inprocBridge: Option<InprocBackendBridge>,
     mut session: BackendWorkerSession,
     irPath: Text,
     runtimeLib: Text,
@@ -578,13 +635,29 @@ pub fun runJitRequestResidentOrSession(
     w.endObject()
     let reqJson = w.finish()
     var respOpt: Option<JsonValue> = None
-    match ensureResidentWorkerMailbox(workerPath, true) {
-        Some(mboxDir) => {
-            respOpt = sendWorkerMailboxRpc(mboxDir.view(), reqJson.view(), 300000)
+    match inprocBridge {
+        Some(bridge) => {
+            match callInprocChannel(bridge.jitChan.clone(), reqJson.view()) {
+                Some(rawResp) => {
+                    match parseJson(rawResp.view()) {
+                        Ok(v) => { respOpt = Some(move v) }
+                        Err(_) => {}
+                    }
+                }
+                None => {}
+            }
         }
         None => {}
     }
-    if respOpt.isNone() {
+    if respOpt.isNone() && workerPath.len() > 0 {
+        match ensureResidentWorkerMailbox(workerPath, true) {
+            Some(mboxDir) => {
+                respOpt = sendWorkerMailboxRpc(mboxDir.view(), reqJson.view(), 300000)
+            }
+            None => {}
+        }
+    }
+    if respOpt.isNone() && workerPath.len() > 0 {
         if !session.active {
             session = spawnBackendWorker(workerPath, "--jit-serve")
         }

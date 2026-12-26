@@ -1,10 +1,16 @@
-//! `zeno-backend-worker`: Resident pure-Zeno in-process `libLLVM` compilation,
-//! direct `ZMirWire` (`ZMW1`) lowering, and fork-isolated MCJIT test runner.
+//! `zeno-daemon`: Unified single-instance resident Zeno compilation daemon.
+//!
+//! Combines the pure-Zeno workspace frontend cache (`zeno.daemon`) with direct
+//! in-process `libLLVM-23` multi-threaded CGU compilation, direct `ZMirWire`
+//! (`ZMW1`) lowering, and an owned single-threaded fork-isolated MCJIT test
+//! runner — eliminating the second background process and second IPC hop.
 //!
 //! Modes:
+//!   serve [workspace] [opts]    Run unified global multi-workspace daemon
+//!   stdio [workspace] [opts]    Run unified stdio NDJSON daemon
 //!   --probe                     Report capabilities & default target triple as JSON
-//!   --serve                     Persistent NDJSON compile worker (parallel batch + single + ZMW1)
-//!   --jit-serve                 Single-threaded persistent fork-isolated MCJIT test runner
+//!   --serve                     Internal NDJSON compile worker (standalone fallback)
+//!   --jit-serve                 Internal single-threaded fork-isolated MCJIT runner
 //!   --jit-run <irPath> [-- args] One-shot MCJIT execution of an LLVM IR module
 
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
@@ -19,8 +25,21 @@ use std.io.{eprint, eprintln, print, println, stdin}
 use std.process.processId
 use std.sync.{Mutex, MutexGuard}
 use std.task.{Executor, Task, TaskError, offload}
+use std.thread.Thread
 use std.time.{Duration, Instant, SystemTime, sleep}
+use zeno.backend.inprocBridge.{
+    InprocBackendBridge, InprocRpcChannel, cloneInprocBackendBridge, closeInprocChannel,
+    completeInprocRequest, newInprocBackendBridge, takeInprocRequest,
+}
+use zeno.backend.workerClient.{
+    emptyBackendWorkerSession, sendJsonRpcText, shutdownBackendWorker, spawnBackendWorker,
+}
 use zeno.cache.store.writeObjectBlob
+use zeno.cli.options.{CliOptions, defaultCliOptions}
+use zeno.daemon.{
+    clearStaleDaemonLeader, globalDaemonEndpointDir, readDaemonLockPid, runUnifiedDaemonServer,
+    runUnifiedDaemonStdio,
+}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.resolve.loader.sortStrings
 use zeno.session.run.parseUsizeDigits
@@ -34,11 +53,11 @@ use zeno.ssaMir.{
 use zeno.zmirWire.{
     ZMirWireBatch, ZMirWireLayout, backendModeDevLlvmFallback, encodeZMirWireBatch,
 }
-use backendWorker.llvmC.{
-    compileIrBufferToBytes, defaultTargetTripleText, initNativeLlvmTargets,
+use zenoDaemon.llvmC.{
+    compileIrBufferToBytes, defaultTargetTripleText, initNativeLlvmTargets, isPidAlivePosix,
     jitRunIrBufferIsolated, loadDynamicLibraryForJit,
 }
-use backendWorker.zmirLower.compileZMirWireToObject
+use zenoDaemon.zmirLower.compileZMirWireToObject
 
 fun jsonText(v: JsonValue, key: Text) -> Option<String> {
     let obj = match v.asObject() { Some(o) => o, None => return None }
@@ -744,6 +763,107 @@ fun runJitServeLoop() -> I32 {
     return 0
 }
 
+fun runInprocCompileLoop(chan: Shared<InprocRpcChannel>) -> USize {
+    loop {
+        let reqText = match takeInprocRequest(chan.clone()) {
+            Some(t) => move t
+            None => break
+        }
+        var respText = String.from("{{\"ok\":false,\"error\":\"invalid JSON\"}}")
+        match parseJson(reqText.view()) {
+            Ok(val) => {
+                let (out, _) = handleServeRequest(val)
+                respText = move out
+            }
+            Err(_) => {}
+        }
+        completeInprocRequest(chan.clone(), move respText)
+    }
+    return 0
+}
+
+fun runInprocJitLoop(selfExePath: String, chan: Shared<InprocRpcChannel>) -> USize {
+    var jitChild = emptyBackendWorkerSession()
+    loop {
+        let reqText = match takeInprocRequest(chan.clone()) {
+            Some(t) => move t
+            None => break
+        }
+        if !jitChild.active {
+            jitChild = spawnBackendWorker(selfExePath.view(), "--jit-serve")
+        }
+        var respText = String.from("{{\"ok\":false,\"exitCode\":2,\"signal\":0,\"error\":\"failed to start MCJIT helper\"}}")
+        if jitChild.active {
+            match sendJsonRpcText(mut jitChild, reqText.view()) {
+                Some(line) => { respText = move line }
+                None => {
+                    shutdownBackendWorker(mut jitChild)
+                    jitChild = spawnBackendWorker(selfExePath.view(), "--jit-serve")
+                    if jitChild.active {
+                        match sendJsonRpcText(mut jitChild, reqText.view()) {
+                            Some(retryLine) => { respText = move retryLine }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        completeInprocRequest(chan.clone(), move respText)
+    }
+    if jitChild.active {
+        shutdownBackendWorker(mut jitChild)
+    }
+    return 0
+}
+
+fun parseDaemonServeArgs(args: Vec<String>, startIndex: USize) -> (CliOptions, String) {
+    var opts = defaultCliOptions()
+    if args.len() > 0 {
+        opts.programPath = String.from(args.at(0).view())
+    }
+    var compilerDigest = String.empty()
+    var i = startIndex
+    while i < args.len() {
+        let a = args.at(i).view()
+        if a.startsWith("--compiler-digest=") {
+            compilerDigest = String.from(a.dropFirst(18))
+        } else if a == "--compiler-digest" && i + 1 < args.len() {
+            i += 1
+            compilerDigest = String.from(args.at(i).view())
+        } else if a.startsWith("--compiler-bin=") {
+            opts.programPath = String.from(a.dropFirst(15))
+        } else if a == "--compiler-bin" && i + 1 < args.len() {
+            i += 1
+            opts.programPath = String.from(args.at(i).view())
+        } else if a.startsWith("--idle-secs=") {
+            opts.daemon.idleSecs = parseUsizeDigits(a.dropFirst(12)).unwrapOr(300) as U64
+        } else if a == "--idle-secs" && i + 1 < args.len() {
+            i += 1
+            opts.daemon.idleSecs = parseUsizeDigits(args.at(i).view()).unwrapOr(300) as U64
+        } else if a.startsWith("--max-mem-mb=") {
+            opts.daemon.maxMemMb = parseUsizeDigits(a.dropFirst(13)).unwrapOr(1024) as U64
+        } else if a == "--max-mem-mb" && i + 1 < args.len() {
+            i += 1
+            opts.daemon.maxMemMb = parseUsizeDigits(args.at(i).view()).unwrapOr(1024) as U64
+        } else if a.startsWith("--jobs=") {
+            opts.jobs = parseUsizeDigits(a.dropFirst(7)).unwrapOr(0)
+        } else if a == "--jobs" && i + 1 < args.len() {
+            i += 1
+            opts.jobs = parseUsizeDigits(args.at(i).view()).unwrapOr(0)
+        } else if a.startsWith("--cache-dir=") {
+            opts.cacheDir = String.from(a.dropFirst(12))
+        } else if a == "--cache-dir" && i + 1 < args.len() {
+            i += 1
+            opts.cacheDir = String.from(args.at(i).view())
+        } else if !a.startsWith("-") && !opts.hasInput {
+            opts.input = String.from(a)
+            opts.hasInput = true
+        }
+        i += 1
+    }
+    return (move opts, move compilerDigest)
+}
+
 pub fun main() -> I32 {
     initNativeLlvmTargets()
     let args = match env.tryArgs() {
@@ -751,13 +871,52 @@ pub fun main() -> I32 {
         Err(_) => return 2
     }
     if args.len() < 2 {
-        eprintln("usage: zeno-backend-worker [--probe | --serve | --jit-serve | --jit-run <ir.ll> [--runtime-lib <path>] [-- <args...>]]")
+        eprintln("usage: zeno-daemon [serve | stdio | --probe | --serve | --jit-serve | --jit-run <ir.ll>]")
         return 2
     }
     let mode = args.at(1).view()
+    if mode == "serve" || mode == "stdio" {
+        let selfPath = String.from(args.at(0).view())
+        let (opts, compDig) = parseDaemonServeArgs(args, 2)
+        if mode == "serve" && compDig.len() > 0 {
+            let epDir = globalDaemonEndpointDir(compDig.view(), opts.programPath.view())
+            let oldPid = readDaemonLockPid(epDir.view())
+            if oldPid > 0 && !isPidAlivePosix(oldPid) {
+                clearStaleDaemonLeader(epDir.view())
+            }
+        }
+        let bridge = match newInprocBackendBridge() {
+            Some(b) => move b
+            None => {
+                eprintln("error: failed to initialize in-process LLVM bridge")
+                return 2
+            }
+        }
+        let cChan = bridge.compileChan.clone()
+        let jChan = bridge.jitChan.clone()
+        let compileThread = Thread.spawn(|| [move cChan] { runInprocCompileLoop(cChan) })
+        let jitSelf = String.from(selfPath.view())
+        let jitThread = Thread.spawn(|| [move jitSelf, move jChan] { runInprocJitLoop(jitSelf, jChan) })
+        let code = if mode == "stdio" {
+            runUnifiedDaemonStdio(opts, Some(cloneInprocBackendBridge(bridge)))
+        } else {
+            runUnifiedDaemonServer(opts, Some(cloneInprocBackendBridge(bridge)), compDig.view())
+        }
+        closeInprocChannel(bridge.compileChan.clone())
+        closeInprocChannel(bridge.jitChan.clone())
+        match move compileThread {
+            Ok(h) => { let _ = h.join() }
+            Err(_) => {}
+        }
+        match move jitThread {
+            Ok(h) => { let _ = h.join() }
+            Err(_) => {}
+        }
+        return code
+    }
     if mode == "--probe" {
         let triple = defaultTargetTripleText()
-        var w = JsonTextWriter.compact(192)
+        var w = JsonTextWriter.compact(224)
         w.beginObject()
         w.putBool("ok", true)
         w.putString("engine", "libllvm-inproc")
@@ -768,6 +927,7 @@ pub fun main() -> I32 {
         w.string("llvm-opt")
         w.string("llvm-jit")
         w.string("zmir-direct")
+        w.string("daemon-unified")
         w.endArray()
         w.endObject()
         println(w.finish().view())

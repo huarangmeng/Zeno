@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 ZENO_BIN="${ZENO_BIN:-$ROOT_DIR/out/dev/zeno}"
-OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/dev/zeno-backend-worker}"
+OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/dev/zeno-daemon}"
 RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT_DIR/out/dev}"
 
 if [[ ! -x "$ZENO_BIN" ]]; then
@@ -43,12 +43,12 @@ if [[ -f "$LLVM_LIBDIR/libLLVM-${LLVM_MAJOR}.dylib" || -f "$LLVM_LIBDIR/libLLVM-
   LLVM_LIB_FLAG="-lLLVM-${LLVM_MAJOR}"
 fi
 
-echo "==> Building pure-Zeno zeno-backend-worker (LLVM $LLVM_VER at $LLVM_LIBDIR)"
+echo "==> Building unified zeno-daemon (LLVM $LLVM_VER at $LLVM_LIBDIR)"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_LLVM_CLANG="$LLVM_CLANG" \
 ZENO_DEBUG_BACKEND=clang \
 ZENO_DEBUG_DEV_STATIC=1 \
-  "$ZENO_BIN" build packages/backend-worker \
+  "$ZENO_BIN" build packages/daemon \
   -O2 -fno-lto \
   --link-arg "-L$LLVM_LIBDIR" \
   --link-arg "$LLVM_LIB_FLAG" \

@@ -27,13 +27,13 @@
 
 需要估计尾延迟的自然波动时，可给两个槽指定同一编译器，使用独立缓存，并用 `--probe-host` 对照父进程唤醒延迟与子进程 CPU 消耗。比较并行度时用 `--variant-jobs`，同时核对逻辑单元总数，以免把不同的编译粒度误作并行度收益。
 
-用 `python3 scripts/bench_compiler_edits.py --compiler /path/to/baseline/bin/zeno --compiler /path/to/candidate/bin/zeno --runs 30 --cold-runs 30 --output samples.json` 对照两个安装版 SDK，固定 `ZENO_LLVM_CLANG` 为两套 SDK 打包时使用的 clang。脚本在临时目录复制编译器源码，依次测空项目缓存、原样重复构建和同长度的函数体编辑；对照组交替先跑，每个编辑都会执行产物并检查新的诊断。若项目源码不在当前仓库，可用 `--project` 指向对应版本的编译器包。操作系统页缓存不清理；冷样本表示已有 SDK 的新工程，另用 `scripts/toolchain_sdk.py bench` 区分标准库源码冷构建。默认冷样本数只用于快速诊断，不作为 p95 验收。
+对照两个安装版 SDK 测量编译延迟时，固定 `ZENO_LLVM_CLANG` 为两套 SDK 打包时使用的 clang，在临时目录复制目标包源码，依次测空项目缓存、原样重复构建和同长度的函数体编辑；对照组交替先跑，每个编辑都会执行产物并检查新的诊断。操作系统页缓存不清理；冷样本表示已有 SDK 的新工程，另用 `scripts/toolchain_sdk.py bench` 区分标准库源码冷构建。默认冷样本数只用于快速诊断，不作为 p95 验收。
 
 单独加 `--trace` 采集诊断，不与无跟踪的墙钟样本混算。根包和上游各次规划在 `--timings` 下输出 `unit-index`、`unit-reachability`、`unit-members`、`unit-hash`、`unit-probe`；它们已包含在规划总时间内。根包并行流水线的 `zeno root-unit` 记录每个脏单元的入队前、对象任务开始、任务完成时刻，均相对该次流水线启动，单位是 ns，包含进程启动与对象入库，并非 clang 内部 CPU 时间。用最后完成时间找关键单元，不将 LLVM 和对象编译的重叠时间相加。
 
 `zeno cache-read` 按阶段列出缓存的逻辑读取量；对象探测列出验证通过的根对象字节，后端的 `cache_read` 是恢复对象时另行读取的字节。两者都不是设备物理 IO 计数。旧版本未计入探测所读的对象，不宜直接用总计比较新旧版磁盘读放大。
 
-编辑器常驻内存可用 `scripts/bench_editor_session.py --compiler <sdk>/bin/zeno --runs 128 --output <samples.json>` 测量。macOS 上加 `--darwin-footprint` 可同时看到首轮、末轮及重启后的物理占用和进程生命周期峰值。RSS 包括仍驻留但可回收的页；判断泄漏时还应对照请求结束后的活跃堆分配。
+常驻服务内存可通过 `zeno daemon status`（汇报活跃工作区数、RSS/内存预算及进程内 LLVM 状态）与 `zeno-daemon stdio` 长会话反复请求测量；macOS 上可结合 `footprint` 观察首轮、末轮及重启后的物理占用和进程生命周期峰值。RSS 包括仍驻留但可回收的页；判断泄漏时还应对照请求结束后的活跃堆分配。
 
 ## 控制代码膨胀
 

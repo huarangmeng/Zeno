@@ -31,6 +31,8 @@ use std.temp.TempDir
 use std.thread.Thread
 use std.time.{Duration, Instant, SystemTime, sleep, wallUnixNanos}
 use zeno.ast.{Annotation, AstArena, DocComment, ItemId, SourceFile, UseDecl}
+use zeno.backend.inprocBridge.{InprocBackendBridge, cloneInprocBridgeOpt}
+use zeno.backend.workerClient.resolveBackendWorkerPath
 use zeno.cache.store.{cachedToolContentDigest, canonicalPathOrRaw}
 use zeno.cli.contextCmd.editorContext
 use zeno.cli.options.{
@@ -86,8 +88,57 @@ fun envVarOrEmpty(name: Text) -> String {
     }
 }
 
-/// Computes the deterministic per-workspace daemon endpoint directory keyed on
-/// `(canonicalWorkspaceRoot, compilerDigest, cacheDirOverride, toolchainEnv)`.
+fun envFlagOne(name: Text) -> Text {
+    let v = envVarOrEmpty(name)
+    return if v.view() == "1" { "1" } else { "0" }
+}
+
+fun absolutizePreservingSymlinks(path: Text) -> String {
+    if path.len() == 0 {
+        return String.empty()
+    }
+    let cwd = match env.currentDir() {
+        Ok(dir) => String.from(dir.asText())
+        Err(_) => String.empty()
+    }
+    if cwd.len() == 0 {
+        return String.from(PathBuf.fromNormalized(path).asText())
+    }
+    return String.from(PathBuf.fromNormalized(absolutizeAgainstCwd(path, cwd.view()).view()).asText())
+}
+
+/// Computes the global single-instance daemon endpoint directory keyed on
+/// `(compilerDigest, absCompilerBin, toolchainEnv)` so ONE `zeno-daemon`
+/// serves all workspaces for a given installed compiler / SDK while relocated
+/// SDK copies or workspace-symlinked compilers never collide on stdlib lookup.
+pub fun globalDaemonEndpointDir(compilerDigest: Text, compilerBin: Text) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_DAEMON_GLOBAL_V5")
+    d.updateField(compilerDigest)
+    d.updateField(absolutizePreservingSymlinks(compilerBin).view())
+    d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
+    d.updateField(envFlagOne("ZENO_STDLIB_FROM_SOURCE"))
+    d.updateField(envFlagOne("ZENO_EXPORT_TEMPLATES"))
+    d.updateField(envVarOrEmpty("ZENO_HOST_TRIPLE").view())
+    d.updateField(envVarOrEmpty("ZENO_EXTRA_LINK_FLAGS").view())
+    d.updateField(envVarOrEmpty("ZENO_CACHE_MAX_MB").view())
+    d.updateField(envVarOrEmpty("ZENO_DAEMON_BIN").view())
+    d.updateField(envVarOrEmpty("ZENO_BACKEND_WORKER").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_BACKEND").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_STATIC").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_MONO").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_TEST_BIN").view())
+    let key = d.finishHex()
+    let base = daemonBaseDir()
+    var name = String.from("daemon_")
+    name.push(key.view().slice(0, 16))
+    return pathJoin(base.view(), name.view())
+}
+
+/// Computes a deterministic per-workspace endpoint directory (used by unit tests
+/// and isolated workspace identity checks).
 pub fun daemonEndpointDir(
     workspaceRoot: Text,
     compilerDigest: Text,
@@ -106,6 +157,7 @@ pub fun daemonEndpointDir(
     d.updateField(canonCache.view())
     d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
     d.updateField(envVarOrEmpty("ZENO_STDLIB_FROM_SOURCE").view())
+    d.updateField(envVarOrEmpty("ZENO_DAEMON_BIN").view())
     d.updateField(envVarOrEmpty("ZENO_BACKEND_WORKER").view())
     d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
     d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
@@ -116,6 +168,15 @@ pub fun daemonEndpointDir(
     let key = d.finishHex()
     let base = daemonBaseDir()
     return pathJoin(base.view(), key.view().slice(0, 16))
+}
+
+pub fun readDaemonLockPid(endpointDir: Text) -> U64 {
+    return readDaemonLock(endpointDir).pid
+}
+
+pub fun clearStaleDaemonLeader(endpointDir: Text) {
+    let _ = removeFile(daemonLockPath(endpointDir).view())
+    let _ = removeDirAll(daemonLeaderDir(endpointDir).view())
 }
 
 fun daemonLeaderDir(endpointDir: Text) -> String {
@@ -561,10 +622,194 @@ pub fun enforceMemoryBudget(mut cache: ResidentWorkspaceCache) {
 }
 
 // ============================================================================
+// Multi-Workspace LRU Cache Pool (Single-Instance `zeno-daemon`)
+// ============================================================================
+
+pub struct WorkspaceCacheSlot {
+    pub key: String
+    pub workspaceRoot: String
+    pub fileSummaries: FileSummaryCache
+    pub moduleSummaries: ModuleSummaryCache
+    pub lastUsedSecs: U64
+    pub estimatedBytes: USize
+}
+
+pub struct WorkspaceCachePool {
+    pub slots: Vec<WorkspaceCacheSlot>
+    pub maxSlots: USize
+    pub memBudgetBytes: USize
+}
+
+pub fun newWorkspaceCachePool(memBudgetMb: U64) -> WorkspaceCachePool {
+    let clampedMb: U64 = if memBudgetMb < 64 { 64 } else if memBudgetMb > 16384 { 16384 } else { memBudgetMb }
+    return WorkspaceCachePool {
+        slots: Vec::<WorkspaceCacheSlot>.withCapacity(8),
+        maxSlots: 6,
+        memBudgetBytes: (clampedMb as USize) * 1024 * 1024,
+    }
+}
+
+fun estimatePairBytes(fsCache: FileSummaryCache, msCache: ModuleSummaryCache) -> USize {
+    var total: USize = 0
+    for i in 0..fsCache.summaries.len() {
+        let fs = fsCache.summaries.at(i)
+        total += fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
+    }
+    for i in 0..msCache.summaries.len() {
+        let ms = msCache.summaries.at(i)
+        total += ms.modulePath.len() + ms.typeDecls.len() * 256 +
+            (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
+    }
+    return total
+}
+
+pub fun poolTotalEstimatedBytes(pool: WorkspaceCachePool) -> USize {
+    var total: USize = 0
+    for i in 0..pool.slots.len() {
+        total += pool.slots.at(i).estimatedBytes
+    }
+    return total
+}
+
+pub fun poolTotalFileSummaries(pool: WorkspaceCachePool) -> USize {
+    var total: USize = 0
+    for i in 0..pool.slots.len() {
+        total += pool.slots.at(i).fileSummaries.summaries.len()
+    }
+    return total
+}
+
+pub fun poolTotalModuleSummaries(pool: WorkspaceCachePool) -> USize {
+    var total: USize = 0
+    for i in 0..pool.slots.len() {
+        total += pool.slots.at(i).moduleSummaries.summaries.len()
+    }
+    return total
+}
+
+fun takeSlotCaches(
+    mut pool: WorkspaceCachePool,
+    key: Text,
+    wsRoot: Text,
+) -> (FileSummaryCache, ModuleSummaryCache) {
+    let now = SystemTime.now().unixSecs()
+    for i in 0..pool.slots.len() {
+        if pool.slots.at(i).key.view() == key {
+            var slot = pool.slots.atMut(i)
+            slot.lastUsedSecs = now
+            let fs = replace(mut slot.fileSummaries, emptyFileSummaryCache())
+            let ms = replace(mut slot.moduleSummaries, emptyModuleSummaryCache())
+            slot.estimatedBytes = 0
+            return (move fs, move ms)
+        }
+    }
+    pool.slots.push(WorkspaceCacheSlot {
+        key: String.from(key),
+        workspaceRoot: String.from(wsRoot),
+        fileSummaries: emptyFileSummaryCache(),
+        moduleSummaries: emptyModuleSummaryCache(),
+        lastUsedSecs: now,
+        estimatedBytes: 0,
+    })
+    return (emptyFileSummaryCache(), emptyModuleSummaryCache())
+}
+
+fun returnSlotCaches(
+    mut pool: WorkspaceCachePool,
+    key: Text,
+    wsRoot: Text,
+    move fs: FileSummaryCache,
+    move ms: ModuleSummaryCache,
+) {
+    let now = SystemTime.now().unixSecs()
+    let est = estimatePairBytes(fs, ms)
+    var foundIdx: Option<USize> = None
+    for i in 0..pool.slots.len() {
+        if pool.slots.at(i).key.view() == key {
+            foundIdx = Some(i)
+            break
+        }
+    }
+    match foundIdx {
+        Some(idx) => {
+            var slot = pool.slots.atMut(idx)
+            slot.workspaceRoot = String.from(wsRoot)
+            slot.fileSummaries = move fs
+            slot.moduleSummaries = move ms
+            slot.lastUsedSecs = now
+            slot.estimatedBytes = est
+            // Bubble to MRU end
+            var pos = idx
+            while pos + 1 < pool.slots.len() {
+                pool.slots.swap(pos, pos + 1)
+                pos += 1
+            }
+        }
+        None => {
+            pool.slots.push(WorkspaceCacheSlot {
+                key: String.from(key),
+                workspaceRoot: String.from(wsRoot),
+                fileSummaries: move fs,
+                moduleSummaries: move ms,
+                lastUsedSecs: now,
+                estimatedBytes: est,
+            })
+        }
+    }
+    enforcePoolBudget(mut pool, now)
+}
+
+fun enforcePoolBudget(mut pool: WorkspaceCachePool, nowSecs: U64) {
+    // 1. Evict cold idle slots (> 60s) or deleted workspace caches in place.
+    for i in 0..pool.slots.len() {
+        let wsGone = pool.slots.at(i).workspaceRoot.len() > 0 &&
+            !pathIsDirectory(pool.slots.at(i).workspaceRoot.view())
+        let isCold = nowSecs >= pool.slots.at(i).lastUsedSecs &&
+            (nowSecs - pool.slots.at(i).lastUsedSecs) > 60
+        if (wsGone || isCold) && pool.slots.at(i).estimatedBytes > 0 {
+            var s = pool.slots.atMut(i)
+            s.fileSummaries = emptyFileSummaryCache()
+            s.moduleSummaries = emptyModuleSummaryCache()
+            s.estimatedBytes = 0
+        }
+    }
+    // 2. Cap total tracked slots to `maxSlots` by shifting out oldest LRU (index 0).
+    while pool.slots.len() > pool.maxSlots {
+        var idx: USize = 0
+        while idx + 1 < pool.slots.len() {
+            pool.slots.swap(idx, idx + 1)
+            idx += 1
+        }
+        let _ = pool.slots.pop()
+    }
+    // Enforce global memory budget from oldest LRU forward.
+    var total = poolTotalEstimatedBytes(pool)
+    var ei: USize = 0
+    while total > pool.memBudgetBytes && ei < pool.slots.len() {
+        if pool.slots.at(ei).estimatedBytes > 0 {
+            var s = pool.slots.atMut(ei)
+            if s.moduleSummaries.summaries.len() > 0 {
+                s.moduleSummaries = emptyModuleSummaryCache()
+                let nextEst = estimatePairBytes(s.fileSummaries, s.moduleSummaries)
+                total = total - s.estimatedBytes + nextEst
+                s.estimatedBytes = nextEst
+            }
+            if total > pool.memBudgetBytes && s.fileSummaries.summaries.len() > 0 {
+                s.fileSummaries = emptyFileSummaryCache()
+                total -= s.estimatedBytes
+                s.estimatedBytes = 0
+            }
+        }
+        ei += 1
+    }
+}
+
+// ============================================================================
 // Shared Background Watcher State
 // ============================================================================
 
 struct DaemonWatchState {
+    activeWorkspace: String
     revision: U64
     lastActivitySecs: U64
     watchedFiles: Vec<WatchedFileMeta>
@@ -572,6 +817,7 @@ struct DaemonWatchState {
     prewarmedSummaries: Vec<FileSummary>
     prewarmRuns: U64
     requestsServed: U64
+    activeWorkspaces: USize
     residentFiles: USize
     residentMods: USize
 }
@@ -580,6 +826,7 @@ struct DaemonControl {
     workspaceRoot: String
     endpointDir: String
     compilerDigest: String
+    inprocLlvm: Bool
     targetOs: U8
     idleSecs: U64
     memBudgetMb: U64
@@ -587,6 +834,20 @@ struct DaemonControl {
     foregroundBusy: AtomicBool
     stopRequested: AtomicBool
     state: Mutex<DaemonWatchState>
+}
+
+fun switchWatchedWorkspace(ctrl: Shared<DaemonControl>, wsRoot: Text) {
+    if wsRoot.len() == 0 || !pathIsDirectory(wsRoot) {
+        return
+    }
+    var g = ctrl.state.lock()
+    if g.activeWorkspace.view() != wsRoot {
+        g.activeWorkspace = String.from(wsRoot)
+        g.watchedFiles = collectWorkspaceWatchSnapshot(wsRoot)
+        g.dirtyPaths.clear()
+        g.prewarmedSummaries.clear()
+    }
+    MutexGuard.unlock(move g)
 }
 
 fun readRevision(ctrl: Shared<DaemonControl>) -> U64 {
@@ -619,25 +880,24 @@ fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
         let now = SystemTime.now().unixSecs()
         let gAct = ctrl.state.lock()
         let lastAct = gAct.lastActivitySecs
+        let curWs = String.from(gAct.activeWorkspace.view())
         MutexGuard.unlock(move gAct)
-        if ctrl.idleSecs > 0 && now >= lastAct && (now - lastAct) >= ctrl.idleSecs &&
-            !ctrl.foregroundBusy.load() {
+        let idleFor = if now >= lastAct { now - lastAct } else { 0 }
+        if ctrl.idleSecs > 0 && idleFor >= ctrl.idleSecs && !ctrl.foregroundBusy.load() {
             ctrl.stopRequested.store(true)
             break
         }
-        // Exit immediately if the workspace or endpoint directory was deleted (e.g. temp test dir).
-        if !ctrl.foregroundBusy.load() &&
-            (!pathIsDirectory(ctrl.workspaceRoot.view()) ||
-             (ctrl.useMailboxLock && !pathIsDirectory(ctrl.endpointDir.view()))) {
+        // Exit immediately if our mailbox endpoint directory was deleted (e.g. temp test dir).
+        if !ctrl.foregroundBusy.load() && ctrl.useMailboxLock && !pathIsDirectory(ctrl.endpointDir.view()) {
             ctrl.stopRequested.store(true)
             break
         }
 
-        // Poll workspace files when foreground is idle
-        if !ctrl.foregroundBusy.load() {
+        // Poll active workspace files only when recently active (< 60s idle) and dir exists.
+        if !ctrl.foregroundBusy.load() && idleFor < 60 && curWs.len() > 0 && pathIsDirectory(curWs.view()) {
             var guard = ctrl.state.lock()
             var prev = replace(mut guard.watchedFiles, Vec::<WatchedFileMeta>.withCapacity(0))
-            let changed = scanWorkspaceChanges(ctrl.workspaceRoot.view(), mut prev)
+            let changed = scanWorkspaceChanges(curWs.view(), mut prev)
             guard.watchedFiles = move prev
             if changed.len() > 0 {
                 guard.revision += 1
@@ -658,7 +918,7 @@ fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
                         break
                     }
                     let path = changed.at(ci).view()
-                    match prewarmFileSummaryForPath(ctrl.workspaceRoot.view(), path, ctrl.targetOs) {
+                    match prewarmFileSummaryForPath(curWs.view(), path, ctrl.targetOs) {
                         Some(fs) => warmed.push(move fs)
                         None => {}
                     }
@@ -690,10 +950,11 @@ fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
             let rm = g3.residentMods
             let pr = g3.prewarmRuns
             let rs = g3.requestsServed
+            let activeWs = String.from(g3.activeWorkspace.view())
             MutexGuard.unlock(move g3)
             writeDaemonLock(
                 ctrl.endpointDir.view(),
-                ctrl.workspaceRoot.view(),
+                activeWs.view(),
                 ctrl.compilerDigest.view(),
                 curRev,
                 rs,
@@ -705,7 +966,9 @@ fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
             )
         }
 
-        let _ = sleep(Duration.fromMillis(150))
+        // Adaptive watcher backoff: 250ms active -> 1000ms warm/idle (low CPU wakeups).
+        let watchSleepMs: U64 = if idleFor < 15 { 250 } else { 1000 }
+        let _ = sleep(Duration.fromMillis(watchSleepMs))
     }
     return 0
 }
@@ -748,34 +1011,38 @@ fun applyCliArgsToOptions(command: Text, rawArgs: Vec<String>, base: CliOptions)
         opts.hasClang = true
     }
     opts.inDaemon = true
+    opts.inprocBridge = cloneInprocBridgeOpt(base.inprocBridge)
     if command == "test" {
         opts.testCommand = true
     }
     return move opts
 }
 
-fun buildStatusJson(ctrl: Shared<DaemonControl>, cache: ResidentWorkspaceCache) -> String {
+fun buildStatusJson(ctrl: Shared<DaemonControl>, pool: WorkspaceCachePool) -> String {
     let g = ctrl.state.lock()
     let rev = g.revision
     let watchedCount = g.watchedFiles.len()
     let dirtyCount = g.dirtyPaths.len()
     let prewarmRuns = g.prewarmRuns
     let reqs = g.requestsServed
+    let activeWs = String.from(g.activeWorkspace.view())
     MutexGuard.unlock(move g)
-    var w = JsonTextWriter.compact(256)
+    var w = JsonTextWriter.compact(320)
     w.beginObject()
     w.putString("status", "running")
     w.putU64("pid", processId())
-    w.putString("workspace", ctrl.workspaceRoot.view())
+    w.putString("workspace", activeWs.view())
     w.putString("endpoint", ctrl.endpointDir.view())
+    w.putBool("inprocLlvm", ctrl.inprocLlvm)
+    w.putU64("activeWorkspaces", pool.slots.len() as U64)
     w.putU64("revision", rev)
     w.putU64("requestsServed", reqs)
     w.putU64("watchedFiles", watchedCount as U64)
     w.putU64("dirtyFiles", dirtyCount as U64)
     w.putU64("prewarmRuns", prewarmRuns)
-    w.putU64("residentFileSummaries", cache.fileSummaries.summaries.len() as U64)
-    w.putU64("residentModuleSummaries", cache.moduleSummaries.summaries.len() as U64)
-    w.putU64("estimatedCacheBytes", estimateResidentCacheBytes(cache) as U64)
+    w.putU64("residentFileSummaries", poolTotalFileSummaries(pool) as U64)
+    w.putU64("residentModuleSummaries", poolTotalModuleSummaries(pool) as U64)
+    w.putU64("estimatedCacheBytes", poolTotalEstimatedBytes(pool) as U64)
     w.putU64("memBudgetMb", ctrl.memBudgetMb)
     w.endObject()
     return w.finish()
@@ -785,7 +1052,7 @@ fun executeDaemonRequest(
     base: CliOptions,
     value: JsonValue,
     ctrl: Shared<DaemonControl>,
-    mut cache: ResidentWorkspaceCache,
+    mut pool: WorkspaceCachePool,
     captureOutput: Bool,
     stderrLogPath: Text,
 ) -> DaemonExecResult {
@@ -794,7 +1061,7 @@ fun executeDaemonRequest(
     let m = method.view()
 
     if m == "status" {
-        let jsonOut = buildStatusJson(ctrl.clone(), cache)
+        let jsonOut = buildStatusJson(ctrl.clone(), pool)
         var out = String.from(jsonOut.view())
         out.pushChar('\n')
         return DaemonExecResult {
@@ -823,23 +1090,27 @@ fun executeDaemonRequest(
         let paths = jsonStringArrayField(value, "paths")
         let newRev = bumpRevision(ctrl.clone())
         var g = ctrl.state.lock()
+        let curWs = String.from(g.activeWorkspace.view())
         for pi in 0..paths.len() {
             if g.dirtyPaths.len() < 256 {
                 g.dirtyPaths.push(String.from(paths.at(pi).view()))
             }
         }
         MutexGuard.unlock(move g)
-        // Also eagerly prewarm any explicitly notified `.zn` paths right away.
         var warmedCount: U64 = 0
-        for pi in 0..paths.len() {
-            match prewarmFileSummaryForPath(ctrl.workspaceRoot.view(), paths.at(pi).view(), ctrl.targetOs) {
-                Some(fs) => {
-                    if cache.fileSummaries.active {
-                        cache.fileSummaries.remember(fs)
+        if pool.slots.len() > 0 {
+            let lastIdx = pool.slots.len() - 1
+            for pi in 0..paths.len() {
+                match prewarmFileSummaryForPath(curWs.view(), paths.at(pi).view(), ctrl.targetOs) {
+                    Some(fs) => {
+                        if pool.slots.at(lastIdx).fileSummaries.active {
+                            var s = pool.slots.atMut(lastIdx)
+                            s.fileSummaries.remember(fs)
+                        }
+                        warmedCount += 1
                     }
-                    warmedCount += 1
+                    None => {}
                 }
-                None => {}
             }
         }
         var w = JsonTextWriter.compact(128)
@@ -863,18 +1134,6 @@ fun executeDaemonRequest(
 
     // Foreground compilation / query request: pause speculative prewarm immediately.
     ctrl.foregroundBusy.store(true)
-
-    // Drain any background-prewarmed FileSummaries into the resident cache
-    var g = ctrl.state.lock()
-    let drained = replace(mut g.prewarmedSummaries, Vec::<FileSummary>.withCapacity(0))
-    g.dirtyPaths.clear()
-    g.requestsServed += 1
-    MutexGuard.unlock(move g)
-    if cache.fileSummaries.active {
-        for di in 0..drained.len() {
-            cache.fileSummaries.remember(drained.at(di))
-        }
-    }
 
     let rawArgs = jsonStringArrayField(value, "args")
     var options = if rawArgs.len() > 0 {
@@ -947,6 +1206,7 @@ fun executeDaemonRequest(
         None => {}
     }
     options.inDaemon = true
+    options.inprocBridge = cloneInprocBridgeOpt(base.inprocBridge)
     if captureOutput && stderrLogPath.len() > 0 {
         options.stderrLogPath = String.from(stderrLogPath)
     }
@@ -975,6 +1235,25 @@ fun executeDaemonRequest(
         None => {}
     }
 
+    let reqWsRoot = projectRootForOptions(options)
+    switchWatchedWorkspace(ctrl.clone(), reqWsRoot.view())
+    var slotKey = String.from(reqWsRoot.view())
+    slotKey.pushChar('|')
+    slotKey.push(options.cacheDir.view())
+
+    var g = ctrl.state.lock()
+    let drained = replace(mut g.prewarmedSummaries, Vec::<FileSummary>.withCapacity(0))
+    g.dirtyPaths.clear()
+    g.requestsServed += 1
+    MutexGuard.unlock(move g)
+
+    var (wsFileCache, wsModCache) = takeSlotCaches(mut pool, slotKey.view(), reqWsRoot.view())
+    if wsFileCache.active {
+        for di in 0..drained.len() {
+            wsFileCache.remember(drained.at(di))
+        }
+    }
+
     var outStdout = String.empty()
     var outStderr = String.empty()
     var code: I32 = 2
@@ -988,8 +1267,8 @@ fun executeDaemonRequest(
             m,
             options,
             move overlays,
-            mut cache.fileSummaries,
-            mut cache.moduleSummaries,
+            mut wsFileCache,
+            mut wsModCache,
             captureOutput,
             mut outStdout,
             mut outStderr,
@@ -1002,7 +1281,7 @@ fun executeDaemonRequest(
         options.queryHole = jsonTextField(value, "hole").unwrapOr(String.empty())
         options.hasQueryHole = options.queryHole.len() > 0
         if !captureOutput {
-            code = editorContext(options, move overlays, true, mut cache.fileSummaries)
+            code = editorContext(options, move overlays, true, mut wsFileCache)
         } else if options.programPath.len() > 0 {
             var cmd = Command.new(options.programPath.view())
             cmd.arg("context")
@@ -1063,10 +1342,12 @@ fun executeDaemonRequest(
         reason = String.from("unknown daemon method")
     }
 
-    enforceMemoryBudget(mut cache)
-    let rf = cache.fileSummaries.summaries.len()
-    let rm = cache.moduleSummaries.summaries.len()
+    returnSlotCaches(mut pool, slotKey.view(), reqWsRoot.view(), move wsFileCache, move wsModCache)
+    let rf = poolTotalFileSummaries(pool)
+    let rm = poolTotalModuleSummaries(pool)
+    let aw = pool.slots.len()
     var g2 = ctrl.state.lock()
+    g2.activeWorkspaces = aw
     g2.residentFiles = rf
     g2.residentMods = rm
     g2.lastActivitySecs = SystemTime.now().unixSecs()
@@ -1103,19 +1384,28 @@ fun writeStdioDone(id: U64, status: I32, revision: U64, reason: Text) {
 }
 
 pub fun runDaemonStdio(options: CliOptions) -> I32 {
+    return runUnifiedDaemonStdio(options, None)
+}
+
+pub fun runUnifiedDaemonStdio(
+    options: CliOptions,
+    bridge: Option<InprocBackendBridge>,
+) -> I32 {
     let wsRoot = projectRootForOptions(options)
     var base = cloneCliOptions(options)
+    base.inprocBridge = cloneInprocBridgeOpt(bridge)
     if !base.hasInput {
         base.input = String.from(wsRoot.view())
         base.hasInput = true
     }
     let compDig = resolveCompilerDigestForDaemon(base)
-    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), base.cacheDir.view())
+    let epDir = globalDaemonEndpointDir(compDig.view(), base.programPath.view())
     let initialSnap = collectWorkspaceWatchSnapshot(wsRoot.view())
     let ctrl = Shared.new(DaemonControl {
         workspaceRoot: String.from(wsRoot.view()),
         endpointDir: move epDir,
         compilerDigest: move compDig,
+        inprocLlvm: bridge.isSome(),
         targetOs: targetOsFromTriple(""),
         idleSecs: base.daemon.idleSecs,
         memBudgetMb: base.daemon.maxMemMb,
@@ -1123,6 +1413,7 @@ pub fun runDaemonStdio(options: CliOptions) -> I32 {
         foregroundBusy: AtomicBool.new(false),
         stopRequested: AtomicBool.new(false),
         state: Mutex.new(DaemonWatchState {
+            activeWorkspace: String.from(wsRoot.view()),
             revision: 1,
             lastActivitySecs: SystemTime.now().unixSecs(),
             watchedFiles: move initialSnap,
@@ -1130,6 +1421,7 @@ pub fun runDaemonStdio(options: CliOptions) -> I32 {
             prewarmedSummaries: Vec::<FileSummary>.withCapacity(0),
             prewarmRuns: 0,
             requestsServed: 0,
+            activeWorkspaces: 0,
             residentFiles: 0,
             residentMods: 0,
         }),
@@ -1137,7 +1429,7 @@ pub fun runDaemonStdio(options: CliOptions) -> I32 {
     let bgCtrl = ctrl.clone()
     let watcher = Thread.spawn(|| [move bgCtrl] { watchDaemonBackground(bgCtrl) })
 
-    var cache = newResidentWorkspaceCache(wsRoot.view(), base.daemon.maxMemMb)
+    var pool = newWorkspaceCachePool(base.daemon.maxMemMb)
     var reader = BufReader.new(stdin())
     var status: I32 = 0
     loop {
@@ -1161,7 +1453,7 @@ pub fun runDaemonStdio(options: CliOptions) -> I32 {
         match parseJson(trimmed) {
             Ok(val) => {
                 let reqId = jsonU64Field(val, "id").unwrapOr(jsonU64Field(val, "version").unwrapOr(0))
-                let res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, false, "")
+                let res = executeDaemonRequest(base, val, ctrl.clone(), mut pool, false, "")
                 if res.stdoutText.len() > 0 {
                     print(res.stdoutText.view())
                 }
@@ -1215,21 +1507,34 @@ pub fun encodeMailboxResponse(
 }
 
 pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
-    let wsRoot = projectRootForOptions(options)
-    var base = cloneCliOptions(options)
-    if !base.hasInput {
-        base.input = String.from(wsRoot.view())
-        base.hasInput = true
+    return runUnifiedDaemonServer(options, None, "")
+}
+
+pub fun runUnifiedDaemonServer(
+    options: CliOptions,
+    bridge: Option<InprocBackendBridge>,
+    compilerDigestOverride: Text,
+) -> I32 {
+    let wsRoot = if options.hasInput && options.input.len() > 0 {
+        projectRootForOptions(options)
+    } else {
+        String.empty()
     }
-    let compDig = resolveCompilerDigestForDaemon(base)
-    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), base.cacheDir.view())
+    var base = cloneCliOptions(options)
+    base.inprocBridge = cloneInprocBridgeOpt(bridge)
+    let compDig = if compilerDigestOverride.len() > 0 {
+        String.from(compilerDigestOverride)
+    } else {
+        resolveCompilerDigestForDaemon(base)
+    }
+    let epDir = globalDaemonEndpointDir(compDig.view(), base.programPath.view())
     let inboxDir = daemonInboxDir(epDir.view())
     let outboxDir = daemonOutboxDir(epDir.view())
     if createDirAll(inboxDir.view()) is Err(_) || createDirAll(outboxDir.view()) is Err(_) {
         return 2
     }
     // Atomic leader election via `leader.d` directory creation so concurrent
-    // cold-start clients never leave two overlapping daemons on the same mailbox.
+    // cold-start clients never leave two overlapping daemons on the same endpoint.
     let leaderDir = daemonLeaderDir(epDir.view())
     var acquiredLeader = createDir(leaderDir.view()).isOk()
     if !acquiredLeader {
@@ -1257,12 +1562,17 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
             return 0
         }
     }
-    let initialSnap = collectWorkspaceWatchSnapshot(wsRoot.view())
+    let initialSnap = if wsRoot.len() > 0 {
+        collectWorkspaceWatchSnapshot(wsRoot.view())
+    } else {
+        Vec::<WatchedFileMeta>.withCapacity(0)
+    }
     let initialCount = initialSnap.len()
     let ctrl = Shared.new(DaemonControl {
         workspaceRoot: String.from(wsRoot.view()),
         endpointDir: String.from(epDir.view()),
         compilerDigest: String.from(compDig.view()),
+        inprocLlvm: bridge.isSome(),
         targetOs: targetOsFromTriple(""),
         idleSecs: base.daemon.idleSecs,
         memBudgetMb: base.daemon.maxMemMb,
@@ -1270,6 +1580,7 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
         foregroundBusy: AtomicBool.new(false),
         stopRequested: AtomicBool.new(false),
         state: Mutex.new(DaemonWatchState {
+            activeWorkspace: String.from(wsRoot.view()),
             revision: 1,
             lastActivitySecs: SystemTime.now().unixSecs(),
             watchedFiles: move initialSnap,
@@ -1277,6 +1588,7 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
             prewarmedSummaries: Vec::<FileSummary>.withCapacity(0),
             prewarmRuns: 0,
             requestsServed: 0,
+            activeWorkspaces: 0,
             residentFiles: 0,
             residentMods: 0,
         }),
@@ -1296,11 +1608,18 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
 
     let bgCtrl = ctrl.clone()
     let watcher = Thread.spawn(|| [move bgCtrl] { watchDaemonBackground(bgCtrl) })
-    var cache = newResidentWorkspaceCache(wsRoot.view(), base.daemon.maxMemMb)
+    var pool = newWorkspaceCachePool(base.daemon.maxMemMb)
+    var lastReqInstant = Instant.now()
+    var lastShrinkSecs = SystemTime.now().unixSecs()
 
     loop {
         if ctrl.stopRequested.load() {
             break
+        }
+        let nowSecs = SystemTime.now().unixSecs()
+        if nowSecs >= lastShrinkSecs + 10 || nowSecs < lastShrinkSecs {
+            lastShrinkSecs = nowSecs
+            enforcePoolBudget(mut pool, nowSecs)
         }
         var reqFiles = Vec::<String>.withCapacity(4)
         match readDir(inboxDir.view()) {
@@ -1312,10 +1631,17 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
                     }
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                if !pathIsDirectory(inboxDir.view()) {
+                    break
+                }
+            }
         }
         if reqFiles.len() == 0 {
-            let _ = sleep(Duration.fromMillis(4))
+            // Adaptive poll backoff: 1ms hot (<2s), 8ms warm (<15s), 30ms idle.
+            let idleMs = lastReqInstant.elapsed().asMillis()
+            let sleepMs: U64 = if idleMs < 2000 { 1 } else if idleMs < 15000 { 8 } else { 30 }
+            let _ = sleep(Duration.fromMillis(sleepMs))
             continue
         }
         sortStrings(mut reqFiles)
@@ -1352,10 +1678,11 @@ pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
             }
             match parseJson(rawText.view()) {
                 Ok(val) => {
-                    res = executeDaemonRequest(base, val, ctrl.clone(), mut cache, true, errLogPath.view())
+                    res = executeDaemonRequest(base, val, ctrl.clone(), mut pool, true, errLogPath.view())
                 }
                 Err(_) => {}
             }
+            lastReqInstant = Instant.now()
             let respText = encodeMailboxResponse(
                 reqId,
                 res.exitCode,
@@ -1501,8 +1828,8 @@ fun sendMailboxRequest(
                 ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
             }
         }
-        // Fast fail-open if the daemon died mid-request so the caller falls back cleanly.
-        if elapsedMs > 10000 && (elapsedMs % 500) < 10 {
+        // Fast fail-open if the daemon died mid-request so the caller retries cleanly.
+        if elapsedMs > 2000 && (elapsedMs % 500) < 12 {
             let lockNow = readDaemonLock(endpointDir)
             if !isLockAlive(lockNow, "") {
                 let _ = removeFile(reqPath.view())
@@ -1512,21 +1839,55 @@ fun sendMailboxRequest(
                 }
             }
         }
-        let _ = sleep(Duration.fromMillis(3))
+        let clientSleepMs: U64 = if elapsedMs < 50 { 1 } else if elapsedMs < 500 { 2 } else { 5 }
+        let _ = sleep(Duration.fromMillis(clientSleepMs))
     }
 }
 
-fun spawnBackgroundDaemon(options: CliOptions, wsRoot: Text) -> Bool {
+fun spawnBackgroundDaemon(options: CliOptions, wsRoot: Text, compDig: Text) -> Bool {
+    let daemonBin = resolveBackendWorkerPath(options)
+    if daemonBin.len() > 0 && daemonBin.view().endsWith("zeno-daemon") {
+        var cmd = Command.new(daemonBin.view())
+        cmd.arg("serve")
+        if wsRoot.len() > 0 {
+            cmd.arg(wsRoot)
+        }
+        var digArg = String.from("--compiler-digest=")
+        digArg.push(compDig)
+        cmd.arg(digArg.view())
+        if options.programPath.len() > 0 {
+            let absBin = absolutizePreservingSymlinks(options.programPath.view())
+            var binArg = String.from("--compiler-bin=")
+            binArg.push(absBin.view())
+            cmd.arg(binArg.view())
+        }
+        if options.jobs > 0 {
+            var jobsArg = String.from("--jobs=")
+            jobsArg.pushFormat(options.jobs)
+            cmd.arg(jobsArg.view())
+        }
+        var idleArg = String.from("--idle-secs=")
+        idleArg.pushFormat(options.daemon.idleSecs)
+        cmd.arg(idleArg.view())
+        var memArg = String.from("--max-mem-mb=")
+        memArg.pushFormat(options.daemon.maxMemMb)
+        cmd.arg(memArg.view())
+        match cmd.spawnDetached() {
+            Ok(child) => {
+                let _ = move child
+                return true
+            }
+            Err(_) => {}
+        }
+    }
     if options.programPath.len() == 0 {
         return false
     }
     var cmd = Command.new(options.programPath.view())
     cmd.arg("daemon")
     cmd.arg("start")
-    cmd.arg(wsRoot)
-    if options.cacheDir.len() > 0 {
-        cmd.arg("--cache-dir")
-        cmd.arg(options.cacheDir.view())
+    if wsRoot.len() > 0 {
+        cmd.arg(wsRoot)
     }
     if options.jobs > 0 {
         var jobsArg = String.from("--jobs=")
@@ -1554,7 +1915,7 @@ fun ensureDaemonRunning(options: CliOptions, wsRoot: Text, compDig: Text, epDir:
     if isLockAlive(info, compDig) {
         return true
     }
-    if !spawnBackgroundDaemon(options, wsRoot) {
+    if !spawnBackgroundDaemon(options, wsRoot, compDig) {
         return false
     }
     let start = Instant.now()
@@ -1563,7 +1924,7 @@ fun ensureDaemonRunning(options: CliOptions, wsRoot: Text, compDig: Text, epDir:
         if isLockAlive(next, compDig) {
             return true
         }
-        let _ = sleep(Duration.fromMillis(15))
+        let _ = sleep(Duration.fromMillis(10))
     }
     return false
 }
@@ -1600,7 +1961,7 @@ pub fun tryDispatchViaDaemon(
         return None
     }
     // Standalone single `.zn` files have no package workspace to watch; run them
-    // directly (still using the resident `zeno-backend-worker`) so parallel
+    // directly (still using `zeno-daemon` for backend compilation) so parallel
     // single-file runs do not serialize on a shared parent-directory daemon.
     if options.hasInput && options.input.view().endsWith(".zn") && !options.hasManifest {
         return None
@@ -1614,7 +1975,7 @@ pub fun tryDispatchViaDaemon(
         Err(_) => String.empty()
     }
     let compDig = resolveCompilerDigestForDaemon(options)
-    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), options.cacheDir.view())
+    let epDir = globalDaemonEndpointDir(compDig.view(), options.programPath.view())
     if !ensureDaemonRunning(options, wsRoot.view(), compDig.view(), epDir.view()) {
         return None
     }
@@ -1705,7 +2066,13 @@ pub fun tryDispatchViaDaemon(
     w.endArray()
     w.endObject()
     let reqJson = w.finish()
-    let reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000, true)
+    var reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000, true)
+    if !reply.ok {
+        // Automatic single crash-recovery retry: restart daemon and re-send once.
+        if ensureDaemonRunning(options, wsRoot.view(), compDig.view(), epDir.view()) {
+            reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000, true)
+        }
+    }
     if !reply.ok {
         return None
     }
@@ -1742,7 +2109,7 @@ pub fun runDaemonCommand(options: CliOptions) -> I32 {
     wsOpts.hasInput = true
     let wsRoot = projectRootForOptions(wsOpts)
     let compDig = resolveCompilerDigestForDaemon(wsOpts)
-    let epDir = daemonEndpointDir(wsRoot.view(), compDig.view(), wsOpts.cacheDir.view())
+    let epDir = globalDaemonEndpointDir(compDig.view(), wsOpts.programPath.view())
 
     if action.view() == "stdio" {
         return runDaemonStdio(wsOpts)

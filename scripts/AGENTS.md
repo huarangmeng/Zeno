@@ -4,10 +4,12 @@
 
 ## 各部分职责
 
-- **日常自验证 `dev_verify.sh`**：复用本地种子快速构建独立 CLI（`packages/cli`，内含编译器内核），执行反向检查、编译器自测和可选的定向包测试/规格测试；`--with-runtime` 按依赖顺序先重建运行时归档再构建链接新运行时的 CLI，适合作为修改后的第一道反馈。
+- **日常自验证 `dev_verify.sh`**：复用本地种子快速构建独立 CLI（`packages/cli`，内含编译器内核），执行反向检查、编译器自测与构建流水线回归；`--with-runtime` 按依赖顺序先重建运行时归档再构建链接新运行时的 CLI，适合作为修改后的第一道反馈。
+- **常驻后端构建 `build_daemon.sh`**：构建纯 Zeno 统一常驻服务 `packages/daemon`（`out/dev/zeno-daemon`，进程内直调 `libLLVM-23` 与独占 MCJIT）并执行 `--probe` 自检。
+- **常驻服务回归 `test_daemon.py`**：一站式验证 `zeno-daemon` 单实例多工作区 LRU 复用、进程内 `libLLVM` 编译、Dev 多包动态库拆分、独占 fork 隔离 MCJIT、Dev 多态泛型四模式等价、实时 stderr 流式回传、快照失效与 `stdio` 覆盖层会话。
 - **自举门禁 `verify_bootstrap.sh`**：从种子编译器出发重建运行时与后续各代编译器，验证运行时/编译器的字节级不动点、零 C++ 依赖和运行时 ABI，再通过全量规格、包测试、示例和构建流水线回归，最后发布引导产物。
 - **验收驱动 `run_spec_tests.py`**：按 CLI 契约驱动任意一代编译器运行规格用例、原生包测试（含 `packages/cli` 与 `packages/bench`）和示例，汇总通过率，并可比较两代编译器的诊断输出。
-- **构建流水线回归 `test_build_pipeline.py`**：验证真实项目的增量编译、构建复用、公开接口摘要、对象/查询缓存和失败路径；它覆盖的是编译器驱动的端到端行为，而不是语言语法本身。
+- **构建流水线与增量回归 `test_build_pipeline.py` / `test_compiler_incremental_ir.py` / `test_compiled_package.py` / `test_ai_maintenance.py`**：验证真实项目的增量编译、构建复用、多单元 IR 清单一致性、`.zpkg` 编译包分发与 AI 维护工具协议。
 - **编译遥测**：分阶段耗时与计数器由编译器原生采集并落盘，脚本只负责触发或读取。
 
 已有兼容编译器时，标准库局部改动直接按[测试指南](../docs/reference/TESTING.md)运行相关用例，无需先构建编译器。

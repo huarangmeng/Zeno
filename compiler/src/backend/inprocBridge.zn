@@ -1,0 +1,141 @@
+//! Pure-Zeno in-process RPC bridge (`Condvar` + `Mutex`, zero `trust`) connecting
+//! `compiler/` to `packages/daemon`'s in-process `libLLVM-23` AOT compiler and
+//! owned single-threaded MCJIT test executor.
+//!
+//! Keeps `compiler/` 100% pure Zeno with zero `trust` and zero C++/`libLLVM`
+//! linkage while eliminating the second IPC hop and second background process
+//! whenever compilation runs inside `zeno-daemon`.
+
+use alloc.shared.Shared
+use core.mem.replace
+use std.sync.{Condvar, Mutex, MutexGuard}
+
+pub struct InprocChannelState {
+    pub pendingReq: String
+    pub hasReq: Bool
+    pub resp: String
+    pub hasResp: Bool
+    pub closed: Bool
+}
+
+pub struct InprocRpcChannel {
+    pub callLock: Mutex<Bool>
+    pub state: Mutex<InprocChannelState>
+    pub cond: Condvar
+}
+
+pub struct InprocBackendBridge {
+    pub compileChan: Shared<InprocRpcChannel>
+    pub jitChan: Shared<InprocRpcChannel>
+}
+
+fun makeChannel() -> Option<Shared<InprocRpcChannel>> {
+    let cv = match Condvar.new() {
+        Ok(c) => move c
+        Err(_) => return None
+    }
+    return Some(Shared.new(InprocRpcChannel {
+        callLock: Mutex.new(false),
+        state: Mutex.new(InprocChannelState {
+            pendingReq: String.empty(),
+            hasReq: false,
+            resp: String.empty(),
+            hasResp: false,
+            closed: false,
+        }),
+        cond: move cv,
+    }))
+}
+
+pub fun newInprocBackendBridge() -> Option<InprocBackendBridge> {
+    let cChan = match makeChannel() {
+        Some(c) => move c
+        None => return None
+    }
+    let jChan = match makeChannel() {
+        Some(c) => move c
+        None => return None
+    }
+    return Some(InprocBackendBridge {
+        compileChan: move cChan,
+        jitChan: move jChan,
+    })
+}
+
+pub fun cloneInprocBackendBridge(b: InprocBackendBridge) -> InprocBackendBridge {
+    return InprocBackendBridge {
+        compileChan: b.compileChan.clone(),
+        jitChan: b.jitChan.clone(),
+    }
+}
+
+pub fun cloneInprocBridgeOpt(opt: Option<InprocBackendBridge>) -> Option<InprocBackendBridge> {
+    match opt {
+        Some(b) => return Some(cloneInprocBackendBridge(b))
+        None => return None
+    }
+}
+
+/// Client side (called from `compiler/` workerClient threads): sends a JSON RPC
+/// payload to the in-process `zeno-daemon` LLVM/JIT thread and blocks on `Condvar`
+/// until the response arrives (~5µs handoff, zero polling).
+pub fun callInprocChannel(chan: Shared<InprocRpcChannel>, reqJson: Text) -> Option<String> {
+    let callGuard = chan.callLock.lock()
+    var g = chan.state.lock()
+    if g.closed {
+        MutexGuard.unlock(move g)
+        MutexGuard.unlock(move callGuard)
+        return None
+    }
+    g.pendingReq = String.from(reqJson)
+    g.hasReq = true
+    g.hasResp = false
+    g.resp = String.empty()
+    let _ = chan.cond.notifyAll()
+    while !g.hasResp && !g.closed {
+        let _ = chan.cond.wait(mut g)
+    }
+    var out: Option<String> = None
+    if g.hasResp {
+        let text = replace(mut g.resp, String.empty())
+        g.hasResp = false
+        out = Some(move text)
+    }
+    MutexGuard.unlock(move g)
+    MutexGuard.unlock(move callGuard)
+    return move out
+}
+
+/// Server side (called from `packages/daemon` background LLVM/JIT threads):
+/// blocks on `Condvar` until a request arrives or the channel is closed.
+pub fun takeInprocRequest(chan: Shared<InprocRpcChannel>) -> Option<String> {
+    var g = chan.state.lock()
+    while !g.hasReq && !g.closed {
+        let _ = chan.cond.wait(mut g)
+    }
+    if !g.hasReq {
+        MutexGuard.unlock(move g)
+        return None
+    }
+    let req = replace(mut g.pendingReq, String.empty())
+    g.hasReq = false
+    MutexGuard.unlock(move g)
+    return Some(move req)
+}
+
+/// Server side: delivers a JSON response and wakes the waiting compiler thread.
+pub fun completeInprocRequest(chan: Shared<InprocRpcChannel>, move respJson: String) {
+    var g = chan.state.lock()
+    g.resp = move respJson
+    g.hasResp = true
+    let _ = chan.cond.notifyAll()
+    MutexGuard.unlock(move g)
+}
+
+/// Closes a channel cleanly on daemon shutdown, waking all waiters immediately.
+pub fun closeInprocChannel(chan: Shared<InprocRpcChannel>) {
+    var g = chan.state.lock()
+    g.closed = true
+    let _ = chan.cond.notifyAll()
+    MutexGuard.unlock(move g)
+}

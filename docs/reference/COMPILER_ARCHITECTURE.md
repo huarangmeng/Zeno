@@ -6,7 +6,7 @@ Zeno 编译器是一个用 Zeno 编写的原生程序。理解它要区分两件
 
 ```mermaid
 flowchart TD
-    Input["源码、清单、锁文件、目标和工具链"] --> Daemon["常驻编译服务 zenod（默认自动拉起，命中内存摘要与代次）"]
+    Input["源码、清单、锁文件、目标和工具链"] --> Daemon["统一常驻服务 zeno-daemon（单实例多工作区 LRU 缓存池与代次）"]
     Daemon --> Probe{"构建快照和输出是否有效？"}
     Probe -->|"有效"| Done["返回已有产物"]
     Probe -->|"输入未变，仅需修复输出"| Relink["尝试用已验证对象重新链接"]
@@ -14,7 +14,7 @@ flowchart TD
     Relink -->|"无法恢复"| Packages
     Packages --> Front["根包前端：ItemTree / 摘要恢复，全量增量检查声明与函数体，形成 HIR"]
     Front --> Plan["计算可达项、规划代码生成单元、Dev 多态泛型去重 (polyGeneric)"]
-    Plan -->|"脏单元"| Back["物化/复用 BodyMir → MIR/SSA → LLVM IR / ZMirWire → 常驻 zeno-backend-worker (libLLVM)"]
+    Plan -->|"脏单元"| Back["物化/复用 BodyMir → MIR/SSA → LLVM IR / ZMirWire → 进程内 libLLVM (zeno-daemon)"]
     Plan -->|"干净单元"| Objects["复用已验证对象"]
     Back --> Link["极速链接器 (mold/wild/lld/ld) 按稳定序链接根包、上游 dylib 与运行时（Dev test 默认走 MCJIT 免链接）"]
     Objects --> Link
@@ -31,7 +31,7 @@ flowchart TD
 | HIR（类型化的高层表示） | 引用对应哪个声明、表达式具有什么类型，以及所有权、借用、返回来源、效果与契约检查所得的事实 | 语义分析采用扁平栈与无堆热路径确定泛型实例和可达项。过滤测试按可达闭包懒检查，`check`/`build`/`--release` 全量增量检查。 |
 | MIR / SSA MIR / `ZMirWire` | 显式控制流、赋值、调用、分支与清理边；支持按函数持久化 `BodyMir`（`ZBM1`）、原生块参数 SSA MIR（`ssaMir.zn`）与紧凑二进制 `ZMirWire`（`ZMW1`） | 中端验证控制流、静态化 DropFlag、执行 Dev 多态泛型去重（`polyGeneric.zn`）；后端按目标布局和 ABI 发射 LLVM IR 或直降二进制 `ZMirWire`。 |
 
-Dev 始终自动启用 `-O0`、多态泛型代码共享、常驻编译服务 `zenod`、纯 Zeno 常驻后端 `zeno-backend-worker`（进程内 `libLLVM-23`，缺失或 Windows/ThinLTO 时自动回退 `clang`）、多包动态库拆分缓存（单文件自动静态）与 fork 隔离 MCJIT 测试执行。Release 预设为全平台（macOS / Linux / Windows）统一的 `-O3` + ThinLTO（Linux/Windows 自动选用 `lld`）、完整单态化用户泛型并严格链接 `libzeno-runtime.bc`。编译器拥有的 `CompileConfig` 支持 `-O0/-O1/-O2/-O3/-Os/-Oz` 与 `-flto=thin`/`-fno-lto` 独立覆盖，并纳入后端参数与缓存键。Zeno 的借用、效果、析构规则和布局在进入后端前已完全确定；`compiler/` 本体保持零 `trust`，仅外置工具包 `packages/backend-worker/` 通过 `trust extern "C"` 调用 `libLLVM` C API。
+Dev 始终自动启用 `-O0`、多态泛型代码共享、统一纯 Zeno 常驻服务 `zeno-daemon`（单实例多工作区 LRU 前端缓存 + 进程内 `libLLVM-23` 多线程编译，缺失或 Windows/ThinLTO 时自动回退 `clang`）、多包动态库拆分缓存（单文件自动静态）与独占 fork 隔离 MCJIT 测试执行。Release 预设为全平台（macOS / Linux / Windows）统一的 `-O3` + ThinLTO（Linux/Windows 自动选用 `lld`）、完整单态化用户泛型并严格链接 `libzeno-runtime.bc`。编译器拥有的 `CompileConfig` 支持 `-O0/-O1/-O2/-O3/-Os/-Oz` 与 `-flto=thin`/`-fno-lto` 独立覆盖，并纳入后端参数与缓存键。Zeno 的借用、效果、析构规则和布局在进入后端前已完全确定；`compiler/` 与 `zeno` CLI 本体保持零 `trust`，仅独立常驻包 `packages/daemon/` 通过 `trust extern "C"` 调用 `libLLVM` C API。
 
 ## 四种可复用的结果
 
@@ -46,7 +46,7 @@ Dev 始终自动启用 `-O0`、多态泛型代码共享、常驻编译服务 `ze
 
 ## 调度、常驻服务与确定性
 
-默认 CLI 请求在单进程内的统一调度器（`scheduler.zn`）中协调上游包、函数体检查和后端任务；启用 `zeno daemon` / `-Z daemon=on` 时，纯 Zeno 常驻编译服务 `zenod`（[daemon.zn](../../compiler/src/daemon.zn)）按工作区端点在内存中常驻 `FileSummaryCache` / `ModuleSummaryCache`、运行后台文件监听与单调 `revision`、执行推测预热并受空闲超时与内存上限管控（CI 与自举默认走无守护冷路径）。后端编译与 `-Z test-exec=jit` 测试还可复用常驻邮箱模式的 `zeno-backend-worker`（`--mailbox` / `--jit-mailbox`，POSIX 原子选主与请求认领），消除重复拉起与 `libLLVM` 加载开销。
+常规 CLI 请求默认透明连接统一常驻服务 `zeno-daemon`（[daemon.zn](../../compiler/src/daemon.zn) + [packages/daemon](../../packages/daemon/src/main.zn)），在单实例多工作区 LRU 缓存池（默认上限 6 个热工作区、1024 MiB 内存预算）中维护 `FileSummaryCache` / 原地增量 `ModuleSummaryCache`、后台自适应文件监听与单调 `revision`，并通过纯 Zeno `Condvar` 进程内通道（[inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn)）零二次 IPC 直调 `libLLVM-23` 编译 CGU，同时按需独占托管单个 fork 隔离 MCJIT 子进程执行 Dev 测试；CI 与单文件请求走进程内统一调度器（`scheduler.zn`）直连路径。
 
 上游的“接口就绪”和“对象就绪”是两个时点；下游只在真正要链接时等待所需对象。根包后端按单元流式发射 LLVM IR，交给常驻后端 Worker 批量并行编译或有界队列中的 `clang` 工作者，发射和编译可以重叠。
 
@@ -60,8 +60,8 @@ Dev 始终自动启用 `-O0`、多态泛型代码共享、常驻编译服务 `ze
 |---|---|
 | `check` / `api` | 取得语义结果和公开接口；前者默认启用快照复用并在适用时比对 `Zeno.api`，后者输出或按请求更新接口。均不链接程序。 |
 | `build` | 按请求停在 LLVM IR、对象或最终二进制等产物；显式单单元输出与常规多单元可执行构建走不同后端路径。 |
-| `test` | 选择示例并编译测试入口（harness），然后执行；启用 `-Z test-exec=jit` 时经 `zeno-backend-worker` 在 fork 隔离的 MCJIT 进程中免链接直接运行。测试快照命中可免重新编译，但仍要运行测试程序。 |
-| `daemon` | 启动、查询状态、停止或以 stdio NDJSON 模式运行按工作区隔离的常驻编译服务 `zenod`。 |
+| `test` | 选择示例并编译测试入口（harness），然后执行；Dev 宿主模式默认由 `zeno-daemon` 在 fork 隔离的 MCJIT 子进程中免链接直接运行。测试快照命中可免重新编译，但仍要运行测试程序。 |
+| `daemon` | 启动、查询状态、停止或以 stdio NDJSON 模式运行统一常驻编译服务 `zeno-daemon`。 |
 | `context` / `preview` | 只读复用解析和语义事实，分别查询上下文或检查候选编辑；请求执行受影响测试时在隔离位置运行，不发布候选到生产缓存。 |
 
-**从代码读起：** [CLI 分派](../../compiler/src/main.zn) / [常驻服务](../../compiler/src/daemon.zn) → [会话与快照分支](../../compiler/src/session/run.zn) → [上游包驱动](../../compiler/src/driver/packageBuild.zn) → [声明骨架](../../compiler/src/itemTree.zn)、[模块解析](../../compiler/src/resolve.zn)与[语义检查](../../compiler/src/sema.zn) → [查询复用](../../compiler/src/driver/queryEngine.zn)与[单元规划](../../compiler/src/driver/unitPlan.zn) → [MIR 降级](../../compiler/src/lowerMir.zn)、[BodyMir 缓存](../../compiler/src/bodyMir.zn)、[SSA MIR](../../compiler/src/ssaMir.zn)与[ZMirWire](../../compiler/src/zmirWire.zn) → [Dev 多态泛型](../../compiler/src/polyGeneric.zn)与[泛型共享](../../compiler/src/llvm/genericShare.zn) → [LLVM 发射](../../compiler/src/emitLlvm.zn)、[后端 Worker 客户端](../../compiler/src/backend/workerClient.zn)、[纯 Zeno libLLVM Worker](../../packages/backend-worker/src/main.zn)、[并行对象编译](../../compiler/src/backend/emitPipeline.zn)与[链接](../../compiler/src/backend/link.zn)。查询与调度贯穿多个阶段，这个阅读顺序不是固定执行顺序。
+**从代码读起：** [CLI 分派](../../compiler/src/main.zn) / [常驻服务](../../compiler/src/daemon.zn) → [会话与快照分支](../../compiler/src/session/run.zn) → [上游包驱动](../../compiler/src/driver/packageBuild.zn) → [声明骨架](../../compiler/src/itemTree.zn)、[模块解析](../../compiler/src/resolve.zn)与[语义检查](../../compiler/src/sema.zn) → [查询复用](../../compiler/src/driver/queryEngine.zn)与[单元规划](../../compiler/src/driver/unitPlan.zn) → [MIR 降级](../../compiler/src/lowerMir.zn)、[BodyMir 缓存](../../compiler/src/bodyMir.zn)、[SSA MIR](../../compiler/src/ssaMir.zn)与[ZMirWire](../../compiler/src/zmirWire.zn) → [Dev 多态泛型](../../compiler/src/polyGeneric.zn)与[泛型共享](../../compiler/src/llvm/genericShare.zn) → [LLVM 发射](../../compiler/src/emitLlvm.zn)、[进程内后端桥](../../compiler/src/backend/inprocBridge.zn)、[后端客户端](../../compiler/src/backend/workerClient.zn)、[统一纯 Zeno Daemon](../../packages/daemon/src/main.zn)、[并行对象编译](../../compiler/src/backend/emitPipeline.zn)与[链接](../../compiler/src/backend/link.zn)。查询与调度贯穿多个阶段，这个阅读顺序不是固定执行顺序。

@@ -2087,9 +2087,9 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     rt_bc_src = zeno.parent / "libzeno-runtime.bc"
     if rt_bc_src.is_file():
         (ws / "bin" / "libzeno-runtime.bc").symlink_to(rt_bc_src)
-    worker_src = zeno.parent / "zeno-backend-worker"
-    if worker_src.is_file():
-        (ws / "bin" / "zeno-backend-worker").symlink_to(worker_src)
+    daemon_src = zeno.parent / "zeno-daemon"
+    if daemon_src.is_file():
+        (ws / "bin" / "zeno-daemon").symlink_to(daemon_src)
     # Copy stdlib sources into isolated workspace so discoverBuiltinRoot finds ws/lib/zeno.
     repo_stdlib = Path(__file__).resolve().parent.parent / "lib" / "zeno"
     ws_stdlib = ws / "lib" / "zeno"
