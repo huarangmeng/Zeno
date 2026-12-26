@@ -1,8 +1,10 @@
 """Evaluate discovery-index invalidation on a copy of the compiler package (not a server)."""
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import resource
@@ -108,19 +110,78 @@ class Probe:
         return self.response, dict(path="projected", root_files_submitted=len(needed), invalidated=len(dirty))
 
 
+class ResidentProbe(Probe):
+    """A separate native compiler process for each fixed package/manifest."""
+    def __init__(self, helper, mode, sessions, exe, pkg, scratch, jobs):
+        scratch.mkdir()
+        super().__init__(exe, pkg, scratch, jobs)
+        self.helper, self.mode, self.sessions = helper, mode, sessions
+        self.workers, self.counters, self.peak_rss = {}, [], {}
+
+    def finish_worker(self, pkg, worker):
+        worker.stdin.close()
+        _, status, usage = os.wait4(worker.pid, 0)
+        worker.returncode = os.waitstatus_to_exitcode(status)
+        key = "root" if pkg == self.pkg else "projection"
+        self.peak_rss[key] = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        if worker.returncode:
+            raise RuntimeError(f"{self.mode} {key} exited with {worker.returncode}")
+
+    def outline(self, pkg, cache):
+        worker = self.workers.get(pkg)
+        if worker is None:
+            worker = self.sessions.enter_context(subprocess.Popen(
+                [self.helper, self.exe, pkg, cache, self.mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+            self.sessions.callback(self.finish_worker, pkg, worker)
+            if worker.stdout.readline() != b"ready\n":
+                raise RuntimeError(f"resident {self.mode}: initialization failed for {pkg}")
+            self.workers[pkg] = worker
+        worker.stdin.write(b"?")
+        worker.stdin.flush()
+        message = json.loads(worker.stdout.readline())
+        result = message.pop("outline")
+        if self.mode == "artifacts" and not message["packageSummariesReused"]:
+            raise ValueError("resident probe did not use retained package summaries")
+        self.counters.append(message)
+        return result
+
+
+def check_fixed_inputs(helper, exe, pkg, cache):
+    for name in ("Zeno.toml", "Zeno.lock"):
+        path = pkg / name
+        original = path.read_bytes() if path.exists() else None
+        try:
+            with subprocess.Popen([helper, exe, pkg, cache, "source"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                if proc.stdout.readline() != b"ready\n":
+                    raise ValueError("failed to initialize input invalidation check")
+                path.write_bytes((original or b"") + b"\n# changed\n")
+                out, err = proc.communicate(b"?", timeout=15)
+                if proc.returncode != 3 or out or b"package inputs changed" not in err:
+                    raise ValueError(f"native process accepted a stale {name}")
+        finally:
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--cycles", type=int, default=4)
     p.add_argument("--jobs", type=int, default=8)
+    p.add_argument("--resident-exe", type=Path, help="also compare native source and retained-artifact workers (8 jobs)")
     args = p.parse_args()
     if args.cycles < 1 or not 1 <= args.jobs <= 32:
         p.error("need positive cycles and 1..32 jobs")
     exe = args.compiler.resolve(strict=True)
+    if args.resident_exe and args.jobs != 8:
+        p.error("native comparison uses eight jobs")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     rows = []
-    with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as tmp:
+    with tempfile.TemporaryDirectory(dir=args.output.parent.resolve()) as tmp, ExitStack() as sessions:
         work = Path(tmp)
         pkg = work / "compiler"
         shutil.copytree(ROOT / "compiler/src", pkg / "src")
@@ -142,6 +203,9 @@ def main():
         second = pkg / "src/m3Second.zn"
         second.write_text(imports)
         probe = Probe(exe, pkg, work, args.jobs)
+        native = {mode: ResidentProbe(args.resident_exe.resolve(strict=True), mode, sessions,
+                                      exe, pkg, work / mode, args.jobs)
+                  for mode in ("source", "artifacts") if args.resident_exe}
         upstream = "zeno.m3Provider."
         downstream = "zeno.m3Consumer.consume"
 
@@ -165,6 +229,14 @@ def main():
             if result != reference:
                 raise ValueError(f"module projection disagrees with independent full outline: {label}")
             rows.append(dict(edit=label, ms=elapsed, reference_ms=ref_ms, oracle_first=bool((cycle + slot) % 2), **counts))
+            for mode in (reversed(native) if (cycle + slot) % 2 else native):
+                lane = native[mode]
+                lane.counters.clear()
+                (actual, route), ms = timed(lane.update)
+                if actual != reference or route != counts:
+                    mismatch = [k for k in reference if actual.get(k) != reference[k]]
+                    raise ValueError(f"resident {mode} mismatch at {label}: {mismatch}, {route} vs {counts}")
+                rows[-1][mode] = dict(ms=ms, requests=lane.counters.copy())
             return {x["symbol"]: x for x in result["items"]}
 
         items = measure("cold")
@@ -211,12 +283,31 @@ def main():
             raise ValueError("missed package-wide implementation conflict")
         if probe.outline(probe.project, probe.cache)["queryStatus"] != "ok" or rows[-1]["path"] != "changed-graph":
             raise ValueError("expected the isolated projection to miss the conflict before fallback")
+        if native:
+            second.write_text("use std.path.PathBuf\nimpl Eq for PathBuf {\n"
+                              "    fun eq(self, other: PathBuf) -> Bool { return true }\n}\n")
+            measure("overlapping-builtin-impl")
+            if not any("overlapping implementation" in d["message"] and "PathBuf" in d["message"]
+                       for d in probe.response["diagnostics"]):
+                raise ValueError("retained builtin implementation did not participate in coherence checking")
+            second.write_text(imports)
+            measure("builtin-conflict-repair")
+            if probe.response["queryStatus"] != "ok":
+                raise ValueError("stale builtin conflict after repair")
+            check_fixed_inputs(args.resident_exe.resolve(), exe, pkg, work / "guard-cache")
     summary = {k: summarize([r for r in rows if r["edit"] == k]) for k in sorted({r["edit"] for r in rows})}
+    if native:
+        for edit in summary:
+            for mode in native:
+                summary[edit][mode] = summarize([r[mode] for r in rows if r["edit"] == edit])
     scale = 1 if sys.platform == "darwin" else 1024
     meta = dict(host=platform.platform(), compiler_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
                 jobs=args.jobs, cycles=args.cycles,
                 probe_peak_rss_bytes=scale * resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                 max_child_rss_bytes=scale * resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    if args.resident_exe:
+        meta["resident_sha256"] = hashlib.sha256(args.resident_exe.read_bytes()).hexdigest()
+        meta["resident_worker_peak_rss_bytes"] = {mode: lane.peak_rss for mode, lane in native.items()}
     args.output.write_text(json.dumps(dict(meta=meta, summary=summary, samples=rows), indent=2) + "\n")
     print(json.dumps(summary, indent=2))
 

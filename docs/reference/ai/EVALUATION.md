@@ -116,3 +116,19 @@ ZENO_STDLIB_FROM_SOURCE=1 python3 -B scripts/bench_ai_module_updates.py \
 驱动读取副本中所有生产源文件的字节和清单，比较前后版本。它从 `outline --module-graph` 取改动模块和传递使用者，再把这些模块所需的上游放进一个临时包，交给同一个编译器解析。成功时按原模块顺序替换受影响的声明。文件集合、清单、导入图或实现记录变化，以及局部解析报错等情况，走完整解析；已有实现的模块受影响也保守回退。候选和对照使用独立空缓存起步，均不预跑 `check`。计时包含源文件扫描、物化临时包、编译器进程、JSON 解码和索引更新；只测大纲更新，不包含编辑器 IPC。每次更新与独立整包 CLI 的**全部**字段逐项比较，含错误诊断、次序和字节位置。
 
 在编译器包中加入一对独立的生产者和消费者，用公开类型别名的改变检查未编辑消费者的签名。另编辑真实的入口模块和解析器实现模块，比较上游很多和需要全包检查的情况。两个互不导入的模块为同一类型提供同一接口实现时，局部包可能成功而整个包失败；这条反例必须同时观察到局部成功与全包的重叠实现诊断。它说明直接导入图有哪些信息不足，不是增量索引对任意编辑等价的证明。该实验固定内建库与工具链，只支持当前编译器包的单写者回放，不作为编辑器服务发布。
+
+### 区分进程复用与上游声明复用
+
+用同一提交的 Release 编译器构建[原生测量程序](../../../scripts/probes/residentOutline/src/main.zn)，再复跑相同的模块编辑：
+
+```sh
+out/release/zeno build scripts/probes/residentOutline --release --jobs 8 \
+  --cache-dir out/resident-build -o out/residentOutline
+ZENO_STDLIB_FROM_SOURCE=1 python3 -B scripts/bench_ai_module_updates.py \
+  --compiler out/release/zeno --resident-exe out/residentOutline --jobs 8 \
+  --cycles 20 --output out/ai-m3/resident-upstream.json
+```
+
+每轮以独立整包 CLI 为准。模块投影分别用独立 CLI、保留进程但从源码解析的原生程序、保留进程且复用内建包产物的原生程序执行。后两者通过管道接收同一种请求，调用 CLI 的声明处理与输出代码；两者的执行顺序轮换。首次创建工作进程和初始化包产物计入触发它的请求。整包与投影各有独立进程，未编辑的索引命中不发原生请求。耗时含文件扫描、材料准备、进程通信及 JSON 解码，正确性比较不计时。
+
+复用的是内存中的包产物（含文件、类型、函数和实现摘要）；当前根包的符号表和实现冲突检查仍逐次重建。用每次的 `filesParsed`、`fileSummariesReused`、`restoredDecls` 检查实际命中。把根包对 `std.path.PathBuf` 的重复 `Eq` 实现当作负例：错误及指向旧实现的位置均须与源码模式相同，删除重复实现后错误须消失。测量期间固定编译器、内建库和包清单，仅编辑根包生产源码；原生程序不支持工作区或普通上游依赖，清单或锁文件变化需要重新建立会话。该程序不提供面向工作区的后台服务。
