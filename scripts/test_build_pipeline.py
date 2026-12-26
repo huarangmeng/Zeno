@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -2537,6 +2538,70 @@ def decoupled_cgu_module_first_and_link_skip(zeno, root):
     assert int(run([out_bin]).stdout.strip()) == base_out + 150
 
 
+def sdk_seed_uses_workspace_sources(zeno: Path, root: Path):
+    """Installed SDK seeds must not shadow workspace lib/zeno or reuse stale SDK packages."""
+    triple = {
+        ("Darwin", "arm64"): "aarch64-apple-darwin",
+        ("Darwin", "x86_64"): "x86_64-apple-darwin",
+        ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+        ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+        ("Windows", "AMD64"): "x86_64-pc-windows-gnu",
+    }.get((platform.system(), platform.machine()))
+    if triple is None:
+        raise AssertionError(f"unsupported host for SDK seed test: {platform.system()} {platform.machine()}")
+    packages = ("core", "runtime", "alloc", "std")
+    workspace = root / "workspace"
+    workspace_stdlib = workspace / "lib/zeno"
+    sdk = workspace / "sdk"
+    sdk_stdlib = sdk / "sources/stdlib"
+    target = sdk / "targets" / triple
+    (sdk / "bin").mkdir(parents=True)
+    (sdk / "toolchain.toml").write_text("layout = 1\n")
+    target.mkdir(parents=True)
+    (target / "target.toml").write_text(f'triple = "{triple}"\n')
+    for name in packages:
+        src = ROOT / "lib/zeno" / name
+        for base in (workspace_stdlib, sdk_stdlib):
+            dst = base / name
+            dst.mkdir(parents=True)
+            shutil.copytree(src / "src", dst / "src")
+            for filename in ("Zeno.toml", "Zeno.api", "Zeno.lock"):
+                if (src / filename).is_file():
+                    shutil.copy2(src / filename, dst / filename)
+        fake = target / "packages" / (name + ".zpkg")
+        fake.mkdir(parents=True)
+        shutil.copy2(sdk_stdlib / name / "Zeno.toml", fake / "Zeno.toml")
+        (fake / "source.id").write_text("00000000000000000000000000000000\n")
+    sdk_zeno = sdk / "bin" / zeno.name
+    shutil.copy2(zeno, sdk_zeno)
+    env = dict(os.environ)
+    env.pop("ZENO_STDLIB_FROM_SOURCE", None)
+    env["ZENO_CACHE_DIR"] = str(root / "cache")
+    env["ZENO_DAEMON_DIR"] = str(root / "daemons")
+    runtime_ll = root / "runtime.ll"
+    proc = subprocess.run(
+        [sdk_zeno, "build", workspace_stdlib / "runtime", "--emit", "llvm-ir",
+         "--cache-dir", root / "runtime-cache", "-o", runtime_ll],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert runtime_ll.is_file()
+    app = workspace / "app"
+    (app / "src").mkdir(parents=True)
+    (app / "Zeno.toml").write_text(
+        '[package]\nname = "app"\nkind = "application"\n[dependencies]\nstd = "builtin"\n')
+    (app / "src/main.zn").write_text('use std.io\npub fun main() { io.println("ok") }\n')
+    stats = root / "app-stats.json"
+    env["ZENO_STATS_JSON"] = str(stats)
+    proc = subprocess.run(
+        [sdk_zeno, "build", app, "--emit", "llvm-ir",
+         "--cache-dir", root / "app-cache", "-o", root / "app.ll"],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    data = json.loads(stats.read_text())
+    assert data["packages_compiled"] >= 2, data
+    assert data["package_objects_compiled"] == 0, data
+
+
 def release_o3_thinlto_runtime_bitcode(zeno: Path, root: Path):
     """Verify Release -O3 + ThinLTO + runtime .bc emission/linking and native --emit obj."""
     app = root / "relApp"
@@ -2612,6 +2677,7 @@ def main():
         decoupled_cgu_module_first_and_link_skip,
         upstream_package_continuous_incremental_and_multi_unit,
         dual_domain_package_local_build_and_global_query_cache,
+        sdk_seed_uses_workspace_sources,
         separate_package_dep_interface_cutoff_and_propagation,
         separate_package_sibling_generic_dedup_and_vtable,
         separate_package_stdlib_cross_project_reuse,
