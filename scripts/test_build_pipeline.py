@@ -1310,15 +1310,18 @@ def p3_telemetry_and_stats(zeno, root):
     st_txt = run([zeno, "stats", "--cache-dir", cache, "--format", "text"]).stdout
     assert "files:" in st_txt and "functions:" in st_txt, st_txt
 
-    # Edit 1 function: dirty unit must materialize its peer functions while reusing semantic checks.
+    # Edit 1 function: ItemTree early-cutoff avoids rebuilding declarations, and
+    # position-independent BodyMir restores peer functions in the dirty unit with
+    # zero AST/HIR re-materialization while reusing semantic checks.
     main_zn.write_text(main_zn.read_text().replace("return x + 131", "return x + 231"))
     run([zeno, "build", src, "--jobs", "4", "--cache-dir", cache,
          "--stats-json", stats_inc, "-o", out_bin])
     st2 = json.loads(stats_inc.read_text())
     assert st2["files_parsed"] == 1, st2
+    assert st2["declarations_rebuilt"] == 0, st2
     assert st2["objects_compiled"] == 1 and st2["objects_reused"] == 15, st2
     assert st2["functions_checked"] == 1, st2
-    assert st2["functions_materialized"] > 0, st2
+    assert st2["functions_materialized"] == 0, st2
     assert st2["functions_reused"] > 500, st2
 
 

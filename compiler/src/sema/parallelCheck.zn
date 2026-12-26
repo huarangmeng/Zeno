@@ -49,6 +49,7 @@ use zeno.scheduler.BuildScheduler
 use zeno.sema.decls.lowerAllModules
 use zeno.sema.decls.newSemaState
 use zeno.sema.expr.{lowerParsedPendingBody, lowerPendingBodies, lowerPendingConsts}
+use zeno.sema.hirReachability.runDemandMonomorphizationAndReachability
 use zeno.sema.state.{
     BodyReuse, FnMeta, ImmutableSemaBase, MemberDeclInfo, MethodInfo, MonoRequest, MonoScratch,
     PendingBody, PendingConst, SemaState,
@@ -1584,6 +1585,45 @@ pub fun lowerPendingBodiesWithScheduler(
     )
 }
 
+/// Phase 1.5 Reachable-First (`--lazy` / `test --filter`) body checking entrypoint:
+/// lowers pending constants, then marks all uncached pending bodies as deferred
+/// (`BodyReuse.Restored` + `restoredIncompleteMono = true`) so demand-driven
+/// `runDemandMonomorphizationAndReachability` parses and checks ONLY functions
+/// transitively reachable from the selected entry or test filter seeds.
+pub fun lowerPendingBodiesLazy(
+    mut state: SemaState,
+    mut package: ResolvedPackage,
+) {
+    let bodyStart = Instant.now()
+    let constStart = Instant.now()
+    lowerPendingConsts(mut state, mut package)
+    state.timings.constNanos = constStart.elapsed().nanos
+
+    let fnCount = state.hir.functions.len()
+    while state.bodyReuse.len() < fnCount {
+        state.bodyReuse.push(BodyReuse.Full)
+    }
+    while state.restoredIncompleteMono.len() < fnCount {
+        state.restoredIncompleteMono.push(false)
+    }
+    var reusedCount: USize = 0
+    for i in 0..state.pendingBodies.len() {
+        let fnId = state.pendingBodies.at(i).fnId as USize
+        if fnId >= fnCount {
+            continue
+        }
+        if state.bodyReuse.at(fnId) == BodyReuse.Restored {
+            reusedCount += 1
+        } else {
+            let _ = state.bodyReuse.replaceAt(fnId, BodyReuse.Restored)
+            let _ = state.restoredIncompleteMono.replaceAt(fnId, true)
+        }
+    }
+    state.timings.checkedBodies = 0
+    state.timings.reusedBodies = reusedCount
+    state.timings.bodyNanos = bodyStart.elapsed().nanos
+}
+
 example parallelBodyCheckMatchesSequentialDeterministically {
     var source = String.from("struct Pair<T> {{\n    first: T\n    second: T\n}}\n")
     source.push("fun id<T>(x: T) -> T {{ return x }}\n")
@@ -1651,4 +1691,50 @@ example parallelBodyCheckMatchesSequentialDeterministically {
         }
         expect stSeq.fnMetas.at(fi).calls.len() == stPar.fnMetas.at(fi).calls.len()
     }
+}
+
+example lazyBodyCheckSkipsUnreachableDeadFunctions {
+    var source = String.from("fun liveHelper(x: I64) -> I64 {{ return x + 1 }}\n")
+    source.push("fun deadUnused(x: I64) -> I64 {{ return x * 2 }}\n")
+    source.push("pub fun main() -> I32 {{ let _ = liveHelper(41)\n return 0 }}\n")
+
+    var req = defaultResolveRequest("examples/hello.zn", true)
+    req.builtinLibRoot = String.from("lib/zeno")
+    req.stopAtBuiltinPackage = String.from("core")
+    req.overlays.push(SourceOverlay {
+        path: String.from("examples/hello.zn"),
+        text: String.from(source.view()),
+    })
+    var res = resolvePackage(req)
+    expect res.hasPackage
+    var pkgLazy = move res.package
+    var opts = defaultSemaOptions()
+    opts.lazyCheck = true
+    var st = newSemaState(pkgLazy, opts)
+    lowerAllModules(mut st, mut pkgLazy)
+    for fi in 0..st.hir.functions.len() {
+        if st.hir.functions.at(fi).name.view() == "main" {
+            st.hir.hasEntryFn = true
+            st.hir.entryFnId = U32.truncate(fi as U64)
+            break
+        }
+    }
+    lowerPendingBodiesLazy(mut st, mut pkgLazy)
+    runDemandMonomorphizationAndReachability(mut st, mut pkgLazy, opts)
+
+    expect st.diagnostics.len() == 0
+    var liveChecked = false
+    var deadSkipped = false
+    for fi in 0..st.hir.functions.len() {
+        let f = st.hir.functions.at(fi)
+        if f.name.view() == "liveHelper" {
+            liveChecked = fi < st.hir.reachable.len() && st.hir.reachable.at(fi) &&
+                st.bodyReuse.at(fi) != BodyReuse.Restored
+        } else if f.name.view() == "deadUnused" {
+            deadSkipped = (fi >= st.hir.reachable.len() || !st.hir.reachable.at(fi)) &&
+                st.bodyReuse.at(fi) == BodyReuse.Restored
+        }
+    }
+    expect liveChecked
+    expect deadSkipped
 }

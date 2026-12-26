@@ -1,0 +1,981 @@
+//! Phase 1.1: Body-free, offset-free declaration skeleton (`ItemTree`) and
+//! declaration-level early cutoff for `ModuleSummary` reuse.
+//!
+//! `ItemTree` strips function/method/destroy/example bodies, comments, and
+//! source byte offsets, hashing only the declaration surface (file annotations,
+//! `use` imports, declaration headers, signatures, types, fields, variants,
+//! constants, statics, impl headers, and member signatures).
+//!
+//! When an edit touches only function bodies or trivia, `itemTreeHash` stays
+//! identical, allowing `resolve` and `sema/decls` to reuse the cached
+//! `ModuleSummary` after rebinding fresh spans and body ranges/hashes from
+//! `FileSummary` without rebuilding AST declarations.
+
+use zeno.ast.{AstArena, Parameter, SourceFile, noBlock}
+use zeno.diag.{FileId, Span}
+use zeno.hir.{LoadedModule}
+use zeno.lex.{TokenKind, lexSource, tokenKindName}
+use zeno.parse.parseSource
+use zeno.stableId.{Digest256, fingerprintText}
+use zeno.summaryTypes.{
+    FileDeclSummary, FilePlanMember, FileSummary, ModFnSummary, ModuleSummary, emptyFileSummary,
+    emptyModuleSummary, summaryZeroSpan,
+}
+
+pub struct ItemTreeImport {
+    pub pathNames: Vec<String>
+    pub hasGroup: Bool
+    pub groupNames: Vec<String>
+}
+
+pub struct ItemTreeMember {
+    pub kind: U8
+    pub name: String
+    pub hasBody: Bool
+    pub headerHash: String
+}
+
+pub struct ItemTreeItem {
+    pub kind: U8
+    pub name: String
+    pub hasBody: Bool
+    pub headerHash: String
+    pub members: Vec<ItemTreeMember>
+}
+
+pub struct ItemTree {
+    pub targetOs: U8
+    pub osExcluded: Bool
+    pub hasCompositions: Bool
+    pub fileAnnotationHashes: Vec<String>
+    pub imports: Vec<ItemTreeImport>
+    pub items: Vec<ItemTreeItem>
+}
+
+fun computeTokenSliceHashInner(
+    sourceText: Text,
+    startByte: USize,
+    endByte: USize,
+    stopAtLBrace: Bool,
+) -> String {
+    if startByte >= endByte || endByte > sourceText.len() {
+        return String.empty()
+    }
+    let slice = sourceText.slice(startByte, endByte)
+    let lexed = lexSource(0, slice)
+    if !lexed.accepted() {
+        let full = fingerprintText(slice)
+        return String.from(full.view().slice(0, 32))
+    }
+    var d = Digest256.new()
+    var prevWasNewline = false
+    var emittedAny = false
+    var pendingNewline = false
+    for i in 0..lexed.tokens.len() {
+        let tok = lexed.tokens.at(i)
+        if tok.kind == TokenKind.EndOfFile {
+            break
+        }
+        if stopAtLBrace && tok.kind == TokenKind.LBrace {
+            break
+        }
+        if tok.kind == TokenKind.DocComment || tok.kind == TokenKind.ModuleDocComment {
+            continue
+        }
+        if tok.kind == TokenKind.Newline {
+            if emittedAny && !prevWasNewline {
+                pendingNewline = true
+            }
+            prevWasNewline = true
+            continue
+        }
+        prevWasNewline = false
+        if pendingNewline && tok.kind != TokenKind.RBrace {
+            d.updateField("\n")
+        }
+        pendingNewline = false
+        let suppressAfterBrace = tok.kind == TokenKind.LBrace
+        d.updateField(tokenKindName(tok.kind))
+        if tok.kind == TokenKind.Identifier || tok.kind == TokenKind.Label {
+            d.updateField(tok.text.view())
+        } else if tok.kind == TokenKind.IntegerLiteral || tok.kind == TokenKind.FloatLiteral ||
+            tok.kind == TokenKind.CharLiteral {
+            d.updateField(tok.raw.view())
+        } else if tok.kind == TokenKind.StringLiteral {
+            d.updateU64(tok.parts.len() as U64)
+            for p in 0..tok.parts.len() {
+                let part = tok.parts.at(p)
+                d.updateBool(part.interpolation)
+                d.updateField(part.text.view())
+                d.updateField(part.format.view())
+            }
+        }
+        emittedAny = !suppressAfterBrace
+    }
+    let hex = d.finishHex()
+    return String.from(hex.view().slice(0, 32))
+}
+
+/// Computes a 128-bit digest over significant tokens inside `sourceText[startByte..endByte]`.
+/// Line/block comments and doc comments are ignored; consecutive newlines are collapsed
+/// and leading/trailing newlines inside `{ ... }` are ignored.
+pub fun tokenSliceHash(sourceText: Text, startByte: USize, endByte: USize) -> String {
+    return computeTokenSliceHashInner(sourceText, startByte, endByte, false)
+}
+
+fun computeTokenSliceHash(sourceText: Text, startByte: USize, endByte: USize) -> String {
+    return tokenSliceHash(sourceText, startByte, endByte)
+}
+
+/// Computes a 128-bit token-normalized digest over `sourceText[startByte..endByte]`,
+/// stopping immediately before the first `{` token (`TokenKind.LBrace`).
+/// Comments, doc comments, and formatting newlines are ignored so `interface`
+/// and `impl` header digests stay invariant to member filtering or body edits.
+pub fun computeTokenSliceHashUntilLBrace(
+    sourceText: Text,
+    startByte: USize,
+    endByte: USize,
+) -> String {
+    return computeTokenSliceHashInner(sourceText, startByte, endByte, true)
+}
+
+/// Extracts a body-free, offset-free declaration skeleton from a parsed,
+/// OS-filtered `LoadedModule`.
+pub fun extractItemTree(module: LoadedModule, targetOs: U8) -> ItemTree {
+    let arena = module.arena
+    let ast = module.ast
+    let src = module.sourceText.view()
+
+    var fileAnnHashes = Vec::<String>.withCapacity(ast.annotations.len())
+    for ai in 0..ast.annotations.len() {
+        let ann = ast.annotations.at(ai)
+        fileAnnHashes.push(computeTokenSliceHash(src, ann.span.begin.byte, ann.span.end.byte))
+    }
+
+    var imports = Vec::<ItemTreeImport>.withCapacity(ast.uses.len())
+    for u in 0..ast.uses.len() {
+        let decl = ast.uses.at(u)
+        var pathNames = Vec::<String>.withCapacity(decl.path.len())
+        for p in 0..decl.path.len() {
+            pathNames.push(String.from(decl.path.at(p).name.view()))
+        }
+        var groupNames = Vec::<String>.withCapacity(decl.group.len())
+        for g in 0..decl.group.len() {
+            groupNames.push(String.from(decl.group.at(g).name.view()))
+        }
+        imports.push(ItemTreeImport {
+            pathNames: move pathNames,
+            hasGroup: decl.hasGroup,
+            groupNames: move groupNames,
+        })
+    }
+
+    var items = Vec::<ItemTreeItem>.withCapacity(ast.items.len())
+    var hasCompositions = false
+    for itemIndex in 0..ast.items.len() {
+        let itemId = ast.items.at(itemIndex)
+        let item = arena.item(itemId)
+        var kind: U8 = 10
+        var name = String.empty()
+        var hasBody = false
+        var headerHash = String.empty()
+        var members = Vec::<ItemTreeMember>.withCapacity(0)
+
+        match item.declaration {
+            .Function(function) => {
+                kind = 0
+                name = String.from(function.signature.name.name.view())
+                if function.hasBody && function.body != noBlock &&
+                    function.body < arena.blocks.len() {
+                    let bSpan = arena.block(function.body).span
+                    hasBody = true
+                    headerHash = computeTokenSliceHash(src, item.span.begin.byte, bSpan.begin.byte)
+                } else {
+                    headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+                }
+            }
+            .Record(record) => {
+                kind = 1
+                name = String.from(record.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Enum(enumeration) => {
+                kind = 2
+                name = String.from(enumeration.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Interface(interfaceDecl) => {
+                kind = 3
+                name = String.from(interfaceDecl.name.name.view())
+                headerHash = computeTokenSliceHashUntilLBrace(
+                    src,
+                    item.span.begin.byte,
+                    item.span.end.byte,
+                )
+                members = Vec::<ItemTreeMember>.withCapacity(interfaceDecl.members.len())
+                for mi in 0..interfaceDecl.members.len() {
+                    let member = interfaceDecl.members.at(mi)
+                    match member.kind {
+                        .AssociatedType(assoc) => {
+                            members.push(ItemTreeMember {
+                                kind: 0,
+                                name: String.from(assoc.name.name.view()),
+                                hasBody: false,
+                                headerHash: computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    member.span.end.byte,
+                                ),
+                            })
+                        }
+                        .Function(function) => {
+                            var mHasBody = false
+                            var mHash = String.empty()
+                            if function.hasBody && function.body != noBlock &&
+                                function.body < arena.blocks.len() {
+                                let bSpan = arena.block(function.body).span
+                                mHasBody = true
+                                mHash = computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    bSpan.begin.byte,
+                                )
+                            } else {
+                                mHash = computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    member.span.end.byte,
+                                )
+                            }
+                            members.push(ItemTreeMember {
+                                kind: 1,
+                                name: String.from(function.signature.name.name.view()),
+                                hasBody: mHasBody,
+                                headerHash: move mHash,
+                            })
+                        }
+                    }
+                }
+            }
+            .Impl(implementation) => {
+                kind = 4
+                headerHash = computeTokenSliceHashUntilLBrace(
+                    src,
+                    item.span.begin.byte,
+                    item.span.end.byte,
+                )
+                members = Vec::<ItemTreeMember>.withCapacity(implementation.members.len())
+                for mi in 0..implementation.members.len() {
+                    let member = implementation.members.at(mi)
+                    match member.kind {
+                        .Function(function) => {
+                            var mHasBody = false
+                            var mHash = String.empty()
+                            if function.hasBody && function.body != noBlock &&
+                                function.body < arena.blocks.len() {
+                                let bSpan = arena.block(function.body).span
+                                mHasBody = true
+                                mHash = computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    bSpan.begin.byte,
+                                )
+                            } else {
+                                mHash = computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    member.span.end.byte,
+                                )
+                            }
+                            members.push(ItemTreeMember {
+                                kind: 1,
+                                name: String.from(function.signature.name.name.view()),
+                                hasBody: mHasBody,
+                                headerHash: move mHash,
+                            })
+                        }
+                        .Constant(constant) => {
+                            members.push(ItemTreeMember {
+                                kind: 2,
+                                name: String.from(constant.name.name.view()),
+                                hasBody: false,
+                                headerHash: computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    member.span.end.byte,
+                                ),
+                            })
+                        }
+                        .TypeAlias(alias) => {
+                            members.push(ItemTreeMember {
+                                kind: 3,
+                                name: String.from(alias.name.name.view()),
+                                hasBody: false,
+                                headerHash: computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    member.span.end.byte,
+                                ),
+                            })
+                        }
+                        .Destroy(destroyDecl) => {
+                            var dHasBody = false
+                            var dHash = String.empty()
+                            if destroyDecl.body != noBlock &&
+                                destroyDecl.body < arena.blocks.len() {
+                                let bSpan = arena.block(destroyDecl.body).span
+                                dHasBody = true
+                                dHash = computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    bSpan.begin.byte,
+                                )
+                            } else {
+                                dHash = computeTokenSliceHash(
+                                    src,
+                                    member.span.begin.byte,
+                                    member.span.end.byte,
+                                )
+                            }
+                            members.push(ItemTreeMember {
+                                kind: 4,
+                                name: String.from("destroy"),
+                                hasBody: dHasBody,
+                                headerHash: move dHash,
+                            })
+                        }
+                    }
+                }
+            }
+            .TypeAlias(alias) => {
+                kind = 5
+                name = String.from(alias.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Constant(constant) => {
+                kind = 6
+                name = String.from(constant.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Static(staticDecl) => {
+                kind = 7
+                name = String.from(staticDecl.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Foreign(foreign) => {
+                kind = 8
+                name = String.from(foreign.signature.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Composition(composition) => {
+                hasCompositions = true
+                kind = 9
+                name = String.from(composition.name.name.view())
+                headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+            }
+            .Example(exampleDecl) => {
+                kind = 10
+                name = String.from(exampleDecl.name.name.view())
+                if exampleDecl.body != noBlock && exampleDecl.body < arena.blocks.len() {
+                    let bSpan = arena.block(exampleDecl.body).span
+                    hasBody = true
+                    headerHash = computeTokenSliceHash(src, item.span.begin.byte, bSpan.begin.byte)
+                } else {
+                    headerHash = computeTokenSliceHash(src, item.span.begin.byte, item.span.end.byte)
+                }
+            }
+        }
+
+        items.push(ItemTreeItem {
+            kind: kind,
+            name: move name,
+            hasBody: hasBody,
+            headerHash: move headerHash,
+            members: move members,
+        })
+    }
+
+    return ItemTree {
+        targetOs: targetOs,
+        osExcluded: module.osExcluded,
+        hasCompositions: hasCompositions,
+        fileAnnotationHashes: move fileAnnHashes,
+        imports: move imports,
+        items: move items,
+    }
+}
+
+/// Computes a deterministic 128-bit hex fingerprint over an `ItemTree`.
+pub fun computeItemTreeHash(tree: ItemTree) -> String {
+    var d = Digest256.new()
+    d.updateField("itemtree-v1")
+    d.updateU64(tree.targetOs as U64)
+    d.updateBool(tree.osExcluded)
+    d.updateBool(tree.hasCompositions)
+
+    d.updateU64(tree.fileAnnotationHashes.len() as U64)
+    for ai in 0..tree.fileAnnotationHashes.len() {
+        d.updateField(tree.fileAnnotationHashes.at(ai).view())
+    }
+
+    d.updateU64(tree.imports.len() as U64)
+    for ii in 0..tree.imports.len() {
+        let imp = tree.imports.at(ii)
+        d.updateU64(imp.pathNames.len() as U64)
+        for p in 0..imp.pathNames.len() {
+            d.updateField(imp.pathNames.at(p).view())
+        }
+        d.updateBool(imp.hasGroup)
+        d.updateU64(imp.groupNames.len() as U64)
+        for g in 0..imp.groupNames.len() {
+            d.updateField(imp.groupNames.at(g).view())
+        }
+    }
+
+    d.updateU64(tree.items.len() as U64)
+    for it in 0..tree.items.len() {
+        let item = tree.items.at(it)
+        d.updateU64(item.kind as U64)
+        d.updateField(item.name.view())
+        d.updateBool(item.hasBody)
+        d.updateField(item.headerHash.view())
+        d.updateU64(item.members.len() as U64)
+        for mi in 0..item.members.len() {
+            let m = item.members.at(mi)
+            d.updateU64(m.kind as U64)
+            d.updateField(m.name.view())
+            d.updateBool(m.hasBody)
+            d.updateField(m.headerHash.view())
+        }
+    }
+
+    let hex = d.finishHex()
+    return String.from(hex.view().slice(0, 32))
+}
+
+/// Convenience helper: extracts `ItemTree` and returns its 128-bit hex digest.
+pub fun extractItemTreeHash(module: LoadedModule, targetOs: U8) -> String {
+    let tree = extractItemTree(module, targetOs)
+    return computeItemTreeHash(tree)
+}
+
+// ============================================================================
+// Rebinding a cached ModuleSummary from a fresh FileSummary on ItemTree hit
+// ============================================================================
+
+fun spanWithFile(span: Span, fileId: FileId) -> Span {
+    var out = span
+    out.file = fileId
+    return out
+}
+
+fun findMemberByIndex(decl: FileDeclSummary, memberIndex: USize) -> Option<USize> {
+    if memberIndex < decl.members.len() && decl.members.at(memberIndex).memberIndex == memberIndex {
+        return Some(memberIndex)
+    }
+    for i in 0..decl.members.len() {
+        if decl.members.at(i).memberIndex == memberIndex {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun rebindFnFromDecl(mut fnSum: ModFnSummary, decl: FileDeclSummary, fileId: FileId) -> Bool {
+    if fnSum.name.view() != decl.name.view() {
+        return false
+    }
+    fnSum.span = spanWithFile(decl.itemSpan, fileId)
+    fnSum.hasBody = decl.hasBody
+    fnSum.bodyStartByte = decl.bodyStartByte
+    fnSum.bodyEndByte = decl.bodyEndByte
+    fnSum.bodyHash = String.from(decl.bodyHash.view())
+    return true
+}
+
+fun rebindFnFromMember(mut fnSum: ModFnSummary, member: FilePlanMember, fileId: FileId) -> Bool {
+    if fnSum.name.view() != member.name.view() {
+        return false
+    }
+    fnSum.span = spanWithFile(member.span, fileId)
+    fnSum.hasBody = member.hasBody
+    fnSum.bodyStartByte = member.bodyStartByte
+    fnSum.bodyEndByte = member.bodyEndByte
+    fnSum.bodyHash = String.from(member.bodyHash.view())
+    return true
+}
+
+/// Rebinds spans, body byte ranges, body hashes, and `contentHash` on a cached
+/// `ModuleSummary` using a freshly extracted `FileSummary` whose `itemTreeHash`
+/// matched. Returns `false` if any structural alignment check fails so callers
+/// can fall back safely to AST declaration lowering.
+pub fun rebindModuleSummaryFromFileSummary(
+    mut summary: ModuleSummary,
+    fileSummary: FileSummary,
+    newContentHash: Text,
+    fileId: FileId,
+) -> Bool {
+    if !summary.valid || !fileSummary.valid {
+        return false
+    }
+    if summary.itemTreeHash.len() == 0 ||
+        summary.itemTreeHash.view() != fileSummary.itemTreeHash.view() {
+        return false
+    }
+
+    for ti in 0..summary.typeDecls.len() {
+        let itemIdx = summary.typeDecls.at(ti).itemIndex
+        if itemIdx >= fileSummary.decls.len() {
+            return false
+        }
+        let fd = fileSummary.decls.at(itemIdx)
+        if fd.itemIndex != itemIdx || fd.name.view() != summary.typeDecls.at(ti).name.view() {
+            return false
+        }
+        var td = summary.typeDecls.atMut(ti)
+        td.span = spanWithFile(fd.span, fileId)
+        if td.kindCode == 2 {
+            if td.variants.len() != fd.variants.len() {
+                return false
+            }
+            for vi in 0..td.variants.len() {
+                let fv = fd.variants.at(vi)
+                if td.variants.at(vi).name.view() != fv.name.view() {
+                    return false
+                }
+                td.variants.atMut(vi).span = spanWithFile(fv.span, fileId)
+            }
+        } else if td.kindCode == 3 {
+            for imi in 0..td.interfaceMethods.len() {
+                let memIdx = td.interfaceMethods.at(imi).memberIndex
+                let pos = match findMemberByIndex(fd, memIdx) {
+                    Some(v) => v,
+                    None => return false,
+                }
+                var imRef = td.interfaceMethods.atMut(imi)
+                if !rebindFnFromMember(mut imRef, fd.members.at(pos), fileId) {
+                    return false
+                }
+            }
+        }
+    }
+
+    for fi in 0..summary.topFunctions.len() {
+        let itemIdx = summary.topFunctions.at(fi).itemIndex
+        if itemIdx >= fileSummary.decls.len() {
+            return false
+        }
+        let fd = fileSummary.decls.at(itemIdx)
+        if fd.itemIndex != itemIdx {
+            return false
+        }
+        var fnRef = summary.topFunctions.atMut(fi)
+        if !rebindFnFromDecl(mut fnRef, fd, fileId) {
+            return false
+        }
+    }
+
+    for ii in 0..summary.impls.len() {
+        let itemIdx = summary.impls.at(ii).itemIndex
+        if itemIdx >= fileSummary.decls.len() {
+            return false
+        }
+        let fd = fileSummary.decls.at(itemIdx)
+        if fd.itemIndex != itemIdx || fd.kind != 4 {
+            return false
+        }
+        let methodCount = summary.impls.at(ii).methods.len()
+        for mi in 0..methodCount {
+            let memIdx = summary.impls.at(ii).methods.at(mi).memberIndex
+            let pos = match findMemberByIndex(fd, memIdx) {
+                Some(v) => v,
+                None => return false,
+            }
+            var mRef = summary.impls.atMut(ii).methods.atMut(mi)
+            if !rebindFnFromMember(mut mRef, fd.members.at(pos), fileId) {
+                return false
+            }
+        }
+        let constCount = summary.impls.at(ii).consts.len()
+        for ci in 0..constCount {
+            let memIdx = summary.impls.at(ii).consts.at(ci).memberIndex
+            let pos = match findMemberByIndex(fd, memIdx) {
+                Some(v) => v,
+                None => return false,
+            }
+            let fm = fd.members.at(pos)
+            if summary.impls.at(ii).consts.at(ci).name.view() != fm.name.view() {
+                return false
+            }
+            summary.impls.atMut(ii).consts.atMut(ci).span = spanWithFile(fm.span, fileId)
+        }
+        let destroyCount = summary.impls.at(ii).destroyFn.len()
+        for di in 0..destroyCount {
+            let memIdx = summary.impls.at(ii).destroyFn.at(di).memberIndex
+            let pos = match findMemberByIndex(fd, memIdx) {
+                Some(v) => v,
+                None => return false,
+            }
+            var dRef = summary.impls.atMut(ii).destroyFn.atMut(di)
+            if !rebindFnFromMember(mut dRef, fd.members.at(pos), fileId) {
+                return false
+            }
+        }
+    }
+
+    for ci in 0..summary.topConsts.len() {
+        let itemIdx = summary.topConsts.at(ci).itemIndex
+        if itemIdx >= fileSummary.decls.len() {
+            return false
+        }
+        let fd = fileSummary.decls.at(itemIdx)
+        if fd.itemIndex != itemIdx || fd.name.view() != summary.topConsts.at(ci).name.view() {
+            return false
+        }
+        summary.topConsts.atMut(ci).span = spanWithFile(fd.span, fileId)
+    }
+
+    summary.contentHash = String.from(newContentHash)
+    return true
+}
+
+fun rebindFnParamSpans(mut fnSum: ModFnSummary, params: Vec<Parameter>, fileId: FileId) {
+    let n = if fnSum.params.len() < params.len() { fnSum.params.len() } else { params.len() }
+    for i in 0..n {
+        fnSum.params.atMut(i).span = spanWithFile(params.at(i).span, fileId)
+    }
+}
+
+/// Rebinds a cached `ModuleSummary` against a freshly parsed `LoadedModule` whose
+/// `itemTreeHash` matched, restoring exact AST declaration/parameter/field spans
+/// alongside fresh body byte ranges and body hashes from `module.fileSummary`.
+pub fun rebindModuleSummaryFromParsedModule(
+    mut summary: ModuleSummary,
+    module: LoadedModule,
+    fileId: FileId,
+) -> Bool {
+    if !module.parsed {
+        return false
+    }
+    if !rebindModuleSummaryFromFileSummary(
+        mut summary,
+        module.fileSummary,
+        module.sourceHash.view(),
+        fileId,
+    ) {
+        return false
+    }
+    let arena = module.arena
+    let ast = module.ast
+
+    for ti in 0..summary.typeDecls.len() {
+        let itemIdx = summary.typeDecls.at(ti).itemIndex
+        if itemIdx >= ast.items.len() {
+            return false
+        }
+        let item = arena.item(ast.items.at(itemIdx))
+        match item.declaration {
+            .Record(record) => {
+                summary.typeDecls.atMut(ti).span = spanWithFile(record.span, fileId)
+                let fCount = if summary.typeDecls.at(ti).fields.len() < record.fields.len() {
+                    summary.typeDecls.at(ti).fields.len()
+                } else {
+                    record.fields.len()
+                }
+                for fi in 0..fCount {
+                    summary.typeDecls.atMut(ti).fields.atMut(fi).span =
+                        spanWithFile(record.fields.at(fi).span, fileId)
+                }
+            }
+            .Enum(enumeration) => {
+                summary.typeDecls.atMut(ti).span = spanWithFile(enumeration.span, fileId)
+                let vCount = if summary.typeDecls.at(ti).variants.len() < enumeration.variants.len() {
+                    summary.typeDecls.at(ti).variants.len()
+                } else {
+                    enumeration.variants.len()
+                }
+                for vi in 0..vCount {
+                    let ev = enumeration.variants.at(vi)
+                    summary.typeDecls.atMut(ti).variants.atMut(vi).span = spanWithFile(ev.span, fileId)
+                    let vfCount = if summary.typeDecls.at(ti).variants.at(vi).fields.len() < ev.fields.len() {
+                        summary.typeDecls.at(ti).variants.at(vi).fields.len()
+                    } else {
+                        ev.fields.len()
+                    }
+                    for vfi in 0..vfCount {
+                        summary.typeDecls.atMut(ti).variants.atMut(vi).fields.atMut(vfi).span =
+                            spanWithFile(ev.fields.at(vfi).span, fileId)
+                    }
+                }
+            }
+            .Interface(interfaceDecl) => {
+                summary.typeDecls.atMut(ti).span = spanWithFile(interfaceDecl.span, fileId)
+                let mCount = summary.typeDecls.at(ti).interfaceMethods.len()
+                for imi in 0..mCount {
+                    let memIdx = summary.typeDecls.at(ti).interfaceMethods.at(imi).memberIndex
+                    if memIdx < interfaceDecl.members.len() {
+                        match interfaceDecl.members.at(memIdx).kind {
+                            .Function(function) => {
+                                var imRef = summary.typeDecls.atMut(ti).interfaceMethods.atMut(imi)
+                                imRef.span = spanWithFile(function.span, fileId)
+                                rebindFnParamSpans(mut imRef, function.signature.parameters, fileId)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .TypeAlias(alias) => {
+                summary.typeDecls.atMut(ti).span = spanWithFile(alias.span, fileId)
+            }
+            _ => {}
+        }
+    }
+
+    for fi in 0..summary.topFunctions.len() {
+        let itemIdx = summary.topFunctions.at(fi).itemIndex
+        if itemIdx >= ast.items.len() {
+            return false
+        }
+        let item = arena.item(ast.items.at(itemIdx))
+        match item.declaration {
+            .Function(function) => {
+                var fnRef = summary.topFunctions.atMut(fi)
+                fnRef.span = spanWithFile(function.span, fileId)
+                rebindFnParamSpans(mut fnRef, function.signature.parameters, fileId)
+            }
+            .Foreign(foreign) => {
+                var fnRef = summary.topFunctions.atMut(fi)
+                fnRef.span = spanWithFile(foreign.span, fileId)
+                rebindFnParamSpans(mut fnRef, foreign.signature.parameters, fileId)
+            }
+            .Example(exampleDecl) => {
+                summary.topFunctions.atMut(fi).span = spanWithFile(exampleDecl.span, fileId)
+            }
+            _ => {}
+        }
+    }
+
+    for ii in 0..summary.impls.len() {
+        let itemIdx = summary.impls.at(ii).itemIndex
+        if itemIdx >= ast.items.len() {
+            return false
+        }
+        let item = arena.item(ast.items.at(itemIdx))
+        match item.declaration {
+            .Impl(implementation) => {
+                let methodCount = summary.impls.at(ii).methods.len()
+                for mi in 0..methodCount {
+                    let memIdx = summary.impls.at(ii).methods.at(mi).memberIndex
+                    if memIdx < implementation.members.len() {
+                        match implementation.members.at(memIdx).kind {
+                            .Function(function) => {
+                                var mRef = summary.impls.atMut(ii).methods.atMut(mi)
+                                mRef.span = spanWithFile(function.span, fileId)
+                                rebindFnParamSpans(mut mRef, function.signature.parameters, fileId)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let constCount = summary.impls.at(ii).consts.len()
+                for ci in 0..constCount {
+                    let memIdx = summary.impls.at(ii).consts.at(ci).memberIndex
+                    if memIdx < implementation.members.len() {
+                        match implementation.members.at(memIdx).kind {
+                            .Constant(constant) => {
+                                summary.impls.atMut(ii).consts.atMut(ci).span =
+                                    spanWithFile(constant.span, fileId)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let destroyCount = summary.impls.at(ii).destroyFn.len()
+                for di in 0..destroyCount {
+                    let memIdx = summary.impls.at(ii).destroyFn.at(di).memberIndex
+                    if memIdx < implementation.members.len() {
+                        match implementation.members.at(memIdx).kind {
+                            .Destroy(destroyDecl) => {
+                                summary.impls.atMut(ii).destroyFn.atMut(di).span =
+                                    spanWithFile(destroyDecl.span, fileId)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for ci in 0..summary.topConsts.len() {
+        let itemIdx = summary.topConsts.at(ci).itemIndex
+        if itemIdx >= ast.items.len() {
+            return false
+        }
+        let item = arena.item(ast.items.at(itemIdx))
+        match item.declaration {
+            .Constant(constant) => {
+                summary.topConsts.atMut(ci).span = spanWithFile(constant.span, fileId)
+            }
+            .Static(staticDecl) => {
+                summary.topConsts.atMut(ci).span = spanWithFile(staticDecl.span, fileId)
+            }
+            _ => {}
+        }
+    }
+
+    return true
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+fun makeParsedTestModule(src: Text) -> LoadedModule {
+    var parsed = parseSource(0, src)
+    return LoadedModule {
+        id: 0,
+        fileId: 0,
+        packageName: String.from("demo"),
+        modulePath: String.from("demo.main"),
+        filePath: String.from("src/main.zn"),
+        displayPath: String.from("src/main.zn"),
+        sourceText: String.from(src),
+        sourceHash: fingerprintText(src),
+        builtin: false,
+        hosted: true,
+        isTest: false,
+        parsed: true,
+        osExcluded: false,
+        fileSummaryReused: false,
+        moduleSummaryReused: false,
+        fromPreloadedArtifact: false,
+        installedPackage: false,
+        templateUnavailable: false,
+        ast: move parsed.file,
+        arena: move parsed.arena,
+        importedModules: Vec::<USize>.withCapacity(0),
+        fileSummary: emptyFileSummary(),
+        hasModuleSummary: false,
+        moduleSummary: emptyModuleSummary(),
+    }
+}
+
+example itemTreeBodyEditInvariance {
+    let srcA: Text = "use std.io.println\npub struct Point {{ pub x: I32 }}\ninterface Show {{\n    fun show(self) -> I32 {{\n        return 1\n    }}\n}}\nimpl Point {{\n    pub fun inc(self) -> I32 {{\n        return self.x + 1\n    }}\n}}\npub fun helper(v: I32) -> I32 {{\n    return v * 2\n}}\nexample smoke {{\n    expect helper(2) == 4\n}}\n"
+    let srcB: Text = "// file comment\nuse std.io.println\n\npub struct Point {{\n    // field comment\n    pub x: I32\n}}\ninterface Show {{\n    fun show(self) -> I32 {{\n        let tmp = 10 + 20\n        return tmp\n    }}\n}}\nimpl Point {{\n    pub fun inc(self) -> I32 {{\n        let a = self.x\n        let b = a + 42\n        return b\n    }}\n}}\npub fun helper(v: I32) -> I32 {{\n    let extra = v + 100\n    return extra * 3\n}}\nexample smoke {{\n    let r = helper(5)\n    expect r == 315\n}}\n"
+
+    let modA = makeParsedTestModule(srcA)
+    let modB = makeParsedTestModule(srcB)
+    let hashA = extractItemTreeHash(modA, 1)
+    let hashB = extractItemTreeHash(modB, 1)
+    expect hashA.len() == 32
+    expect hashA.view() == hashB.view()
+}
+
+example itemTreeSignatureSensitivity {
+    let base: Text = "use std.io.println\nconst limit: I32 = 10\npub struct Point {{ pub x: I32 }}\nimpl Point {{\n    pub fun inc(self, n: I32) -> I32 {{\n        return self.x + n\n    }}\n}}\n"
+    let baseHash = extractItemTreeHash(makeParsedTestModule(base), 1)
+
+    // Changing parameter type must change ItemTree hash.
+    let diffParam: Text = "use std.io.println\nconst limit: I32 = 10\npub struct Point {{ pub x: I32 }}\nimpl Point {{\n    pub fun inc(self, n: I64) -> I32 {{\n        return self.x\n    }}\n}}\n"
+    expect extractItemTreeHash(makeParsedTestModule(diffParam), 1).view() != baseHash.view()
+
+    // Changing visibility must change ItemTree hash.
+    let diffVis: Text = "use std.io.println\nconst limit: I32 = 10\npub struct Point {{ pub x: I32 }}\nimpl Point {{\n    fun inc(self, n: I32) -> I32 {{\n        return self.x + n\n    }}\n}}\n"
+    expect extractItemTreeHash(makeParsedTestModule(diffVis), 1).view() != baseHash.view()
+
+    // Changing const initializer must change ItemTree hash.
+    let diffConst: Text = "use std.io.println\nconst limit: I32 = 20\npub struct Point {{ pub x: I32 }}\nimpl Point {{\n    pub fun inc(self, n: I32) -> I32 {{\n        return self.x + n\n    }}\n}}\n"
+    expect extractItemTreeHash(makeParsedTestModule(diffConst), 1).view() != baseHash.view()
+
+    // Changing use import must change ItemTree hash.
+    let diffUse: Text = "use std.io.eprintln\nconst limit: I32 = 10\npub struct Point {{ pub x: I32 }}\nimpl Point {{\n    pub fun inc(self, n: I32) -> I32 {{\n        return self.x + n\n    }}\n}}\n"
+    expect extractItemTreeHash(makeParsedTestModule(diffUse), 1).view() != baseHash.view()
+}
+
+example itemTreeRebindUpdatesBodiesAndSpans {
+    var oldSummary = emptyModuleSummary()
+    oldSummary.valid = true
+    oldSummary.modulePath = String.from("demo.main")
+    oldSummary.contentHash = String.from("old-content-hash")
+    oldSummary.itemTreeHash = String.from("tree-hash-1234567890abcdef123456")
+    oldSummary.topFunctions.push(ModFnSummary {
+        itemIndex: 0,
+        memberIndex: 0,
+        defId: String.from("demo::demo.main::f"),
+        name: String.from("f"),
+        qualifiedName: String.from("demo.main.f"),
+        llvmSymbol: String.from("zeno_demo_f"),
+        visibility: .Public,
+        span: summaryZeroSpan(0),
+        abiCode: 0,
+        trustCode: 0,
+        isExtern: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isDestroy: false,
+        isExample: false,
+        isConst: false,
+        isAsync: false,
+        hasBody: true,
+        bodyStartByte: 10,
+        bodyEndByte: 20,
+        bodyHash: String.from("old-body-hash"),
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        genericParams: Vec.withCapacity(0),
+        params: Vec.withCapacity(0),
+        returnTypeSpec: String.from("I32"),
+        returnModeCode: 0,
+        hasExplicitFrom: false,
+        returnSources: Vec.withCapacity(0),
+        annotations: Vec.withCapacity(0),
+        receiverAccessCode: 0,
+    })
+
+    var freshFile = emptyFileSummary()
+    freshFile.valid = true
+    freshFile.modulePath = String.from("demo.main")
+    freshFile.contentHash = String.from("new-content-hash")
+    freshFile.itemTreeHash = String.from("tree-hash-1234567890abcdef123456")
+    freshFile.decls.push(FileDeclSummary {
+        itemIndex: 0,
+        kind: 0,
+        name: String.from("f"),
+        visibility: .Public,
+        span: summaryZeroSpan(7),
+        itemSpan: summaryZeroSpan(7),
+        declHash: String.empty(),
+        hasBody: true,
+        bodyStartByte: 30,
+        bodyEndByte: 55,
+        bodyHash: String.from("new-body-hash"),
+        isTrust: false,
+        hasInterface: false,
+        traitPathNames: Vec.withCapacity(0),
+        traitPathSpans: Vec.withCapacity(0),
+        traitSpan: summaryZeroSpan(7),
+        targetPathNames: Vec.withCapacity(0),
+        targetPathSpans: Vec.withCapacity(0),
+        targetSpan: summaryZeroSpan(7),
+        targetIsGenericParam: false,
+        targetLastSegment: String.empty(),
+        hasDestroy: false,
+        variants: Vec.withCapacity(0),
+        members: Vec.withCapacity(0),
+    })
+
+    expect rebindModuleSummaryFromFileSummary(mut oldSummary, freshFile, "new-content-hash", 7)
+    expect oldSummary.contentHash.view() == "new-content-hash"
+    expect oldSummary.topFunctions.at(0).bodyStartByte == 30
+    expect oldSummary.topFunctions.at(0).bodyEndByte == 55
+    expect oldSummary.topFunctions.at(0).bodyHash.view() == "new-body-hash"
+    expect oldSummary.topFunctions.at(0).span.file == 7
+
+    // Mismatched itemTreeHash must fail safely.
+    freshFile.itemTreeHash = String.from("different-tree-hash")
+    expect !rebindModuleSummaryFromFileSummary(mut oldSummary, freshFile, "other", 7)
+}

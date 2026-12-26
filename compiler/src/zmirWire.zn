@@ -1,0 +1,517 @@
+//! Phase 1.4 / Phase 3 Backend Contract: `ZMirWire` (`ZMW1`) compact binary
+//! wire protocol between pure-Zeno `zenod` and the resident out-of-process
+//! `zeno-backend-worker` (Dev: Cranelift single-pass / JIT; Release: libLLVM).
+//!
+//! Zero text formatting, zero session-local Arena indices, authenticated chunk
+//! framing, and deterministic 256-bit content hashing for cross-backend
+//! equivalence checks and cache keys.
+
+use zeno.backend.layoutTable.LayoutTable
+use zeno.cache.codec.{BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk}
+use zeno.hir.{
+    HirModule, HirTrustLevel, emptyHirConstValue, makePrimitiveHirType, noHirFn, noHirType,
+}
+use zeno.intern.StringInterner
+use zeno.manifest.zeroSpan
+use zeno.mir.{MirFunction, MirSwitchTarget, returnTerminatorId}
+use zeno.ssaMir.{
+    SsaBlock, SsaBlockParam, SsaEdgeArgs, SsaInst, SsaMirFunction, SsaStackSlot, SsaValueId,
+    SsaValueType, lowerMirToSsaMir, ssaOpToU8, ssaTermKindToU8, ssaValueTypeToU8, u8ToSsaOp,
+    u8ToSsaTermKind, u8ToSsaValueType, verifySsaMir,
+}
+use zeno.stableId.{fastDigestBytes, hash256ToHex}
+
+pub const zmirWireMagic: Text = "ZMW1"
+pub const zmirWireVersion: U16 = 1
+
+pub const backendModeDevCraneliftObj: U8 = 0
+pub const backendModeDevCraneliftJit: U8 = 1
+pub const backendModeReleaseLlvmThinLto: U8 = 2
+pub const backendModeDevLlvmFallback: U8 = 3
+pub const backendModeDevTpdeObj: U8 = 4
+
+pub struct ZMirWireLayout {
+    pub typeKey: String
+    pub sizeBytes: U64
+    pub alignBytes: U32
+    pub abiClass: U8
+}
+
+pub struct ZMirWireBatch {
+    pub targetTriple: String
+    pub backendMode: U8
+    pub optLevel: U8
+    pub unitId: U32
+    pub unitCount: U32
+    pub typeLayouts: Vec<ZMirWireLayout>
+    pub externSymbols: Vec<String>
+    pub functions: Vec<SsaMirFunction>
+}
+
+fun trustCode(t: HirTrustLevel) -> U8 {
+    match t {
+        .Safe => return 0
+        .Trusted => return 1
+        .Unsafe => return 2
+    }
+    return 0
+}
+
+fun codeToTrust(c: U8) -> HirTrustLevel {
+    if c == 1 { return .Trusted }
+    if c == 2 { return .Unsafe }
+    return .Safe
+}
+
+fun writeSsaFunction(mut w: BinWriter, mut spb: StrPoolBuilder, f: SsaMirFunction) {
+    w.writeUvar(spb.intern(f.defId.view()) as U64)
+    w.writeUvar(spb.intern(f.instanceId.view()) as U64)
+    w.writeUvar(spb.intern(f.llvmSymbol.view()) as U64)
+    w.writeU8(ssaValueTypeToU8(f.returnType))
+    w.writeU32(f.paramCount)
+    w.writeBool(f.returnsSret)
+    w.writeU32(f.effects)
+    w.writeU8(trustCode(f.trustLevel))
+    w.writeU32(f.entryBlock)
+
+    w.writeUsize(f.stackSlots.len())
+    for i in 0..f.stackSlots.len() {
+        let s = f.stackSlots.at(i)
+        w.writeU32(s.slotId)
+        w.writeU32(s.sourceLocal)
+        w.writeU64(s.sizeBytes)
+        w.writeU32(s.alignBytes)
+        w.writeUvar(spb.intern(s.typeKey.view()) as U64)
+        w.writeBool(s.needsDrop)
+    }
+
+    w.writeUsize(f.valueTypes.len())
+    for i in 0..f.valueTypes.len() {
+        w.writeU8(ssaValueTypeToU8(f.valueTypes.at(i)))
+    }
+
+    w.writeUsize(f.blockParams.len())
+    for i in 0..f.blockParams.len() {
+        let p = f.blockParams.at(i)
+        w.writeU32(p.value)
+        w.writeU8(ssaValueTypeToU8(p.ty))
+        w.writeU32(p.sourceLocal)
+    }
+
+    w.writeUsize(f.insts.len())
+    for i in 0..f.insts.len() {
+        let ins = f.insts.at(i)
+        w.writeU32(ins.result)
+        w.writeU8(ssaValueTypeToU8(ins.ty))
+        w.writeU8(ssaOpToU8(ins.op))
+        w.writeU8(ins.subOp)
+        w.writeU32(ins.lhs)
+        w.writeU32(ins.rhs)
+        w.writeU32(ins.auxU32)
+        w.writeU64(ins.auxU64)
+        w.writeU32(ins.spanId)
+    }
+
+    w.writeUsize(f.blocks.len())
+    for i in 0..f.blocks.len() {
+        let b = f.blocks.at(i)
+        w.writeU32(b.id)
+        w.writeBool(b.isCleanup)
+        w.writeU32(b.paramStart)
+        w.writeU32(b.paramLen)
+        w.writeU32(b.instStart)
+        w.writeU32(b.instLen)
+        w.writeU8(ssaTermKindToU8(b.termKind))
+        w.writeU32(b.termOperand)
+        w.writeU32(b.termResult)
+        w.writeU32(b.termNext)
+        w.writeU32(b.termCleanup)
+        w.writeU32(b.termPayload)
+        w.writeU32(b.termArgStart)
+        w.writeU32(b.termArgLen)
+        w.writeU32(b.edgeArgStart)
+        w.writeU32(b.edgeArgLen)
+    }
+
+    w.writeUsize(f.edgeArgs.len())
+    for i in 0..f.edgeArgs.len() {
+        let e = f.edgeArgs.at(i)
+        w.writeU32(e.targetBlock)
+        w.writeU32(e.argStart)
+        w.writeU32(e.argLen)
+    }
+
+    w.writeUsize(f.argValues.len())
+    for i in 0..f.argValues.len() {
+        w.writeU32(f.argValues.at(i))
+    }
+
+    w.writeUsize(f.switchTargets.len())
+    for i in 0..f.switchTargets.len() {
+        let t = f.switchTargets.at(i)
+        w.writeI64(t.value)
+        w.writeU32(t.target)
+    }
+
+    w.writeUsize(f.callTargets.len())
+    for i in 0..f.callTargets.len() {
+        w.writeUvar(spb.intern(f.callTargets.at(i).view()) as U64)
+    }
+
+    let strLen = f.strings.len()
+    w.writeUsize(strLen)
+    for i in 0..strLen {
+        w.writeUvar(spb.intern(f.strings.resolve(U32.truncate(i as U64))) as U64)
+    }
+}
+
+fun readSsaFunction(mut r: BinReader, sp: StrPool) -> Option<SsaMirFunction> {
+    let defId = sp.stringAt(U32.truncate(r.readUvar()))
+    let instanceId = sp.stringAt(U32.truncate(r.readUvar()))
+    let llvmSymbol = sp.stringAt(U32.truncate(r.readUvar()))
+    let returnType = u8ToSsaValueType(r.readU8())
+    let paramCount = r.readU32()
+    let returnsSret = r.readBool()
+    let effects = r.readU32()
+    let trustLevel = codeToTrust(r.readU8())
+    let entryBlock = r.readU32()
+    if !r.ok() { return None }
+
+    let slotCount = r.readUsize()
+    if !r.ok() || slotCount > 1048576 { return None }
+    var stackSlots = Vec::<SsaStackSlot>.withCapacity(slotCount)
+    for _ in 0..slotCount {
+        let sid = r.readU32()
+        let src = r.readU32()
+        let sz = r.readU64()
+        let al = r.readU32()
+        let tk = sp.stringAt(U32.truncate(r.readUvar()))
+        let nd = r.readBool()
+        if !r.ok() { return None }
+        stackSlots.push(SsaStackSlot {
+            slotId: sid,
+            sourceLocal: src,
+            sizeBytes: sz,
+            alignBytes: al,
+            typeKey: move tk,
+            needsDrop: nd,
+        })
+    }
+
+    let valCount = r.readUsize()
+    if !r.ok() || valCount > 1048576 { return None }
+    var valueTypes = Vec::<SsaValueType>.withCapacity(valCount)
+    for _ in 0..valCount {
+        valueTypes.push(u8ToSsaValueType(r.readU8()))
+    }
+
+    let bpCount = r.readUsize()
+    if !r.ok() || bpCount > 1048576 { return None }
+    var blockParams = Vec::<SsaBlockParam>.withCapacity(bpCount)
+    for _ in 0..bpCount {
+        let v = r.readU32()
+        let ty = u8ToSsaValueType(r.readU8())
+        let sl = r.readU32()
+        if !r.ok() { return None }
+        blockParams.push(SsaBlockParam { value: v, ty: ty, sourceLocal: sl })
+    }
+
+    let instCount = r.readUsize()
+    if !r.ok() || instCount > 4194304 { return None }
+    var insts = Vec::<SsaInst>.withCapacity(instCount)
+    for _ in 0..instCount {
+        let res = r.readU32()
+        let ty = u8ToSsaValueType(r.readU8())
+        let op = u8ToSsaOp(r.readU8())
+        let sub = r.readU8()
+        let lhs = r.readU32()
+        let rhs = r.readU32()
+        let a32 = r.readU32()
+        let a64 = r.readU64()
+        let sid = r.readU32()
+        if !r.ok() { return None }
+        insts.push(SsaInst {
+            result: res, ty: ty, op: op, subOp: sub, lhs: lhs, rhs: rhs,
+            auxU32: a32, auxU64: a64, spanId: sid,
+        })
+    }
+
+    let blkCount = r.readUsize()
+    if !r.ok() || blkCount > 1048576 { return None }
+    var blocks = Vec::<SsaBlock>.withCapacity(blkCount)
+    for _ in 0..blkCount {
+        let id = r.readU32()
+        let cl = r.readBool()
+        let ps = r.readU32()
+        let pl = r.readU32()
+        let is0 = r.readU32()
+        let il = r.readU32()
+        let tk = u8ToSsaTermKind(r.readU8())
+        let to = r.readU32()
+        let tr = r.readU32()
+        let tn = r.readU32()
+        let tc = r.readU32()
+        let tp = r.readU32()
+        let tas = r.readU32()
+        let tal = r.readU32()
+        let eas = r.readU32()
+        let eal = r.readU32()
+        if !r.ok() { return None }
+        blocks.push(SsaBlock {
+            id: id, isCleanup: cl, paramStart: ps, paramLen: pl,
+            instStart: is0, instLen: il, termKind: tk, termOperand: to,
+            termResult: tr, termNext: tn, termCleanup: tc, termPayload: tp,
+            termArgStart: tas, termArgLen: tal, edgeArgStart: eas, edgeArgLen: eal,
+        })
+    }
+
+    let eaCount = r.readUsize()
+    if !r.ok() || eaCount > 1048576 { return None }
+    var edgeArgs = Vec::<SsaEdgeArgs>.withCapacity(eaCount)
+    for _ in 0..eaCount {
+        let tb = r.readU32()
+        let aStart = r.readU32()
+        let aLen = r.readU32()
+        if !r.ok() { return None }
+        edgeArgs.push(SsaEdgeArgs { targetBlock: tb, argStart: aStart, argLen: aLen })
+    }
+
+    let avCount = r.readUsize()
+    if !r.ok() || avCount > 4194304 { return None }
+    var argValues = Vec::<SsaValueId>.withCapacity(avCount)
+    for _ in 0..avCount {
+        argValues.push(r.readU32())
+    }
+
+    let stCount = r.readUsize()
+    if !r.ok() || stCount > 1048576 { return None }
+    var switchTargets = Vec::<MirSwitchTarget>.withCapacity(stCount)
+    for _ in 0..stCount {
+        let val = r.readI64()
+        let tgt = r.readU32()
+        if !r.ok() { return None }
+        switchTargets.push(MirSwitchTarget { value: val, target: tgt })
+    }
+
+    let ctCount = r.readUsize()
+    if !r.ok() || ctCount > 1048576 { return None }
+    var callTargets = Vec::<String>.withCapacity(ctCount)
+    for _ in 0..ctCount {
+        callTargets.push(sp.stringAt(U32.truncate(r.readUvar())))
+    }
+
+    let strCount = r.readUsize()
+    if !r.ok() || strCount > 1048576 { return None }
+    var strings = StringInterner.withCapacity(strCount, strCount * 16)
+    for _ in 0..strCount {
+        let _ = strings.intern(sp.textAt(U32.truncate(r.readUvar())))
+    }
+
+    if !r.ok() { return None }
+    return Some(SsaMirFunction {
+        defId: move defId,
+        instanceId: move instanceId,
+        llvmSymbol: move llvmSymbol,
+        returnType: returnType,
+        paramCount: paramCount,
+        returnsSret: returnsSret,
+        effects: effects,
+        trustLevel: trustLevel,
+        entryBlock: entryBlock,
+        stackSlots: move stackSlots,
+        valueTypes: move valueTypes,
+        blockParams: move blockParams,
+        insts: move insts,
+        blocks: move blocks,
+        edgeArgs: move edgeArgs,
+        argValues: move argValues,
+        switchTargets: move switchTargets,
+        callTargets: move callTargets,
+        strings: move strings,
+    })
+}
+
+/// Encodes a `ZMirWireBatch` into an authenticated `ZMW1` binary frame ready
+/// for shared-memory / pipe IPC to `zeno-backend-worker`.
+pub fun encodeZMirWireBatch(batch: ZMirWireBatch) -> Buffer {
+    var spb = StrPoolBuilder.new(batch.functions.len() * 8 + batch.typeLayouts.len() + 16)
+    var body = BinWriter.new(256 + batch.functions.len() * 256)
+    body.writeUvar(spb.intern(batch.targetTriple.view()) as U64)
+    body.writeU8(batch.backendMode)
+    body.writeU8(batch.optLevel)
+    body.writeU32(batch.unitId)
+    body.writeU32(batch.unitCount)
+
+    body.writeUsize(batch.typeLayouts.len())
+    for i in 0..batch.typeLayouts.len() {
+        let tl = batch.typeLayouts.at(i)
+        body.writeUvar(spb.intern(tl.typeKey.view()) as U64)
+        body.writeU64(tl.sizeBytes)
+        body.writeU32(tl.alignBytes)
+        body.writeU8(tl.abiClass)
+    }
+
+    body.writeUsize(batch.externSymbols.len())
+    for i in 0..batch.externSymbols.len() {
+        body.writeUvar(spb.intern(batch.externSymbols.at(i).view()) as U64)
+    }
+
+    body.writeUsize(batch.functions.len())
+    for i in 0..batch.functions.len() {
+        writeSsaFunction(mut body, mut spb, batch.functions.at(i))
+    }
+
+    var out = BinWriter.new(body.len() + 256)
+    spb.writeTo(mut out)
+    out.writeBytesRaw(body.buf.view())
+    return (move out).finishChunk(
+        zmirWireMagic,
+        zmirWireVersion,
+        batch.backendMode as U16,
+        U32.truncate(batch.functions.len() as U64),
+    )
+}
+
+/// Decodes and authenticates a `ZMW1` binary frame back into a `ZMirWireBatch`.
+pub fun decodeZMirWireBatch(move data: Buffer) -> Option<ZMirWireBatch> {
+    let frame = openAuthenticatedChunk(move data, zmirWireMagic, zmirWireVersion)?
+    var r = frame.reader
+    let sp = StrPool.readFrom(mut r)?
+
+    let triple = sp.stringAt(U32.truncate(r.readUvar()))
+    let mode = r.readU8()
+    let opt = r.readU8()
+    let unitId = r.readU32()
+    let unitCount = r.readU32()
+    if !r.ok() { return None }
+
+    let tlCount = r.readUsize()
+    if !r.ok() || tlCount > 1048576 { return None }
+    var typeLayouts = Vec::<ZMirWireLayout>.withCapacity(tlCount)
+    for _ in 0..tlCount {
+        let tk = sp.stringAt(U32.truncate(r.readUvar()))
+        let sz = r.readU64()
+        let al = r.readU32()
+        let ac = r.readU8()
+        if !r.ok() { return None }
+        typeLayouts.push(ZMirWireLayout {
+            typeKey: move tk,
+            sizeBytes: sz,
+            alignBytes: al,
+            abiClass: ac,
+        })
+    }
+
+    let exCount = r.readUsize()
+    if !r.ok() || exCount > 1048576 { return None }
+    var externSymbols = Vec::<String>.withCapacity(exCount)
+    for _ in 0..exCount {
+        externSymbols.push(sp.stringAt(U32.truncate(r.readUvar())))
+    }
+
+    let fnCount = r.readUsize()
+    if !r.ok() || fnCount > 1048576 { return None }
+    var functions = Vec::<SsaMirFunction>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        functions.push(readSsaFunction(mut r, sp)?)
+    }
+
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+    return Some(ZMirWireBatch {
+        targetTriple: move triple,
+        backendMode: mode,
+        optLevel: opt,
+        unitId: unitId,
+        unitCount: unitCount,
+        typeLayouts: move typeLayouts,
+        externSymbols: move externSymbols,
+        functions: move functions,
+    })
+}
+
+/// Deterministic 256-bit hex digest of an encoded `ZMirWireBatch`.
+pub fun zmirWireDigestHex(batch: ZMirWireBatch) -> String {
+    let buf = encodeZMirWireBatch(batch)
+    return hash256ToHex(fastDigestBytes(buf.view()))
+}
+
+example zmirWireRoundTripAndDeterminism {
+    let sp = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", sp)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, sp, .I32, true, .None))
+    let layout = LayoutTable.new(hir.types.len())
+
+    var mf = MirFunction.new(noHirFn, sp, "answer", "zeno_demo_answer")
+    mf.defId = String.from("demo::demo.main::fun:answer")
+    mf.instanceId = String.from("demo::demo.main::fun:answer")
+    let retLoc = mf.addNamedLocal(sp, "_0", i32Ty, .Return, .Copy, true)
+    let bb0 = mf.addBlock(sp, false)
+    var lit = emptyHirConstValue()
+    lit.kind = .Int
+    lit.intValue = 42
+    lit.typeId = i32Ty
+    let op = mf.constOperand(sp, move lit)
+    let dst = mf.localPlace(sp, retLoc, .Write)
+    mf.blockMut(bb0).statements.push(mf.makeAssignUseStmt(sp, dst, op))
+    let sid = mf.internSpan(sp)
+    mf.blockMut(bb0).terminator = returnTerminatorId(sid)
+
+    let ssa = lowerMirToSsaMir(hir, layout, mf)
+    var fns = Vec::<SsaMirFunction>.withCapacity(1)
+    fns.push(move ssa)
+    var layouts = Vec::<ZMirWireLayout>.withCapacity(1)
+    layouts.push(ZMirWireLayout {
+        typeKey: String.from("I32"),
+        sizeBytes: 4,
+        alignBytes: 4,
+        abiClass: 0,
+    })
+    var externs = Vec::<String>.withCapacity(1)
+    externs.push(String.from("zeno_rt_panic"))
+
+    let batch = ZMirWireBatch {
+        targetTriple: String.from("aarch64-apple-darwin"),
+        backendMode: backendModeDevCraneliftObj,
+        optLevel: 0,
+        unitId: 0,
+        unitCount: 16,
+        typeLayouts: move layouts,
+        externSymbols: move externs,
+        functions: move fns,
+    }
+    let d1 = zmirWireDigestHex(batch)
+    let d2 = zmirWireDigestHex(batch)
+    expect d1.len() == 64
+    expect d1.view() == d2.view()
+
+    let encoded = encodeZMirWireBatch(batch)
+    var tampered = Buffer.withCapacity(encoded.len())
+    for i in 0..encoded.len() {
+        tampered.push(encoded.at(i))
+    }
+    if tampered.len() > 52 {
+        let _ = tampered.replaceAt(52, tampered.at(52) ^ 255)
+    }
+    expect decodeZMirWireBatch(move tampered).isNone()
+
+    let decoded = match decodeZMirWireBatch(move encoded) {
+        Some(b) => move b,
+        None => {
+            expect false
+            return
+        }
+    }
+    expect decoded.targetTriple.view() == "aarch64-apple-darwin"
+    expect decoded.backendMode == backendModeDevCraneliftObj
+    expect decoded.unitCount == 16
+    expect decoded.typeLayouts.len() == 1
+    expect decoded.externSymbols.len() == 1
+    expect decoded.functions.len() == 1
+    expect decoded.functions.at(0).llvmSymbol.view() == "zeno_demo_answer"
+    match verifySsaMir(decoded.functions.at(0)) {
+        Ok(n) => { expect n >= 1 }
+        Err(_) => { expect false }
+    }
+}

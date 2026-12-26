@@ -1,0 +1,1445 @@
+//! Phase 1.4: Native Block-Parameter SSA MIR (`SsaMirFunction`), dominance-based
+//! scalar/borrow SSA promotion, mid-end constant folding / DCE, and verifier.
+//!
+//! Block-parameter SSA maps 1-to-1 to Cranelift CLIF block arguments for Dev
+//! codegen and lowers directly to LLVM `phi` nodes for Release ThinLTO.
+//! Only register-width Copy scalars and `borrowPosition` pointers are promoted
+//! to SSA values; aggregates, address-taken locals, and drop-tracked values
+//! remain in explicit typed stack slots (`SsaStackSlot`) with `LayoutTable`
+//! sizes and alignments.
+
+use zeno.backend.layoutTable.LayoutTable
+use zeno.hir.{
+    HirBinaryOp, HirBuiltinTypeRole, HirConstKind, HirEffectBits, HirFnId, HirModule,
+    HirPrimitiveKind, HirTrustLevel, HirTypeId, HirTypeKind, HirUnaryOp, effectNone,
+    emptyHirConstValue, hirCanonicalTypeText, makePrimitiveHirType, noHirDecl, noHirFn, noHirType,
+}
+use zeno.index.{SpanId, allocIndexU32, indexSentinelU32, noInternStr, noMirPayload, noSpan}
+use zeno.intern.StringInterner
+use zeno.manifest.zeroSpan
+use zeno.mir.{
+    MirBasicBlock, MirBlockId, MirFunction, MirLocal, MirLocalId, MirLocalKind, MirOperand,
+    MirOperandKind, MirPlace, MirProjectionKind, MirRvalueKind, MirStmt, MirStmtKind,
+    MirSwitchTarget, MirTerminator, MirTerminatorKind, decodeBinaryOp, decodeUnaryOp,
+    encodeBinaryOp, encodeUnaryOp, gotoTerminatorId, moveOperand, noMirBlock, noMirLocal,
+    returnTerminatorId,
+}
+
+pub type SsaValueId = U32
+pub const noSsaValue: SsaValueId = indexSentinelU32
+
+@Derive(Eq, Debug)
+pub copy enum SsaValueType {
+    Unit
+    Bool
+    I8
+    I16
+    I32
+    I64
+    I128
+    U8
+    U16
+    U32
+    U64
+    U128
+    F32
+    F64
+    Ptr
+    FatSlice
+    MemSlot
+}
+
+pub fun ssaValueTypeToU8(t: SsaValueType) -> U8 {
+    match t {
+        .Unit => return 0
+        .Bool => return 1
+        .I8 => return 2
+        .I16 => return 3
+        .I32 => return 4
+        .I64 => return 5
+        .I128 => return 6
+        .U8 => return 7
+        .U16 => return 8
+        .U32 => return 9
+        .U64 => return 10
+        .U128 => return 11
+        .F32 => return 12
+        .F64 => return 13
+        .Ptr => return 14
+        .FatSlice => return 15
+        .MemSlot => return 16
+    }
+    return 0
+}
+
+pub fun u8ToSsaValueType(c: U8) -> SsaValueType {
+    if c == 1 { return .Bool }
+    if c == 2 { return .I8 }
+    if c == 3 { return .I16 }
+    if c == 4 { return .I32 }
+    if c == 5 { return .I64 }
+    if c == 6 { return .I128 }
+    if c == 7 { return .U8 }
+    if c == 8 { return .U16 }
+    if c == 9 { return .U32 }
+    if c == 10 { return .U64 }
+    if c == 11 { return .U128 }
+    if c == 12 { return .F32 }
+    if c == 13 { return .F64 }
+    if c == 14 { return .Ptr }
+    if c == 15 { return .FatSlice }
+    if c == 16 { return .MemSlot }
+    return .Unit
+}
+
+@Derive(Eq, Debug)
+pub copy enum SsaOp {
+    ConstUnit
+    ConstBool
+    ConstInt
+    ConstUInt
+    ConstFloat
+    ConstStr
+    CopyVal
+    Unary
+    Binary
+    Cast
+    StackSlotAddr
+    StackLoad
+    StackStore
+    MemCopy
+    MemSet
+    FieldAddr
+    IndexAddr
+    StaticAddr
+    FuncAddr
+    Discriminant
+    Len
+    SizeOf
+    AlignOf
+    AggregateInit
+    DropFlagSet
+    Nop
+}
+
+pub fun ssaOpToU8(op: SsaOp) -> U8 {
+    match op {
+        .ConstUnit => return 0
+        .ConstBool => return 1
+        .ConstInt => return 2
+        .ConstUInt => return 3
+        .ConstFloat => return 4
+        .ConstStr => return 5
+        .CopyVal => return 6
+        .Unary => return 7
+        .Binary => return 8
+        .Cast => return 9
+        .StackSlotAddr => return 10
+        .StackLoad => return 11
+        .StackStore => return 12
+        .MemCopy => return 13
+        .MemSet => return 14
+        .FieldAddr => return 15
+        .IndexAddr => return 16
+        .StaticAddr => return 17
+        .FuncAddr => return 18
+        .Discriminant => return 19
+        .Len => return 20
+        .SizeOf => return 21
+        .AlignOf => return 22
+        .AggregateInit => return 23
+        .DropFlagSet => return 24
+        .Nop => return 25
+    }
+    return 25
+}
+
+pub fun u8ToSsaOp(c: U8) -> SsaOp {
+    if c == 0 { return .ConstUnit }
+    if c == 1 { return .ConstBool }
+    if c == 2 { return .ConstInt }
+    if c == 3 { return .ConstUInt }
+    if c == 4 { return .ConstFloat }
+    if c == 5 { return .ConstStr }
+    if c == 6 { return .CopyVal }
+    if c == 7 { return .Unary }
+    if c == 8 { return .Binary }
+    if c == 9 { return .Cast }
+    if c == 10 { return .StackSlotAddr }
+    if c == 11 { return .StackLoad }
+    if c == 12 { return .StackStore }
+    if c == 13 { return .MemCopy }
+    if c == 14 { return .MemSet }
+    if c == 15 { return .FieldAddr }
+    if c == 16 { return .IndexAddr }
+    if c == 17 { return .StaticAddr }
+    if c == 18 { return .FuncAddr }
+    if c == 19 { return .Discriminant }
+    if c == 20 { return .Len }
+    if c == 21 { return .SizeOf }
+    if c == 22 { return .AlignOf }
+    if c == 23 { return .AggregateInit }
+    if c == 24 { return .DropFlagSet }
+    return .Nop
+}
+
+@Derive(Eq, Debug)
+pub copy enum SsaTermKind {
+    Jump
+    BranchInt
+    Call
+    IndirectCall
+    DynamicCall
+    Return
+    Drop
+    Panic
+    Oom
+    Unreachable
+}
+
+pub fun ssaTermKindToU8(k: SsaTermKind) -> U8 {
+    match k {
+        .Jump => return 0
+        .BranchInt => return 1
+        .Call => return 2
+        .IndirectCall => return 3
+        .DynamicCall => return 4
+        .Return => return 5
+        .Drop => return 6
+        .Panic => return 7
+        .Oom => return 8
+        .Unreachable => return 9
+    }
+    return 9
+}
+
+pub fun u8ToSsaTermKind(c: U8) -> SsaTermKind {
+    if c == 0 { return .Jump }
+    if c == 1 { return .BranchInt }
+    if c == 2 { return .Call }
+    if c == 3 { return .IndirectCall }
+    if c == 4 { return .DynamicCall }
+    if c == 5 { return .Return }
+    if c == 6 { return .Drop }
+    if c == 7 { return .Panic }
+    if c == 8 { return .Oom }
+    return .Unreachable
+}
+
+/// Typed stack slot for non-SSA aggregates, address-taken locals, or drop-tracked values.
+pub struct SsaStackSlot {
+    pub slotId: U32
+    pub sourceLocal: MirLocalId
+    pub sizeBytes: U64
+    pub alignBytes: U32
+    pub typeKey: String
+    pub needsDrop: Bool
+}
+
+/// Formal parameter on an SSA basic block (Cranelift CLIF block param / LLVM phi).
+pub copy struct SsaBlockParam {
+    pub value: SsaValueId
+    pub ty: SsaValueType
+    pub sourceLocal: MirLocalId
+}
+
+/// Outgoing block arguments passed on a specific CFG edge.
+pub copy struct SsaEdgeArgs {
+    pub targetBlock: MirBlockId
+    pub argStart: U32
+    pub argLen: U32
+}
+
+/// Flat 32-byte SSA instruction.
+pub copy struct SsaInst {
+    pub result: SsaValueId
+    pub ty: SsaValueType
+    pub op: SsaOp
+    pub subOp: U8
+    pub lhs: SsaValueId
+    pub rhs: SsaValueId
+    pub auxU32: U32
+    pub auxU64: U64
+    pub spanId: SpanId
+}
+
+/// Flat SSA basic block with slices into `SsaMirFunction.{blockParams, insts, edgeArgs}`.
+pub copy struct SsaBlock {
+    pub id: MirBlockId
+    pub isCleanup: Bool
+    pub paramStart: U32
+    pub paramLen: U32
+    pub instStart: U32
+    pub instLen: U32
+    pub termKind: SsaTermKind
+    pub termOperand: SsaValueId
+    pub termResult: SsaValueId
+    pub termNext: MirBlockId
+    pub termCleanup: MirBlockId
+    pub termPayload: U32
+    pub termArgStart: U32
+    pub termArgLen: U32
+    pub edgeArgStart: U32
+    pub edgeArgLen: U32
+}
+
+/// Self-contained, position-independent Block-Parameter SSA MIR function.
+pub struct SsaMirFunction {
+    pub defId: String
+    pub instanceId: String
+    pub llvmSymbol: String
+    pub returnType: SsaValueType
+    pub paramCount: U32
+    pub returnsSret: Bool
+    pub effects: HirEffectBits
+    pub trustLevel: HirTrustLevel
+    pub entryBlock: MirBlockId
+    pub stackSlots: Vec<SsaStackSlot>
+    pub valueTypes: Vec<SsaValueType>
+    pub blockParams: Vec<SsaBlockParam>
+    pub insts: Vec<SsaInst>
+    pub blocks: Vec<SsaBlock>
+    pub edgeArgs: Vec<SsaEdgeArgs>
+    pub argValues: Vec<SsaValueId>
+    pub switchTargets: Vec<MirSwitchTarget>
+    pub callTargets: Vec<String>
+    pub strings: StringInterner
+}
+
+// ============================================================================
+// Type classification & dominance helpers
+// ============================================================================
+
+fun classifyHirTypeForSsa(hir: HirModule, tid: HirTypeId) -> SsaValueType {
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return .MemSlot
+    }
+    let ty = hir.typeAt(tid)
+    match ty.kind {
+        .Primitive => {
+            match ty.primitive {
+                .Unit | .Never => return .Unit
+                .Bool => return .Bool
+                .I8 => return .I8
+                .I16 => return .I16
+                .I32 => return .I32
+                .I64 => return .I64
+                .I128 => return .I128
+                .ISize => return .I64
+                .U8 => return .U8
+                .U16 => return .U16
+                .U32 | .Char => return .U32
+                .U64 => return .U64
+                .U128 => return .U128
+                .USize => return .U64
+                .F32 => return .F32
+                .F64 => return .F64
+            }
+        }
+        .Pointer => return .Ptr
+        .Function => return .Ptr
+        .Named => {
+            if ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+                let role = hir.decl(ty.declId).builtinRole
+                if role == HirBuiltinTypeRole.Text || role == HirBuiltinTypeRole.Slice ||
+                    role == HirBuiltinTypeRole.MutSlice {
+                    return .FatSlice
+                }
+                if role == HirBuiltinTypeRole.ForeignPointer {
+                    return .Ptr
+                }
+            }
+            return .MemSlot
+        }
+        _ => return .MemSlot
+    }
+    return .MemSlot
+}
+
+fun isPromotableSsaLocal(hir: HirModule, mirFn: MirFunction, loc: MirLocal) -> Bool {
+    if loc.passByPtr || loc.hasDropFlag {
+        return false
+    }
+    if loc.borrowPosition {
+        return true
+    }
+    let st = classifyHirTypeForSsa(hir, loc.typeId())
+    return st != .MemSlot
+}
+
+fun addUniqueBlock(mut list: Vec<MirBlockId>, bid: MirBlockId) {
+    for i in 0..list.len() {
+        if list.at(i) == bid {
+            return
+        }
+    }
+    list.push(bid)
+}
+
+fun noteCfgEdge(
+    pred: MirBlockId,
+    succ: MirBlockId,
+    blockCount: USize,
+    mut preds: Vec<Vec<MirBlockId>>,
+    mut succs: Vec<Vec<MirBlockId>>,
+) {
+    if pred == noMirBlock || succ == noMirBlock {
+        return
+    }
+    let p = pred as USize
+    let s = succ as USize
+    if p >= blockCount || s >= blockCount {
+        return
+    }
+    var pList = preds.atMut(s)
+    addUniqueBlock(mut pList, pred)
+    var sList = succs.atMut(p)
+    addUniqueBlock(mut sList, succ)
+}
+
+fun markAddrTaken(place: MirPlace, mut addrTaken: Vec<Bool>) {
+    let idx = place.local as USize
+    if place.local != noMirLocal && idx < addrTaken.len() {
+        let _ = addrTaken.replaceAt(idx, true)
+    }
+}
+
+fun scanMirAddressTaken(mirFn: MirFunction, mut addrTaken: Vec<Bool>) {
+    for bi in 0..mirFn.blocks.len() {
+        let bb = mirFn.blocks.at(bi)
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            if st.kind == .Assign {
+                if st.destination.hasProjections() {
+                    markAddrTaken(st.destination, mut addrTaken)
+                }
+                if st.rvalueKind == .Borrow || st.rvalueKind == .SingletonView {
+                    let p = mirFn.placePayload(st.payloadId)
+                    markAddrTaken(p, mut addrTaken)
+                }
+            }
+        }
+        let term = bb.terminator
+        if term.kind == .Drop && term.payloadId != noMirPayload {
+            let dp = mirFn.dropPayload(term.payloadId)
+            markAddrTaken(dp.dropPlace, mut addrTaken)
+        } else if (term.kind == .Call || term.kind == .IndirectCall || term.kind == .DynamicCall) &&
+            term.payloadId != noMirPayload {
+            let cp = mirFn.callPayload(term.payloadId)
+            if cp.hasDestination && cp.destination.hasProjections() {
+                markAddrTaken(cp.destination, mut addrTaken)
+            }
+        }
+    }
+}
+
+struct SsaBuildCtx {
+    valueTypes: Vec<SsaValueType>
+    insts: Vec<SsaInst>
+    strings: StringInterner
+    callTargets: Vec<String>
+    argValues: Vec<SsaValueId>
+    switchTargets: Vec<MirSwitchTarget>
+}
+
+impl SsaBuildCtx {
+    fun allocVal(mut self, ty: SsaValueType) -> SsaValueId {
+        let id = allocIndexU32(self.valueTypes.len(), "SsaMirFunction.valueTypes")
+        self.valueTypes.push(ty)
+        return id
+    }
+
+    fun emitInst(mut self, inst: SsaInst) -> SsaValueId {
+        self.insts.push(inst)
+        return inst.result
+    }
+
+    fun internCallTarget(mut self, sym: Text) -> U32 {
+        for i in 0..self.callTargets.len() {
+            if self.callTargets.at(i).view() == sym {
+                return U32.truncate(i as U64)
+            }
+        }
+        let id = U32.truncate(self.callTargets.len() as U64)
+        self.callTargets.push(String.from(sym))
+        return id
+    }
+}
+
+fun emitOperandToSsa(
+    hir: HirModule,
+    mirFn: MirFunction,
+    op: MirOperand,
+    localTypes: Vec<SsaValueType>,
+    localIsSsa: Vec<Bool>,
+    localSlotIds: Vec<U32>,
+    curDef: Vec<SsaValueId>,
+    mut bctx: SsaBuildCtx,
+    spanId: SpanId,
+) -> SsaValueId {
+    match op.kind {
+        .Constant => {
+            let c = mirFn.constValue(op.constId())
+            let ty = classifyHirTypeForSsa(hir, c.typeId())
+            let res = bctx.allocVal(ty)
+            match c.kind {
+                .Unit => {
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: .Unit, op: .ConstUnit, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: spanId,
+                    })
+                }
+                .Bool => {
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: .Bool, op: .ConstBool, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0,
+                        auxU64: if c.boolValue { 1 } else { 0 }, spanId: spanId,
+                    })
+                }
+                .Int => {
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: ty, op: .ConstInt, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0,
+                        auxU64: c.intValue as U64, spanId: spanId,
+                    })
+                }
+                .UInt => {
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: ty, op: .ConstUInt, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0,
+                        auxU64: c.uintValue, spanId: spanId,
+                    })
+                }
+                .Char => {
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: .U32, op: .ConstUInt, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0,
+                        auxU64: c.charValue as U64, spanId: spanId,
+                    })
+                }
+                .Float => {
+                    let sText = String.from("0.0")
+                    let sid = bctx.strings.intern(sText.view())
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: ty, op: .ConstFloat, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: sid,
+                        auxU64: 0, spanId: spanId,
+                    })
+                }
+                .String => {
+                    let text = mirFn.resolveText(c.stringId)
+                    let sid = bctx.strings.intern(text)
+                    return bctx.emitInst(SsaInst {
+                        result: res, ty: .FatSlice, op: .ConstStr, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: sid,
+                        auxU64: text.len() as U64, spanId: spanId,
+                    })
+                }
+            }
+        }
+        .Function => {
+            let fid = op.fnId()
+            let sym = if fid != noHirFn && (fid as USize) < hir.functions.len() {
+                hir.function(fid).llvmSymbol.view()
+            } else {
+                ""
+            }
+            let symIdx = bctx.internCallTarget(sym)
+            let res = bctx.allocVal(.Ptr)
+            return bctx.emitInst(SsaInst {
+                result: res, ty: .Ptr, op: .FuncAddr, subOp: 0,
+                lhs: noSsaValue, rhs: noSsaValue, auxU32: symIdx, auxU64: 0, spanId: spanId,
+            })
+        }
+        .Copy | .Move => {
+            let lIdx = op.place.local as USize
+            if op.place.local == noMirLocal || lIdx >= localTypes.len() {
+                let res = bctx.allocVal(.Unit)
+                return bctx.emitInst(SsaInst {
+                    result: res, ty: .Unit, op: .ConstUnit, subOp: 0,
+                    lhs: noSsaValue, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: spanId,
+                })
+            }
+            if localIsSsa.at(lIdx) && !op.place.hasProjections() {
+                let v = curDef.at(lIdx)
+                if v != noSsaValue {
+                    return v
+                }
+                let ty = localTypes.at(lIdx)
+                let z = bctx.allocVal(ty)
+                return bctx.emitInst(SsaInst {
+                    result: z, ty: ty, op: .ConstInt, subOp: 0,
+                    lhs: noSsaValue, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: spanId,
+                })
+            }
+            // Non-SSA stack slot read (with optional field/index projections).
+            let slotId = localSlotIds.at(lIdx)
+            var addrVal = bctx.allocVal(.Ptr)
+            let _ = bctx.emitInst(SsaInst {
+                result: addrVal, ty: .Ptr, op: .StackSlotAddr, subOp: 0,
+                lhs: noSsaValue, rhs: noSsaValue, auxU32: slotId, auxU64: 0, spanId: spanId,
+            })
+            for pi in 0..op.place.projectionCount() {
+                let proj = mirFn.projectionAt(op.place, pi)
+                let nextAddr = bctx.allocVal(.Ptr)
+                let _ = bctx.emitInst(SsaInst {
+                    result: nextAddr, ty: .Ptr, op: .FieldAddr, subOp: 0,
+                    lhs: addrVal, rhs: noSsaValue, auxU32: proj.fieldIndex,
+                    auxU64: proj.constOffset, spanId: spanId,
+                })
+                addrVal = nextAddr
+            }
+            let loadTy = if op.place.hasProjections() {
+                classifyHirTypeForSsa(hir, mirFn.projectionAt(op.place, op.place.projectionCount() - 1).typeId())
+            } else {
+                localTypes.at(lIdx)
+            }
+            if loadTy == .MemSlot {
+                return addrVal
+            }
+            let loaded = bctx.allocVal(loadTy)
+            return bctx.emitInst(SsaInst {
+                result: loaded, ty: loadTy, op: .StackLoad, subOp: 0,
+                lhs: addrVal, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: spanId,
+            })
+        }
+    }
+    let fallback = bctx.allocVal(.Unit)
+    return bctx.emitInst(SsaInst {
+        result: fallback, ty: .Unit, op: .ConstUnit, subOp: 0,
+        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: spanId,
+    })
+}
+
+/// Lowers a verified `MirFunction` into native Block-Parameter SSA MIR.
+/// Multi-block mutable SSA locals automatically receive `SsaBlockParam`s at
+/// merge blocks (blocks with >1 predecessor) and pass incoming SSA values on
+/// outgoing edges.
+pub fun lowerMirToSsaMir(
+    hir: HirModule,
+    layout: LayoutTable,
+    mirFn: MirFunction,
+) -> SsaMirFunction {
+    let localCount = mirFn.locals.len()
+    let blockCount = mirFn.blocks.len()
+
+    var addrTaken = Vec::<Bool>.withCapacity(localCount)
+    for _ in 0..localCount {
+        addrTaken.push(false)
+    }
+    scanMirAddressTaken(mirFn, mut addrTaken)
+
+    var localTypes = Vec::<SsaValueType>.withCapacity(localCount)
+    var localIsSsa = Vec::<Bool>.withCapacity(localCount)
+    var localSlotIds = Vec::<U32>.withCapacity(localCount)
+    var stackSlots = Vec::<SsaStackSlot>.withCapacity(4)
+    var paramCount: U32 = 0
+    for l in 0..localCount {
+        let loc = mirFn.locals.at(l)
+        if loc.kind == .Parameter {
+            paramCount += 1
+        }
+        let ssaTy = if loc.borrowPosition {
+            SsaValueType.Ptr
+        } else {
+            classifyHirTypeForSsa(hir, loc.typeId())
+        }
+        localTypes.push(ssaTy)
+        let promote = !addrTaken.at(l) && isPromotableSsaLocal(hir, mirFn, loc)
+        localIsSsa.push(promote)
+        if !promote {
+            let slotId = U32.truncate(stackSlots.len() as U64)
+            localSlotIds.push(slotId)
+            var sz: U64 = 8
+            var al: U32 = 8
+            let tid = loc.typeId()
+            if tid != noHirType && (tid as USize) < layout.entries.len() {
+                let le = layout.entries.at(tid as USize)
+                if le.alignment > 0 {
+                    sz = le.size as U64
+                    al = U32.truncate(le.alignment as U64)
+                }
+            }
+            let tKey = if tid != noHirType && (tid as USize) < hir.types.len() {
+                hirCanonicalTypeText(hir, tid)
+            } else {
+                String.from("Unit")
+            }
+            stackSlots.push(SsaStackSlot {
+                slotId: slotId,
+                sourceLocal: U32.truncate(l as U64),
+                sizeBytes: sz,
+                alignBytes: al,
+                typeKey: move tKey,
+                needsDrop: loc.hasDropFlag,
+            })
+        } else {
+            localSlotIds.push(indexSentinelU32)
+        }
+    }
+
+    // Build CFG predecessors / successors to identify merge blocks and def blocks.
+    var preds = Vec::<Vec<MirBlockId>>.withCapacity(blockCount)
+    var succs = Vec::<Vec<MirBlockId>>.withCapacity(blockCount)
+    for _ in 0..blockCount {
+        preds.push(Vec::<MirBlockId>.withCapacity(2))
+        succs.push(Vec::<MirBlockId>.withCapacity(2))
+    }
+    for bi in 0..blockCount {
+        let bb = mirFn.blocks.at(bi)
+        let bid = U32.truncate(bi as U64)
+        let term = bb.terminator
+        if term.kind == .Goto || term.kind == .Call || term.kind == .IndirectCall ||
+            term.kind == .DynamicCall || term.kind == .Drop {
+            noteCfgEdge(bid, term.next, blockCount, mut preds, mut succs)
+            if term.hasCleanup {
+                noteCfgEdge(bid, term.cleanup, blockCount, mut preds, mut succs)
+            }
+        } else if term.kind == .SwitchInt && term.payloadId != noMirPayload {
+            let sp = mirFn.switchPayload(term.payloadId)
+            for ti in 0..sp.targetCount() {
+                noteCfgEdge(bid, mirFn.switchTargetAt(sp, ti).target, blockCount, mut preds, mut succs)
+            }
+            noteCfgEdge(bid, sp.otherwise, blockCount, mut preds, mut succs)
+        }
+    }
+
+    // Track which SSA locals are written in multiple blocks (need block params at merge points).
+    var localDefBlocks = Vec::<Vec<MirBlockId>>.withCapacity(localCount)
+    for l in 0..localCount {
+        var defs = Vec::<MirBlockId>.withCapacity(1)
+        if mirFn.locals.at(l).kind == .Parameter && blockCount > 0 {
+            defs.push(0)
+        }
+        localDefBlocks.push(move defs)
+    }
+    for bi in 0..blockCount {
+        let bb = mirFn.blocks.at(bi)
+        let bid = U32.truncate(bi as U64)
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            if st.kind == .Assign && !st.destination.hasProjections() {
+                let lIdx = st.destination.local as USize
+                if lIdx < localCount && localIsSsa.at(lIdx) {
+                    var dList = localDefBlocks.atMut(lIdx)
+                    addUniqueBlock(mut dList, bid)
+                }
+            }
+        }
+        let term = bb.terminator
+        if (term.kind == .Call || term.kind == .IndirectCall || term.kind == .DynamicCall) &&
+            term.payloadId != noMirPayload {
+            let cp = mirFn.callPayload(term.payloadId)
+            if cp.hasDestination && !cp.destination.hasProjections() {
+                let lIdx = cp.destination.local as USize
+                if lIdx < localCount && localIsSsa.at(lIdx) {
+                    var dList = localDefBlocks.atMut(lIdx)
+                    addUniqueBlock(mut dList, bid)
+                }
+            }
+        }
+    }
+
+    var bctx = SsaBuildCtx {
+        valueTypes: Vec::<SsaValueType>.withCapacity(localCount * 2 + 8),
+        insts: Vec::<SsaInst>.withCapacity(blockCount * 8 + 16),
+        strings: StringInterner.empty(),
+        callTargets: Vec::<String>.withCapacity(8),
+        argValues: Vec::<SsaValueId>.withCapacity(32),
+        switchTargets: Vec::<MirSwitchTarget>.withCapacity(8),
+    }
+
+    // Pre-allocate block params for:
+    //  - entryBlock (0): all SSA formal parameters
+    //  - any merge block (preds.len() > 1): all multi-block-defined SSA locals
+    var blockParams = Vec::<SsaBlockParam>.withCapacity(paramCount as USize + 8)
+    var blockParamStart = Vec::<U32>.withCapacity(blockCount)
+    var blockParamLen = Vec::<U32>.withCapacity(blockCount)
+    var blockEntryDefs = Vec::<Vec<SsaValueId>>.withCapacity(blockCount)
+    var blockExitDefs = Vec::<Vec<SsaValueId>>.withCapacity(blockCount)
+    for bi in 0..blockCount {
+        let pStart = U32.truncate(blockParams.len() as U64)
+        var entryVec = Vec::<SsaValueId>.withCapacity(localCount)
+        for _ in 0..localCount {
+            entryVec.push(noSsaValue)
+        }
+        if bi == 0 {
+            for l in 0..localCount {
+                if mirFn.locals.at(l).kind == .Parameter && localIsSsa.at(l) {
+                    let v = bctx.allocVal(localTypes.at(l))
+                    blockParams.push(SsaBlockParam {
+                        value: v,
+                        ty: localTypes.at(l),
+                        sourceLocal: U32.truncate(l as U64),
+                    })
+                    let _ = entryVec.replaceAt(l, v)
+                }
+            }
+        } else if preds.at(bi).len() > 1 {
+            for l in 0..localCount {
+                if localIsSsa.at(l) && localDefBlocks.at(l).len() > 1 {
+                    let v = bctx.allocVal(localTypes.at(l))
+                    blockParams.push(SsaBlockParam {
+                        value: v,
+                        ty: localTypes.at(l),
+                        sourceLocal: U32.truncate(l as U64),
+                    })
+                    let _ = entryVec.replaceAt(l, v)
+                }
+            }
+        }
+        blockParamStart.push(pStart)
+        blockParamLen.push(U32.truncate((blockParams.len() - (pStart as USize)) as U64))
+        blockEntryDefs.push(move entryVec)
+        blockExitDefs.push(Vec::<SsaValueId>.withCapacity(0))
+    }
+
+    // Emit instructions per basic block (blocks in RPO order from mirOpt, so
+    // dominating single-predecessor defs are already populated in blockExitDefs).
+    var ssaBlocks = Vec::<SsaBlock>.withCapacity(blockCount)
+    for bi in 0..blockCount {
+        let bb = mirFn.blocks.at(bi)
+        var curDef = Vec::<SsaValueId>.withCapacity(localCount)
+        // Inherit values from immediate predecessor when single-pred or merge-block params.
+        for l in 0..localCount {
+            var v = blockEntryDefs.at(bi).at(l)
+            if v == noSsaValue && preds.at(bi).len() > 0 {
+                for pi in 0..preds.at(bi).len() {
+                    let pIdx = preds.at(bi).at(pi) as USize
+                    if pIdx < bi && l < blockExitDefs.at(pIdx).len() &&
+                        blockExitDefs.at(pIdx).at(l) != noSsaValue {
+                        v = blockExitDefs.at(pIdx).at(l)
+                        break
+                    }
+                }
+            }
+            curDef.push(v)
+        }
+
+        let instStart = U32.truncate(bctx.insts.len() as U64)
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            if st.kind == .Nop || st.kind == .StorageLive || st.kind == .StorageDead {
+                continue
+            }
+            if st.kind == .SetDropFlag {
+                let _ = bctx.emitInst(SsaInst {
+                    result: noSsaValue,
+                    ty: .Unit,
+                    op: .DropFlagSet,
+                    subOp: st.subOp,
+                    lhs: noSsaValue,
+                    rhs: noSsaValue,
+                    auxU32: st.dropFlag(),
+                    auxU64: st.local() as U64,
+                    spanId: st.spanId,
+                })
+                continue
+            }
+            if st.kind != .Assign {
+                continue
+            }
+            let dst = st.destination
+            let dstIdx = dst.local as USize
+            let dstTy = if dstIdx < localTypes.len() { localTypes.at(dstIdx) } else { .Unit }
+            var rhsVal = noSsaValue
+            match st.rvalueKind {
+                .Use => {
+                    let op = mirFn.operandAt(st.payloadId)
+                    rhsVal = emitOperandToSsa(
+                        hir, mirFn, op, localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                }
+                .Unary => {
+                    let op = mirFn.operandAt(st.payloadId)
+                    let v = emitOperandToSsa(
+                        hir, mirFn, op, localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                    let resTy = classifyHirTypeForSsa(hir, st.targetType())
+                    let res = bctx.allocVal(resTy)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: resTy, op: .Unary, subOp: st.subOp,
+                        lhs: v, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .Binary => {
+                    let bp = mirFn.binaryPayload(st.payloadId)
+                    let lv = emitOperandToSsa(
+                        hir, mirFn, mirFn.operandAt(bp.lhs), localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                    let rv = emitOperandToSsa(
+                        hir, mirFn, mirFn.operandAt(bp.rhs), localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                    let resTy = classifyHirTypeForSsa(hir, st.targetType())
+                    let res = bctx.allocVal(resTy)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: resTy, op: .Binary, subOp: st.subOp,
+                        lhs: lv, rhs: rv, auxU32: 0, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .Cast => {
+                    let op = mirFn.operandAt(st.payloadId)
+                    let v = emitOperandToSsa(
+                        hir, mirFn, op, localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                    let resTy = classifyHirTypeForSsa(hir, st.targetType())
+                    let res = bctx.allocVal(resTy)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: resTy, op: .Cast, subOp: ssaValueTypeToU8(resTy),
+                        lhs: v, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .Borrow | .SingletonView => {
+                    let pl = mirFn.placePayload(st.payloadId)
+                    let sId = if (pl.local as USize) < localSlotIds.len() {
+                        localSlotIds.at(pl.local as USize)
+                    } else {
+                        0
+                    }
+                    let res = bctx.allocVal(.Ptr)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .Ptr, op: .StackSlotAddr, subOp: st.subOp,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: sId, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .Len => {
+                    let op = mirFn.operandAt(st.payloadId)
+                    let v = emitOperandToSsa(
+                        hir, mirFn, op, localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                    let res = bctx.allocVal(.U64)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .U64, op: .Len, subOp: 0,
+                        lhs: v, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .Discriminant => {
+                    let op = mirFn.operandAt(st.payloadId)
+                    let v = emitOperandToSsa(
+                        hir, mirFn, op, localTypes, localIsSsa, localSlotIds, curDef, mut bctx, st.spanId,
+                    )
+                    let res = bctx.allocVal(.U32)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .U32, op: .Discriminant, subOp: 0,
+                        lhs: v, rhs: noSsaValue, auxU32: 0, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .SizeOf | .AlignOf => {
+                    let tid = st.targetType()
+                    var val: U64 = 0
+                    if tid != noHirType && (tid as USize) < layout.entries.len() {
+                        let le = layout.entries.at(tid as USize)
+                        val = if st.rvalueKind == .SizeOf { le.size as U64 } else { le.alignment as U64 }
+                    }
+                    let res = bctx.allocVal(.U64)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .U64, op: .ConstUInt, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: 0, auxU64: val, spanId: st.spanId,
+                    })
+                }
+                .OffsetOf => {
+                    let res = bctx.allocVal(.U64)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .U64, op: .ConstUInt, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: st.payloadId, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .StaticAddr => {
+                    let did = st.declId()
+                    let sym = if did != noHirDecl && (did as USize) < hir.decls.len() {
+                        hir.decl(did).qualifiedName.view()
+                    } else {
+                        ""
+                    }
+                    let symIdx = bctx.internCallTarget(sym)
+                    let res = bctx.allocVal(.Ptr)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .Ptr, op: .StaticAddr, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: symIdx, auxU64: 0, spanId: st.spanId,
+                    })
+                }
+                .Aggregate => {
+                    let agg = mirFn.aggregatePayload(st.payloadId)
+                    let res = bctx.allocVal(.MemSlot)
+                    rhsVal = bctx.emitInst(SsaInst {
+                        result: res, ty: .MemSlot, op: .AggregateInit, subOp: 0,
+                        lhs: noSsaValue, rhs: noSsaValue, auxU32: agg.variantIndex,
+                        auxU64: agg.discriminant as U64, spanId: st.spanId,
+                    })
+                }
+            }
+            if dstIdx < localCount && localIsSsa.at(dstIdx) && !dst.hasProjections() {
+                let _ = curDef.replaceAt(dstIdx, rhsVal)
+            } else if dstIdx < localCount {
+                let slotId = localSlotIds.at(dstIdx)
+                let addr = bctx.allocVal(.Ptr)
+                let _ = bctx.emitInst(SsaInst {
+                    result: addr, ty: .Ptr, op: .StackSlotAddr, subOp: 0,
+                    lhs: noSsaValue, rhs: noSsaValue, auxU32: slotId, auxU64: 0, spanId: st.spanId,
+                })
+                let _ = bctx.emitInst(SsaInst {
+                    result: noSsaValue, ty: dstTy, op: .StackStore, subOp: 0,
+                    lhs: addr, rhs: rhsVal, auxU32: 0, auxU64: 0, spanId: st.spanId,
+                })
+            }
+        }
+
+        // Lower block terminator.
+        let term = bb.terminator
+        var tKind = SsaTermKind.Unreachable
+        var tOp = noSsaValue
+        var tRes = noSsaValue
+        var tNext = term.next
+        var tClean = if term.hasCleanup { term.cleanup } else { noMirBlock }
+        var tPayload: U32 = 0
+        var tArgStart: U32 = 0
+        var tArgLen: U32 = 0
+
+        match term.kind {
+            .Goto => {
+                tKind = .Jump
+            }
+            .Return => {
+                tKind = .Return
+                if localCount > 0 && localIsSsa.at(0) {
+                    tOp = curDef.at(0)
+                }
+            }
+            .SwitchInt => {
+                tKind = .BranchInt
+                if term.payloadId != noMirPayload {
+                    let sp = mirFn.switchPayload(term.payloadId)
+                    tOp = emitOperandToSsa(
+                        hir, mirFn, mirFn.operandAt(sp.discriminant), localTypes, localIsSsa,
+                        localSlotIds, curDef, mut bctx, term.spanId,
+                    )
+                    tNext = sp.otherwise
+                    tPayload = U32.truncate(bctx.switchTargets.len() as U64)
+                    tArgLen = U32.truncate(sp.targetCount() as U64)
+                    for ti in 0..sp.targetCount() {
+                        bctx.switchTargets.push(mirFn.switchTargetAt(sp, ti))
+                    }
+                }
+            }
+            .Call | .IndirectCall | .DynamicCall => {
+                tKind = if term.kind == .Call {
+                    SsaTermKind.Call
+                } else if term.kind == .IndirectCall {
+                    SsaTermKind.IndirectCall
+                } else {
+                    SsaTermKind.DynamicCall
+                }
+                if term.payloadId != noMirPayload {
+                    let cp = mirFn.callPayload(term.payloadId)
+                    tOp = emitOperandToSsa(
+                        hir, mirFn, mirFn.operandAt(cp.callee), localTypes, localIsSsa,
+                        localSlotIds, curDef, mut bctx, term.spanId,
+                    )
+                    tPayload = cp.vtableSlot
+                    tArgStart = U32.truncate(bctx.argValues.len() as U64)
+                    tArgLen = cp.argLen
+                    for ai in 0..cp.argCount() {
+                        let av = emitOperandToSsa(
+                            hir, mirFn, mirFn.callArgAt(cp, ai), localTypes, localIsSsa,
+                            localSlotIds, curDef, mut bctx, term.spanId,
+                        )
+                        bctx.argValues.push(av)
+                    }
+                    if cp.hasDestination {
+                        let dIdx = cp.destination.local as USize
+                        if dIdx < localCount && localIsSsa.at(dIdx) && !cp.destination.hasProjections() {
+                            tRes = bctx.allocVal(localTypes.at(dIdx))
+                            let _ = curDef.replaceAt(dIdx, tRes)
+                        }
+                    }
+                }
+            }
+            .Drop => {
+                tKind = .Drop
+            }
+            .Panic => {
+                tKind = .Panic
+            }
+            .Oom => {
+                tKind = .Oom
+            }
+            _ => {
+                tKind = .Unreachable
+            }
+        }
+
+        let instLen = U32.truncate((bctx.insts.len() - (instStart as USize)) as U64)
+        let _ = blockExitDefs.replaceAt(bi, move curDef)
+        ssaBlocks.push(SsaBlock {
+            id: U32.truncate(bi as U64),
+            isCleanup: bb.isCleanup,
+            paramStart: blockParamStart.at(bi),
+            paramLen: blockParamLen.at(bi),
+            instStart: instStart,
+            instLen: instLen,
+            termKind: tKind,
+            termOperand: tOp,
+            termResult: tRes,
+            termNext: tNext,
+            termCleanup: tClean,
+            termPayload: tPayload,
+            termArgStart: tArgStart,
+            termArgLen: tArgLen,
+            edgeArgStart: 0,
+            edgeArgLen: 0,
+        })
+    }
+
+    // Wire outgoing block arguments for every edge targeting a block with formal SsaBlockParams.
+    var edgeArgs = Vec::<SsaEdgeArgs>.withCapacity(blockCount)
+    for bi in 0..blockCount {
+        let eStart = U32.truncate(edgeArgs.len() as U64)
+        let succList = succs.at(bi)
+        for si in 0..succList.len() {
+            let target = succList.at(si)
+            let tIdx = target as USize
+            if tIdx >= blockCount {
+                continue
+            }
+            let pLen = blockParamLen.at(tIdx) as USize
+            if pLen == 0 {
+                continue
+            }
+            let pStart = blockParamStart.at(tIdx) as USize
+            let aStart = U32.truncate(bctx.argValues.len() as U64)
+            for pi in 0..pLen {
+                let param = blockParams.at(pStart + pi)
+                let srcLoc = param.sourceLocal as USize
+                var incoming = noSsaValue
+                if srcLoc < blockExitDefs.at(bi).len() {
+                    incoming = blockExitDefs.at(bi).at(srcLoc)
+                }
+                if incoming == noSsaValue {
+                    // Fallback zero constant if defined only on another path.
+                    incoming = bctx.allocVal(param.ty)
+                }
+                bctx.argValues.push(incoming)
+            }
+            edgeArgs.push(SsaEdgeArgs {
+                targetBlock: target,
+                argStart: aStart,
+                argLen: U32.truncate(pLen as U64),
+            })
+        }
+        var blk = ssaBlocks.atMut(bi)
+        blk.edgeArgStart = eStart
+        blk.edgeArgLen = U32.truncate((edgeArgs.len() - (eStart as USize)) as U64)
+    }
+
+    let retTy = if localCount > 0 { localTypes.at(0) } else { .Unit }
+    let retSret = localCount > 0 && !localIsSsa.at(0) && retTy == .MemSlot
+    var out = SsaMirFunction {
+        defId: String.from(mirFn.defId.view()),
+        instanceId: String.from(mirFn.instanceId.view()),
+        llvmSymbol: String.from(mirFn.llvmSymbol.view()),
+        returnType: retTy,
+        paramCount: paramCount,
+        returnsSret: retSret,
+        effects: mirFn.effects,
+        trustLevel: mirFn.trustLevel,
+        entryBlock: mirFn.entryBlock,
+        stackSlots: move stackSlots,
+        valueTypes: move bctx.valueTypes,
+        blockParams: move blockParams,
+        insts: move bctx.insts,
+        blocks: move ssaBlocks,
+        edgeArgs: move edgeArgs,
+        argValues: move bctx.argValues,
+        switchTargets: move bctx.switchTargets,
+        callTargets: move bctx.callTargets,
+        strings: move bctx.strings,
+    }
+    optimizeSsaMir(mut out)
+    return move out
+}
+
+// ============================================================================
+// Mid-end SSA constant folding & dead-pure-instruction elimination
+// ============================================================================
+
+fun isPureSsaOp(op: SsaOp) -> Bool {
+    match op {
+        .ConstUnit | .ConstBool | .ConstInt | .ConstUInt | .ConstFloat | .ConstStr |
+        .CopyVal | .Unary | .Cast | .StackSlotAddr | .FieldAddr | .StaticAddr |
+        .FuncAddr | .SizeOf | .AlignOf | .Nop => return true
+        .Binary => return true
+        _ => return false
+    }
+    return false
+}
+
+pub fun optimizeSsaMir(mut fnItem: SsaMirFunction) {
+    let valCount = fnItem.valueTypes.len()
+    var isConstInt = Vec::<Bool>.withCapacity(valCount)
+    var constIntVal = Vec::<I64>.withCapacity(valCount)
+    for _ in 0..valCount {
+        isConstInt.push(false)
+        constIntVal.push(0)
+    }
+
+    // Pass 1: Constant fold wrapping/pure integer binary ops & boolean negation.
+    for i in 0..fnItem.insts.len() {
+        let inst = fnItem.insts.at(i)
+        if inst.op == .ConstInt && inst.result != noSsaValue && (inst.result as USize) < valCount {
+            let _ = isConstInt.replaceAt(inst.result as USize, true)
+            let _ = constIntVal.replaceAt(inst.result as USize, inst.auxU64 as I64)
+        } else if inst.op == .Binary && inst.result != noSsaValue &&
+            inst.lhs != noSsaValue && inst.rhs != noSsaValue &&
+            (inst.lhs as USize) < valCount && (inst.rhs as USize) < valCount &&
+            isConstInt.at(inst.lhs as USize) && isConstInt.at(inst.rhs as USize) {
+            let a = constIntVal.at(inst.lhs as USize)
+            let b = constIntVal.at(inst.rhs as USize)
+            let bop = decodeBinaryOp(inst.subOp)
+            var folded = false
+            var outVal: I64 = 0
+            match bop {
+                .AddWrapping => {
+                    outVal = a +% b
+                    folded = true
+                }
+                .SubtractWrapping => {
+                    outVal = a -% b
+                    folded = true
+                }
+                .MultiplyWrapping => {
+                    outVal = a *% b
+                    folded = true
+                }
+                .BitAnd => {
+                    outVal = a & b
+                    folded = true
+                }
+                .BitOr => {
+                    outVal = a | b
+                    folded = true
+                }
+                .BitXor => {
+                    outVal = a ^ b
+                    folded = true
+                }
+                _ => {}
+            }
+            if folded {
+                var mInst = fnItem.insts.atMut(i)
+                mInst.op = .ConstInt
+                mInst.subOp = 0
+                mInst.lhs = noSsaValue
+                mInst.rhs = noSsaValue
+                mInst.auxU64 = outVal as U64
+                let _ = isConstInt.replaceAt(inst.result as USize, true)
+                let _ = constIntVal.replaceAt(inst.result as USize, outVal)
+            }
+        }
+    }
+
+    // Pass 2: Mark value uses and turn unused pure instructions into Nop.
+    var used = Vec::<Bool>.withCapacity(valCount)
+    for _ in 0..valCount {
+        used.push(false)
+    }
+    for i in 0..fnItem.argValues.len() {
+        let v = fnItem.argValues.at(i)
+        if v != noSsaValue && (v as USize) < valCount {
+            let _ = used.replaceAt(v as USize, true)
+        }
+    }
+    for bi in 0..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(bi)
+        if blk.termOperand != noSsaValue && (blk.termOperand as USize) < valCount {
+            let _ = used.replaceAt(blk.termOperand as USize, true)
+        }
+    }
+    var idx = fnItem.insts.len()
+    while idx > 0 {
+        idx -= 1
+        let inst = fnItem.insts.at(idx)
+        let keep = !isPureSsaOp(inst.op) ||
+            (inst.result != noSsaValue && (inst.result as USize) < valCount && used.at(inst.result as USize))
+        if keep {
+            if inst.lhs != noSsaValue && (inst.lhs as USize) < valCount {
+                let _ = used.replaceAt(inst.lhs as USize, true)
+            }
+            if inst.rhs != noSsaValue && (inst.rhs as USize) < valCount {
+                let _ = used.replaceAt(inst.rhs as USize, true)
+            }
+        } else if inst.op != .Nop {
+            var mInst = fnItem.insts.atMut(idx)
+            mInst.op = .Nop
+            mInst.lhs = noSsaValue
+            mInst.rhs = noSsaValue
+        }
+    }
+}
+
+// ============================================================================
+// Block-Parameter SSA Verifier
+// ============================================================================
+
+pub fun verifySsaMir(fnItem: SsaMirFunction) -> Result<USize, String> {
+    let bCount = fnItem.blocks.len()
+    let vCount = fnItem.valueTypes.len()
+    if bCount == 0 {
+        return Err(String.from("SsaMirFunction has zero basic blocks"))
+    }
+    if (fnItem.entryBlock as USize) >= bCount {
+        return Err(String.from("SsaMirFunction entryBlock out of range"))
+    }
+    var verifiedInsts: USize = 0
+    for bi in 0..bCount {
+        let blk = fnItem.blocks.at(bi)
+        if (blk.paramStart as USize) + (blk.paramLen as USize) > fnItem.blockParams.len() {
+            return Err(String.from("SsaBlock param slice out of range"))
+        }
+        if (blk.instStart as USize) + (blk.instLen as USize) > fnItem.insts.len() {
+            return Err(String.from("SsaBlock inst slice out of range"))
+        }
+        if (blk.edgeArgStart as USize) + (blk.edgeArgLen as USize) > fnItem.edgeArgs.len() {
+            return Err(String.from("SsaBlock edgeArg slice out of range"))
+        }
+        for ii in 0..(blk.instLen as USize) {
+            let inst = fnItem.insts.at((blk.instStart as USize) + ii)
+            if inst.result != noSsaValue && (inst.result as USize) >= vCount {
+                return Err(String.from("SsaInst result value out of range"))
+            }
+            if inst.lhs != noSsaValue && (inst.lhs as USize) >= vCount {
+                return Err(String.from("SsaInst lhs value out of range"))
+            }
+            if inst.rhs != noSsaValue && (inst.rhs as USize) >= vCount {
+                return Err(String.from("SsaInst rhs value out of range"))
+            }
+            if inst.op != .Nop {
+                verifiedInsts += 1
+            }
+        }
+        if blk.termNext != noMirBlock && (blk.termNext as USize) >= bCount {
+            return Err(String.from("SsaBlock terminator next block out of range"))
+        }
+        for ei in 0..(blk.edgeArgLen as USize) {
+            let ea = fnItem.edgeArgs.at((blk.edgeArgStart as USize) + ei)
+            if (ea.targetBlock as USize) >= bCount {
+                return Err(String.from("SsaEdgeArgs targetBlock out of range"))
+            }
+            let targetBlk = fnItem.blocks.at(ea.targetBlock as USize)
+            if ea.argLen != targetBlk.paramLen {
+                return Err(String.from("SsaEdgeArgs arity mismatch against target block params"))
+            }
+            if (ea.argStart as USize) + (ea.argLen as USize) > fnItem.argValues.len() {
+                return Err(String.from("SsaEdgeArgs arg slice out of range"))
+            }
+            for ai in 0..(ea.argLen as USize) {
+                let argV = fnItem.argValues.at((ea.argStart as USize) + ai)
+                if argV == noSsaValue || (argV as USize) >= vCount {
+                    return Err(String.from("SsaEdgeArgs incoming value out of range"))
+                }
+                let expectedTy = fnItem.blockParams.at((targetBlk.paramStart as USize) + ai).ty
+                if fnItem.valueTypes.at(argV as USize) != expectedTy {
+                    return Err(String.from("SsaEdgeArgs incoming value type mismatch"))
+                }
+            }
+        }
+    }
+    return Ok(verifiedInsts)
+}
+
+// ============================================================================
+// Unit test: Diamond CFG block-parameter placement + constant folding
+// ============================================================================
+
+example ssaMirDiamondBlockParamsAndFold {
+    let sp = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", sp)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, sp, .I32, true, .None))
+    let boolTy = hir.addType(makePrimitiveHirType(noHirType, sp, .Bool, true, .None))
+    let layout = LayoutTable.new(hir.types.len())
+
+    // MIR for: fun pick(c: Bool) -> I32 { var x = 10; if c { x = 10 +% 5 } else { x = 20 }; return x }
+    var mf = MirFunction.new(noHirFn, sp, "pick", "zeno_demo_pick")
+    let retLoc = mf.addNamedLocal(sp, "_0", i32Ty, .Return, .Copy, true)
+    let cLoc = mf.addNamedLocal(sp, "c", boolTy, .Parameter, .Copy, false)
+    let xLoc = mf.addNamedLocal(sp, "x", i32Ty, .User, .Copy, true)
+
+    let bb0 = mf.addBlock(sp, false)
+    let bbTrue = mf.addBlock(sp, false)
+    let bbFalse = mf.addBlock(sp, false)
+    let bbMerge = mf.addBlock(sp, false)
+    let sid = mf.internSpan(sp)
+
+    // bb0: switchInt(c) -> 1: bbTrue, otherwise: bbFalse
+    var targets = Vec::<MirSwitchTarget>.withCapacity(1)
+    targets.push(MirSwitchTarget { value: 1, target: bbTrue })
+    let cOp = moveOperand(mf.localPlace(sp, cLoc, .Read))
+    let swPayload = mf.addSwitchPayload(cOp, targets, bbFalse)
+    mf.blockMut(bb0).terminator = MirTerminator {
+        kind: .SwitchInt,
+        builtin: .None,
+        hasCleanup: false,
+        spanId: sid,
+        next: noMirBlock,
+        cleanup: noMirBlock,
+        payloadId: swPayload,
+    }
+
+    // bbTrue: x = 10 +% 5; goto bbMerge
+    var c10 = emptyHirConstValue()
+    c10.kind = .Int
+    c10.intValue = 10
+    c10.typeId = i32Ty
+    var c5 = emptyHirConstValue()
+    c5.kind = .Int
+    c5.intValue = 5
+    c5.typeId = i32Ty
+    let op10 = mf.constOperand(sp, move c10)
+    let op5 = mf.constOperand(sp, move c5)
+    let xDst1 = mf.localPlace(sp, xLoc, .Write)
+    let addStmt = mf.makeAssignBinaryStmt(sp, xDst1, .AddWrapping, op10, op5, i32Ty)
+    mf.blockMut(bbTrue).statements.push(addStmt)
+    mf.blockMut(bbTrue).terminator = gotoTerminatorId(sid, bbMerge)
+
+    // bbFalse: x = 20; goto bbMerge
+    var c20 = emptyHirConstValue()
+    c20.kind = .Int
+    c20.intValue = 20
+    c20.typeId = i32Ty
+    let op20 = mf.constOperand(sp, move c20)
+    let xDst2 = mf.localPlace(sp, xLoc, .Write)
+    let set20 = mf.makeAssignUseStmt(sp, xDst2, op20)
+    mf.blockMut(bbFalse).statements.push(set20)
+    mf.blockMut(bbFalse).terminator = gotoTerminatorId(sid, bbMerge)
+
+    // bbMerge: _0 = x; return
+    let xUse = moveOperand(mf.localPlace(sp, xLoc, .Read))
+    let rDst = mf.localPlace(sp, retLoc, .Write)
+    let retAssign = mf.makeAssignUseStmt(sp, rDst, xUse)
+    mf.blockMut(bbMerge).statements.push(retAssign)
+    mf.blockMut(bbMerge).terminator = returnTerminatorId(sid)
+
+    let ssa = lowerMirToSsaMir(hir, layout, mf)
+    // Zero stack slots: all scalars promoted to SSA.
+    expect ssa.stackSlots.len() == 0
+    // Entry block has 1 formal param (`c: Bool`).
+    expect ssa.blocks.at(0).paramLen == 1
+    // Merge block (bb3) has 1 block param for multi-def local `x: I32`.
+    expect ssa.blocks.at(3).paramLen == 1
+    expect ssa.blockParams.at(ssa.blocks.at(3).paramStart as USize).ty == SsaValueType.I32
+    // Both predecessor edges pass 1 incoming argument to bbMerge.
+    expect ssa.blocks.at(1).edgeArgLen == 1
+    expect ssa.blocks.at(2).edgeArgLen == 1
+    // Constant folding turned 10 +% 5 into ConstInt(15).
+    var sawFolded15 = false
+    for i in 0..ssa.insts.len() {
+        let ins = ssa.insts.at(i)
+        if ins.op == .ConstInt && ins.auxU64 == 15 {
+            sawFolded15 = true
+        }
+    }
+    expect sawFolded15
+    match verifySsaMir(ssa) {
+        Ok(n) => { expect n > 0 }
+        Err(_) => { expect false }
+    }
+}

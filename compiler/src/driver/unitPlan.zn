@@ -13,6 +13,7 @@ use zeno.backend.codegenUnits.{
     codegenUnitForKey, computeModuleFnCounts, stripClosureSegments,
 }
 use zeno.backend.link.probeUnitCacheKeysWithDigests
+use zeno.bodyMir.{bodyMirCacheKey, finishDecodeBodyMir, loadRawBodyMirFromCache}
 use zeno.cache.store.{VerifiedObject, readObjectIrHash}
 use zeno.cli.options.CliOptions
 use zeno.diag.Diagnostic
@@ -27,7 +28,7 @@ use zeno.hir.{
     HirFieldDecl, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirGenericParam,
     HirModule, HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl,
     HirViewKind, ModuleId, ModuleScope, PublicApiItem, ResolvedPackage, emptyQueryCapture, emptyQueryTarget,
-    emptySemaTimings, hirCanonicalTypeText, hirCanonicalTypeTextRef, noHirDecl, noHirExpr, noHirFn, noHirType,
+    emptySemaTimings, hirCanonicalTypeText, hirCanonicalTypeTextRef, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirType,
 }
 use zeno.manifest.zeroSpan
 use zeno.mir.emptyMirPrelowerCache
@@ -503,6 +504,8 @@ pub struct DevUnitPlan {
     pub unitRows: Vec<CachedUnitRow>
     pub lowerMask: Vec<Bool>
     pub reachableMask: Vec<Bool>
+    pub buildCacheDir: String
+    pub fnUnitFps: Vec<String>
 }
 
 fun effectiveUnitLlvmSymbol(func: HirFunction) -> Text from func {
@@ -1112,6 +1115,10 @@ pub fun planDevCodegenUnitsWithDigests(
     for _ in 0..unitCount {
         unitEntries.push(Vec::<String>.withCapacity(64))
     }
+    var fnUnitFps = Vec::<String>.withCapacity(stableCount)
+    for _ in 0..stableCount {
+        fnUnitFps.push(String.empty())
+    }
     var mirRows = Vec::<CachedMirRow>.withCapacity(256)
     var usesStdEnv = upstreamLink.referencesStdEnv
 
@@ -1159,6 +1166,7 @@ pub fun planDevCodegenUnitsWithDigests(
             }
         }
         if hotFp.len() > 0 {
+            let _ = fnUnitFps.replaceAt(fi, String.from(hotFp.view()))
             var entry = String.from("F:")
             entry.push(func.defId.view())
             entry.push("\t")
@@ -1167,6 +1175,7 @@ pub fun planDevCodegenUnitsWithDigests(
         } else if session.ensureFunctionSummary(state, package, stableCount, fnId, true) {
             match session.fnSummaries.at(fi) {
                 Some(fnSum) => {
+                    let _ = fnUnitFps.replaceAt(fi, String.from(fnSum.hot.unitFp.view()))
                     var entry = String.from("F:")
                     entry.push(func.defId.view())
                     entry.push("\t")
@@ -1487,7 +1496,117 @@ pub fun planDevCodegenUnitsWithDigests(
         unitRows: move unitRows,
         lowerMask: Vec::<Bool>.withCapacity(0),
         reachableMask: Vec::<Bool>.withCapacity(0),
+        buildCacheDir: String.from(cache),
+        fnUnitFps: move fnUnitFps,
     }
+}
+
+fun buildFnKeyIndex(state: SemaState) -> StringIndexTable {
+    let n = state.hir.functions.len()
+    var table = StringIndexTable.new(n + 16)
+    for i in 0..n {
+        let f = state.hir.functions.at(i)
+        let key = if f.instanceId.len() > 0 { f.instanceId.view() } else { f.defId.view() }
+        if key.len() > 0 {
+            let _ = table.insert(key, i)
+        }
+    }
+    return move table
+}
+
+fun tryRestoreBodyMirIntoPrelowered(
+    buildCacheDir: Text,
+    unitFp: Text,
+    package: ResolvedPackage,
+    defIdToDecl: StringIndexTable,
+    fnKeyToId: StringIndexTable,
+    mut state: SemaState,
+    fnId: HirFnId,
+) -> Bool {
+    if buildCacheDir.len() == 0 || unitFp.len() == 0 {
+        return false
+    }
+    let fi = fnId as USize
+    if fi >= state.hir.functions.len() {
+        return false
+    }
+    let f = state.hir.function(fnId)
+    if !f.hasBody || f.isExtern || f.isAsync || f.abi == .BridgeC || f.bodyId == noHirBody ||
+        f.genericParams.len() > 0 || f.name.view().startsWith("__closure_") {
+        return false
+    }
+    if f.instanceId.len() > 0 && f.instanceId.view() != f.defId.view() {
+        return false
+    }
+    if fi < state.fnMetas.len() && state.fnMetas.at(fi).hasClosures {
+        return false
+    }
+    let panicStrat = package.rootManifest.panic.strategy
+    let key = bodyMirCacheKey(
+        unitFp,
+        package.rootManifest.target.triple.view(),
+        panicStrat,
+        package.rootManifest.oom.strategy,
+        package.rootManifest.target.profile,
+        f.llvmSymbol.view(),
+    )
+    let raw = match loadRawBodyMirFromCache(buildCacheDir, key.view()) {
+        Some(r) => move r,
+        None => return false,
+    }
+    var extTypes = Vec::<HirTypeId>.withCapacity(raw.extTypeSpecs.len())
+    for i in 0..raw.extTypeSpecs.len() {
+        match parseCanonicalTypeToHir(mut state, defIdToDecl, raw.extTypeSpecs.at(i).view()) {
+            Some(tid) => extTypes.push(tid)
+            None => return false
+        }
+    }
+    var extDecls = Vec::<HirDeclId>.withCapacity(raw.extDeclDefs.len())
+    for i in 0..raw.extDeclDefs.len() {
+        let idx = defIdToDecl.get(raw.extDeclDefs.at(i).view())
+        if idx == noIdx || idx >= state.hir.decls.len() {
+            return false
+        }
+        extDecls.push(U32.truncate(idx as U64))
+    }
+    var extFns = Vec::<HirFnId>.withCapacity(raw.extFnKeys.len())
+    for i in 0..raw.extFnKeys.len() {
+        let idx = fnKeyToId.get(raw.extFnKeys.at(i).view())
+        if idx == noIdx || idx >= state.hir.functions.len() {
+            return false
+        }
+        extFns.push(U32.truncate(idx as U64))
+    }
+    let targetFileId = if f.moduleId < package.modules.len() {
+        package.modules.at(f.moduleId).fileId
+    } else {
+        f.span.file
+    }
+    let decoded = match finishDecodeBodyMir(
+        move raw,
+        extTypes,
+        extDecls,
+        extFns,
+        fnId,
+        state.hir.function(fnId),
+        targetFileId,
+    ) {
+        Some(m) => move m,
+        None => return false,
+    }
+    if !state.preloweredMir.hasCache {
+        state.preloweredMir.hasCache = true
+        state.preloweredMir.panicStrategy = panicStrat
+    } else if state.preloweredMir.panicStrategy != panicStrat {
+        return false
+    }
+    while state.preloweredMir.functions.len() <= fi {
+        state.preloweredMir.functions.push(None)
+        state.preloweredMir.bodyIds.push(noHirBody)
+    }
+    let _ = state.preloweredMir.functions.replaceAt(fi, Some(move decoded))
+    let _ = state.preloweredMir.bodyIds.replaceAt(fi, state.hir.function(fnId).bodyId)
+    return true
 }
 
 fun replayCachedInstance(
@@ -1561,36 +1680,13 @@ pub fun materializeDirtyDevUnits(
     let stableCount = state.bodyReuse.len()
     var dirtySeedFns = Vec::<HirFnId>.withCapacity(32)
     var dirtySeedMonos = Vec::<USize>.withCapacity(32)
-    // 1. Materialize restored non-generic functions belonging to dirty units.
-    for fi in 0..stableCount {
-        if fi >= plan.reachableNonGen.len() || !plan.reachableNonGen.at(fi) {
-            continue
-        }
-        if state.bodyReuse.at(fi) != BodyReuse.Restored {
-            continue
-        }
-        let fnId = U32.truncate(fi as U64)
-        let f = state.hir.function(fnId)
-        if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
-            continue
-        }
-        if isPkgMode && (f.moduleId >= package.modules.len() ||
-            package.modules.at(f.moduleId).packageName.view() != pkgEmit.view()) {
-            continue
-        }
-        if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
-            continue
-        }
-        let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view())
-        if u < unitCount && isDirty.at(u) {
-            if materializePendingBodyByFnId(mut state, mut package, fnId) {
-                dirtySeedFns.push(fnId)
-            }
-        }
+    var bodyMirRestored = Vec::<Bool>.withCapacity(stableCount)
+    for _ in 0..stableCount {
+        bodyMirRestored.push(false)
     }
 
-    // 2. Replay reachable cached generic instances belonging to dirty units
-    // (including all reachable cached bodyless builtin shims if unit 0 is dirty).
+    // 1. Replay reachable cached generic instances belonging to dirty units first
+    // so `fnKeyToId` includes them when restoring position-independent `BodyMir`.
     var fallbackNeeded = false
     for i in 0..plan.reachableInstIds.len() {
         let instIdText = plan.reachableInstIds.at(i).view()
@@ -1610,8 +1706,6 @@ pub fun materializeDirtyDevUnits(
             if isClosureDefId(baseDef.view()) {
                 let parentInst = stripClosureSegments(instIdText)
                 if plan.reachableInstSet.get(parentInst.view()) != noIdx {
-                    // Enclosing monomorphized function sits in the same unit and will recreate
-                    // this monomorphized closure automatically when instantiated.
                     continue
                 }
             }
@@ -1640,10 +1734,68 @@ pub fun materializeDirtyDevUnits(
             }
         }
     }
+    let preMatFnCount = state.hir.functions.len()
+    if dirtySeedMonos.len() > 0 {
+        instantiateDemandMonosForSeeds(
+            mut state,
+            mut package,
+            Vec::<HirFnId>.withCapacity(0),
+            dirtySeedMonos,
+        )
+    }
+
+    // 2. For clean restored non-generic functions in dirty units, prefer restoring
+    // position-independent `BodyMir` directly into `preloweredMir` (zero AST parse,
+    // zero HIR re-check, zero MIR re-lower). Fall back to AST materialization on miss.
+    let fnKeyToId = buildFnKeyIndex(state)
+    let buildCacheDir = String.from(plan.buildCacheDir.view())
+    for fi in 0..stableCount {
+        if fi >= plan.reachableNonGen.len() || !plan.reachableNonGen.at(fi) {
+            continue
+        }
+        if state.bodyReuse.at(fi) != BodyReuse.Restored {
+            continue
+        }
+        let fnId = U32.truncate(fi as U64)
+        let f = state.hir.function(fnId)
+        if !f.hasBody || f.isExtern || f.isInterfaceMethod || isGenericTemplateFn(state, fnId) {
+            continue
+        }
+        if isPkgMode && (f.moduleId >= package.modules.len() ||
+            package.modules.at(f.moduleId).packageName.view() != pkgEmit.view()) {
+            continue
+        }
+        if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
+            continue
+        }
+        let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view())
+        if u < unitCount && isDirty.at(u) {
+            let fpText = if fi < plan.fnUnitFps.len() {
+                plan.fnUnitFps.at(fi).view()
+            } else {
+                ""
+            }
+            if !fallbackNeeded && tryRestoreBodyMirIntoPrelowered(
+                buildCacheDir.view(),
+                fpText,
+                package,
+                session.defIdToDecl,
+                fnKeyToId,
+                mut state,
+                fnId,
+            ) {
+                let _ = bodyMirRestored.replaceAt(fi, true)
+                continue
+            }
+            if materializePendingBodyByFnId(mut state, mut package, fnId) {
+                dirtySeedFns.push(fnId)
+            }
+        }
+    }
     if fallbackNeeded {
         for fi in 0..stableCount {
             if fi < plan.reachableNonGen.len() && plan.reachableNonGen.at(fi) &&
-                state.bodyReuse.at(fi) == BodyReuse.Restored {
+                state.bodyReuse.at(fi) == BodyReuse.Restored && !bodyMirRestored.at(fi) {
                 let fnId = U32.truncate(fi as U64)
                 let f = state.hir.function(fnId)
                 if isPkgMode && (f.moduleId >= package.modules.len() ||
@@ -1662,8 +1814,14 @@ pub fun materializeDirtyDevUnits(
 
     // 3. Process only monomorphization requests reachable from newly materialized dirty seeds,
     // never touching uninstantiated mono requests left over from dead functions.
-    let preMatFnCount = state.hir.functions.len()
-    instantiateDemandMonosForSeeds(mut state, mut package, dirtySeedFns, dirtySeedMonos)
+    if dirtySeedFns.len() > 0 {
+        instantiateDemandMonosForSeeds(
+            mut state,
+            mut package,
+            dirtySeedFns,
+            Vec::<USize>.withCapacity(0),
+        )
+    }
     state.monoScratch.release()
     recordResolvedCallEffects(mut state)
 
@@ -1778,7 +1936,24 @@ pub fun materializeDirtyDevUnits(
             continue
         }
         let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view())
-        if u < unitCount && isDirty.at(u) {
+        if u < unitCount && isDirty.at(u) && !bodyMirRestored.at(fi) {
+            let fpText = if fi < plan.fnUnitFps.len() {
+                plan.fnUnitFps.at(fi).view()
+            } else {
+                ""
+            }
+            if tryRestoreBodyMirIntoPrelowered(
+                buildCacheDir.view(),
+                fpText,
+                package,
+                session.defIdToDecl,
+                fnKeyToId,
+                mut state,
+                fnId,
+            ) {
+                let _ = bodyMirRestored.replaceAt(fi, true)
+                continue
+            }
             if materializePendingBodyByFnId(mut state, mut package, fnId) {
                 extraSeedFns.push(fnId)
             }

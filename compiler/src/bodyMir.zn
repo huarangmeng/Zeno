@@ -1,0 +1,1453 @@
+//! Phase 1.3: Position-independent Per-Function `BodyMir` binary serialization
+//! (`ZBM1`) and content-addressed caching under `<buildRoot>/body-mir/`.
+//!
+//! A `MirFunction` already stores all local tables (`locals`, `dropFlags`,
+//! `blocks`, `spans`, `strings`, `projections`, `operands`, `constPool`, and
+//! statement/terminator payloads) in 0-based function-local arenas. `BodyMir`
+//! strips the remaining 3 session-local Arena ID domains (`HirTypeId`,
+//! `HirDeclId`, `HirFnId`) into per-function external reference tables keyed by
+//! canonical `TypeKey` / `DefId` / `InstanceId`, making each function's MIR
+//! 100% position-independent and directly restorable into `MirPrelowerCache`
+//! without AST re-parsing, HIR re-checking, or MIR re-lowering.
+
+use core.char.parseF64
+use zeno.cache.codec.{
+    BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk,
+}
+use zeno.cache.hirTags.{
+    getAccessMode, getConstKind, getViewKind, putAccessMode, putConstKind, putViewKind,
+}
+use zeno.cache.store.{readBodyMirBlob, writeBodyMirBlob}
+use zeno.diag.{FileId, Position, Span}
+use zeno.hir.{
+    HirAccessMode, HirAnnotation, HirConstKind, HirDecl, HirDeclId, HirDeclKind, HirFieldDecl,
+    HirFnId, HirFunction, HirGenericParam, HirLocalInfo, HirModule, HirParam, HirSourcePath,
+    HirTrustLevel, HirTypeId, HirVariantDecl, effectNone, emptyHirConstValue, hirCanonicalTypeText,
+    makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirType,
+}
+use zeno.index.{InternStrId, SpanTable, indexSentinelU32, noInternStr, noMirPayload, noSpan}
+use zeno.intern.StringInterner
+use zeno.manifest.{OomStrategy, PanicStrategy, TargetProfile, zeroSpan}
+use zeno.mir.{
+    MirAggregateKind, MirAggregatePayload, MirAwaitPayload, MirBasicBlock, MirBinaryPayload,
+    MirBlockId, MirBuiltin, MirCallPayload, MirConstValue, MirDropFlag, MirDropPayload, MirFnId,
+    MirFunction, MirLocal, MirLocalId, MirLocalKind, MirOperand, MirOperandKind, MirOwnershipKind,
+    MirPanicPayload, MirPlace, MirProjection, MirProjectionKind, MirRvalueKind, MirStmt,
+    MirStmtKind, MirSwitchPayload, MirSwitchTarget, MirTerminator, MirTerminatorKind,
+    noMirBlock, noMirFn, noMirLocal, returnTerminatorId,
+}
+use zeno.stableId.Digest256
+
+const bodyMirMagic: Text = "ZBM1"
+const bodyMirVersion: U16 = 1
+const noIdx: USize = 18446744073709551615
+
+// ============================================================================
+// Content-addressed cache key
+// ============================================================================
+
+fun panicCode(p: PanicStrategy) -> U64 {
+    match p {
+        .Abort => return 1
+        .Unwind => return 2
+    }
+    return 0
+}
+
+fun oomCode(o: OomStrategy) -> U64 {
+    match o {
+        .Abort => return 1
+        .Panic => return 2
+    }
+    return 0
+}
+
+fun profileCode(p: TargetProfile) -> U64 {
+    match p {
+        .Freestanding => return 1
+        .Hosted => return 2
+    }
+    return 0
+}
+
+pub fun bodyMirCacheKey(
+    unitFp: Text,
+    targetTriple: Text,
+    panicStrategy: PanicStrategy,
+    oomStrategy: OomStrategy,
+    profile: TargetProfile,
+    llvmSymbol: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("zbm1-v1")
+    d.updateField(unitFp)
+    d.updateField(targetTriple)
+    d.updateU64(panicCode(panicStrategy))
+    d.updateU64(oomCode(oomStrategy))
+    d.updateU64(profileCode(profile))
+    d.updateField(llvmSymbol)
+    return d.finishHex()
+}
+
+// ============================================================================
+// Enum tag codecs
+// ============================================================================
+
+fun trustToU8(t: HirTrustLevel) -> U8 {
+    match t {
+        .Safe => return 0
+        .Trusted => return 1
+        .Unsafe => return 2
+    }
+    return 0
+}
+
+fun u8ToTrust(c: U8) -> HirTrustLevel {
+    if c == 1 { return .Trusted }
+    if c == 2 { return .Unsafe }
+    return .Safe
+}
+
+fun localKindToU8(k: MirLocalKind) -> U8 {
+    match k {
+        .Return => return 0
+        .Parameter => return 1
+        .User => return 2
+        .Temporary => return 3
+    }
+    return 0
+}
+
+fun u8ToLocalKind(c: U8) -> MirLocalKind {
+    if c == 1 { return .Parameter }
+    if c == 2 { return .User }
+    if c == 3 { return .Temporary }
+    return .Return
+}
+
+fun ownKindToU8(k: MirOwnershipKind) -> U8 {
+    match k {
+        .Copy => return 0
+        .Owned => return 1
+        .SharedBorrow => return 2
+        .MutableBorrow => return 3
+        .Raw => return 4
+    }
+    return 0
+}
+
+fun u8ToOwnKind(c: U8) -> MirOwnershipKind {
+    if c == 1 { return .Owned }
+    if c == 2 { return .SharedBorrow }
+    if c == 3 { return .MutableBorrow }
+    if c == 4 { return .Raw }
+    return .Copy
+}
+
+fun projKindToU8(k: MirProjectionKind) -> U8 {
+    match k {
+        .Deref => return 0
+        .Field => return 1
+        .ContainerValue => return 2
+        .Index => return 3
+        .ConstantIndex => return 4
+        .Downcast => return 5
+    }
+    return 0
+}
+
+fun u8ToProjKind(c: U8) -> MirProjectionKind {
+    if c == 1 { return .Field }
+    if c == 2 { return .ContainerValue }
+    if c == 3 { return .Index }
+    if c == 4 { return .ConstantIndex }
+    if c == 5 { return .Downcast }
+    return .Deref
+}
+
+fun operandKindToU8(k: MirOperandKind) -> U8 {
+    match k {
+        .Copy => return 0
+        .Move => return 1
+        .Constant => return 2
+        .Function => return 3
+    }
+    return 0
+}
+
+fun u8ToOperandKind(c: U8) -> MirOperandKind {
+    if c == 1 { return .Move }
+    if c == 2 { return .Constant }
+    if c == 3 { return .Function }
+    return .Copy
+}
+
+fun aggKindToU8(k: MirAggregateKind) -> U8 {
+    match k {
+        .Tuple => return 0
+        .Array => return 1
+        .Struct => return 2
+        .EnumVariant => return 3
+        .Closure => return 4
+        .NamedCallable => return 5
+        .ForeignCallable => return 6
+        .DynFatPtr => return 7
+    }
+    return 0
+}
+
+fun u8ToAggKind(c: U8) -> MirAggregateKind {
+    if c == 1 { return .Array }
+    if c == 2 { return .Struct }
+    if c == 3 { return .EnumVariant }
+    if c == 4 { return .Closure }
+    if c == 5 { return .NamedCallable }
+    if c == 6 { return .ForeignCallable }
+    if c == 7 { return .DynFatPtr }
+    return .Tuple
+}
+
+fun rvalueKindToU8(k: MirRvalueKind) -> U8 {
+    match k {
+        .Use => return 0
+        .Unary => return 1
+        .Binary => return 2
+        .Borrow => return 3
+        .SingletonView => return 4
+        .Aggregate => return 5
+        .Cast => return 6
+        .Len => return 7
+        .SizeOf => return 8
+        .AlignOf => return 9
+        .OffsetOf => return 10
+        .Discriminant => return 11
+        .StaticAddr => return 12
+    }
+    return 0
+}
+
+fun u8ToRvalueKind(c: U8) -> MirRvalueKind {
+    if c == 1 { return .Unary }
+    if c == 2 { return .Binary }
+    if c == 3 { return .Borrow }
+    if c == 4 { return .SingletonView }
+    if c == 5 { return .Aggregate }
+    if c == 6 { return .Cast }
+    if c == 7 { return .Len }
+    if c == 8 { return .SizeOf }
+    if c == 9 { return .AlignOf }
+    if c == 10 { return .OffsetOf }
+    if c == 11 { return .Discriminant }
+    if c == 12 { return .StaticAddr }
+    return .Use
+}
+
+fun stmtKindToU8(k: MirStmtKind) -> U8 {
+    match k {
+        .Assign => return 0
+        .StorageLive => return 1
+        .StorageDead => return 2
+        .SetDropFlag => return 3
+        .Deinit => return 4
+        .Suspend => return 5
+        .Nop => return 6
+    }
+    return 0
+}
+
+fun u8ToStmtKind(c: U8) -> MirStmtKind {
+    if c == 1 { return .StorageLive }
+    if c == 2 { return .StorageDead }
+    if c == 3 { return .SetDropFlag }
+    if c == 4 { return .Deinit }
+    if c == 5 { return .Suspend }
+    if c == 6 { return .Nop }
+    return .Assign
+}
+
+fun termKindToU8(k: MirTerminatorKind) -> U8 {
+    match k {
+        .Goto => return 0
+        .SwitchInt => return 1
+        .Call => return 2
+        .IndirectCall => return 3
+        .DynamicCall => return 4
+        .Return => return 5
+        .Drop => return 6
+        .Panic => return 7
+        .Oom => return 8
+        .Unreachable => return 9
+        .AwaitCheck => return 10
+        .AsyncFinish => return 11
+    }
+    return 0
+}
+
+fun u8ToTermKind(c: U8) -> MirTerminatorKind {
+    if c == 1 { return .SwitchInt }
+    if c == 2 { return .Call }
+    if c == 3 { return .IndirectCall }
+    if c == 4 { return .DynamicCall }
+    if c == 5 { return .Return }
+    if c == 6 { return .Drop }
+    if c == 7 { return .Panic }
+    if c == 8 { return .Oom }
+    if c == 9 { return .Unreachable }
+    if c == 10 { return .AwaitCheck }
+    if c == 11 { return .AsyncFinish }
+    return .Goto
+}
+
+fun builtinToU8(b: MirBuiltin) -> U8 {
+    match b {
+        .None => return 0
+        .InteriorPointer => return 1
+        .AtomicLoad => return 2
+        .AtomicStore => return 3
+        .AtomicFetchAdd => return 4
+        .AtomicFetchSub => return 5
+        .AtomicFetchXor => return 6
+        .AtomicExchange => return 7
+        .AtomicCompareExchange => return 8
+    }
+    return 0
+}
+
+fun u8ToBuiltin(c: U8) -> MirBuiltin {
+    if c == 1 { return .InteriorPointer }
+    if c == 2 { return .AtomicLoad }
+    if c == 3 { return .AtomicStore }
+    if c == 4 { return .AtomicFetchAdd }
+    if c == 5 { return .AtomicFetchSub }
+    if c == 6 { return .AtomicFetchXor }
+    if c == 7 { return .AtomicExchange }
+    if c == 8 { return .AtomicCompareExchange }
+    return .None
+}
+
+fun stmtUsesAuxType(stmt: MirStmt) -> Bool {
+    if stmt.kind != .Assign {
+        return false
+    }
+    match stmt.rvalueKind {
+        .Unary | .Binary | .Borrow | .SingletonView | .Cast | .Len |
+        .SizeOf | .AlignOf | .OffsetOf | .Discriminant => return true
+        _ => return false
+    }
+    return false
+}
+
+// ============================================================================
+// External reference table builder (strips HirTypeId / HirDeclId / HirFnId)
+// ============================================================================
+
+struct ExtRefBuilder {
+    typeIds: Vec<HirTypeId>
+    typeSpecs: Vec<String>
+    declIds: Vec<HirDeclId>
+    declDefs: Vec<String>
+    fnIds: Vec<HirFnId>
+    fnKeys: Vec<String>
+    failed: Bool
+}
+
+impl ExtRefBuilder {
+    fun new() -> ExtRefBuilder {
+        return ExtRefBuilder {
+            typeIds: Vec::<HirTypeId>.withCapacity(16),
+            typeSpecs: Vec::<String>.withCapacity(16),
+            declIds: Vec::<HirDeclId>.withCapacity(8),
+            declDefs: Vec::<String>.withCapacity(8),
+            fnIds: Vec::<HirFnId>.withCapacity(8),
+            fnKeys: Vec::<String>.withCapacity(8),
+            failed: false,
+        }
+    }
+
+    fun internType(mut self, hir: HirModule, tid: HirTypeId) -> U32 {
+        if tid == noHirType {
+            return indexSentinelU32
+        }
+        for i in 0..self.typeIds.len() {
+            if self.typeIds.at(i) == tid {
+                return U32.truncate(i as U64)
+            }
+        }
+        if (tid as USize) >= hir.types.len() {
+            self.failed = true
+            return indexSentinelU32
+        }
+        let spec = hirCanonicalTypeText(hir, tid)
+        if spec.len() == 0 {
+            self.failed = true
+            return indexSentinelU32
+        }
+        let idx = U32.truncate(self.typeIds.len() as U64)
+        self.typeIds.push(tid)
+        self.typeSpecs.push(move spec)
+        return idx
+    }
+
+    fun internDecl(mut self, hir: HirModule, did: HirDeclId) -> U32 {
+        if did == noHirDecl {
+            return indexSentinelU32
+        }
+        for i in 0..self.declIds.len() {
+            if self.declIds.at(i) == did {
+                return U32.truncate(i as U64)
+            }
+        }
+        if (did as USize) >= hir.decls.len() {
+            self.failed = true
+            return indexSentinelU32
+        }
+        let key = hir.decl(did).defId.view()
+        if key.len() == 0 {
+            self.failed = true
+            return indexSentinelU32
+        }
+        let idx = U32.truncate(self.declIds.len() as U64)
+        self.declIds.push(did)
+        self.declDefs.push(String.from(key))
+        return idx
+    }
+
+    fun internFn(mut self, hir: HirModule, fid: HirFnId) -> U32 {
+        if fid == noHirFn {
+            return indexSentinelU32
+        }
+        for i in 0..self.fnIds.len() {
+            if self.fnIds.at(i) == fid {
+                return U32.truncate(i as U64)
+            }
+        }
+        if (fid as USize) >= hir.functions.len() {
+            self.failed = true
+            return indexSentinelU32
+        }
+        let f = hir.function(fid)
+        let key = if f.instanceId.len() > 0 { f.instanceId.view() } else { f.defId.view() }
+        if key.len() == 0 {
+            self.failed = true
+            return indexSentinelU32
+        }
+        let idx = U32.truncate(self.fnIds.len() as U64)
+        self.fnIds.push(fid)
+        self.fnKeys.push(String.from(key))
+        return idx
+    }
+}
+
+fun writePlaceBin(mut w: BinWriter, p: MirPlace) {
+    w.writeU32(p.spanId)
+    w.writeU32(p.local)
+    w.writeU32(p.projStart)
+    w.writeU16(p.projLen)
+    putAccessMode(mut w, p.access)
+}
+
+fun readPlaceBin(mut r: BinReader) -> Option<MirPlace> {
+    let spanId = r.readU32()
+    let local = r.readU32()
+    let projStart = r.readU32()
+    let projLen = r.readU16()
+    let access = getAccessMode(mut r)?
+    if !r.ok() {
+        return None
+    }
+    return Some(MirPlace {
+        spanId: spanId,
+        local: local,
+        projStart: projStart,
+        projLen: projLen,
+        access: access,
+    })
+}
+
+// ============================================================================
+// Encode: MirFunction -> position-independent ZBM1 Buffer
+// ============================================================================
+
+pub fun encodeBodyMir(hir: HirModule, fnItem: MirFunction) -> Option<Buffer> {
+    if fnItem.isAsync || fnItem.isExtern || fnItem.blocks.len() == 0 {
+        return None
+    }
+    var refs = ExtRefBuilder.new()
+    var body = BinWriter.new(512 + fnItem.blocks.len() * 96 + fnItem.locals.len() * 24)
+
+    // Header metadata (baseSpan anchors relative span shifting on restore).
+    let baseSpan = fnItem.fnSpan()
+    body.writeSpan(baseSpan)
+    body.writeU32(fnItem.spanId)
+    body.writeBool(fnItem.alreadyOptimized)
+    body.writeU32(fnItem.effects)
+    body.writeU8(trustToU8(fnItem.trustLevel))
+    body.writeU32(fnItem.entryBlock)
+
+    // Spans table (raw vector preserves exact SpanId indices).
+    body.writeUsize(fnItem.spans.spans.len())
+    for i in 0..fnItem.spans.spans.len() {
+        let sp = fnItem.spans.spans.at(i)
+        body.writeBool(sp.file == baseSpan.file)
+        body.writeSpan(sp)
+    }
+
+    // Function-local string interner (order preserves exact InternStrId).
+    let strCount = fnItem.strings.len()
+    body.writeUsize(strCount)
+    for i in 0..strCount {
+        body.writeTextInline(fnItem.strings.resolve(U32.truncate(i as U64)))
+    }
+
+    // Locals.
+    body.writeUsize(fnItem.locals.len())
+    for i in 0..fnItem.locals.len() {
+        let loc = fnItem.locals.at(i)
+        let mappedTy = refs.internType(hir, loc.typeIdCompact)
+        body.writeU32(loc.id)
+        body.writeU32(loc.spanId)
+        body.writeU32(loc.nameId)
+        body.writeU32(mappedTy)
+        body.writeU32(loc.dropFlag)
+        body.writeU32(loc.fieldDropStart)
+        body.writeU32(loc.fieldDropEnd)
+        body.writeU8(localKindToU8(loc.kind))
+        body.writeU8(ownKindToU8(loc.ownership))
+        putViewKind(mut body, loc.viewKind)
+        var flags: U8 = 0
+        if loc.mutableStorage { flags = flags | 1 }
+        if loc.passByPtr { flags = flags | 2 }
+        if loc.hasDropFlag { flags = flags | 4 }
+        if loc.borrowPosition { flags = flags | 8 }
+        body.writeU8(flags)
+    }
+
+    // Drop flags.
+    body.writeUsize(fnItem.dropFlags.len())
+    for i in 0..fnItem.dropFlags.len() {
+        let df = fnItem.dropFlags.at(i)
+        body.writeU32(df.id)
+        body.writeU32(df.spanId)
+        body.writeU32(df.local)
+        body.writeBool(df.initiallySet)
+    }
+
+    // Basic blocks.
+    body.writeUsize(fnItem.blocks.len())
+    for bi in 0..fnItem.blocks.len() {
+        let bb = fnItem.blocks.at(bi)
+        body.writeU32(bb.id)
+        body.writeU32(bb.spanId)
+        body.writeBool(bb.isCleanup)
+        body.writeUsize(bb.statements.len())
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            let mappedPayload = if st.kind == .Assign && st.rvalueKind == .StaticAddr {
+                refs.internDecl(hir, st.payloadId)
+            } else {
+                st.payloadId
+            }
+            let mappedAux = if stmtUsesAuxType(st) {
+                refs.internType(hir, st.aux)
+            } else {
+                st.aux
+            }
+            body.writeU8(stmtKindToU8(st.kind))
+            body.writeU8(rvalueKindToU8(st.rvalueKind))
+            body.writeU8(st.subOp)
+            body.writeU32(st.spanId)
+            writePlaceBin(mut body, st.destination)
+            body.writeU32(mappedPayload)
+            body.writeU32(mappedAux)
+        }
+        let term = bb.terminator
+        body.writeU8(termKindToU8(term.kind))
+        body.writeU8(builtinToU8(term.builtin))
+        body.writeBool(term.hasCleanup)
+        body.writeU32(term.spanId)
+        body.writeU32(term.next)
+        body.writeU32(term.cleanup)
+        body.writeU32(term.payloadId)
+    }
+
+    // Projections.
+    body.writeUsize(fnItem.projections.len())
+    for i in 0..fnItem.projections.len() {
+        let p = fnItem.projections.at(i)
+        let mappedTy = refs.internType(hir, p.typeIdCompact)
+        let mappedDecl = refs.internDecl(hir, p.variantDeclCompact)
+        body.writeU8(projKindToU8(p.kind))
+        body.writeU32(p.fieldIndex)
+        body.writeU32(mappedTy)
+        body.writeU32(p.indexLocal)
+        body.writeU32(mappedDecl)
+        body.writeU32(p.variantIndex)
+        body.writeU64(p.constOffset)
+    }
+
+    // Operands.
+    body.writeUsize(fnItem.operands.len())
+    for i in 0..fnItem.operands.len() {
+        let op = fnItem.operands.at(i)
+        let mappedPayload = if op.kind == .Function {
+            refs.internFn(hir, op.payloadId)
+        } else {
+            op.payloadId
+        }
+        body.writeU8(operandKindToU8(op.kind))
+        body.writeU32(mappedPayload)
+        writePlaceBin(mut body, op.place)
+    }
+
+    // Const pool.
+    body.writeUsize(fnItem.constPool.len())
+    for i in 0..fnItem.constPool.len() {
+        let c = fnItem.constPool.at(i)
+        let mappedTy = refs.internType(hir, c.typeIdCompact)
+        putConstKind(mut body, c.kind)
+        body.writeU32(mappedTy)
+        match c.kind {
+            .Unit => {}
+            .Bool => body.writeBool(c.boolValue)
+            .Int => body.writeI64(c.intValue)
+            .UInt => body.writeU64(c.uintValue)
+            .Char => body.writeU32(c.charValue)
+            .String => body.writeU32(c.stringId)
+            .Float => {
+                var ft = String.empty()
+                ft.pushFormat(c.floatValue)
+                body.writeTextInline(ft.view())
+            }
+        }
+    }
+
+    // Place payloads.
+    body.writeUsize(fnItem.placePayloads.len())
+    for i in 0..fnItem.placePayloads.len() {
+        writePlaceBin(mut body, fnItem.placePayloads.at(i))
+    }
+
+    // Binary payloads.
+    body.writeUsize(fnItem.binaryPayloads.len())
+    for i in 0..fnItem.binaryPayloads.len() {
+        let bp = fnItem.binaryPayloads.at(i)
+        body.writeU32(bp.lhs)
+        body.writeU32(bp.rhs)
+    }
+
+    // Aggregate payloads.
+    body.writeUsize(fnItem.aggregatePayloads.len())
+    for i in 0..fnItem.aggregatePayloads.len() {
+        let ap = fnItem.aggregatePayloads.at(i)
+        let mappedDecl = refs.internDecl(hir, ap.declIdCompact)
+        let mappedTy = refs.internType(hir, ap.targetTypeCompact)
+        body.writeU8(aggKindToU8(ap.kind))
+        body.writeU32(mappedDecl)
+        body.writeU32(ap.variantIndex)
+        body.writeU32(ap.discriminant)
+        body.writeU32(mappedTy)
+        body.writeU32(ap.fieldStart)
+        body.writeU32(ap.fieldLen)
+    }
+
+    // Call payloads.
+    body.writeUsize(fnItem.callPayloads.len())
+    for i in 0..fnItem.callPayloads.len() {
+        let cp = fnItem.callPayloads.at(i)
+        let mappedTy = refs.internType(hir, cp.calleeTypeCompact)
+        let mappedDispatch = refs.internFn(hir, cp.dispatchFnCompact)
+        body.writeU32(cp.callee)
+        body.writeU32(mappedTy)
+        body.writeU32(mappedDispatch)
+        body.writeU32(cp.argStart)
+        body.writeU32(cp.argLen)
+        body.writeBool(cp.hasDestination)
+        writePlaceBin(mut body, cp.destination)
+        body.writeU32(cp.vtableSlot)
+    }
+
+    // Switch payloads & targets.
+    body.writeUsize(fnItem.switchPayloads.len())
+    for i in 0..fnItem.switchPayloads.len() {
+        let sp = fnItem.switchPayloads.at(i)
+        body.writeU32(sp.discriminant)
+        body.writeU32(sp.targetStart)
+        body.writeU32(sp.targetLen)
+        body.writeU32(sp.otherwise)
+    }
+    body.writeUsize(fnItem.switchTargets.len())
+    for i in 0..fnItem.switchTargets.len() {
+        let st = fnItem.switchTargets.at(i)
+        body.writeI64(st.value)
+        body.writeU32(st.target)
+    }
+
+    // Drop payloads.
+    body.writeUsize(fnItem.dropPayloads.len())
+    for i in 0..fnItem.dropPayloads.len() {
+        let dp = fnItem.dropPayloads.at(i)
+        writePlaceBin(mut body, dp.dropPlace)
+        body.writeBool(dp.hasDropFlag)
+        body.writeU32(dp.dropFlag)
+    }
+
+    // Panic payloads.
+    body.writeUsize(fnItem.panicPayloads.len())
+    for i in 0..fnItem.panicPayloads.len() {
+        let pp = fnItem.panicPayloads.at(i)
+        body.writeU32(pp.argStart)
+        body.writeU32(pp.argLen)
+        body.writeU32(pp.messageId)
+    }
+
+    if refs.failed {
+        return None
+    }
+
+    // Assemble final authenticated ZBM1 frame: [StrPool extRefs | extTables | body].
+    var spb = StrPoolBuilder.new(refs.typeSpecs.len() + refs.declDefs.len() + refs.fnKeys.len() + 8)
+    var out = BinWriter.new(body.len() + 256)
+    var extBuf = BinWriter.new(128)
+    extBuf.writeUsize(refs.typeSpecs.len())
+    for i in 0..refs.typeSpecs.len() {
+        extBuf.writeUvar(spb.intern(refs.typeSpecs.at(i).view()) as U64)
+    }
+    extBuf.writeUsize(refs.declDefs.len())
+    for i in 0..refs.declDefs.len() {
+        extBuf.writeUvar(spb.intern(refs.declDefs.at(i).view()) as U64)
+    }
+    extBuf.writeUsize(refs.fnKeys.len())
+    for i in 0..refs.fnKeys.len() {
+        extBuf.writeUvar(spb.intern(refs.fnKeys.at(i).view()) as U64)
+    }
+
+    spb.writeTo(mut out)
+    out.writeBytesRaw(extBuf.buf.view())
+    out.writeBytesRaw(body.buf.view())
+    return Some((move out).finishChunk(bodyMirMagic, bodyMirVersion, 0, 1))
+}
+
+// ============================================================================
+// Decode: ZBM1 Buffer -> live MirFunction bound to consumer's HirModule
+// ============================================================================
+
+fun mapExtId(table: Vec<U32>, raw: U32) -> Option<U32> {
+    if raw == indexSentinelU32 {
+        return Some(indexSentinelU32)
+    }
+    let idx = raw as USize
+    if idx >= table.len() {
+        return None
+    }
+    return Some(table.at(idx))
+}
+
+fun shiftPos(pos: Position, deltaByte: I64, deltaLine: I64) -> Option<Position> {
+    let nb = (pos.byte as I64) + deltaByte
+    let nl = (pos.line as I64) + deltaLine
+    if nb < 0 || nl < 1 {
+        return None
+    }
+    return Some(Position {
+        byte: nb as USize,
+        line: nl as USize,
+        column: pos.column,
+    })
+}
+
+fun shiftSpan(sp: Span, targetFileId: FileId, deltaByte: I64, deltaLine: I64) -> Option<Span> {
+    if sp.begin.byte == 0 && sp.end.byte == 0 && sp.begin.line == 1 && sp.end.line == 1 {
+        return Some(zeroSpan(targetFileId))
+    }
+    let b = shiftPos(sp.begin, deltaByte, deltaLine)?
+    let e = shiftPos(sp.end, deltaByte, deltaLine)?
+    return Some(Span {
+        file: targetFileId,
+        begin: b,
+        end: e,
+    })
+}
+
+/// Half-decoded `BodyMir` holding external reference keys ready for the caller
+/// to resolve against the current session's `HirModule` / `SemaState`.
+pub struct RawBodyMir {
+    pub extTypeSpecs: Vec<String>
+    pub extDeclDefs: Vec<String>
+    pub extFnKeys: Vec<String>
+    reader: BinReader
+}
+
+pub fun decodeBodyMirHeader(move data: Buffer) -> Option<RawBodyMir> {
+    let frame = openAuthenticatedChunk(move data, bodyMirMagic, bodyMirVersion)?
+    var r = frame.reader
+    let sp = StrPool.readFrom(mut r)?
+
+    let tyCount = r.readUsize()
+    if !r.ok() || tyCount > 65536 {
+        return None
+    }
+    var extTypeSpecs = Vec::<String>.withCapacity(tyCount)
+    for _ in 0..tyCount {
+        let sid = U32.truncate(r.readUvar())
+        if !r.ok() { return None }
+        extTypeSpecs.push(sp.stringAt(sid))
+    }
+
+    let declCount = r.readUsize()
+    if !r.ok() || declCount > 65536 {
+        return None
+    }
+    var extDeclDefs = Vec::<String>.withCapacity(declCount)
+    for _ in 0..declCount {
+        let sid = U32.truncate(r.readUvar())
+        if !r.ok() { return None }
+        extDeclDefs.push(sp.stringAt(sid))
+    }
+
+    let fnCount = r.readUsize()
+    if !r.ok() || fnCount > 65536 {
+        return None
+    }
+    var extFnKeys = Vec::<String>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        let sid = U32.truncate(r.readUvar())
+        if !r.ok() { return None }
+        extFnKeys.push(sp.stringAt(sid))
+    }
+
+    if !r.ok() {
+        return None
+    }
+    return Some(RawBodyMir {
+        extTypeSpecs: move extTypeSpecs,
+        extDeclDefs: move extDeclDefs,
+        extFnKeys: move extFnKeys,
+        reader: move r,
+    })
+}
+
+pub fun finishDecodeBodyMir(
+    move raw: RawBodyMir,
+    extTypes: Vec<HirTypeId>,
+    extDecls: Vec<HirDeclId>,
+    extFns: Vec<HirFnId>,
+    targetHirFn: HirFnId,
+    targetFn: HirFunction,
+    targetFileId: FileId,
+) -> Option<MirFunction> {
+    if extTypes.len() != raw.extTypeSpecs.len() ||
+        extDecls.len() != raw.extDeclDefs.len() ||
+        extFns.len() != raw.extFnKeys.len() {
+        return None
+    }
+    var r = move raw.reader
+
+    // Header metadata.
+    let baseSpan = r.readSpan(targetFileId)
+    let spanId = r.readU32()
+    let alreadyOpt = r.readBool()
+    let effects = r.readU32()
+    let trustLevel = u8ToTrust(r.readU8())
+    let entryBlock = r.readU32()
+    if !r.ok() {
+        return None
+    }
+
+    let targetSpan = targetFn.span
+    let deltaByte: I64 = (targetSpan.begin.byte as I64) - (baseSpan.begin.byte as I64)
+    let deltaLine: I64 = (targetSpan.begin.line as I64) - (baseSpan.begin.line as I64)
+    let shifted = deltaByte != 0 || deltaLine != 0
+
+    // Spans table.
+    let spanCount = r.readUsize()
+    if !r.ok() || spanCount > 1048576 {
+        return None
+    }
+    var spans = SpanTable.withCapacity(spanCount)
+    for _ in 0..spanCount {
+        let sameFile = r.readBool()
+        let rawSpan = r.readSpan(targetFileId)
+        if !r.ok() { return None }
+        if !sameFile && shifted {
+            return None
+        }
+        if sameFile && shifted {
+            let s = shiftSpan(rawSpan, targetFileId, deltaByte, deltaLine)?
+            spans.spans.push(s)
+        } else {
+            spans.spans.push(rawSpan)
+        }
+    }
+
+    // String interner.
+    let strCount = r.readUsize()
+    if !r.ok() || strCount > 1048576 {
+        return None
+    }
+    var strings = StringInterner.withCapacity(strCount, strCount * 16)
+    for _ in 0..strCount {
+        let text = r.readTextInline()
+        if !r.ok() { return None }
+        let _ = strings.intern(text.view())
+    }
+
+    // Locals.
+    let locCount = r.readUsize()
+    if !r.ok() || locCount > 1048576 {
+        return None
+    }
+    var locals = Vec::<MirLocal>.withCapacity(locCount)
+    for _ in 0..locCount {
+        let id = r.readU32()
+        let lSpan = r.readU32()
+        let nameId = r.readU32()
+        let rawTy = r.readU32()
+        let ty = mapExtId(extTypes, rawTy)?
+        let dropFlag = r.readU32()
+        let fdStart = r.readU32()
+        let fdEnd = r.readU32()
+        let kind = u8ToLocalKind(r.readU8())
+        let own = u8ToOwnKind(r.readU8())
+        let vk = getViewKind(mut r)?
+        let flags = r.readU8()
+        if !r.ok() { return None }
+        locals.push(MirLocal {
+            id: id,
+            spanId: lSpan,
+            nameId: nameId,
+            typeIdCompact: ty,
+            dropFlag: dropFlag,
+            fieldDropStart: fdStart,
+            fieldDropEnd: fdEnd,
+            kind: kind,
+            ownership: own,
+            viewKind: vk,
+            mutableStorage: (flags & 1) != 0,
+            passByPtr: (flags & 2) != 0,
+            hasDropFlag: (flags & 4) != 0,
+            borrowPosition: (flags & 8) != 0,
+        })
+    }
+
+    // Drop flags.
+    let dfCount = r.readUsize()
+    if !r.ok() || dfCount > 1048576 {
+        return None
+    }
+    var dropFlags = Vec::<MirDropFlag>.withCapacity(dfCount)
+    for _ in 0..dfCount {
+        let id = r.readU32()
+        let dSpan = r.readU32()
+        let local = r.readU32()
+        let initSet = r.readBool()
+        if !r.ok() { return None }
+        dropFlags.push(MirDropFlag {
+            id: id,
+            spanId: dSpan,
+            local: local,
+            initiallySet: initSet,
+        })
+    }
+
+    // Basic blocks.
+    let bbCount = r.readUsize()
+    if !r.ok() || bbCount > 1048576 {
+        return None
+    }
+    var blocks = Vec::<MirBasicBlock>.withCapacity(bbCount)
+    for _ in 0..bbCount {
+        let bid = r.readU32()
+        let bSpan = r.readU32()
+        let isClean = r.readBool()
+        let stCount = r.readUsize()
+        if !r.ok() || stCount > 1048576 { return None }
+        var stmts = Vec::<MirStmt>.withCapacity(stCount)
+        for _ in 0..stCount {
+            let sk = u8ToStmtKind(r.readU8())
+            let rk = u8ToRvalueKind(r.readU8())
+            let subOp = r.readU8()
+            let sSpan = r.readU32()
+            let dst = readPlaceBin(mut r)?
+            let rawPayload = r.readU32()
+            let rawAux = r.readU32()
+            if !r.ok() { return None }
+            let payloadId = if sk == .Assign && rk == .StaticAddr {
+                mapExtId(extDecls, rawPayload)?
+            } else {
+                rawPayload
+            }
+            var tmpStmt = MirStmt {
+                kind: sk,
+                rvalueKind: rk,
+                subOp: subOp,
+                spanId: sSpan,
+                destination: dst,
+                payloadId: payloadId,
+                aux: rawAux,
+            }
+            if stmtUsesAuxType(tmpStmt) {
+                tmpStmt.aux = mapExtId(extTypes, rawAux)?
+            }
+            stmts.push(tmpStmt)
+        }
+        let tk = u8ToTermKind(r.readU8())
+        let tb = u8ToBuiltin(r.readU8())
+        let hasClean = r.readBool()
+        let tSpan = r.readU32()
+        let tNext = r.readU32()
+        let tClean = r.readU32()
+        let tPayload = r.readU32()
+        if !r.ok() { return None }
+        blocks.push(MirBasicBlock {
+            id: bid,
+            spanId: bSpan,
+            isCleanup: isClean,
+            statements: move stmts,
+            terminator: MirTerminator {
+                kind: tk,
+                builtin: tb,
+                hasCleanup: hasClean,
+                spanId: tSpan,
+                next: tNext,
+                cleanup: tClean,
+                payloadId: tPayload,
+            },
+        })
+    }
+
+    // Projections.
+    let projCount = r.readUsize()
+    if !r.ok() || projCount > 1048576 { return None }
+    var projections = Vec::<MirProjection>.withCapacity(projCount)
+    for _ in 0..projCount {
+        let pk = u8ToProjKind(r.readU8())
+        let fi = r.readU32()
+        let ty = mapExtId(extTypes, r.readU32())?
+        let idxLoc = r.readU32()
+        let vd = mapExtId(extDecls, r.readU32())?
+        let vi = r.readU32()
+        let co = r.readU64()
+        if !r.ok() { return None }
+        projections.push(MirProjection {
+            kind: pk,
+            fieldIndex: fi,
+            typeIdCompact: ty,
+            indexLocal: idxLoc,
+            variantDeclCompact: vd,
+            variantIndex: vi,
+            constOffset: co,
+        })
+    }
+
+    // Operands.
+    let opCount = r.readUsize()
+    if !r.ok() || opCount > 1048576 { return None }
+    var operands = Vec::<MirOperand>.withCapacity(opCount)
+    for _ in 0..opCount {
+        let ok = u8ToOperandKind(r.readU8())
+        let rawPayload = r.readU32()
+        let pl = readPlaceBin(mut r)?
+        if !r.ok() { return None }
+        let payloadId = if ok == .Function {
+            mapExtId(extFns, rawPayload)?
+        } else {
+            rawPayload
+        }
+        operands.push(MirOperand {
+            kind: ok,
+            payloadId: payloadId,
+            place: pl,
+        })
+    }
+
+    // Const pool.
+    let cCount = r.readUsize()
+    if !r.ok() || cCount > 1048576 { return None }
+    var constPool = Vec::<MirConstValue>.withCapacity(cCount)
+    for _ in 0..cCount {
+        let ck = getConstKind(mut r)?
+        let ty = mapExtId(extTypes, r.readU32())?
+        var bVal = false
+        var iVal: I64 = 0
+        var uVal: U64 = 0
+        var chVal: U32 = 0
+        var sId = noInternStr
+        var fVal: F64 = 0.0
+        match ck {
+            .Unit => {}
+            .Bool => { bVal = r.readBool() }
+            .Int => { iVal = r.readI64() }
+            .UInt => { uVal = r.readU64() }
+            .Char => { chVal = r.readU32() }
+            .String => { sId = r.readU32() }
+            .Float => {
+                let fText = r.readTextInline()
+                fVal = match parseF64(fText.view()) {
+                    Ok(v) => v,
+                    Err(_) => return None,
+                }
+            }
+        }
+        if !r.ok() { return None }
+        constPool.push(MirConstValue {
+            kind: ck,
+            boolValue: bVal,
+            typeIdCompact: ty,
+            charValue: chVal,
+            stringId: sId,
+            intValue: iVal,
+            uintValue: uVal,
+            floatValue: fVal,
+        })
+    }
+
+    // Place payloads.
+    let ppCount = r.readUsize()
+    if !r.ok() || ppCount > 1048576 { return None }
+    var placePayloads = Vec::<MirPlace>.withCapacity(ppCount)
+    for _ in 0..ppCount {
+        placePayloads.push(readPlaceBin(mut r)?)
+    }
+
+    // Binary payloads.
+    let bpCount = r.readUsize()
+    if !r.ok() || bpCount > 1048576 { return None }
+    var binaryPayloads = Vec::<MirBinaryPayload>.withCapacity(bpCount)
+    for _ in 0..bpCount {
+        let lhs = r.readU32()
+        let rhs = r.readU32()
+        if !r.ok() { return None }
+        binaryPayloads.push(MirBinaryPayload { lhs: lhs, rhs: rhs })
+    }
+
+    // Aggregate payloads.
+    let apCount = r.readUsize()
+    if !r.ok() || apCount > 1048576 { return None }
+    var aggregatePayloads = Vec::<MirAggregatePayload>.withCapacity(apCount)
+    for _ in 0..apCount {
+        let ak = u8ToAggKind(r.readU8())
+        let did = mapExtId(extDecls, r.readU32())?
+        let vi = r.readU32()
+        let disc = r.readU32()
+        let ty = mapExtId(extTypes, r.readU32())?
+        let fs = r.readU32()
+        let fl = r.readU32()
+        if !r.ok() { return None }
+        aggregatePayloads.push(MirAggregatePayload {
+            kind: ak,
+            declIdCompact: did,
+            variantIndex: vi,
+            discriminant: disc,
+            targetTypeCompact: ty,
+            fieldStart: fs,
+            fieldLen: fl,
+        })
+    }
+
+    // Call payloads.
+    let cpCount = r.readUsize()
+    if !r.ok() || cpCount > 1048576 { return None }
+    var callPayloads = Vec::<MirCallPayload>.withCapacity(cpCount)
+    for _ in 0..cpCount {
+        let callee = r.readU32()
+        let cTy = mapExtId(extTypes, r.readU32())?
+        let disp = mapExtId(extFns, r.readU32())?
+        let aStart = r.readU32()
+        let aLen = r.readU32()
+        let hasDst = r.readBool()
+        let dst = readPlaceBin(mut r)?
+        let vSlot = r.readU32()
+        if !r.ok() { return None }
+        callPayloads.push(MirCallPayload {
+            callee: callee,
+            calleeTypeCompact: cTy,
+            dispatchFnCompact: disp,
+            argStart: aStart,
+            argLen: aLen,
+            hasDestination: hasDst,
+            destination: dst,
+            vtableSlot: vSlot,
+        })
+    }
+
+    // Switch payloads & targets.
+    let spCount = r.readUsize()
+    if !r.ok() || spCount > 1048576 { return None }
+    var switchPayloads = Vec::<MirSwitchPayload>.withCapacity(spCount)
+    for _ in 0..spCount {
+        let disc = r.readU32()
+        let ts = r.readU32()
+        let tl = r.readU32()
+        let oth = r.readU32()
+        if !r.ok() { return None }
+        switchPayloads.push(MirSwitchPayload {
+            discriminant: disc,
+            targetStart: ts,
+            targetLen: tl,
+            otherwise: oth,
+        })
+    }
+    let stCount = r.readUsize()
+    if !r.ok() || stCount > 1048576 { return None }
+    var switchTargets = Vec::<MirSwitchTarget>.withCapacity(stCount)
+    for _ in 0..stCount {
+        let val = r.readI64()
+        let tgt = r.readU32()
+        if !r.ok() { return None }
+        switchTargets.push(MirSwitchTarget { value: val, target: tgt })
+    }
+
+    // Drop payloads.
+    let dpCount = r.readUsize()
+    if !r.ok() || dpCount > 1048576 { return None }
+    var dropPayloads = Vec::<MirDropPayload>.withCapacity(dpCount)
+    for _ in 0..dpCount {
+        let dp = readPlaceBin(mut r)?
+        let hasDf = r.readBool()
+        let df = r.readU32()
+        if !r.ok() { return None }
+        dropPayloads.push(MirDropPayload {
+            dropPlace: dp,
+            hasDropFlag: hasDf,
+            dropFlag: df,
+        })
+    }
+
+    // Panic payloads.
+    let panCount = r.readUsize()
+    if !r.ok() || panCount > 1048576 { return None }
+    var panicPayloads = Vec::<MirPanicPayload>.withCapacity(panCount)
+    for _ in 0..panCount {
+        let aStart = r.readU32()
+        let aLen = r.readU32()
+        let msgId = r.readU32()
+        if !r.ok() { return None }
+        panicPayloads.push(MirPanicPayload {
+            argStart: aStart,
+            argLen: aLen,
+            messageId: msgId,
+        })
+    }
+
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+
+    return Some(MirFunction {
+        id: noMirFn,
+        hirFn: targetHirFn,
+        defId: String.from(targetFn.defId.view()),
+        instanceId: String.from(targetFn.instanceId.view()),
+        spanId: spanId,
+        name: String.from(targetFn.name.view()),
+        llvmSymbol: String.from(targetFn.llvmSymbol.view()),
+        isExtern: false,
+        isAsync: false,
+        alreadyOptimized: alreadyOpt,
+        effects: effects,
+        trustLevel: trustLevel,
+        locals: move locals,
+        dropFlags: move dropFlags,
+        blocks: move blocks,
+        entryBlock: entryBlock,
+        asyncCleanupBlock: noMirBlock,
+        asyncContextLocal: noMirLocal,
+        spans: move spans,
+        strings: move strings,
+        projections: move projections,
+        operands: move operands,
+        constPool: move constPool,
+        placePayloads: move placePayloads,
+        binaryPayloads: move binaryPayloads,
+        aggregatePayloads: move aggregatePayloads,
+        callPayloads: move callPayloads,
+        switchPayloads: move switchPayloads,
+        switchTargets: move switchTargets,
+        dropPayloads: move dropPayloads,
+        awaitPayloads: Vec::<MirAwaitPayload>.withCapacity(0),
+        panicPayloads: move panicPayloads,
+    })
+}
+
+pub fun saveBodyMirToCache(
+    buildRoot: Text,
+    key: Text,
+    hir: HirModule,
+    fnItem: MirFunction,
+) -> USize {
+    if buildRoot.len() == 0 || key.len() < 8 {
+        return 0
+    }
+    match encodeBodyMir(hir, fnItem) {
+        Some(buf) => return writeBodyMirBlob(buildRoot, key, buf.view()),
+        None => return 0,
+    }
+}
+
+pub fun loadRawBodyMirFromCache(buildRoot: Text, key: Text) -> Option<RawBodyMir> {
+    if buildRoot.len() == 0 || key.len() < 8 {
+        return None
+    }
+    let raw = readBodyMirBlob(buildRoot, key)?
+    return decodeBodyMirHeader(move raw)
+}
+
+example bodyMirRoundTripRemapsExternalIds {
+    let sp1 = Span {
+        file: 1,
+        begin: Position { byte: 10, line: 2, column: 1 },
+        end: Position { byte: 40, line: 4, column: 2 },
+    }
+    var hir = HirModule.new("demo", "demo.main", sp1)
+    let i32Ty = hir.addType(makePrimitiveHirType(noHirType, sp1, .I32, true, .None))
+    let dummyFn = HirFunction {
+        id: noHirFn,
+        span: sp1,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from("demo::demo.main::fun:add"),
+        instanceId: String.from("demo::demo.main::fun:add"),
+        name: String.from("add"),
+        qualifiedName: String.from("demo.main.add"),
+        llvmSymbol: String.from("zeno_demo_add"),
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: i32Ty,
+        hasBody: true,
+        bodyId: 0,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+        closureCaptureCount: 0,
+    }
+    let fnId = hir.addFunction(move dummyFn)
+
+    var mirFn = MirFunction.new(fnId, sp1, "add", "zeno_demo_add")
+    mirFn.alreadyOptimized = true
+    let retLoc = mirFn.addNamedLocal(sp1, "_0", i32Ty, .Return, .Copy, true)
+    let bb0 = mirFn.addBlock(sp1, false)
+    var lit = emptyHirConstValue()
+    lit.kind = .Int
+    lit.intValue = 99
+    lit.typeId = i32Ty
+    let op = mirFn.constOperand(sp1, move lit)
+    let dst = mirFn.localPlace(sp1, retLoc, .Write)
+    let stmt = mirFn.makeAssignUseStmt(sp1, dst, op)
+    mirFn.blockMut(bb0).statements.push(stmt)
+    let sid = mirFn.internSpan(sp1)
+    mirFn.blockMut(bb0).terminator = returnTerminatorId(sid)
+
+    let encoded = match encodeBodyMir(hir, mirFn) {
+        Some(b) => move b,
+        None => {
+            expect false
+            return
+        }
+    }
+    // Tampered copy must be rejected by chunk authenticator.
+    var bad = Buffer.withCapacity(encoded.len())
+    for bi in 0..encoded.len() {
+        bad.push(encoded.at(bi))
+    }
+    if bad.len() > 50 {
+        let cur = bad.at(50)
+        let _ = bad.replaceAt(50, cur ^ 255)
+    }
+    expect decodeBodyMirHeader(move bad).isNone()
+
+    let raw = match decodeBodyMirHeader(move encoded) {
+        Some(r) => move r,
+        None => {
+            expect false
+            return
+        }
+    }
+    expect raw.extTypeSpecs.len() == 1
+    expect raw.extTypeSpecs.at(0).view() == "I32"
+
+    // Remap to a brand-new HirTypeId (42), HirFnId (7), shifted by +5 lines & +100 bytes.
+    var remappedTypes = Vec::<HirTypeId>.withCapacity(1)
+    remappedTypes.push(42)
+    let sp2 = Span {
+        file: 9,
+        begin: Position { byte: 110, line: 7, column: 1 },
+        end: Position { byte: 140, line: 9, column: 2 },
+    }
+    var targetFn = HirFunction {
+        id: 7,
+        span: sp2,
+        moduleId: 0,
+        symbolId: 0,
+        defId: String.from("demo::demo.main::fun:add"),
+        instanceId: String.from("demo::demo.main::fun:add"),
+        name: String.from("add"),
+        qualifiedName: String.from("demo.main.add"),
+        llvmSymbol: String.from("zeno_demo_add"),
+        visibility: .Public,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        params: Vec::<HirParam>.withCapacity(0),
+        locals: Vec::<HirLocalInfo>.withCapacity(0),
+        returnType: 42,
+        hasBody: true,
+        bodyId: 0,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: noHirDecl,
+        closureCaptureCount: 0,
+    }
+    let decoded = match finishDecodeBodyMir(
+        move raw,
+        remappedTypes,
+        Vec::<HirDeclId>.withCapacity(0),
+        Vec::<HirFnId>.withCapacity(0),
+        7,
+        targetFn,
+        9,
+    ) {
+        Some(f) => move f,
+        None => {
+            expect false
+            return
+        }
+    }
+    expect decoded.hirFn == 7
+    expect decoded.alreadyOptimized
+    expect decoded.locals.len() == 1
+    expect decoded.locals.at(0).typeId() == 42
+    expect decoded.constPool.len() == 1
+    expect decoded.constPool.at(0).intValue == 99
+    expect decoded.constPool.at(0).typeId() == 42
+    expect decoded.fnSpan().file == 9
+    expect decoded.fnSpan().begin.line == 7
+    expect decoded.fnSpan().begin.byte == 110
+}
