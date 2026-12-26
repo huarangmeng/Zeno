@@ -394,7 +394,15 @@ LINK_LIBS=(-pthread)
 LTO_LINK_ARGS=()
 if [[ "$(uname -s)" == Linux ]]; then
     LINK_LIBS+=(-ldl -lm)
-    LTO_LINK_ARGS=(-fuse-ld=lld)
+    LTO_LINK_ARGS=(-fuse-ld=lld "-Wl,--thinlto-jobs=$SPEC_JOBS" "-Wl,--threads=$SPEC_JOBS")
+elif [[ "$(uname -s)" == Darwin ]]; then
+    if command -v ld64.lld >/dev/null 2>&1; then
+        LTO_LINK_ARGS=(-fuse-ld=lld "-Wl,--thinlto-jobs=$SPEC_JOBS" "-Wl,--threads=$SPEC_JOBS")
+    elif [[ -x /opt/homebrew/opt/lld/bin/ld64.lld ]]; then
+        LTO_LINK_ARGS=(-fuse-ld=/opt/homebrew/opt/lld/bin/ld64.lld "-Wl,--thinlto-jobs=$SPEC_JOBS" "-Wl,--threads=$SPEC_JOBS")
+    elif [[ -x /usr/local/opt/lld/bin/ld64.lld ]]; then
+        LTO_LINK_ARGS=(-fuse-ld=/usr/local/opt/lld/bin/ld64.lld "-Wl,--thinlto-jobs=$SPEC_JOBS" "-Wl,--threads=$SPEC_JOBS")
+    fi
 fi
 
 compile_ir_to_archive() {
@@ -434,16 +442,29 @@ echo "  jobs:         $SPEC_JOBS"
 BOOT_T0="$SECONDS"
 prepare_seed_sources "$SEED_ABS"
 
+# If the seed binary lives inside an installed SDK (with toolchain.toml),
+# copy it into a standalone path for Stage 1 so it compiles against the
+# current repository's lib/zeno/ stdlib and honors ZENO_RUNTIME_DIR rather
+# than pinning to the older SDK's preinstalled packages/runtime.
+SEED_STAGE1_BIN="$SEED_PROD_BIN"
+SEED_REAL="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$SEED_PROD_BIN")"
+SEED_SDK_CAND="$(dirname "$(dirname "$SEED_REAL")")"
+if [[ -f "$SEED_SDK_CAND/toolchain.toml" ]]; then
+    SEED_STAGE1_BIN="$STAGES_PATH/seed-standalone"
+    cp "$SEED_REAL" "$SEED_STAGE1_BIN"
+    chmod +x "$SEED_STAGE1_BIN"
+fi
+
 build_zeno1_with_rt0() {
     (
         cd "$ROOT"
-        "$SEED_PROD_BIN" build "$SEED_PROD_RUNTIME" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT0_LL"
+        "$SEED_STAGE1_BIN" build "$SEED_PROD_RUNTIME" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$RT0_LL"
         compile_ir_to_archive "$RT0_LL" "$RT0_OBJ" "$RT0_LIB" "$RT0_BC"
         if [[ "$RELEASE_MODE" -eq 1 ]]; then
             ZENO_RUNTIME_DIR="$RT0_DIR" \
-                "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" --release --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
+                "$SEED_STAGE1_BIN" build "$SEED_PROD_COMPILER" --release --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
         else
-            "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP1_LL"
+            "$SEED_STAGE1_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} --jobs 1 --emit llvm-ir -o "$COMP1_LL"
             compile_ir_to_bin "$COMP1_LL" "$RT0_LIB" "$RT0_BC" "$ZENO1_BIN"
         fi
     )
@@ -457,10 +478,10 @@ if ! (
     cd "$ROOT"
     if [[ -n "$SEED_RUNTIME_DIR" ]]; then
         ZENO_RUNTIME_DIR="$SEED_RUNTIME_DIR" \
-            "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            "$SEED_STAGE1_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
     else
-        "$SEED_PROD_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+        "$SEED_STAGE1_BIN" build "$SEED_PROD_COMPILER" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --cache-dir "$STAGE1_CACHE" -o "$ZENO1_BIN"
     fi
 ); then
