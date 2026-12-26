@@ -1,0 +1,102 @@
+//! Bulk build: unique keys, empty vs reserved storage. Local maps include final merge time.
+//! Build with --release and run with: single|striped|local [reserve].
+use alloc.map.Map
+use std.concurrentMap.ConcurrentMap
+use std.env
+use std.io.println
+use std.sync.{Barrier, Mutex}
+use std.thread.{Thread, ThreadHandle}
+use std.time.Instant
+
+const workers: USize = 8
+const perWorker: USize = 20000
+
+enum Target {
+    Single(Mutex<Map<USize, USize>>)
+    Striped(ConcurrentMap<USize, USize>)
+    Local
+}
+
+fun fill(target: Target, first: USize, reserve: Bool) -> Map<USize, USize> {
+    var local = Map::<USize, USize>.empty()
+    match target {
+        .Single(lock) => {
+            for k in first..first + perWorker {
+                var g = lock.lock()
+                let _ = g.insert(k, k + 1)
+            }
+        }
+        .Striped(map) => {
+            for k in first..first + perWorker { let _ = map.insert(k, k + 1) }
+        }
+        .Local => {
+            if reserve { local.reserve(perWorker) }
+            for k in first..first + perWorker { let _ = local.insert(k, k + 1) }
+        }
+    }
+    return move local
+}
+
+fun observed(target: Target, merged: Map<USize,USize>, key: USize) -> Option<USize> {
+    match target {
+        .Single(lock) => {
+            let g = lock.lock()
+            return g.get(key)
+        }
+        .Striped(map) => return map.get(key)
+        .Local => return merged.get(key)
+    }
+}
+
+pub fun main() {
+    let args = env.args()
+    if args.len() < 2 { panic("expected single, striped or local") }
+    let mode = args.at(1).view()
+    let reserve = args.len() > 2 && args.at(2).view() == "reserve"
+    let total = workers * perWorker
+    // End-to-end: charge both strategies for reserve, worker startup, and any merge.
+    let timer = Instant.now()
+    let capacity: USize = if reserve { total } else { 0 }
+    let target = Shared.new(if mode == "single" {
+        Target.Single(Mutex.new(Map::<USize,USize>.withCapacity(capacity)))
+    } else if mode == "striped" {
+        Target.Striped(ConcurrentMap::<USize,USize>.withCapacity(capacity, 64))
+    } else if mode == "local" { Target.Local } else { panic("unknown mode") })
+    let gate = match Barrier.new(U32.truncate(workers + 1)) {
+        Ok(b) => Shared.new(move b)
+        Err(_) => panic("barrier creation failed")
+    }
+    var handles = Vec::<ThreadHandle<Map<USize,USize>>>.withCapacity(workers)
+    for id in 0..workers {
+        let t = target.clone()
+        let g = gate.clone()
+        let first = id * perWorker
+        match Thread.spawn(|| [move t, move g, first, reserve] {
+            if g.wait().isErr() { panic("barrier failed") }
+            fill(t.value, first, reserve)
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => panic("spawn failed")
+        }
+    }
+    var merged = Map::<USize,USize>.empty()
+    if reserve && mode == "local" { merged.reserve(total) }
+    if gate.wait().isErr() { panic("barrier failed") }
+    while handles.pop() is Some(h) {
+        match h.join() {
+            Ok(part) => {
+                if mode == "local" {
+                    for slot in part.slots() {
+                        if part.hasSlot(slot) { let _ = merged.insert(part.keyAt(slot), part.at(slot)) }
+                    }
+                }
+            }
+            Err(_) => panic("join failed")
+        }
+    }
+    let ns = timer.elapsed().nanos
+    for k in 0..total {
+        if observed(target.value, merged, k) != Some(k + 1) { panic("missing bulk entry") }
+    }
+    println("{mode} {reserve} {total} {ns}")
+}
