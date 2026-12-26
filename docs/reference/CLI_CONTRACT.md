@@ -40,9 +40,27 @@ zeno check <dir> --benchmark
 
 ```sh
 zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
+  [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] \
   [--emit llvm-ir|ir-manifest|obj|bc|bin] [--ir-manifest <manifest-path>] [-o <output-path>] \
   [--clang <clang-path>] [--diagnostic-format text|json]
 ```
+
+编译配置（编译器 `CompileConfig`，CLI 与内部引擎共用同一解析实现）：
+
+| 选项 | 字段 | 语义 |
+| --- | --- | --- |
+| `-O0`（默认） | `optimization = O0` | 最低延迟代码生成，适合开发迭代 |
+| `-O1` / `-O2` / `-O3` | `optimization = O1/O2/O3` | 直接映射到 clang 优化级别 |
+| `-Os` / `-Oz` | `optimization = Os/Oz` | 优化体积（`Oz` 更激进） |
+| `-flto` / `-flto=thin` | `lto = Thin` | 在支持的目标（macOS/Linux）启用 ThinLTO，链接时使用 `libzeno-runtime.bc` |
+| `-fno-lto`（默认） | `lto = Off` | 关闭 LTO，链接 `libzeno-runtime.a` |
+| `--release` | 预设 `releaseProfile = true` 与 `compile = { O3, Thin }` | 同时选择 Release 布局/输出目录（`out/release/`）与优化预设 |
+
+- 同一字段重复出现时后者覆盖前者；显式 `-O*`/LTO 选项优先于 `--release` 预设且与出现顺序无关：`--release -O2` 与 `-O2 --release` 都表示 Release 布局 + `-O2` + ThinLTO，`--release -fno-lto` 表示 Release 布局 + `-O3` 且无 LTO；仅写 `-O2` 不会改变默认输出目录或 Release 布局，仍走 Dev 布局但以 `-O2` 生成代码；
+- `CompileConfig` 当前只负责优化级别与 LTO；目标 triple、运行环境 profile、panic/OOM 策略与栈展开等仍由 `Zeno.toml` 目标/策略配置决定，新增编译配置应统一加入 `CompileConfig` 并同步纳入后端参数与缓存键；
+- Windows 目标的 ThinLTO 有效值强制为 `Off`（链接 `libzeno-runtime.a`）；`CompileConfig`、后端编译/链接参数、运行时 `.bc` 选择、快照与包产物缓存键（`O0+off`、`O2+thin`、`O3+off` 等）始终由编译配置派生，切换优化级别不会复用错误的缓存对象；
+- `--emit obj` 输出原生目标文件并忽略 ThinLTO（使用所选优化级别）；`--emit bc` 输出 ThinLTO 兼容的 LLVM Bitcode；
+- 优化/LTO 选项仅适用于 `build` 与 `test`；`test` 固定关闭 LTO，但保留所选优化级别。
 
 - 默认 `--emit bin`（生成可执行文件或库产物）；
 - `--emit llvm-ir` 输出确定性文本 `.ll`（Dev 双不动点门禁直接比对 `.ll` 的 SHA-256）；
@@ -78,7 +96,8 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 构建并运行标准 benchmark 应用，或离线比较/提升运行报告：
 
 ```sh
-zeno benchmark <pkg> [--build-only] [--dev] [--out <path>] [-- <runner args>]
+zeno benchmark <pkg> [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
+  [-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]
 zeno benchmark compare <baseline-dir> <candidate-dir> [--format json|text] \
   [--gate never|regression|non-equivalent|strict] [--threshold <ratio>] [--band <ratio>] \
   [--confidence <level>] [--bootstrap <count>] [--min-replicates <count>] [--seed <u64>] \
@@ -87,7 +106,8 @@ zeno benchmark compare <baseline-dir> <candidate-dir> [--format json|text] \
 zeno benchmark promote <run-dir> <baseline-dir> [--force]
 ```
 
-- `<pkg>` 默认为 Release 构建标准 runner 应用，`--dev` 显式切换 Dev；`--build-only` 仅构建并输出可执行文件路径。`--` 后的参数原样传给标准 runner。非宿主目标执行目前不支持，驱动不会静默回退到本机二进制。
+- `<pkg>` 默认为 Release 构建标准 runner 应用（`--release` 预设：`-O3` + ThinLTO，Windows ThinLTO 有效为关闭），`--dev` 切换为 Dev 布局与 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 单独覆盖优化级别或 LTO。`--build-only` 仅构建并输出可执行文件路径。`--` 后的参数原样传给标准 runner。非宿主目标执行目前不支持，驱动不会静默回退到本机二进制。
+- 驱动将实际编译配置通过 `ZENO_BENCH_OPTIMIZE`（如 `O2`、`Oz`）与 `ZENO_BENCH_LTO`（`off`/`thin`）传给 runner，用于 `run.json` 的构建元数据与跨配置比较。
 - runner 打印 `--list` 描述行与 `--output-dir` 报告目录；`run.json` 的 `status` 必须为 `complete`，`samples.jsonl` 的条数与 SHA-256 摘要必须一致。
 - `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
 - `promote` 只接受完整且校验通过的 run；目标基线已存在时必须显式 `--force`，否则拒绝覆盖。

@@ -11,7 +11,7 @@
 | `zeno build --release` | 使用 clang `-O3` + ThinLTO（macOS/Linux 并行多单元 + 链接 `libzeno-runtime.bc`）优化可达代码、跨包内联 `std -> runtime`、检查目标 ABI | `out/release/` 下的最终产物 |
 | `zeno test --filter <pattern>` | 按测试名选择用例，独立构建测试入口；当前 `--affected` 不会自动按改动筛选 | 测试结果，不混入生产对象 |
 
-命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（`-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。Release 使用 LLVM `-O3` 并在 macOS/Linux 启用 ThinLTO（`-flto=thin`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），允许跨包内联以消除 `std -> runtime` 薄 C ABI 包装层；较大的根包可拆为 8、16 或 32 个 ThinLTO 单元，小包或显式 `--jobs 1` 保持单单元。两种模式共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
+命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（默认 `-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。`--release` 是预设：选择 Release 布局并使用 LLVM `-O3`，在 macOS/Linux 启用 ThinLTO（`-flto=thin`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），允许跨包内联以消除 `std -> runtime` 薄 C ABI 包装层；较大的根包可拆为 8、16 或 32 个 ThinLTO 单元，小包或显式 `--jobs 1` 保持单单元。编译配置由编译器拥有的 `CompileConfig` 表示（优化级别 `O0/O1/O2/O3/Os/Oz` 与 LTO `Off/Thin`），CLI 可用 `-O*`、`-flto=thin`、`-fno-lto` 独立覆盖预设字段；缓存键包含优化级别与目标有效 LTO 模式。两种布局共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
 
 ## 按读取关系失效
 
