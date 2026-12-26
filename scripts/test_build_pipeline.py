@@ -2585,6 +2585,13 @@ def sdk_seed_uses_workspace_sources(zeno: Path, root: Path):
         cwd=workspace, env=env, capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     assert runtime_ll.is_file()
+    sdk_runtime_ll = root / "sdk-runtime.ll"
+    proc = subprocess.run(
+        [sdk_zeno, "build", sdk_stdlib / "runtime", "--emit", "llvm-ir",
+         "--cache-dir", root / "sdk-runtime-cache", "-o", sdk_runtime_ll],
+        cwd=workspace, env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert sdk_runtime_ll.is_file()
     app = workspace / "app"
     (app / "src").mkdir(parents=True)
     (app / "Zeno.toml").write_text(
