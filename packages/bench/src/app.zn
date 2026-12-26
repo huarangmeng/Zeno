@@ -1,0 +1,444 @@
+//! Standard benchmark application runner.
+//!
+//! Discover: `--list` prints sorted descriptor keys without running callbacks.
+//! Run: the parent process spawns one isolated worker per case and replicate.
+//! A worker only publishes its raw run directory on normal process completion;
+//! crashes, timeouts, and malformed output abort publication in the parent.
+
+use alloc.string.String
+use alloc.vec.Vec
+use core.char.parseU64
+use std.env
+use std.io.{eprintln, println}
+use std.temp.TempDir
+use bench.isolation.{WorkerOutcome, WorkerStatus, runWorker, workerStatusLabel}
+use bench.protocol.{readRunDirectory, writeRunDirectory}
+use bench.runner.{RunOptions, runSuite}
+use bench.suite.{Suite, matchesFilter}
+use bench.toolchain.captureBuildInfo
+use bench.types.{
+    CaseDescriptor, CaseFailure, ReportStatus, RunManifest, RunReport, SampleRecord,
+}
+
+struct AppOptions {
+    list: Bool
+    filter: String
+    hasFilter: Bool
+    sampleCount: U64
+    warmupNanos: U64
+    targetSampleNanos: U64
+    maxOperations: U64
+    seed: U64
+    replicateCount: U64
+    timeoutNanos: U64
+    outputDir: String
+    hasOutputDir: Bool
+}
+
+fun usage() {
+    eprintln("usage: zeno benchmark <pkg> [--build-only] [--dev] [--out <path>] [-- <runner args>]")
+    eprintln("runner: [--list] [--filter <text>] [--preset local] [--samples <N>] [--replicates <N>]")
+    eprintln("        [--warmup-ns <N>] [--target-ns <N>] [--max-ops <N>] [--seed <N>]")
+    eprintln("        [--timeout-ns <N>] [--output-dir <dir>]")
+}
+
+fun parseDecimal(text: Text) -> Option<U64> {
+    match parseU64(text) {
+        Ok(value) => return Some(value),
+        Err(_) => return None,
+    }
+}
+
+fun defaultOptions() -> AppOptions {
+    return AppOptions {
+        list: false,
+        filter: String.empty(),
+        hasFilter: false,
+        sampleCount: 30,
+        warmupNanos: 10000000,
+        targetSampleNanos: 10000000,
+        maxOperations: 100000000,
+        seed: 0x243f6a8885a308d3,
+        replicateCount: 1,
+        timeoutNanos: 60000000000,
+        outputDir: String.empty(),
+        hasOutputDir: false,
+    }
+}
+
+fun requireValue(args: Vec<String>, mut index: USize, option: Text) -> Option<String> {
+    if index + 1 >= args.len() {
+        var message = String.from("option '")
+        message.push(option)
+        message.push("' requires a value")
+        eprintln(message.view())
+        return None
+    }
+    index += 1
+    return Some(String.from(args.at(index).view()))
+}
+
+fun parseOptions(args: Vec<String>) -> Option<AppOptions> {
+    var options = defaultOptions()
+    var index: USize = 1
+    while index < args.len() {
+        let text = args.at(index).view()
+        if text == "--list" {
+            options.list = true
+        } else if text == "--filter" || text.startsWith("--filter=") {
+            if text.startsWith("--filter=") {
+                options.filter = String.from(text.dropFirst(9))
+            } else {
+                match requireValue(args, mut index, "--filter") {
+                    Some(value) => { options.filter = move value }
+                    None => return None,
+                }
+            }
+            options.hasFilter = true
+        } else if text == "--preset" || text.startsWith("--preset=") {
+            var value = String.empty()
+            if text.startsWith("--preset=") {
+                value = String.from(text.dropFirst(9))
+            } else {
+                match requireValue(args, mut index, "--preset") {
+                    Some(parsed) => { value = move parsed }
+                    None => return None,
+                }
+            }
+            if value.view() != "local" {
+                eprintln("unsupported benchmark preset (expected local)")
+                return None
+            }
+        } else if text == "--samples" || text == "--replicates" || text == "--warmup-ns" ||
+            text == "--target-ns" || text == "--max-ops" || text == "--seed" ||
+            text == "--timeout-ns" {
+            let value = match requireValue(args, mut index, text) {
+                Some(parsed) => move parsed,
+                None => return None,
+            }
+            let number = match parseDecimal(value.view()) {
+                Some(parsed) => parsed,
+                None => {
+                    eprintln("expected non-negative integer option value")
+                    return None
+                }
+            }
+            if text == "--samples" {
+                options.sampleCount = number
+            } else if text == "--replicates" {
+                options.replicateCount = number
+            } else if text == "--warmup-ns" {
+                options.warmupNanos = number
+            } else if text == "--target-ns" {
+                options.targetSampleNanos = number
+            } else if text == "--max-ops" {
+                options.maxOperations = number
+            } else if text == "--seed" {
+                options.seed = number
+            } else if text == "--timeout-ns" {
+                options.timeoutNanos = number
+            }
+        } else if text == "--output-dir" || text.startsWith("--output-dir=") {
+            if text.startsWith("--output-dir=") {
+                options.outputDir = String.from(text.dropFirst(13))
+            } else {
+                match requireValue(args, mut index, "--output-dir") {
+                    Some(value) => { options.outputDir = move value }
+                    None => return None,
+                }
+            }
+            options.hasOutputDir = true
+        } else if text == "--" {
+            index += 1
+            break
+        } else {
+            var message = String.from("unknown benchmark runner option '")
+            message.push(text)
+            message.push("'")
+            eprintln(message.view())
+            return None
+        }
+        index += 1
+    }
+    if options.sampleCount == 0 || options.replicateCount == 0 ||
+        options.maxOperations == 0 || options.timeoutNanos == 0 {
+        eprintln("benchmark runner budgets must be greater than zero")
+        return None
+    }
+    return Some(move options)
+}
+
+fun optionsFromApp(options: AppOptions) -> RunOptions {
+    var run = RunOptions.default()
+    run.filter = String.from(options.filter.view())
+    run.hasFilter = options.hasFilter
+    run.sampleCount = options.sampleCount
+    run.warmupNanos = options.warmupNanos
+    run.targetSampleNanos = options.targetSampleNanos
+    run.maxOperations = options.maxOperations
+    run.seed = options.seed
+    run.replicateCount = options.replicateCount
+    run.buildInfo = captureBuildInfo()
+    return move run
+}
+
+fun runWorkerMode(
+    suite: Suite,
+    key: Text,
+    replicate: U64,
+    sampleCount: U64,
+    warmupNanos: U64,
+    targetSampleNanos: U64,
+    maxOperations: U64,
+    seed: U64,
+    outDir: Text,
+) -> I32 {
+    var options = RunOptions.default()
+    options.keyFilter = Some(String.from(key))
+    options.replicate = replicate
+    options.replicateCount = 1
+    options.sampleCount = sampleCount
+    options.warmupNanos = warmupNanos
+    options.targetSampleNanos = targetSampleNanos
+    options.maxOperations = maxOperations
+    options.seed = seed
+    options.buildInfo = captureBuildInfo()
+    let report = runSuite(suite, options)
+    match writeRunDirectory(outDir, report) {
+        Ok(_) => return 0,
+        Err(_) => return 3,
+    }
+}
+
+fun parseWorkerArgs(suite: Suite, args: Vec<String>) -> I32 {
+    if args.len() < 10 {
+        eprintln("invalid benchmark worker invocation")
+        return 2
+    }
+    let key = args.at(2).view()
+    let replicate = match parseDecimal(args.at(3).view()) {
+        Some(value) => value,
+        None => return 2,
+    }
+    let sampleCount = match parseDecimal(args.at(4).view()) {
+        Some(value) => value,
+        None => return 2,
+    }
+    let warmupNanos = match parseDecimal(args.at(5).view()) {
+        Some(value) => value,
+        None => return 2,
+    }
+    let targetSampleNanos = match parseDecimal(args.at(6).view()) {
+        Some(value) => value,
+        None => return 2,
+    }
+    let maxOperations = match parseDecimal(args.at(7).view()) {
+        Some(value) => value,
+        None => return 2,
+    }
+    let seed = match parseDecimal(args.at(8).view()) {
+        Some(value) => value,
+        None => return 2,
+    }
+    let outDir = args.at(9).view()
+    return runWorkerMode(
+        suite,
+        key,
+        replicate,
+        sampleCount,
+        warmupNanos,
+        targetSampleNanos,
+        maxOperations,
+        seed,
+        outDir,
+    )
+}
+
+fun listCases(suite: Suite, options: AppOptions) {
+    let descriptors = suite.descriptors()
+    var i: USize = 0
+    while i < descriptors.len() {
+        let descriptor = descriptors.at(i)
+        if matchesFilter(descriptor, options.filter.view(), options.hasFilter) {
+            println(descriptor.key.view())
+        }
+        i += 1
+    }
+}
+
+fun selectedDescriptors(suite: Suite, options: AppOptions) -> Vec<CaseDescriptor> {
+    let descriptors = suite.descriptors()
+    var selected = Vec::<CaseDescriptor>.withCapacity(descriptors.len())
+    var i: USize = 0
+    while i < descriptors.len() {
+        let descriptor = descriptors.at(i)
+        if matchesFilter(descriptor, options.filter.view(), options.hasFilter) {
+            selected.push(descriptor.copyOf())
+        }
+        i += 1
+    }
+    return move selected
+}
+
+fun statusLabel(status: ReportStatus) -> Text {
+    match status {
+        .Complete => return "complete"
+        .Partial => return "partial"
+        .Failed => return "failed"
+    }
+}
+
+fun currentExecutable(args: Vec<String>) -> String {
+    match env.executablePath() {
+        Ok(path) => return String.from(path.asText()),
+        Err(_) => {
+            if args.len() > 0 {
+                return String.from(args.at(0).view())
+            }
+            return String.from("zeno-benchmark")
+        }
+    }
+}
+
+fun workerArgsFor(
+    descriptor: CaseDescriptor,
+    replicate: U64,
+    options: AppOptions,
+    outDir: Text,
+) -> Vec<String> {
+    var workerArgs = Vec::<String>.withCapacity(10)
+    workerArgs.push(String.from("--worker"))
+    workerArgs.push(descriptor.key.clone())
+    workerArgs.push(String.from(String.fromFormat(replicate).view()))
+    workerArgs.push(String.from(String.fromFormat(options.sampleCount).view()))
+    workerArgs.push(String.from(String.fromFormat(options.warmupNanos).view()))
+    workerArgs.push(String.from(String.fromFormat(options.targetSampleNanos).view()))
+    workerArgs.push(String.from(String.fromFormat(options.maxOperations).view()))
+    workerArgs.push(String.from(String.fromFormat(options.seed).view()))
+    workerArgs.push(String.from(outDir))
+    return move workerArgs
+}
+
+fun runParent(suite: Suite, args: Vec<String>, options: AppOptions) -> I32 {
+    let selected = selectedDescriptors(suite, options)
+    if selected.len() == 0 {
+        eprintln("no benchmark cases matched")
+        return 1
+    }
+    let executable = currentExecutable(args)
+    var samples = Vec::<SampleRecord>.empty()
+    var failures = Vec::<CaseFailure>.empty()
+    var i: USize = 0
+    while i < selected.len() {
+        let descriptor = selected.at(i)
+        var replicateIndex: U64 = 0
+        while replicateIndex < options.replicateCount {
+            let temp = match TempDir.create("zeno-bench-worker") {
+                Ok(value) => move value,
+                Err(_) => {
+                    eprintln("cannot create benchmark worker directory")
+                    return 1
+                }
+            }
+            let workerDir = String.from(temp.path())
+            let argsForWorker = workerArgsFor(descriptor, replicateIndex, options, workerDir.view())
+            let outcome = runWorker(executable.view(), argsForWorker.view(), options.timeoutNanos)
+            if outcome.status != .Completed {
+                var message = String.from("benchmark worker failed (")
+                message.push(workerStatusLabel(outcome.status))
+                message.push(")")
+                eprintln(message.view())
+                return 1
+            }
+            let loaded = match readRunDirectory(workerDir.view()) {
+                Ok(value) => move value,
+                Err(_) => {
+                    eprintln("benchmark worker published an invalid or truncated run directory")
+                    return 1
+                }
+            }
+            var s: USize = 0
+            while s < loaded.samples.len() {
+                samples.push(loaded.samples.at(s).copyOf())
+                s += 1
+            }
+            var f: USize = 0
+            while f < loaded.failures.len() {
+                failures.push(loaded.failures.at(f).copyOf())
+                f += 1
+            }
+            replicateIndex += 1
+        }
+        i += 1
+    }
+
+    var status = ReportStatus.Complete
+    if failures.len() > 0 {
+        if samples.len() > 0 {
+            status = .Partial
+        } else {
+            status = .Failed
+        }
+    }
+    var cases = Vec::<CaseDescriptor>.empty()
+    i = 0
+    while i < selected.len() {
+        cases.push(selected.at(i).copyOf())
+        i += 1
+    }
+    let run = optionsFromApp(options)
+    let report = RunReport {
+        status: status,
+        manifest: RunManifest {
+            build: run.buildInfo.copyOf(),
+            seed: run.seed,
+            warmupNanos: run.warmupNanos,
+            targetSampleNanos: run.targetSampleNanos,
+            sampleCount: run.sampleCount,
+            maxOperations: run.maxOperations,
+            replicates: run.replicateCount,
+        },
+        cases: move cases,
+        samples: move samples,
+        failures: move failures,
+    }
+    if options.hasOutputDir {
+        match writeRunDirectory(options.outputDir.view(), report) {
+            Ok(_) => {}
+            Err(_) => {
+                eprintln("cannot publish benchmark run directory")
+                return 3
+            }
+        }
+    }
+    var summary = String.from("benchmark ")
+    summary.push(statusLabel(status))
+    summary.push(" samples=")
+    summary.pushFormat(report.samples.len())
+    summary.push(" failures=")
+    summary.pushFormat(report.failures.len())
+    println(summary.view())
+    if status != .Complete {
+        return 1
+    }
+    return 0
+}
+
+/// Standard entry point used by benchmark application packages.
+pub fun runMain(suite: Suite, args: Vec<String>) -> I32 {
+    if args.len() >= 2 && args.at(1).view() == "--worker" {
+        return parseWorkerArgs(suite, args)
+    }
+    let options = match parseOptions(args) {
+        Some(value) => move value,
+        None => {
+            usage()
+            return 2
+        }
+    }
+    if options.list {
+        listCases(suite, options)
+        return 0
+    }
+    return runParent(suite, args, options)
+}

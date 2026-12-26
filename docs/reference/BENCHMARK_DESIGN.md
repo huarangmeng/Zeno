@@ -1,10 +1,10 @@
 # Zeno Benchmark：库、执行协议与性能比较的顶层设计
 
-**状态：层次 A 已实现，其余为目标设计。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]`、`zeno check <pkg> --benchmark`，以及 `packages/bench/` 中的作者库、本机同步 runner、版本化样本/报告读写与离线汇总/比较分析（层次 A 验收）。`iterBatched` 的 fixture 目前通过 `Mutex<T>` 独占租借适配现行可调用签名，校验在停表后逐批执行。`zeno bench` 驱动、子进程隔离、正式基线/门禁命令及层次 B/C/D 仍为提案。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
+**状态：层次 A 已实现并合入主干；层次 B/C/D 的库模块与 `zeno benchmark` CLI 驱动已实现，硬件计数器与远程目标目前按能力协商显式报告为不受支持。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]`、`zeno check <pkg> --benchmark`，以及 `packages/bench/` 中的作者库、本机同步/异步、冷启动与 allocator 适配器、子进程隔离 runner、版本化样本/报告读写、离线比较、基线提升和门禁策略（层次 A/B/C/D 核心能力）。`iterBatched` 的 fixture 目前通过 `Mutex<T>` 独占租借适配现行可调用签名，校验在停表后逐批执行。`zeno benchmark` 驱动负责构建并在独立进程中执行标准 runner，离线比较与基线提升由 `zeno benchmark compare` / `zeno benchmark promote` 提供。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
 
 ## 1. 总决策：把“如何测”与“如何作出结论”分开
 
-交付三个可独立使用的东西：**作者库 `bench`** 把明确的一次操作变成原始观测；**`zeno bench` 驱动**构建基准程序并在指定环境执行；**离线分析器**把两次或多次运行变成可解释的差异。结果文件是执行端与分析端之间的长期接口。以后即使重写统计方法，也能用旧样本重新计算，不需要找回旧机器再跑一次。
+交付三个可独立使用的东西：**作者库 `bench`** 把明确的一次操作变成原始观测；**`zeno benchmark` 驱动**构建基准程序并在指定环境执行；**离线分析器**把两次或多次运行变成可解释的差异。结果文件是执行端与分析端之间的长期接口。以后即使重写统计方法，也能用旧样本重新计算，不需要找回旧机器再跑一次。
 
 库必须能够回答五个问题：一次操作是什么，哪些工作被计入，编译器实际保留了什么，观察来自哪个构建与环境，以及两组数据是否足以比较。单有一个“快了 8%”的数字，不算交付了结果。
 
@@ -150,14 +150,15 @@ iterBatched：  准备 K 个 fixture → [开始 → (操作 → 观察结果) �
 
 ## 8. CLI、构建、替换与发布
 
-以下为目标命令。构建参数归驱动，`--` 后的参数原样交给可执行程序。标准 runner 解释筛选、输出、预算；非标准 runner 不必仿造这些参数。
+以下为现行命令。构建参数归驱动，`--` 后的参数原样交给可执行程序。标准 runner 解释筛选、输出、预算；非标准 runner 不必仿造这些参数。
 
 ```sh
 zeno check libs/collections --benchmark                         # 已有：仅检查
-zeno bench libs/collections -- --list                           # 提案：只发现
-zeno bench libs/collections -- --filter vec/ --preset local    # 提案：本地测量
-zeno bench libs/collections --build-only --target <triple>      # 提案：只产出可执行文件和描述
-zeno-bench compare baseline/run.json candidate/run.json         # 提案：离线比较
+zeno benchmark libs/collections -- --list                           # 只发现
+zeno benchmark libs/collections -- --filter vec/ --preset local    # 本地测量
+zeno benchmark libs/collections --build-only                        # 只产出可执行文件
+zeno benchmark compare baseline/run candidate/run                   # 离线比较
+zeno benchmark promote candidate/run baseline/run --force           # 显式提升基线
 ```
 
 默认 Release；Dev 必须显式指定。编译键包含生产依赖闭包、所选基准源码和依赖、目标、优化及实际编译参数；筛选器、样本数和报告输出路径不是编译输入。修改基准不得使生产构建失效。基准单元有自己的 hosted 权限；生产库原有能力限制不因驱动要读时钟而放宽。宿主不能运行目标产物时只允许显式 build-only 或选择目标执行器，不回退到本机二进制。远程执行器接收可执行产物、运行时要求和实验计划，回传同一格式的证据；它不接管用例身份或统计方法。

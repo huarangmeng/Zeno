@@ -1,0 +1,597 @@
+//! `zeno benchmark` command family.
+//!
+//!   zeno benchmark <pkg> [--build-only] [--dev] [--out <path>] [-- <runner args>]
+//!   zeno benchmark compare <baseline-dir> <candidate-dir> [options]
+//!   zeno benchmark promote <run-dir> <baseline-dir> [--force]
+
+use alloc.string.String
+use alloc.vec.Vec
+use core.char.{parseF64, parseU64}
+use std.fs.{createDir, createDirAll, exists, readToString, removeDirAll, writeAtomic}
+use std.io.{eprintln, println}
+use std.path.PathBuf
+use std.process.Command
+use zeno.cli.benchmarkAnalyze.{
+    CompareOptions, CompareRow, Verdict, compareRunDirectories, validateRunDirectory, verdictLabel,
+}
+use zeno.cli.options.{appendQuotedText, defaultCliOptions, usageError}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.session.run.runSourceCommand
+
+@Derive(Eq, Debug)
+copy enum GateChoice {
+    Never,
+    Regression,
+    NonEquivalent,
+    Strict,
+}
+
+copy struct GateResult {
+    failed: Bool
+    exitCode: I32
+    equivalent: U64
+    improvement: U64
+    regression: U64
+    inconclusive: U64
+    incomparable: U64
+    total: U64
+}
+
+fun benchmarkUsage() {
+    eprintln("usage:")
+    eprintln("  zeno benchmark <pkg> [--build-only] [--dev] [--out <path>] [-- <runner args>]")
+    eprintln("  zeno benchmark compare <baseline-dir> <candidate-dir> [--format json|text] [--gate never|regression|non-equivalent|strict]")
+    eprintln("  zeno benchmark promote <run-dir> <baseline-dir> [--force]")
+}
+
+fun parseU64Value(text: Text) -> Option<U64> {
+    match parseU64(text) {
+        Ok(value) => return Some(value),
+        Err(_) => return None,
+    }
+}
+
+fun parseF64Value(text: Text) -> Option<F64> {
+    match parseF64(text) {
+        Ok(value) => return Some(value),
+        Err(_) => return None,
+    }
+}
+
+fun requireArg(args: Vec<String>, mut index: USize, option: Text) -> Option<String> {
+    if index + 1 >= args.len() {
+        var message = String.from("option '")
+        message.push(option)
+        message.push("' requires a value")
+        eprintln(message.view())
+        return None
+    }
+    index += 1
+    return Some(String.from(args.at(index).view()))
+}
+
+fun gateOf(rows: Slice<CompareRow>, mode: GateChoice) -> GateResult {
+    var equivalent: U64 = 0
+    var improvement: U64 = 0
+    var regression: U64 = 0
+    var inconclusive: U64 = 0
+    var incomparable: U64 = 0
+    var i: USize = 0
+    while i < rows.len() {
+        match rows.at(i).verdict {
+            .Equivalent => { equivalent += 1 }
+            .Improvement => { improvement += 1 }
+            .Regression => { regression += 1 }
+            .Inconclusive => { inconclusive += 1 }
+            .Incomparable => { incomparable += 1 }
+        }
+        i += 1
+    }
+    let total = rows.len() as U64
+    var failed = false
+    match mode {
+        .Never => {}
+        .Regression => { failed = regression > 0 || incomparable > 0 }
+        .NonEquivalent => { failed = regression > 0 || inconclusive > 0 || incomparable > 0 }
+        .Strict => { failed = total == 0 || equivalent != total }
+    }
+    return GateResult {
+        failed: failed,
+        exitCode: if failed { 1 } else { 0 },
+        equivalent: equivalent,
+        improvement: improvement,
+        regression: regression,
+        inconclusive: inconclusive,
+        incomparable: incomparable,
+        total: total,
+    }
+}
+
+fun gateChoiceFromText(text: Text) -> Option<GateChoice> {
+    if text == "never" {
+        return Some(.Never)
+    }
+    if text == "regression" {
+        return Some(.Regression)
+    }
+    if text == "non-equivalent" {
+        return Some(.NonEquivalent)
+    }
+    if text == "strict" {
+        return Some(.Strict)
+    }
+    return None
+}
+
+fun gateChoiceLabel(mode: GateChoice) -> Text {
+    match mode {
+        .Never => return "never"
+        .Regression => return "regression"
+        .NonEquivalent => return "non-equivalent"
+        .Strict => return "strict"
+    }
+}
+
+fun appendJsonNumber(mut out: String, value: F64) {
+    out.push(String.fromFormat(value).view())
+}
+
+fun appendCompareRowJson(mut out: String, row: CompareRow) {
+    out.push("{{\"case\":")
+    appendQuotedText(mut out, row.caseId.view())
+    out.push(",\"revision\":")
+    out.pushFormat(row.revision)
+    out.push(",\"verdict\":")
+    appendQuotedText(mut out, verdictLabel(row.verdict))
+    out.push(",\"reason\":")
+    appendQuotedText(mut out, row.reason.view())
+    out.push(",\"paired_replicates\":")
+    out.pushFormat(row.pairedReplicates)
+    out.push(",\"ratio\":")
+    appendJsonNumber(mut out, row.ratio)
+    out.push(",\"lower_ratio\":")
+    appendJsonNumber(mut out, row.lowerRatio)
+    out.push(",\"upper_ratio\":")
+    appendJsonNumber(mut out, row.upperRatio)
+    out.push("}}")
+}
+
+fun runCompare(args: Vec<String>, start: USize) -> I32 {
+    var options = CompareOptions.default()
+    var gate = GateChoice.Regression
+    var json = false
+    var baselineDir = String.empty()
+    var candidateDir = String.empty()
+    var hasBaseline = false
+    var hasCandidate = false
+    var index = start
+    while index < args.len() {
+        let text = args.at(index).view()
+        if text == "--json" {
+            json = true
+        } else if text == "--format" || text.startsWith("--format=") {
+            var value = String.empty()
+            if text.startsWith("--format=") {
+                value = String.from(text.dropFirst(9))
+            } else {
+                match requireArg(args, mut index, "--format") {
+                    Some(parsed) => { value = move parsed }
+                    None => return 2,
+                }
+            }
+            if value.view() == "json" {
+                json = true
+            } else if value.view() == "text" {
+                json = false
+            } else {
+                eprintln("expected --format json|text")
+                return 2
+            }
+        } else if text == "--gate" || text.startsWith("--gate=") {
+            var value = String.empty()
+            if text.startsWith("--gate=") {
+                value = String.from(text.dropFirst(7))
+            } else {
+                match requireArg(args, mut index, "--gate") {
+                    Some(parsed) => { value = move parsed }
+                    None => return 2,
+                }
+            }
+            match gateChoiceFromText(value.view()) {
+                Some(choice) => { gate = choice }
+                None => {
+                    eprintln("expected --gate never|regression|non-equivalent|strict")
+                    return 2
+                }
+            }
+        } else if text == "--threshold" || text == "--band" || text == "--confidence" {
+            let value = match requireArg(args, mut index, text) {
+                Some(parsed) => move parsed,
+                None => return 2,
+            }
+            let number = match parseF64Value(value.view()) {
+                Some(parsed) => parsed,
+                None => {
+                    eprintln("expected floating-point option value")
+                    return 2
+                }
+            }
+            if text == "--threshold" {
+                options.threshold = number
+            } else if text == "--band" {
+                options.band = number
+            } else {
+                options.confidence = number
+            }
+        } else if text == "--bootstrap" || text == "--min-replicates" || text == "--seed" {
+            let value = match requireArg(args, mut index, text) {
+                Some(parsed) => move parsed,
+                None => return 2,
+            }
+            let number = match parseU64Value(value.view()) {
+                Some(parsed) => parsed,
+                None => {
+                    eprintln("expected non-negative integer option value")
+                    return 2
+                }
+            }
+            if text == "--bootstrap" {
+                options.bootstrap = number
+            } else if text == "--min-replicates" {
+                options.minReplicates = number
+            } else {
+                options.seed = number
+            }
+        } else if text == "--allow-machine" {
+            options.allowMachine = true
+        } else if text == "--allow-os" {
+            options.allowOs = true
+        } else if text == "--allow-toolchain" {
+            options.allowToolchain = true
+        } else if text == "--allow-target" {
+            options.allowTarget = true
+        } else if text == "--allow-optimize" {
+            options.allowOptimize = true
+        } else if text == "--allow-lto" {
+            options.allowLto = true
+        } else if text == "--allow-runtime-variant" {
+            options.allowRuntimeVariant = true
+        } else if text == "--allow-allocator" {
+            options.allowAllocator = true
+        } else if text.startsWith("-") {
+            var message = String.from("unknown compare option '")
+            message.push(text)
+            message.push("'")
+            eprintln(message.view())
+            return 2
+        } else if !hasBaseline {
+            baselineDir = String.from(text)
+            hasBaseline = true
+        } else if !hasCandidate {
+            candidateDir = String.from(text)
+            hasCandidate = true
+        } else {
+            eprintln("unexpected extra compare argument")
+            return 2
+        }
+        index += 1
+    }
+    if !hasBaseline || !hasCandidate {
+        benchmarkUsage()
+        return 2
+    }
+    let rows = match compareRunDirectories(baselineDir.view(), candidateDir.view(), options) {
+        Ok(value) => move value,
+        Err(error) => {
+            eprintln(error.view())
+            return 2
+        }
+    }
+    let gateResult = gateOf(rows.view(), gate)
+    if json {
+        var out = String.empty()
+        out.push("{{\"baseline\":")
+        appendQuotedText(mut out, baselineDir.view())
+        out.push(",\"candidate\":")
+        appendQuotedText(mut out, candidateDir.view())
+        out.push(",\"gate\":")
+        appendQuotedText(mut out, gateChoiceLabel(gate))
+        out.push(",\"failed\":")
+        out.push(if gateResult.failed { "true" } else { "false" })
+        out.push(",\"exit_code\":")
+        out.pushFormat(gateResult.exitCode)
+        out.push(",\"counts\":{{\"total\":")
+        out.pushFormat(gateResult.total)
+        out.push(",\"equivalent\":")
+        out.pushFormat(gateResult.equivalent)
+        out.push(",\"improvement\":")
+        out.pushFormat(gateResult.improvement)
+        out.push(",\"regression\":")
+        out.pushFormat(gateResult.regression)
+        out.push(",\"inconclusive\":")
+        out.pushFormat(gateResult.inconclusive)
+        out.push(",\"incomparable\":")
+        out.pushFormat(gateResult.incomparable)
+        out.push("}},\"results\":[")
+        var i: USize = 0
+        while i < rows.len() {
+            if i != 0 {
+                out.pushChar(',')
+            }
+            appendCompareRowJson(mut out, rows.at(i))
+            i += 1
+        }
+        out.push("]}}")
+        println(out.view())
+    } else {
+        var i: USize = 0
+        while i < rows.len() {
+            let row = rows.at(i)
+            var line = String.empty()
+            line.push(row.caseId.view())
+            line.push(" ")
+            line.push(verdictLabel(row.verdict))
+            line.push(" paired=")
+            line.pushFormat(row.pairedReplicates)
+            line.push(" ratio=")
+            line.push(String.fromFormat(row.ratio).view())
+            line.push(" reason=")
+            line.push(row.reason.view())
+            println(line.view())
+            i += 1
+        }
+        var summary = String.from("gate ")
+        summary.push(gateChoiceLabel(gate))
+        summary.push(if gateResult.failed { " failed" } else { " passed" })
+        summary.push(" verdicts=")
+        summary.pushFormat(gateResult.total)
+        println(summary.view())
+    }
+    return gateResult.exitCode
+}
+
+fun ensureDir(dir: Text) -> Bool {
+    if exists(dir) {
+        return true
+    }
+    match createDirAll(dir) {
+        Ok(_) => return true
+        Err(_) => {
+            match createDir(dir) {
+                Ok(_) => return true
+                Err(_) => return false
+            }
+        }
+    }
+}
+
+fun parentDir(path: Text) -> String {
+    var slash: USize = 0
+    var i: USize = 0
+    while i < path.len() {
+        if path.byteAt(i) == 47 {
+            slash = i
+        }
+        i += 1
+    }
+    if slash == 0 {
+        return String.empty()
+    }
+    return String.from(path.slice(0, slash))
+}
+
+fun runPromote(args: Vec<String>, start: USize) -> I32 {
+    var force = false
+    var runDir = String.empty()
+    var baselineDir = String.empty()
+    var hasRun = false
+    var hasBaseline = false
+    var index = start
+    while index < args.len() {
+        let text = args.at(index).view()
+        if text == "--force" {
+            force = true
+        } else if text.startsWith("-") {
+            eprintln("promote accepts only --force")
+            return 2
+        } else if !hasRun {
+            runDir = String.from(text)
+            hasRun = true
+        } else if !hasBaseline {
+            baselineDir = String.from(text)
+            hasBaseline = true
+        } else {
+            eprintln("unexpected extra promote argument")
+            return 2
+        }
+        index += 1
+    }
+    if !hasRun || !hasBaseline {
+        benchmarkUsage()
+        return 2
+    }
+    let status = match validateRunDirectory(runDir.view()) {
+        Ok(value) => move value,
+        Err(error) => {
+            eprintln(error.view())
+            return 2
+        }
+    }
+    if status.view() != "complete" {
+        eprintln("refusing to promote an incomplete run")
+        return 1
+    }
+    if exists(baselineDir.view()) {
+        if !force {
+            eprintln("baseline already exists (use --force to replace explicitly)")
+            return 1
+        }
+        match removeDirAll(baselineDir.view()) {
+            Ok(_) => {}
+            Err(_) => {
+                eprintln("cannot remove existing baseline")
+                return 2
+            }
+        }
+    }
+    if !ensureDir(baselineDir.view()) {
+        eprintln("cannot create baseline directory")
+        return 2
+    }
+    let base = PathBuf.from(runDir.view())
+    let runJsonPath = base.join("run.json")
+    let samplesPath = base.join("samples.jsonl")
+    let runJson = match readToString(runJsonPath.asText()) {
+        Ok(value) => move value,
+        Err(_) => {
+            eprintln("cannot read source run.json")
+            return 2
+        }
+    }
+    let samples = match readToString(samplesPath.asText()) {
+        Ok(value) => move value,
+        Err(_) => {
+            eprintln("cannot read source samples.jsonl")
+            return 2
+        }
+    }
+    let target = PathBuf.from(baselineDir.view())
+    let targetRun = target.join("run.json")
+    let targetSamples = target.join("samples.jsonl")
+    match writeAtomic(targetSamples.asText(), samples.asBytes()) {
+        Ok(_) => {}
+        Err(_) => {
+            eprintln("cannot write baseline samples")
+            return 2
+        }
+    }
+    match writeAtomic(targetRun.asText(), runJson.asBytes()) {
+        Ok(_) => {}
+        Err(_) => {
+            eprintln("cannot write baseline report")
+            return 2
+        }
+    }
+    println(baselineDir.view())
+    return 0
+}
+
+fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {
+    let packagePath = String.from(args.at(pkgIndex).view())
+    var buildOnly = false
+    var dev = false
+    var outPath = String.empty()
+    var hasOut = false
+    var runnerStart: USize = args.len()
+    var index = pkgIndex + 1
+    while index < args.len() {
+        let text = args.at(index).view()
+        if text == "--build-only" {
+            buildOnly = true
+        } else if text == "--dev" {
+            dev = true
+        } else if text == "--release" {
+            dev = false
+        } else if text == "--out" || text.startsWith("--out=") {
+            if text.startsWith("--out=") {
+                outPath = String.from(text.dropFirst(6))
+            } else {
+                match requireArg(args, mut index, "--out") {
+                    Some(value) => { outPath = move value }
+                    None => return 2,
+                }
+            }
+            hasOut = true
+        } else if text == "--target" || text.startsWith("--target=") {
+            eprintln("evaluating a non-host target is unsupported without a target executor; use the host or pass --build-only for the host")
+            return 2
+        } else if text == "--" {
+            runnerStart = index + 1
+            break
+        } else {
+            var message = String.from("unknown benchmark option '")
+            message.push(text)
+            message.push("'")
+            eprintln(message.view())
+            benchmarkUsage()
+            return 2
+        }
+        index += 1
+    }
+    if !hasOut {
+        outPath = pathJoin(packagePath.view(), "build/benchmark/app")
+        if dev {
+            outPath = pathJoin(packagePath.view(), "build/benchmark/app-dev")
+        }
+    }
+    let parent = parentDir(outPath.view())
+    if parent.len() > 0 && !ensureDir(parent.view()) {
+        eprintln("cannot create benchmark build directory")
+        return 2
+    }
+    var buildOptions = defaultCliOptions()
+    if args.len() > 0 {
+        buildOptions.programPath = String.from(args.at(0).view())
+    }
+    buildOptions.input = String.from(packagePath.view())
+    buildOptions.hasInput = true
+    buildOptions.release = !dev
+    buildOptions.emitKind = String.from("bin")
+    buildOptions.output = String.from(outPath.view())
+    buildOptions.hasOutput = true
+    buildOptions.format = .Json
+    let buildCode = runSourceCommand("build", buildOptions)
+    if buildCode != 0 {
+        return buildCode
+    }
+    if buildOnly {
+        println(outPath.view())
+        return 0
+    }
+    var command = Command.new(outPath.view())
+    var i = runnerStart
+    while i < args.len() {
+        command.arg(args.at(i).view())
+        i += 1
+    }
+    if dev {
+        let _ = command.env("ZENO_BENCH_OPTIMIZE", "O0")
+    } else {
+        let _ = command.env("ZENO_BENCH_OPTIMIZE", "O3")
+    }
+    let _ = command.env("ZENO_BENCH_TOOL_VERSION", "zeno 0.3.0")
+    match command.status() {
+        Ok(status) => {
+            match status.signal {
+                Some(_) => return 1,
+                None => return status.code,
+            }
+        }
+        Err(_) => {
+            eprintln("cannot execute benchmark binary")
+            return 1
+        }
+    }
+}
+
+pub fun runBenchmarkCommand(args: Vec<String>) -> I32 {
+    if args.len() < 3 {
+        benchmarkUsage()
+        return 2
+    }
+    let action = args.at(2).view()
+    if action == "compare" {
+        return runCompare(args, 3)
+    }
+    if action == "promote" {
+        return runPromote(args, 3)
+    }
+    if action == "help" || action == "--help" || action == "-h" {
+        benchmarkUsage()
+        return 0
+    }
+    if action == "run" && args.len() > 3 {
+        return runApp(args, 3)
+    }
+    return runApp(args, 2)
+}

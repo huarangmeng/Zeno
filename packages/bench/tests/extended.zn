@@ -1,0 +1,388 @@
+//! Tests for the B/C/D extensions: observations, metadata, isolation, baselines,
+//! gates, capability negotiation, and professional adapters.
+
+use alloc.string.String
+use alloc.vec.Vec
+use bench.allocatorAdapter.measureVecAllocationRound
+use bench.analysis.{ComparisonResult, ComparisonVerdict}
+use bench.asyncAdapter.{AsyncPlan, asyncMetric, runCompletionIteration, validateAsyncPlan}
+use bench.baseline.{promoteBaseline, BaselineError}
+use bench.capabilities.{
+    AdapterError, Capability, CapabilityStatus, capabilitySupport, probeCapabilities,
+}
+use bench.coldStart.{ColdStartPlan, coldStartMetric, measureColdStart}
+use bench.gate.{GateMode, evaluateGate}
+use bench.isolation.{WorkerOutcome, WorkerStatus, runWorker}
+use bench.measure.Bencher
+use bench.observe.{observeU64Slice, seededU64, seededU64Vec}
+use bench.protocol.{readRunDirectory, writeRunDirectory}
+use bench.runner.{RunOptions, runSuite}
+use bench.suite.{CaseSpec, Suite}
+use bench.toolchain.{
+    captureBuildInfo, protocolEnvKeys, releaseMetadataFromEnvironment,
+}
+use bench.types.{
+    BenchError, BuildInfo, CaseDescriptor, CaseFailure, Params, ReportStatus, RunManifest, RunReport,
+    SampleRecord, makeCaseDescriptor,
+}
+use std.env
+use std.fs.removeDirAll
+use std.path.PathBuf
+use std.temp.TempDir
+use std.test.{assertEq, assertTrue}
+
+fun hasText(value: Option<String>, expected: Text) -> Bool {
+    match value {
+        Some(text) => return text.view() == expected,
+        None => return false,
+    }
+}
+
+fun pathUnder(root: Text, child: Text) -> String {
+    let base = PathBuf.from(root)
+    let joined = base.join(child)
+    return String.from(joined.asText())
+}
+
+fun makeReport(status: ReportStatus) -> RunReport {
+    let descriptor = makeCaseDescriptor(
+        "extended:case",
+        1,
+        .Iter,
+        .ResetPerIteration,
+        .Once,
+        "iteration",
+        1,
+        None,
+        Params.withInt("n", 4),
+    )
+    var cases = Vec::<CaseDescriptor>.empty()
+    let copied = descriptor.copyOf()
+    cases.push(move copied)
+    var samples = Vec::<SampleRecord>.empty()
+    if status == .Complete {
+        var sample = SampleRecord {
+            caseId: descriptor.caseId.clone(),
+            revision: 1,
+            params: descriptor.params.copyOf(),
+            replicate: 0,
+            sample: 0,
+            phase: .Measure,
+            operations: 1,
+            elapsedNs: 1000,
+            workUnit: descriptor.workUnit.clone(),
+            workAmount: 1,
+            observation: 1,
+            status: .Ok,
+        }
+        samples.push(move sample)
+    }
+    return RunReport {
+        status: status,
+        manifest: RunManifest {
+            build: BuildInfo.unknown(),
+            seed: 7,
+            warmupNanos: 0,
+            targetSampleNanos: 1000,
+            sampleCount: 1,
+            maxOperations: 8,
+            replicates: 1,
+        },
+        cases: move cases,
+        samples: move samples,
+        failures: Vec::<CaseFailure>.empty(),
+    }
+}
+
+fun comparisonWith(verdict: ComparisonVerdict) -> ComparisonResult {
+    return ComparisonResult {
+        caseId: String.from("extended:case"),
+        revision: 1,
+        params: Params.withInt("n", 4),
+        verdict: verdict,
+        reason: String.from("test"),
+        pairedReplicates: 3,
+        ratio: 1.0,
+        lowerRatio: 0.99,
+        upperRatio: 1.01,
+        method: String.from("paired-log-ratio-bootstrap/1"),
+        confidence: 0.95,
+        bootstrapResamples: 100,
+        resamplingSeed: 1,
+    }
+}
+
+fun asyncCase(b: Bencher, params: Params) -> Result<Unit, BenchError> {
+    let _ = params
+    return runCompletionIteration(b)
+}
+
+example observationsAreDeterministicAndSensitiveToElements {
+    let first = seededU64Vec(42, 8)
+    let second = seededU64Vec(42, 8)
+    assertEq(observeU64Slice(first.view()), observeU64Slice(second.view()))
+    assertEq(seededU64(42, 3), second.at(3))
+    assertTrue(seededU64(42, 0) != seededU64(43, 0))
+
+    var changed = Vec::<U64>.withCapacity(8)
+    var i: USize = 0
+    while i < first.len() {
+        changed.push(first.at(i))
+        i += 1
+    }
+    changed.atMut(5) = changed.at(5) + 1
+    assertTrue(observeU64Slice(first.view()) != observeU64Slice(changed.view()))
+    assertEq(observeU64Slice(first.view()), observeU64Slice(first.view()))
+}
+
+example buildMetadataComesOnlyFromProtocolEnvironment {
+    let keys = protocolEnvKeys()
+    var saved = Vec::<Option<String> >.withCapacity(keys.len())
+    var i: USize = 0
+    while i < keys.len() {
+        saved.push(env.var(keys.at(i).view()))
+        match env.unsetVar(keys.at(i).view()) {
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        i += 1
+    }
+    let empty = captureBuildInfo()
+    assertTrue(empty.toolVersion.isNone())
+    assertTrue(empty.optimize.isNone())
+    assertTrue(empty.lto.isNone())
+
+    let _ = env.setVar("ZENO_BENCH_OPTIMIZE", "O3")
+    let _ = env.setVar("ZENO_BENCH_LTO", "thin")
+    let _ = env.setVar("ZENO_BENCH_MACHINE", "test-machine")
+    let captured = captureBuildInfo()
+    assertTrue(hasText(captured.optimize, "O3"))
+    assertTrue(hasText(captured.lto, "thin"))
+    assertTrue(hasText(captured.machine, "test-machine"))
+    assertTrue(captured.allocator.isNone())
+    let metadata = releaseMetadataFromEnvironment()
+    let rebuilt = metadata.toBuildInfo()
+    assertTrue(hasText(rebuilt.machine, "test-machine"))
+
+    i = 0
+    while i < keys.len() {
+        match saved.at(i) {
+            Some(text) => {
+                let _ = env.setVar(keys.at(i).view(), text.view())
+            }
+            None => {
+                let _ = env.unsetVar(keys.at(i).view())
+            }
+        }
+        i += 1
+    }
+}
+
+fun shellOutcome(script: Text, timeoutNanos: U64) -> WorkerOutcome {
+    var args = Vec::<String>.withCapacity(2)
+    args.push(String.from("-c"))
+    args.push(String.from(script))
+    return runWorker("/bin/sh", args.view(), timeoutNanos)
+}
+
+example isolationClassifiesSuccessFailureSignalAndTimeout {
+    let ok = shellOutcome("exit 0", 2000000000)
+    assertTrue(ok.status == .Completed)
+    assertEq(ok.exitCode, 0)
+
+    let failed = shellOutcome("exit 7", 2000000000)
+    assertTrue(failed.status == .NonZeroExit)
+    assertEq(failed.exitCode, 7)
+
+    let timedOut = shellOutcome("exec sleep 1", 20000000)
+    assertTrue(timedOut.status == .TimedOut)
+
+    var noArgs = Vec::<String>.empty()
+    let missing = runWorker("/definitely/not/a/zeno-bench-worker", noArgs.view(), 1000000)
+    assertTrue(missing.status == .SpawnFailed)
+}
+
+example baselinePromotionRequiresCompleteReportAndIsExplicit {
+    let root = match TempDir.create("bench-baseline") {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    let rootText = String.from(root.path())
+    let runDir = pathUnder(rootText.view(), "run-complete")
+    let partialDir = pathUnder(rootText.view(), "run-partial")
+    let baselineDir = pathUnder(rootText.view(), "baseline")
+    let complete = makeReport(.Complete)
+    match writeRunDirectory(runDir.view(), complete) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let partial = makeReport(.Partial)
+    match writeRunDirectory(partialDir.view(), partial) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    match promoteBaseline(partialDir.view(), baselineDir.view(), false) {
+        Err(error) => assertTrue(error == .Incomplete),
+        Ok(_) => assertTrue(false),
+    }
+    match promoteBaseline(runDir.view(), baselineDir.view(), false) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let loaded = match readRunDirectory(baselineDir.view()) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    assertTrue(loaded.status == .Complete)
+    assertEq(loaded.samples.len(), 1)
+
+    match promoteBaseline(runDir.view(), baselineDir.view(), false) {
+        Err(error) => assertTrue(error == .AlreadyExists),
+        Ok(_) => assertTrue(false),
+    }
+    match promoteBaseline(runDir.view(), baselineDir.view(), true) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let _ = removeDirAll(baselineDir.view())
+}
+
+example gatePoliciesSeparateTheFiveVerdicts {
+    var results = Vec::<ComparisonResult>.empty()
+    results.push(comparisonWith(.Equivalent))
+    results.push(comparisonWith(.Improvement))
+    let passing = results.view()
+    assertTrue(!evaluateGate(passing, .RegressionOnly).failed)
+    assertTrue(!evaluateGate(passing, .NonEquivalent).failed)
+    assertTrue(evaluateGate(passing, .StrictEquivalent).failed)
+    assertTrue(!evaluateGate(passing, .Never).failed)
+
+    var withRegression = Vec::<ComparisonResult>.empty()
+    withRegression.push(comparisonWith(.Regression))
+    assertTrue(evaluateGate(withRegression.view(), .Never).exitCode == 0)
+    assertTrue(evaluateGate(withRegression.view(), .RegressionOnly).failed)
+
+    var withInconclusive = Vec::<ComparisonResult>.empty()
+    withInconclusive.push(comparisonWith(.Inconclusive))
+    assertTrue(!evaluateGate(withInconclusive.view(), .RegressionOnly).failed)
+    assertTrue(evaluateGate(withInconclusive.view(), .NonEquivalent).failed)
+
+    var withIncomparable = Vec::<ComparisonResult>.empty()
+    withIncomparable.push(comparisonWith(.Incomparable))
+    assertTrue(evaluateGate(withIncomparable.view(), .RegressionOnly).failed)
+    let decision = evaluateGate(withIncomparable.view(), .NonEquivalent)
+    assertEq(decision.incomparable, 1)
+    assertEq(decision.total, 1)
+}
+
+example capabilitiesReportExplicitUnsupportedBackends {
+    let reports = probeCapabilities()
+    assertTrue(reports.len() >= 7)
+    let hardware = capabilitySupport(.HardwareCounters)
+    assertTrue(hardware.status == .Unsupported)
+    assertTrue(hardware.reason.len() > 0)
+    let completion = capabilitySupport(.AsyncCompletion)
+    assertTrue(completion.status == .Supported)
+    let submit = capabilitySupport(.AsyncSubmit)
+    assertTrue(submit.status == .Unsupported)
+
+    let plan = match AsyncPlan.completion(2) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    match validateAsyncPlan(plan) {
+        Ok(_) => {}
+        Err(_) => assertTrue(false),
+    }
+    let metric = match asyncMetric(plan) {
+        Ok(value) => move value,
+        Err(_) => {
+            assertTrue(false)
+            return
+        }
+    }
+    assertTrue(metric.name.view() == "async.completion")
+    assertTrue(metric.unit.view() == "nanoseconds/operation")
+    var submitPlan = plan
+    submitPlan.boundary = .Submit
+    match validateAsyncPlan(submitPlan) {
+        Err(error) => assertTrue(error == .Unsupported),
+        Ok(_) => assertTrue(false),
+    }
+}
+
+example asyncCompletionAdapterRunsUnderScriptedClock {
+    var suite = Suite.new("extended")
+    let spec = CaseSpec.iter("async/completion", "completion", 1)
+    expect suite.add(move spec, asyncCase).isOk()
+    var options = RunOptions.default()
+    options.sampleCount = 2
+    options.targetSampleNanos = 1000
+    options.warmupNanos = 0
+    options.maxOperations = 8
+    options.useArithmeticClock(1000, 1000, 100)
+    let report = runSuite(suite, options)
+    assertTrue(report.status == .Complete)
+    assertEq(report.samples.len(), 2)
+    assertEq(report.samples.at(0).observation, 41)
+    assertEq(report.samples.at(0).elapsedNs, 1000)
+}
+
+example coldStartAdapterMeasuresAndReportsFailure {
+    let descriptor = coldStartMetric()
+    assertTrue(descriptor.name.view() == "process.cold_start")
+    assertTrue(descriptor.unit.view() == "nanoseconds")
+    assertTrue(!descriptor.interferesWithTime)
+
+    var plan = ColdStartPlan.new("/bin/sh")
+    plan.withArg("-c")
+    plan.withArg("exit 0")
+    match measureColdStart(plan) {
+        Ok(elapsed) => assertTrue(elapsed > 0),
+        Err(_) => assertTrue(false),
+    }
+
+    var failing = ColdStartPlan.new("/bin/sh")
+    failing.withArg("-c")
+    failing.withArg("exit 3")
+    match measureColdStart(failing) {
+        Err(error) => assertTrue(error == .NonZeroExit),
+        Ok(_) => assertTrue(false),
+    }
+
+    var slow = ColdStartPlan.new("/bin/sh")
+    slow.withArg("-c")
+    slow.withArg("exec sleep 1")
+    slow.timeoutNanos = 20000000
+    match measureColdStart(slow) {
+        Err(error) => assertTrue(error == .Timeout),
+        Ok(_) => assertTrue(false),
+    }
+
+    var invalid = ColdStartPlan.new("/bin/sh")
+    invalid.timeoutNanos = 0
+    match measureColdStart(invalid) {
+        Err(error) => assertTrue(error == .InvalidConfig),
+        Ok(_) => assertTrue(false),
+    }
+}
+
+example allocatorAdapterCountsAllocationsOutsideTiming {
+    let round = measureVecAllocationRound(16)
+    assertTrue(round.descriptor.name.view() == "allocator.vec_allocation")
+    assertTrue(round.descriptor.interferesWithTime)
+    assertTrue(round.counts.allocations >= 1)
+    assertTrue(round.counts.deallocations >= 1)
+    assertTrue(round.counts.bytesAllocated >= 128)
+    assertEq(round.counts.bytesAllocated, round.counts.bytesDeallocated)
+    assertEq(round.counts.allocations, round.counts.deallocations)
+}
