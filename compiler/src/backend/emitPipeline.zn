@@ -20,16 +20,20 @@ use std.time.Instant
 use zeno.arena.CodegenUnitArena
 use zeno.backend.cguCost.{loadCguCostHistoryMicros, saveCguCostHistoryMicros}
 use zeno.backend.link.{
-    ToolchainResult, UnitCompileOutcome, buildDevDylibExecutableLinkArgs,
+    ToolchainResult, UnitCompileOutcome, appendCliExtraLinkArgs, buildDevDylibExecutableLinkArgs,
     buildDevLinkArgsWithLinker, buildUnitCompileFlagsForOptions, clangTargetTriple,
     compileUnitJob, computeDevLinkInputFingerprint, executableOutputPath, isWindowsTriple,
     linkCompiledUnitObjects, makeToolchainDiagnostic, persistZln3LinkPlan,
     prepareUpstreamDevDylibs, shouldUseDevDylib, verifyLinkOutputMatchesForSkip,
 }
+use zeno.backend.workerClient.{
+    WorkerIrJob, compileIrBatchViaWorker, resolveBackendWorkerPath, shouldUseBackendWorker,
+}
 use zeno.cache.store.{
     VerifiedObject,
-    canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, writeObjectIrHash,
+    canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, restoreObjectBlob, writeObjectIrHash,
 }
+use zeno.driver.compileConfig.usesThinLto
 use zeno.cli.options.{CliOptions, appendDiagnostics, ensureParentDirectory}
 use zeno.diag.{Diagnostic, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
@@ -676,7 +680,7 @@ pub fun runOverlappedUnitCodegen(
     }
     let actualOutput = executableOutputPath(outputPath, triple, false)
     ensureParentDirectory(actualOutput.view())
-    let linkArgs = buildDevLinkArgsWithLinker(
+    var linkArgs = buildDevLinkArgsWithLinker(
         triple,
         profile,
         runtimePath,
@@ -685,6 +689,7 @@ pub fun runOverlappedUnitCodegen(
         buildRoot,
         options.linker.view(),
     )
+    appendCliExtraLinkArgs(mut linkArgs, options)
 
     let canonRootBuild = if buildRoot.len() > 0 { canonicalPathOrRaw(buildRoot) } else { String.empty() }
     var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
@@ -776,6 +781,170 @@ pub fun runOverlappedUnitCodegen(
 
     let objOffset: USize = if useDevDylib { 0 } else { upstreamCount }
     let wallStart = Instant.now()
+    if dirtyUnitIds.len() > 0 && shouldUseBackendWorker(options, triple) {
+        let workerPath = resolveBackendWorkerPath(options)
+        if workerPath.len() > 0 {
+            let emitBc = usesThinLto(options.compile, triple)
+            let pic = triple.contains("darwin") || triple.contains("apple") ||
+                (triple.contains("linux") && shouldUseDevDylib(options, .Hosted, triple))
+            var workerJobs = Vec::<WorkerIrJob>.withCapacity(dirtyUnitIds.len())
+            var unitIrHashes = Vec::<String>.withCapacity(count)
+            var measuredMicros = Vec::<U64>.withCapacity(count)
+            for _ in 0..count {
+                unitIrHashes.push(String.empty())
+                measuredMicros.push(0)
+            }
+            var llvmEmitNs: U64 = 0
+            match move sessionOpt {
+                Some(rawSess) => {
+                    var sess = move rawSess
+                    var cguArena = CodegenUnitArena.new(16384)
+                    for si in 0..scheduledOrder.len() {
+                        let uid = scheduledOrder.at(si)
+                        var irName = String.from("unit")
+                        irName.pushFormat(uid)
+                        irName.push(".ll")
+                        let irPath = pathJoin(tempDir.view(), irName.view())
+                        var objName = String.from("obj")
+                        objName.pushFormat(objOffset + uid)
+                        objName.push(".o")
+                        let objPath = pathJoin(tempDir.view(), objName.view())
+                        let eStart = Instant.now()
+                        var irHash = String.empty()
+                        let emittedOk = emitUnitIntoFileHashed(
+                            mut sess,
+                            uid,
+                            irPath.view(),
+                            mut cguArena.unitIrBuf,
+                            mut irHash,
+                        )
+                        cguArena.resetForNextUnit()
+                        llvmEmitNs +%= eStart.elapsed().nanos
+                        if !emittedOk {
+                            cguArena.release()
+                            sess.emitter.ssaScratch.release()
+                            appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                            return failedStagedUnits(move diagnostics, llvmEmitNs)
+                        }
+                        if uid < unitIrHashes.len() {
+                            if buildRoot.len() > 0 && uid < objectKeys.len() {
+                                writeObjectIrHash(buildRoot, objectKeys.at(uid).view(), irHash.view())
+                            }
+                            let _ = unitIrHashes.replaceAt(uid, move irHash)
+                        }
+                        workerJobs.push(WorkerIrJob {
+                            unitId: uid,
+                            irPath: move irPath,
+                            outPath: move objPath,
+                            cacheDir: String.from(buildRoot),
+                            objectKey: String.from(objectKeys.at(uid).view()),
+                            emitBitcode: emitBc,
+                            removeIr: true,
+                        })
+                    }
+                    cguArena.release()
+                    sess.emitter.ssaScratch.release()
+                    appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                    if hasErrorDiagnostic(diagnostics) {
+                        return failedStagedUnits(move diagnostics, llvmEmitNs)
+                    }
+                }
+                None => {}
+            }
+            // Restore clean cached root objects into tempDir
+            var restored: USize = 0
+            var cacheRead: USize = 0
+            for uid in 0..count {
+                if uid < hits.len() && hits.at(uid) {
+                    var objName = String.from("obj")
+                    objName.pushFormat(objOffset + uid)
+                    objName.push(".o")
+                    let objPath = pathJoin(tempDir.view(), objName.view())
+                    var stagedOk = false
+                    if uid < verified.len() {
+                        match verified.at(uid) {
+                            Some(vObj) => {
+                                stagedOk = vObj.restore(objPath.view()) > 0
+                            }
+                            None => {}
+                        }
+                    }
+                    if !stagedOk {
+                        let rb = restoreObjectBlob(buildRoot, objectKeys.at(uid).view(), objPath.view())
+                        if rb == 0 {
+                            diagnostics.push(makeToolchainDiagnostic("cannot restore cached object for worker build"))
+                            return failedStagedUnits(move diagnostics, llvmEmitNs)
+                        }
+                        cacheRead += rb
+                    }
+                    restored += 1
+                    if unitIrHashes.at(uid).len() == 0 && buildRoot.len() > 0 {
+                        let cachedHash = readObjectIrHash(buildRoot, objectKeys.at(uid).view())
+                        if cachedHash.len() == 64 {
+                            let _ = unitIrHashes.replaceAt(uid, move cachedHash)
+                        }
+                    }
+                }
+            }
+            let batchOut = compileIrBatchViaWorker(
+                workerPath.view(),
+                move workerJobs,
+                triple,
+                options.compile,
+                pic,
+                workers,
+            )
+            let wallNs = wallStart.elapsed().nanos
+            if !batchOut.ok {
+                var msg = String.from("zeno-backend-worker compile failed: ")
+                msg.push(batchOut.error.view())
+                diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                return failedStagedUnits(move diagnostics, llvmEmitNs)
+            }
+            for ui in 0..batchOut.units.len() {
+                let u = batchOut.units.at(ui)
+                if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
+                    let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+                }
+            }
+            if buildRoot.len() > 0 {
+                saveCguCostHistoryMicros(buildRoot, count, prevHistory, measuredMicros)
+            }
+            if options.explain || options.timings {
+                var summary = String.from("zeno worker-backend root_units=")
+                summary.pushFormat(dirtyUnitIds.len())
+                summary.push(" reused=")
+                summary.pushFormat(restored)
+                summary.push(" worker_ns=")
+                summary.pushFormat(batchOut.wallNs)
+                eprintln(summary.view())
+            }
+            return StagedOverlappedUnits {
+                ok: true,
+                llvmEmitNs: llvmEmitNs,
+                compileWallNs: wallNs,
+                restoredCount: restored,
+                totalUnits: count,
+                cacheRead: cacheRead,
+                cacheWrite: batchOut.cacheWritten,
+                unitIrHashes: move unitIrHashes,
+                diagnostics: move diagnostics,
+                tempDirGuard: Some(move temp),
+                tempDirPath: move tempDir,
+                actualOutput: move actualOutput,
+                linkArgs: move linkArgs,
+                linkInputHash: move linkInputHash,
+                orderedStoreDirs: move orderedStoreDirs,
+                orderedObjectKeys: move orderedObjectKeys,
+                extraUpstreamObjectStoreDirs: extraUpstreamObjectStoreDirs.clone(),
+                extraUpstreamObjectKeys: extraUpstreamObjectKeys.clone(),
+                upstreamPackageGroups: cloneUpstreamPackageGroups(upstreamPackageGroups),
+                triple: String.from(triple),
+                profile: profile,
+                runtimePath: String.from(runtimePath),
+            }
+        }
+    }
     let runRes = scheduler.runAsync(runProducerConsumerCodegen(
         move sessionOpt,
         move scheduledOrder,
@@ -935,6 +1104,7 @@ pub fun finishStagedOverlappedLink(
                 options.linker.view(),
                 prep,
             )
+            appendCliExtraLinkArgs(mut finalLinkArgs, options)
             finalExtraDirs = Vec::<String>.withCapacity(0)
             finalExtraKeys = Vec::<String>.withCapacity(0)
             finalLinkHash = computeDevLinkInputFingerprint(
@@ -1029,6 +1199,7 @@ pub fun runOverlappedUnitsAndLink(
             buildRoot,
             options.linker.view(),
         )
+        appendCliExtraLinkArgs(mut linkArgs, options)
         let canonRootBuild = canonicalPathOrRaw(buildRoot)
         var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
         var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
@@ -1056,6 +1227,7 @@ pub fun runOverlappedUnitsAndLink(
                     options.linker.view(),
                     prep,
                 )
+                appendCliExtraLinkArgs(mut linkArgs, options)
             }
         } else {
             for ui in 0..upstreamCount {
@@ -1228,6 +1400,103 @@ pub fun compilePackageUnitsOverlapped(
 
     let prevHistory = loadCguCostHistoryMicros(pkgStoreDir, count)
     let scheduledOrder = scheduleDirtyUnitsForSession(session, dirtyUnitIds, prevHistory)
+
+    if dirtyUnitIds.len() > 0 && shouldUseBackendWorker(options, triple) {
+        let workerPath = resolveBackendWorkerPath(options)
+        if workerPath.len() > 0 {
+            let emitBc = usesThinLto(options.compile, triple)
+            let pic = triple.contains("darwin") || triple.contains("apple") ||
+                (triple.contains("linux") && shouldUseDevDylib(options, .Hosted, triple))
+            var sess = move session
+            var irBuf = String.withCapacity(16384)
+            var llvmNs = prepNs
+            var measuredMicros = Vec::<U64>.withCapacity(count)
+            var unitIrHashes = Vec::<String>.withCapacity(count)
+            for _ in 0..count {
+                measuredMicros.push(0)
+                unitIrHashes.push(String.empty())
+            }
+            var workerJobs = Vec::<WorkerIrJob>.withCapacity(scheduledOrder.len())
+            let wallStart = Instant.now()
+            for si in 0..scheduledOrder.len() {
+                let uid = scheduledOrder.at(si)
+                var irName = String.from("unit")
+                irName.pushFormat(uid)
+                irName.push(".ll")
+                let irPath = pathJoin(tempDir.view(), irName.view())
+                let eStart = Instant.now()
+                var irHash = String.empty()
+                let emittedOk = emitUnitIntoFileHashed(mut sess, uid, irPath.view(), mut irBuf, mut irHash)
+                llvmNs +%= eStart.elapsed().nanos
+                if !emittedOk {
+                    appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                    return failedOverlappedOutcome(move diagnostics, llvmNs)
+                }
+                if uid < unitIrHashes.len() {
+                    if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
+                        writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+                    }
+                    let _ = unitIrHashes.replaceAt(uid, move irHash)
+                }
+                workerJobs.push(WorkerIrJob {
+                    unitId: uid,
+                    irPath: move irPath,
+                    outPath: String.empty(),
+                    cacheDir: String.from(pkgStoreDir),
+                    objectKey: String.from(objectKeys.at(uid).view()),
+                    emitBitcode: emitBc,
+                    removeIr: true,
+                })
+            }
+            var workers = scheduler.workers
+            if workers > dirtyUnitIds.len() { workers = dirtyUnitIds.len() }
+            if workers == 0 { workers = 1 }
+            let batchOut = compileIrBatchViaWorker(
+                workerPath.view(),
+                move workerJobs,
+                triple,
+                options.compile,
+                pic,
+                workers,
+            )
+            let wallNs = wallStart.elapsed().nanos
+            if !batchOut.ok {
+                var msg = String.from("zeno-backend-worker package compile failed: ")
+                msg.push(batchOut.error.view())
+                diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                return failedOverlappedOutcome(move diagnostics, llvmNs)
+            }
+            for ui in 0..batchOut.units.len() {
+                let u = batchOut.units.at(ui)
+                if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
+                    let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+                }
+            }
+            for uid in 0..count {
+                if unitIrHashes.at(uid).len() == 0 && pkgStoreDir.len() > 0 {
+                    let cachedHash = readObjectIrHash(pkgStoreDir, objectKeys.at(uid).view())
+                    if cachedHash.len() == 64 {
+                        let _ = unitIrHashes.replaceAt(uid, move cachedHash)
+                    }
+                }
+            }
+            saveCguCostHistoryMicros(pkgStoreDir, count, prevHistory, measuredMicros)
+            return OverlappedPipelineOutcome {
+                toolchain: ToolchainResult {
+                    ok: true,
+                    objectsCompiled: dirtyUnitIds.len(),
+                    objectsReused: reusedCount,
+                    compileNs: wallNs,
+                    linkNs: 0,
+                    cacheBytesRead: 0,
+                    cacheBytesWritten: batchOut.cacheWritten,
+                },
+                llvmEmitNs: llvmNs,
+                unitIrHashes: move unitIrHashes,
+                diagnostics: move diagnostics,
+            }
+        }
+    }
 
     if dirtyUnitIds.len() == 1 || !scheduler.hasPool {
         // Inline fast path for 1 dirty unit or --jobs 1 (zero async overhead).

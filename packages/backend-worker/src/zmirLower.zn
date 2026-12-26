@@ -1,0 +1,568 @@
+//! Direct `ZMirWire` (`ZMW1`) binary -> LLVM-C IR Builder lowering.
+//!
+//! Translates authenticated `ZMirWireBatch` block-parameter SSA MIR directly into
+//! an in-memory `LLVMModuleRef` via `LLVMBuild*` calls (zero text IR formatting,
+//! zero IR text parsing) and compiles it directly to native `.o` bytes.
+
+use core.ffi.CPointer
+use core.raw.{isNull, nullPtr, ptrAsMut, sliceAsPtr}
+use std.time.Instant
+use zeno.mir.decodeBinaryOp
+use zeno.ssaMir.{SsaMirFunction, SsaOp, SsaTermKind, SsaValueType, noSsaValue}
+use zeno.zmirWire.{ZMirWireBatch, decodeZMirWireBatch}
+use backendWorker.llvmC.{
+    LlvmCompileOutcome, cStrBuf, defaultTargetTripleText, emitLlvmModuleToBytes,
+    llvmAddFunction, llvmAddIncoming, llvmAppendBasicBlockInContext, llvmBuildAShr,
+    llvmBuildAdd, llvmBuildAlloca, llvmBuildAnd, llvmBuildBr, llvmBuildCall2, llvmBuildCondBr,
+    llvmBuildICmp, llvmBuildLShr, llvmBuildLoad2, llvmBuildMul, llvmBuildNeg, llvmBuildNot,
+    llvmBuildOr, llvmBuildPhi, llvmBuildRet, llvmBuildRetVoid, llvmBuildSDiv, llvmBuildSRem,
+    llvmBuildShl, llvmBuildStore, llvmBuildSub, llvmBuildUDiv, llvmBuildURem,
+    llvmBuildUnreachable, llvmBuildXor, llvmConstInt, llvmConstNull, llvmContextCreate,
+    llvmContextDispose, llvmCreateBuilderInContext, llvmDisposeBuilder, llvmDisposeModule,
+    llvmFunctionType, llvmGetParam, llvmGetUndef, llvmInt128TypeInContext,
+    llvmInt16TypeInContext, llvmInt1TypeInContext, llvmInt32TypeInContext,
+    llvmInt64TypeInContext, llvmInt8TypeInContext, llvmModuleCreateWithNameInContext,
+    llvmPointerTypeInContext, llvmPositionBuilderAtEnd, llvmSetTarget, llvmVoidTypeInContext,
+    llvmFloatTypeInContext, llvmDoubleTypeInContext,
+}
+
+fun ssaTypeToLlvm(ctx: CPointer<U8>, ty: SsaValueType) -> CPointer<U8> {
+    match ty {
+        .Unit => return trust { llvmVoidTypeInContext(ctx) }
+        .Bool => return trust { llvmInt1TypeInContext(ctx) }
+        .I8 | .U8 => return trust { llvmInt8TypeInContext(ctx) }
+        .I16 | .U16 => return trust { llvmInt16TypeInContext(ctx) }
+        .I32 | .U32 => return trust { llvmInt32TypeInContext(ctx) }
+        .I64 | .U64 => return trust { llvmInt64TypeInContext(ctx) }
+        .I128 | .U128 => return trust { llvmInt128TypeInContext(ctx) }
+        .F32 => return trust { llvmFloatTypeInContext(ctx) }
+        .F64 => return trust { llvmDoubleTypeInContext(ctx) }
+        .Ptr | .FatSlice | .MemSlot => return trust { llvmPointerTypeInContext(ctx, 0u32) }
+    }
+}
+
+fun isUnsignedSsaType(ty: SsaValueType) -> Bool {
+    match ty {
+        .Bool | .U8 | .U16 | .U32 | .U64 | .U128 => return true
+        _ => return false
+    }
+}
+
+fun optLevelTextFromByte(opt: U8) -> Text {
+    if opt == 0 { return "O0" }
+    if opt == 1 { return "O1" }
+    if opt == 2 { return "O2" }
+    if opt == 3 { return "O3" }
+    return "O0"
+}
+
+fun lookupVal(vals: Vec<CPointer<U8>>, ctx: CPointer<U8>, ty: SsaValueType, id: U32) -> CPointer<U8> {
+    if id != noSsaValue && (id as USize) < vals.len() {
+        let v = vals.at(id as USize)
+        if !isNull::<U8>(v) {
+            return v
+        }
+    }
+    let llvmTy = ssaTypeToLlvm(ctx, ty)
+    return trust { llvmGetUndef(llvmTy) }
+}
+
+fun lowerOneSsaFunction(
+    ctx: CPointer<U8>,
+    module: CPointer<U8>,
+    builder: CPointer<U8>,
+    f: SsaMirFunction,
+    fnMapNames: Vec<String>,
+    fnMapVals: Vec<CPointer<U8>>,
+    fnMapTypes: Vec<CPointer<U8>>,
+    llvmFn: CPointer<U8>,
+) {
+    let blkCount = f.blocks.len()
+    if blkCount == 0 {
+        return
+    }
+    var llvmBlocks = Vec::<CPointer<U8>>.withCapacity(blkCount)
+    for bi in 0..blkCount {
+        var bName = String.from("bb")
+        bName.pushFormat(bi)
+        let cName = cStrBuf(bName.view())
+        let bb: CPointer<U8> = trust { llvmAppendBasicBlockInContext(ctx, llvmFn, sliceAsPtr(cName.view())) }
+        llvmBlocks.push(bb)
+    }
+
+    var values = Vec::<CPointer<U8>>.withCapacity(f.valueTypes.len())
+    for _ in 0..f.valueTypes.len() {
+        values.push(nullPtr::<U8>())
+    }
+
+    // Bind function parameters to entry block parameters, and create PHI nodes for non-entry blocks.
+    var phiVals = Vec::<CPointer<U8>>.withCapacity(f.blockParams.len())
+    for _ in 0..f.blockParams.len() {
+        phiVals.push(nullPtr::<U8>())
+    }
+    for bi in 0..blkCount {
+        let blk = f.blocks.at(bi)
+        trust { llvmPositionBuilderAtEnd(builder, llvmBlocks.at(bi)) }
+        let pStart = blk.paramStart as USize
+        let pEnd = pStart + (blk.paramLen as USize)
+        if bi == (f.entryBlock as USize) {
+            var pIdx: U32 = 0
+            var pi = pStart
+            while pi < pEnd && pi < f.blockParams.len() {
+                let bp = f.blockParams.at(pi)
+                let argVal: CPointer<U8> = trust { llvmGetParam(llvmFn, pIdx) }
+                if (bp.value as USize) < values.len() {
+                    let _ = values.replaceAt(bp.value as USize, argVal)
+                }
+                pIdx += 1
+                pi += 1
+            }
+        } else {
+            var pi = pStart
+            while pi < pEnd && pi < f.blockParams.len() {
+                let bp = f.blockParams.at(pi)
+                let phiTy = ssaTypeToLlvm(ctx, bp.ty)
+                let cPhiName = cStrBuf("phi")
+                let phi: CPointer<U8> = trust { llvmBuildPhi(builder, phiTy, sliceAsPtr(cPhiName.view())) }
+                let _ = phiVals.replaceAt(pi, phi)
+                if (bp.value as USize) < values.len() {
+                    let _ = values.replaceAt(bp.value as USize, phi)
+                }
+                pi += 1
+            }
+        }
+    }
+
+    // Create stack slots in entry block
+    var slotPtrs = Vec::<CPointer<U8>>.withCapacity(f.stackSlots.len())
+    if f.stackSlots.len() > 0 && (f.entryBlock as USize) < llvmBlocks.len() {
+        trust { llvmPositionBuilderAtEnd(builder, llvmBlocks.at(f.entryBlock as USize)) }
+        for si in 0..f.stackSlots.len() {
+            let s = f.stackSlots.at(si)
+            let slotTy = if s.sizeBytes <= 1 {
+                trust { llvmInt8TypeInContext(ctx) }
+            } else if s.sizeBytes <= 2 {
+                trust { llvmInt16TypeInContext(ctx) }
+            } else if s.sizeBytes <= 4 {
+                trust { llvmInt32TypeInContext(ctx) }
+            } else {
+                trust { llvmInt64TypeInContext(ctx) }
+            }
+            let cSlot = cStrBuf("slot")
+            let alloca: CPointer<U8> = trust { llvmBuildAlloca(builder, slotTy, sliceAsPtr(cSlot.view())) }
+            slotPtrs.push(alloca)
+        }
+    }
+
+    let cTmp = cStrBuf("t")
+    let cEmpty = cStrBuf("")
+
+    // Emit instructions & terminators per block
+    for bi in 0..blkCount {
+        let blk = f.blocks.at(bi)
+        trust { llvmPositionBuilderAtEnd(builder, llvmBlocks.at(bi)) }
+        let iStart = blk.instStart as USize
+        let iEnd = iStart + (blk.instLen as USize)
+        var ii = iStart
+        while ii < iEnd && ii < f.insts.len() {
+            let ins = f.insts.at(ii)
+            var res = nullPtr::<U8>()
+            match ins.op {
+                .ConstUnit | .Nop | .DropFlagSet => {}
+                .ConstBool => {
+                    let i1Ty: CPointer<U8> = trust { llvmInt1TypeInContext(ctx) }
+                    res = trust { llvmConstInt(i1Ty, ins.auxU64, 0) }
+                }
+                .ConstInt => {
+                    let intTy = ssaTypeToLlvm(ctx, ins.ty)
+                    res = trust { llvmConstInt(intTy, ins.auxU64, 1) }
+                }
+                .ConstUInt => {
+                    let intTy = ssaTypeToLlvm(ctx, ins.ty)
+                    res = trust { llvmConstInt(intTy, ins.auxU64, 0) }
+                }
+                .CopyVal => {
+                    res = lookupVal(values, ctx, ins.ty, ins.lhs)
+                }
+                .StackSlotAddr => {
+                    if (ins.auxU32 as USize) < slotPtrs.len() {
+                        res = slotPtrs.at(ins.auxU32 as USize)
+                    } else {
+                        res = trust { llvmConstNull(llvmPointerTypeInContext(ctx, 0u32)) }
+                    }
+                }
+                .StackLoad => {
+                    let loadTy = ssaTypeToLlvm(ctx, ins.ty)
+                    let ptrVal = if (ins.auxU32 as USize) < slotPtrs.len() {
+                        slotPtrs.at(ins.auxU32 as USize)
+                    } else {
+                        lookupVal(values, ctx, .Ptr, ins.lhs)
+                    }
+                    res = trust { llvmBuildLoad2(builder, loadTy, ptrVal, sliceAsPtr(cTmp.view())) }
+                }
+                .StackStore => {
+                    let ptrVal = if (ins.auxU32 as USize) < slotPtrs.len() {
+                        slotPtrs.at(ins.auxU32 as USize)
+                    } else {
+                        lookupVal(values, ctx, .Ptr, ins.lhs)
+                    }
+                    let valTy = if (ins.rhs as USize) < f.valueTypes.len() {
+                        f.valueTypes.at(ins.rhs as USize)
+                    } else {
+                        ins.ty
+                    }
+                    let storeVal = lookupVal(values, ctx, valTy, ins.rhs)
+                    let _ = trust { llvmBuildStore(builder, storeVal, ptrVal) }
+                }
+                .Unary => {
+                    let arg = lookupVal(values, ctx, ins.ty, ins.lhs)
+                    if ins.subOp == 0 {
+                        res = trust { llvmBuildNeg(builder, arg, sliceAsPtr(cTmp.view())) }
+                    } else {
+                        res = trust { llvmBuildNot(builder, arg, sliceAsPtr(cTmp.view())) }
+                    }
+                }
+                .Binary => {
+                    let lhsTy = if (ins.lhs as USize) < f.valueTypes.len() {
+                        f.valueTypes.at(ins.lhs as USize)
+                    } else {
+                        ins.ty
+                    }
+                    let lhs = lookupVal(values, ctx, lhsTy, ins.lhs)
+                    let rhs = lookupVal(values, ctx, lhsTy, ins.rhs)
+                    let unsigned = isUnsignedSsaType(lhsTy)
+                    let binOp = decodeBinaryOp(ins.subOp)
+                    match binOp {
+                        .Add | .AddWrapping => {
+                            res = trust { llvmBuildAdd(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .Subtract | .SubtractWrapping => {
+                            res = trust { llvmBuildSub(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .Multiply | .MultiplyWrapping => {
+                            res = trust { llvmBuildMul(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .Divide => {
+                            if unsigned {
+                                res = trust { llvmBuildUDiv(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                            } else {
+                                res = trust { llvmBuildSDiv(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                            }
+                        }
+                        .Remainder => {
+                            if unsigned {
+                                res = trust { llvmBuildURem(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                            } else {
+                                res = trust { llvmBuildSRem(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                            }
+                        }
+                        .BitAnd | .LogicalAnd => {
+                            res = trust { llvmBuildAnd(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .BitOr | .LogicalOr => {
+                            res = trust { llvmBuildOr(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .BitXor => {
+                            res = trust { llvmBuildXor(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .ShiftLeft => {
+                            res = trust { llvmBuildShl(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .ShiftRight => {
+                            if unsigned {
+                                res = trust { llvmBuildLShr(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                            } else {
+                                res = trust { llvmBuildAShr(builder, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                            }
+                        }
+                        .Equal => {
+                            res = trust { llvmBuildICmp(builder, 32, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .NotEqual => {
+                            res = trust { llvmBuildICmp(builder, 33, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .Less => {
+                            let pred: I32 = if unsigned { 36 } else { 40 }
+                            res = trust { llvmBuildICmp(builder, pred, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .LessEqual => {
+                            let pred: I32 = if unsigned { 37 } else { 41 }
+                            res = trust { llvmBuildICmp(builder, pred, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .Greater => {
+                            let pred: I32 = if unsigned { 34 } else { 38 }
+                            res = trust { llvmBuildICmp(builder, pred, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        .GreaterEqual => {
+                            let pred: I32 = if unsigned { 35 } else { 39 }
+                            res = trust { llvmBuildICmp(builder, pred, lhs, rhs, sliceAsPtr(cTmp.view())) }
+                        }
+                        _ => {
+                            res = lookupVal(values, ctx, ins.ty, ins.lhs)
+                        }
+                    }
+                }
+                _ => {
+                    if ins.result != noSsaValue && ins.ty != SsaValueType.Unit {
+                        res = trust { llvmGetUndef(ssaTypeToLlvm(ctx, ins.ty)) }
+                    }
+                }
+            }
+            if ins.result != noSsaValue && (ins.result as USize) < values.len() && !isNull::<U8>(res) {
+                let _ = values.replaceAt(ins.result as USize, res)
+            }
+            ii += 1
+        }
+
+        // Emit block terminator
+        match blk.termKind {
+            .Return => {
+                if f.returnType == SsaValueType.Unit || blk.termOperand == noSsaValue {
+                    let _ = trust { llvmBuildRetVoid(builder) }
+                } else {
+                    let rv = lookupVal(values, ctx, f.returnType, blk.termOperand)
+                    let _ = trust { llvmBuildRet(builder, rv) }
+                }
+            }
+            .Jump => {
+                if (blk.termNext as USize) < llvmBlocks.len() {
+                    let _ = trust { llvmBuildBr(builder, llvmBlocks.at(blk.termNext as USize)) }
+                } else {
+                    let _ = trust { llvmBuildUnreachable(builder) }
+                }
+            }
+            .BranchInt => {
+                let discTy = if (blk.termOperand as USize) < f.valueTypes.len() {
+                    f.valueTypes.at(blk.termOperand as USize)
+                } else {
+                    SsaValueType.Bool
+                }
+                let discVal = lookupVal(values, ctx, discTy, blk.termOperand)
+                let otherwiseIdx = blk.termNext as USize
+                let tStart = blk.termPayload as USize
+                let tCount = blk.termArgLen as USize
+                if tCount >= 1 && tStart < f.switchTargets.len() && otherwiseIdx < llvmBlocks.len() {
+                    let firstTarget = f.switchTargets.at(tStart)
+                    let thenIdx = firstTarget.target as USize
+                    if thenIdx < llvmBlocks.len() {
+                        let cmpVal = if discTy == SsaValueType.Bool && firstTarget.value != 0 {
+                            discVal
+                        } else {
+                            let constTy = ssaTypeToLlvm(ctx, discTy)
+                            let rhsConst: CPointer<U8> = trust { llvmConstInt(constTy, firstTarget.value as U64, 1) }
+                            trust { llvmBuildICmp(builder, 32, discVal, rhsConst, sliceAsPtr(cTmp.view())) }
+                        }
+                        let _ = trust {
+                            llvmBuildCondBr(builder, cmpVal, llvmBlocks.at(thenIdx), llvmBlocks.at(otherwiseIdx))
+                        }
+                    } else {
+                        let _ = trust { llvmBuildBr(builder, llvmBlocks.at(otherwiseIdx)) }
+                    }
+                } else if otherwiseIdx < llvmBlocks.len() {
+                    let _ = trust { llvmBuildBr(builder, llvmBlocks.at(otherwiseIdx)) }
+                } else {
+                    let _ = trust { llvmBuildUnreachable(builder) }
+                }
+            }
+            .Call => {
+                let targetIdx = blk.termPayload as USize
+                var called = false
+                if targetIdx < f.callTargets.len() {
+                    let calleeSym = f.callTargets.at(targetIdx).view()
+                    for fi in 0..fnMapNames.len() {
+                        if fnMapNames.at(fi).view() == calleeSym {
+                            var callArgs = Vec::<CPointer<U8>>.withCapacity(blk.termArgLen as USize)
+                            let aStart = blk.termArgStart as USize
+                            let aEnd = aStart + (blk.termArgLen as USize)
+                            var ai = aStart
+                            while ai < aEnd && ai < f.argValues.len() {
+                                let vId = f.argValues.at(ai)
+                                let vTy = if (vId as USize) < f.valueTypes.len() {
+                                    f.valueTypes.at(vId as USize)
+                                } else {
+                                    SsaValueType.I64
+                                }
+                                callArgs.push(lookupVal(values, ctx, vTy, vId))
+                                ai += 1
+                            }
+                            let argPtr = if callArgs.len() > 0 {
+                                ptrAsMut::<CPointer<U8>>(sliceAsPtr(callArgs.view()))
+                            } else {
+                                nullPtr::<CPointer<U8>>()
+                            }
+                            let callRes: CPointer<U8> = trust {
+                                llvmBuildCall2(
+                                    builder,
+                                    fnMapTypes.at(fi),
+                                    fnMapVals.at(fi),
+                                    argPtr,
+                                    U32.truncate(callArgs.len() as U64),
+                                    sliceAsPtr(cEmpty.view()),
+                                )
+                            }
+                            if blk.termResult != noSsaValue && (blk.termResult as USize) < values.len() {
+                                let _ = values.replaceAt(blk.termResult as USize, callRes)
+                            }
+                            called = true
+                            break
+                        }
+                    }
+                }
+                let _ = called
+                if (blk.termNext as USize) < llvmBlocks.len() {
+                    let _ = trust { llvmBuildBr(builder, llvmBlocks.at(blk.termNext as USize)) }
+                } else {
+                    let _ = trust { llvmBuildUnreachable(builder) }
+                }
+            }
+            _ => {
+                let _ = trust { llvmBuildUnreachable(builder) }
+            }
+        }
+    }
+
+    // Wire PHI incoming edges from explicit block-parameter edge arguments
+    for bi in 0..blkCount {
+        let blk = f.blocks.at(bi)
+        let predBb = llvmBlocks.at(bi)
+        let eStart = blk.edgeArgStart as USize
+        let eEnd = eStart + (blk.edgeArgLen as USize)
+        var ei = eStart
+        while ei < eEnd && ei < f.edgeArgs.len() {
+            let edge = f.edgeArgs.at(ei)
+            let tgtIdx = edge.targetBlock as USize
+            if tgtIdx < blkCount {
+                let tgtBlk = f.blocks.at(tgtIdx)
+                let pStart = tgtBlk.paramStart as USize
+                let aStart = edge.argStart as USize
+                let count = if edge.argLen < tgtBlk.paramLen { edge.argLen } else { tgtBlk.paramLen }
+                var k: USize = 0
+                while k < (count as USize) && (pStart + k) < phiVals.len() && (aStart + k) < f.argValues.len() {
+                    let phi = phiVals.at(pStart + k)
+                    if !isNull::<U8>(phi) {
+                        let argId = f.argValues.at(aStart + k)
+                        let bp = f.blockParams.at(pStart + k)
+                        let inVal = lookupVal(values, ctx, bp.ty, argId)
+                        var inVals = Vec::<CPointer<U8>>.withCapacity(1)
+                        inVals.push(inVal)
+                        var inBlks = Vec::<CPointer<U8>>.withCapacity(1)
+                        inBlks.push(predBb)
+                        trust {
+                            llvmAddIncoming(
+                                phi,
+                                ptrAsMut::<CPointer<U8>>(sliceAsPtr(inVals.view())),
+                                ptrAsMut::<CPointer<U8>>(sliceAsPtr(inBlks.view())),
+                                1u32,
+                            )
+                        }
+                    }
+                    k += 1
+                }
+            }
+            ei += 1
+        }
+    }
+}
+
+/// Decodes a binary `ZMW1` (`ZMirWireBatch`) payload and lowers it directly into
+/// native `.o` bytes via LLVM-C IR Builder (0 text IR formatting/parsing!).
+pub fun compileZMirWireToObject(move wireBytes: Buffer, pic: Bool) -> LlvmCompileOutcome {
+    let start = Instant.now()
+    let batch = match decodeZMirWireBatch(move wireBytes) {
+        Some(b) => move b
+        None => {
+            return LlvmCompileOutcome {
+                ok: false,
+                outputBytes: Buffer.empty(),
+                error: String.from("invalid ZMirWire (ZMW1) binary payload"),
+                compileNanos: start.elapsed().nanos,
+            }
+        }
+    }
+    let ctx: CPointer<U8> = trust { llvmContextCreate() }
+    if isNull::<U8>(ctx) {
+        return LlvmCompileOutcome {
+            ok: false,
+            outputBytes: Buffer.empty(),
+            error: String.from("LLVMContextCreate failed"),
+            compileNanos: start.elapsed().nanos,
+        }
+    }
+    let cModName = cStrBuf("zeno_zmir_unit")
+    let module: CPointer<U8> = trust { llvmModuleCreateWithNameInContext(sliceAsPtr(cModName.view()), ctx) }
+    let effTriple = if batch.targetTriple.len() > 0 {
+        String.from(batch.targetTriple.view())
+    } else {
+        defaultTargetTripleText()
+    }
+    let cTriple = cStrBuf(effTriple.view())
+    trust { llvmSetTarget(module, sliceAsPtr(cTriple.view())) }
+
+    // Pre-declare all functions in batch so direct calls resolve in any order
+    var fnNames = Vec::<String>.withCapacity(batch.functions.len())
+    var fnVals = Vec::<CPointer<U8>>.withCapacity(batch.functions.len())
+    var fnTypes = Vec::<CPointer<U8>>.withCapacity(batch.functions.len())
+    for fi in 0..batch.functions.len() {
+        let f = batch.functions.at(fi)
+        let retTy = ssaTypeToLlvm(ctx, f.returnType)
+        var paramTypes = Vec::<CPointer<U8>>.withCapacity(f.paramCount as USize)
+        if (f.entryBlock as USize) < f.blocks.len() {
+            let entry = f.blocks.at(f.entryBlock as USize)
+            let pStart = entry.paramStart as USize
+            let pEnd = pStart + (entry.paramLen as USize)
+            var pi = pStart
+            while pi < pEnd && pi < f.blockParams.len() {
+                paramTypes.push(ssaTypeToLlvm(ctx, f.blockParams.at(pi).ty))
+                pi += 1
+            }
+        }
+        let paramPtr = if paramTypes.len() > 0 {
+            ptrAsMut::<CPointer<U8>>(sliceAsPtr(paramTypes.view()))
+        } else {
+            nullPtr::<CPointer<U8>>()
+        }
+        let fnTy: CPointer<U8> = trust {
+            llvmFunctionType(retTy, paramPtr, U32.truncate(paramTypes.len() as U64), 0)
+        }
+        let symName = if f.llvmSymbol.len() > 0 {
+            String.from(f.llvmSymbol.view())
+        } else {
+            String.from(f.defId.view())
+        }
+        let cSym = cStrBuf(symName.view())
+        let fnVal: CPointer<U8> = trust { llvmAddFunction(module, sliceAsPtr(cSym.view()), fnTy) }
+        fnNames.push(move symName)
+        fnVals.push(fnVal)
+        fnTypes.push(fnTy)
+    }
+
+    let builder: CPointer<U8> = trust { llvmCreateBuilderInContext(ctx) }
+    for fi in 0..batch.functions.len() {
+        lowerOneSsaFunction(
+            ctx,
+            module,
+            builder,
+            batch.functions.at(fi),
+            fnNames,
+            fnVals,
+            fnTypes,
+            fnVals.at(fi),
+        )
+    }
+    trust { llvmDisposeBuilder(builder) }
+
+    var outcome = emitLlvmModuleToBytes(
+        module,
+        effTriple.view(),
+        optLevelTextFromByte(batch.optLevel),
+        false,
+        pic,
+        false,
+    )
+    trust {
+        llvmDisposeModule(module)
+        llvmContextDispose(ctx)
+    }
+    outcome.compileNanos = start.elapsed().nanos
+    return move outcome
+}

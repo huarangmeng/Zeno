@@ -7,6 +7,9 @@ use std.process.Command
 use std.task.{Executor, Task, TaskError, offload}
 use std.temp.TempDir
 use std.time.Instant
+use zeno.backend.workerClient.{
+    WorkerIrJob, compileIrBatchViaWorker, resolveBackendWorkerPath, shouldUseBackendWorker,
+}
 use zeno.cache.store.{
     cachedToolContentDigest, cachedToolContentDigestOr, canonicalPathOrRaw, dylibDir, isValidHex64,
     linkOutputReceiptPath, linkPlanPath, objectsDir, packageArtifactDir, restoreObjectBlob,
@@ -176,6 +179,32 @@ fun appendPgoCompileFlags(mut flags: Vec<String>) {
                 arg.push(profPath.view())
                 flags.push(move arg)
                 flags.push(String.from("-Wno-profile-instr-out-of-date"))
+            }
+        }
+        None => {}
+    }
+}
+
+fun appendExtraLinkFlags(mut args: Vec<String>, extra: Vec<String>) {
+    for i in 0..extra.len() {
+        let a = extra.at(i).view()
+        if a.len() > 0 {
+            args.push(String.from(a))
+        }
+    }
+    match env.var("ZENO_EXTRA_LINK_FLAGS") {
+        Some(raw) => {
+            let text = raw.view()
+            var start: USize = 0
+            var pos: USize = 0
+            while pos <= text.len() {
+                if pos == text.len() || text.byteAt(pos) == 32 || text.byteAt(pos) == 9 {
+                    if pos > start {
+                        args.push(String.from(text.slice(start, pos)))
+                    }
+                    start = pos + 1
+                }
+                pos += 1
             }
         }
         None => {}
@@ -425,6 +454,45 @@ pub fun runToolchain(
         command.arg(targetArg.view())
     }
     let actualOutput = executableOutputPath(outputPath, triple, emitObjectOrBc)
+    if emitObjectOrBc && shouldUseBackendWorker(options, triple) {
+        let workerPath = resolveBackendWorkerPath(options)
+        if workerPath.len() > 0 {
+            var jobs = Vec::<WorkerIrJob>.withCapacity(1)
+            jobs.push(WorkerIrJob {
+                unitId: 0,
+                irPath: String.from(irPath),
+                outPath: String.from(actualOutput.view()),
+                cacheDir: String.empty(),
+                objectKey: String.empty(),
+                emitBitcode: bitcodeOnly,
+                removeIr: false,
+            })
+            let pic = triple.contains("darwin") || triple.contains("apple") ||
+                (triple.contains("linux") && shouldUseDevDylib(options, .Hosted, triple))
+            let batch = compileIrBatchViaWorker(
+                workerPath.view(),
+                move jobs,
+                triple,
+                compile,
+                pic,
+                1,
+            )
+            if batch.ok {
+                if options.explain || options.timings {
+                    eprintln("zeno worker-backend objects=1 links=0")
+                }
+                return ToolchainResult {
+                    ok: true,
+                    objectsCompiled: 1,
+                    objectsReused: 0,
+                    compileNs: batch.wallNs,
+                    linkNs: 0,
+                    cacheBytesRead: 0,
+                    cacheBytesWritten: 0,
+                }
+            }
+        }
+    }
     command.arg("-o")
     command.arg(actualOutput.view())
     if !emitObjectOrBc {
@@ -455,6 +523,11 @@ pub fun runToolchain(
         }
         if triple.contains("linux") {
             command.arg("-lm")
+        }
+        var extraFlags = Vec::<String>.withCapacity(options.extraLinkArgs.len())
+        appendExtraLinkFlags(mut extraFlags, options.extraLinkArgs)
+        for ei in 0..extraFlags.len() {
+            command.arg(extraFlags.at(ei).view())
         }
     }
     match command.output() {
@@ -636,7 +709,17 @@ pub fun buildDevLinkArgsWithLinker(
     if triple.contains("linux") {
         args.push(String.from("-lm"))
     }
+    appendExtraLinkFlags(mut args, Vec::<String>.withCapacity(0))
     return move args
+}
+
+pub fun appendCliExtraLinkArgs(mut args: Vec<String>, options: CliOptions) {
+    for i in 0..options.extraLinkArgs.len() {
+        let a = options.extraLinkArgs.at(i).view()
+        if a.len() > 0 {
+            args.push(String.from(a))
+        }
+    }
 }
 
 pub struct DevDylibLinkPrep {
@@ -808,6 +891,35 @@ fun ensureRuntimeSharedLib(
             return None
         }
     }
+}
+
+pub fun ensureRuntimeSharedLibPublic(
+    clangPath: Text,
+    triple: Text,
+    explicitLinker: Text,
+    runtimePath: Text,
+    buildRoot: Text,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Option<String> {
+    if runtimePath.len() == 0 || buildRoot.len() == 0 {
+        return None
+    }
+    let clangDig = cachedToolContentDigest(buildRoot, clangPath)
+    var built: USize = 0
+    var reused: USize = 0
+    var linkNs: U64 = 0
+    return ensureRuntimeSharedLib(
+        clangPath,
+        triple,
+        explicitLinker,
+        runtimePath,
+        buildRoot,
+        clangDig.view(),
+        mut diagnostics,
+        mut built,
+        mut reused,
+        mut linkNs,
+    )
 }
 
 /// Ensures every upstream package in `packageGroups` has a cached Dev shared library
@@ -1294,6 +1406,11 @@ pub fun probeUnitCacheKeysWithDigests(
     idD.updateField(clangDig.view())
     idD.updateField(compileCacheTag(options.compile, triple).view())
     idD.updateField("-Wno-override-module")
+    if shouldUseBackendWorker(options, triple) {
+        let wp = resolveBackendWorkerPath(options)
+        idD.updateField("worker-libllvm")
+        idD.updateField(cachedToolContentDigest(cache, wp.view()).view())
+    }
     if shouldUseDevDylib(options, .Hosted, triple) {
         idD.updateField("-dylib-vis")
         if triple.contains("linux") {
@@ -1599,7 +1716,7 @@ pub fun runToolchainUnits(
     let unitStart = Instant.now()
     let actualOutput = executableOutputPath(outputPath, triple, false)
     ensureParentDirectory(actualOutput.view())
-    let linkArgs = buildDevLinkArgsWithLinker(
+    var linkArgs = buildDevLinkArgsWithLinker(
         triple,
         profile,
         runtimePath,
@@ -1608,6 +1725,7 @@ pub fun runToolchainUnits(
         cache,
         options.linker.view(),
     )
+    appendCliExtraLinkArgs(mut linkArgs, options)
 
     // Assemble canonical ordered link object list `(storeDir, key64)` once for link-skip
     // verification and ZLN3 link plan persistence.

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+ZENO_BIN="${ZENO_BIN:-$ROOT_DIR/out/dev/zeno}"
+OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/dev/zeno-backend-worker}"
+RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT_DIR/out/dev}"
+
+if [[ ! -x "$ZENO_BIN" ]]; then
+  echo "error: Zeno compiler not found at $ZENO_BIN" >&2
+  exit 1
+fi
+
+LLVM_CONFIG="${ZENO_LLVM_CONFIG:-}"
+if [[ -z "$LLVM_CONFIG" ]]; then
+  for cand in \
+    /opt/homebrew/opt/llvm@23/bin/llvm-config \
+    /opt/homebrew/opt/llvm/bin/llvm-config \
+    /usr/local/opt/llvm@23/bin/llvm-config \
+    /usr/local/opt/llvm/bin/llvm-config \
+    "$(command -v llvm-config 2>/dev/null || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      LLVM_CONFIG="$cand"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$LLVM_CONFIG" ]]; then
+  echo "error: llvm-config not found (set ZENO_LLVM_CONFIG)" >&2
+  exit 1
+fi
+
+LLVM_LIBDIR="$("$LLVM_CONFIG" --libdir)"
+LLVM_VER="$("$LLVM_CONFIG" --version)"
+LLVM_MAJOR="${LLVM_VER%%.*}"
+LLVM_CLANG="${ZENO_LLVM_CLANG:-$("$LLVM_CONFIG" --bindir)/clang}"
+
+LLVM_LIB_FLAG="-lLLVM"
+if [[ -f "$LLVM_LIBDIR/libLLVM-${LLVM_MAJOR}.dylib" || -f "$LLVM_LIBDIR/libLLVM-${LLVM_MAJOR}.so" ]]; then
+  LLVM_LIB_FLAG="-lLLVM-${LLVM_MAJOR}"
+fi
+
+echo "==> Building pure-Zeno zeno-backend-worker (LLVM $LLVM_VER at $LLVM_LIBDIR)"
+ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
+ZENO_LLVM_CLANG="$LLVM_CLANG" \
+  "$ZENO_BIN" build packages/backend-worker \
+  -O2 -fno-lto \
+  --backend=clang \
+  --link-arg "-L$LLVM_LIBDIR" \
+  --link-arg "$LLVM_LIB_FLAG" \
+  --link-arg "-Wl,-rpath,$LLVM_LIBDIR" \
+  -o "$OUT_BIN"
+
+echo "==> Probing $OUT_BIN"
+"$OUT_BIN" --probe

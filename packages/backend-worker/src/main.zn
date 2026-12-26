@@ -1,0 +1,767 @@
+//! `zeno-backend-worker`: Resident pure-Zeno in-process `libLLVM` compilation,
+//! direct `ZMirWire` (`ZMW1`) lowering, and fork-isolated MCJIT test runner.
+//!
+//! Modes:
+//!   --probe                     Report capabilities & default target triple as JSON
+//!   --serve                     Persistent NDJSON compile worker (parallel batch + single + ZMW1)
+//!   --jit-serve                 Single-threaded persistent fork-isolated MCJIT test runner
+//!   --jit-run <irPath> [-- args] One-shot MCJIT execution of an LLVM IR module
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use alloc.shared.Shared
+use std.buffered.BufReader
+use std.env
+use std.fs.{readBytes, removeFile, writeAtomic}
+use std.io.{eprint, eprintln, print, println, stdin}
+use std.sync.{Mutex, MutexGuard}
+use std.task.{Executor, Task, TaskError, offload}
+use std.time.Instant
+use zeno.cache.store.writeObjectBlob
+use zeno.hir.HirTrustLevel
+use zeno.intern.StringInterner
+use zeno.mir.{MirSwitchTarget, encodeBinaryOp}
+use zeno.ssaMir.{
+    SsaBlock, SsaBlockParam, SsaEdgeArgs, SsaInst, SsaMirFunction, SsaOp, SsaStackSlot,
+    SsaTermKind, SsaValueType, noSsaValue,
+}
+use zeno.zmirWire.{
+    ZMirWireBatch, ZMirWireLayout, backendModeDevLlvmFallback, encodeZMirWireBatch,
+}
+use backendWorker.llvmC.{
+    compileIrBufferToBytes, defaultTargetTripleText, initNativeLlvmTargets,
+    jitRunIrBufferIsolated, loadDynamicLibraryForJit,
+}
+use backendWorker.zmirLower.compileZMirWireToObject
+
+fun jsonText(v: JsonValue, key: Text) -> Option<String> {
+    let obj = match v.asObject() { Some(o) => o, None => return None }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return None }
+    match obj.at(idx).asString() {
+        Some(s) => return Some(String.from(s))
+        None => return None
+    }
+}
+
+fun jsonU64(v: JsonValue, key: Text) -> Option<U64> {
+    let obj = match v.asObject() { Some(o) => o, None => return None }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return None }
+    return obj.at(idx).asU64()
+}
+
+fun jsonBool(v: JsonValue, key: Text) -> Bool {
+    let obj = match v.asObject() { Some(o) => o, None => return false }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return false }
+    return obj.at(idx).asBool().unwrapOr(false)
+}
+
+fun jsonStringArray(v: JsonValue, key: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(0)
+    let obj = match v.asObject() { Some(o) => o, None => return move out }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return move out }
+    match obj.at(idx).asArray() {
+        Some(arr) => {
+            for i in 0..arr.len() {
+                match arr.at(i).asString() {
+                    Some(s) => out.push(String.from(s))
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return move out
+}
+
+struct CompileJobSpec {
+    unitId: U64
+    irPath: String
+    outPath: String
+    cacheDir: String
+    objectKey: String
+    triple: String
+    optLevel: String
+    thinLto: Bool
+    pic: Bool
+    emitBitcode: Bool
+    removeIr: Bool
+}
+
+struct CompileJobResult {
+    unitId: U64
+    ok: Bool
+    bytesWritten: USize
+    cacheWritten: USize
+    compileNanos: U64
+    error: String
+}
+
+fun executeSingleIrJob(job: CompileJobSpec) -> CompileJobResult {
+    let rawIr = match readBytes(job.irPath.view()) {
+        Ok(b) => move b
+        Err(_) => {
+            return CompileJobResult {
+                unitId: job.unitId,
+                ok: false,
+                bytesWritten: 0,
+                cacheWritten: 0,
+                compileNanos: 0,
+                error: String.from("cannot read input IR file"),
+            }
+        }
+    }
+    if job.removeIr {
+        let _ = removeFile(job.irPath.view())
+    }
+    let out = compileIrBufferToBytes(
+        rawIr.view(),
+        job.triple.view(),
+        job.optLevel.view(),
+        job.thinLto,
+        job.pic,
+        job.emitBitcode,
+    )
+    if !out.ok {
+        return CompileJobResult {
+            unitId: job.unitId,
+            ok: false,
+            bytesWritten: 0,
+            cacheWritten: 0,
+            compileNanos: out.compileNanos,
+            error: move out.error,
+        }
+    }
+    var cacheWritten: USize = 0
+    if job.cacheDir.len() > 0 && job.objectKey.len() == 64 {
+        cacheWritten = writeObjectBlob(
+            job.cacheDir.view(),
+            job.objectKey.view(),
+            out.outputBytes.view(),
+        )
+    }
+    var bytesWritten: USize = 0
+    if job.outPath.len() > 0 {
+        match writeAtomic(job.outPath.view(), out.outputBytes.view()) {
+            Ok(_) => { bytesWritten = out.outputBytes.len() }
+            Err(_) => {
+                return CompileJobResult {
+                    unitId: job.unitId,
+                    ok: false,
+                    bytesWritten: 0,
+                    cacheWritten: cacheWritten,
+                    compileNanos: out.compileNanos,
+                    error: String.from("cannot write output object file"),
+                }
+            }
+        }
+    }
+    return CompileJobResult {
+        unitId: job.unitId,
+        ok: true,
+        bytesWritten: bytesWritten,
+        cacheWritten: cacheWritten,
+        compileNanos: out.compileNanos,
+        error: String.empty(),
+    }
+}
+
+async fun runCompileBatchAsync(move jobs: Vec<CompileJobSpec>) -> Result<Vec<CompileJobResult>, TaskError> {
+    let count = jobs.len()
+    var tasks = Vec::<Option<Task<CompileJobResult>>>.withCapacity(count)
+    var i: USize = 0
+    while i < count {
+        let j = jobs.at(i)
+        let copyJob = CompileJobSpec {
+            unitId: j.unitId,
+            irPath: String.from(j.irPath.view()),
+            outPath: String.from(j.outPath.view()),
+            cacheDir: String.from(j.cacheDir.view()),
+            objectKey: String.from(j.objectKey.view()),
+            triple: String.from(j.triple.view()),
+            optLevel: String.from(j.optLevel.view()),
+            thinLto: j.thinLto,
+            pic: j.pic,
+            emitBitcode: j.emitBitcode,
+            removeIr: j.removeIr,
+        }
+        let t = offload(|| [move copyJob] { executeSingleIrJob(copyJob) })
+        tasks.push(Some(move t))
+        i += 1
+    }
+    var results = Vec::<CompileJobResult>.withCapacity(count)
+    var wi: USize = 0
+    while wi < tasks.len() {
+        let slot = tasks.replaceAt(wi, None::<Task<CompileJobResult>>)
+        match move slot {
+            Some(rawTask) => {
+                var task = move rawTask
+                match await task {
+                    Ok(r) => results.push(move r)
+                    Err(_) => {
+                        results.push(CompileJobResult {
+                            unitId: wi as U64,
+                            ok: false,
+                            bytesWritten: 0,
+                            cacheWritten: 0,
+                            compileNanos: 0,
+                            error: String.from("worker offload task failed"),
+                        })
+                    }
+                }
+            }
+            None => {}
+        }
+        wi += 1
+    }
+    return Ok(move results)
+}
+
+fun parseJobSpec(v: JsonValue, defaultTriple: Text, defaultOpt: Text, defaultThinLto: Bool, defaultPic: Bool) -> CompileJobSpec {
+    return CompileJobSpec {
+        unitId: jsonU64(v, "unitId").unwrapOr(0),
+        irPath: jsonText(v, "irPath").unwrapOr(String.empty()),
+        outPath: jsonText(v, "outPath").unwrapOr(String.empty()),
+        cacheDir: jsonText(v, "cacheDir").unwrapOr(String.empty()),
+        objectKey: jsonText(v, "objectKey").unwrapOr(String.empty()),
+        triple: jsonText(v, "triple").unwrapOr(String.from(defaultTriple)),
+        optLevel: jsonText(v, "optLevel").unwrapOr(String.from(defaultOpt)),
+        thinLto: jsonBool(v, "thinLto") || defaultThinLto,
+        pic: jsonBool(v, "pic") || defaultPic,
+        emitBitcode: jsonBool(v, "emitBitcode"),
+        removeIr: jsonBool(v, "removeIr"),
+    }
+}
+
+fun runServeLoop() -> I32 {
+    var reader = BufReader.new(stdin())
+    loop {
+        var line = String.empty()
+        match reader.readLine(mut line, 4 * 1024 * 1024) {
+            Ok(false) => break
+            Ok(true) => {}
+            Err(_) => break
+        }
+        let trimmed = line.view().trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let val = match parseJson(trimmed) {
+            Ok(v) => move v
+            Err(_) => {
+                println("{{\"ok\":false,\"error\":\"invalid JSON\"}}")
+                continue
+            }
+        }
+        let reqId = jsonU64(val, "id").unwrapOr(0)
+        let method = jsonText(val, "method").unwrapOr(String.empty())
+        let m = method.view()
+
+        if m == "shutdown" {
+            var w = JsonTextWriter.compact(64)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", true)
+            w.putString("status", "stopping")
+            w.endObject()
+            println(w.finish().view())
+            break
+        }
+
+        if m == "probe" {
+            let triple = defaultTargetTripleText()
+            var w = JsonTextWriter.compact(192)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", true)
+            w.putString("engine", "libllvm-inproc")
+            w.putString("defaultTriple", triple.view())
+            w.endObject()
+            println(w.finish().view())
+            continue
+        }
+
+        if m == "compile_ir" {
+            let job = parseJobSpec(val, "", "O0", false, false)
+            let res = executeSingleIrJob(job)
+            var w = JsonTextWriter.compact(192)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", res.ok)
+            w.putU64("unitId", res.unitId)
+            w.putU64("bytesWritten", res.bytesWritten as U64)
+            w.putU64("cacheWritten", res.cacheWritten as U64)
+            w.putU64("compileNs", res.compileNanos)
+            if res.error.len() > 0 {
+                w.putString("error", res.error.view())
+            }
+            w.endObject()
+            println(w.finish().view())
+            continue
+        }
+
+        if m == "compile_zmir" {
+            let wirePath = jsonText(val, "wirePath").unwrapOr(String.empty())
+            let outPath = jsonText(val, "outPath").unwrapOr(String.empty())
+            let pic = jsonBool(val, "pic")
+            let rawWire = match readBytes(wirePath.view()) {
+                Ok(b) => move b
+                Err(_) => {
+                    var w = JsonTextWriter.compact(128)
+                    w.beginObject()
+                    w.putU64("id", reqId)
+                    w.putBool("ok", false)
+                    w.putString("error", "cannot read ZMirWire file")
+                    w.endObject()
+                    println(w.finish().view())
+                    continue
+                }
+            }
+            let out = compileZMirWireToObject(move rawWire, pic)
+            var ok = out.ok
+            var errMsg = String.from(out.error.view())
+            var bytesWritten: USize = 0
+            if ok && outPath.len() > 0 {
+                match writeAtomic(outPath.view(), out.outputBytes.view()) {
+                    Ok(_) => { bytesWritten = out.outputBytes.len() }
+                    Err(_) => {
+                        ok = false
+                        errMsg = String.from("cannot write ZMirWire object file")
+                    }
+                }
+            }
+            var w = JsonTextWriter.compact(192)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", ok)
+            w.putU64("bytesWritten", bytesWritten as U64)
+            w.putU64("compileNs", out.compileNanos)
+            if errMsg.len() > 0 {
+                w.putString("error", errMsg.view())
+            }
+            w.endObject()
+            println(w.finish().view())
+            continue
+        }
+
+        if m == "compile_batch" {
+            let start = Instant.now()
+            let defaultTriple = jsonText(val, "triple").unwrapOr(String.empty())
+            let defaultOpt = jsonText(val, "optLevel").unwrapOr(String.from("O0"))
+            let defaultThinLto = jsonBool(val, "thinLto")
+            let defaultPic = jsonBool(val, "pic")
+            let reqWorkers = jsonU64(val, "workers").unwrapOr(8) as USize
+            var jobs = Vec::<CompileJobSpec>.withCapacity(16)
+            match val.asObject() {
+                Some(obj) => {
+                    match obj.indexOf("jobs") {
+                        Some(jIdx) => {
+                            match obj.at(jIdx).asArray() {
+                                Some(arr) => {
+                                    for i in 0..arr.len() {
+                                        jobs.push(parseJobSpec(
+                                            arr.at(i),
+                                            defaultTriple.view(),
+                                            defaultOpt.view(),
+                                            defaultThinLto,
+                                            defaultPic,
+                                        ))
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+
+            var results = Vec::<CompileJobResult>.withCapacity(jobs.len())
+            if jobs.len() <= 1 || reqWorkers <= 1 {
+                for i in 0..jobs.len() {
+                    let j = jobs.at(i)
+                    results.push(executeSingleIrJob(CompileJobSpec {
+                        unitId: j.unitId,
+                        irPath: String.from(j.irPath.view()),
+                        outPath: String.from(j.outPath.view()),
+                        cacheDir: String.from(j.cacheDir.view()),
+                        objectKey: String.from(j.objectKey.view()),
+                        triple: String.from(j.triple.view()),
+                        optLevel: String.from(j.optLevel.view()),
+                        thinLto: j.thinLto,
+                        pic: j.pic,
+                        emitBitcode: j.emitBitcode,
+                        removeIr: j.removeIr,
+                    }))
+                }
+            } else {
+                var workers = reqWorkers
+                if workers > jobs.len() { workers = jobs.len() }
+                if workers > 32 { workers = 32 }
+                if workers == 0 { workers = 1 }
+                match Executor.withWorkerCounts(1, workers) {
+                    Ok(pool) => {
+                        match pool.run(runCompileBatchAsync(move jobs)) {
+                            Ok(Ok(resVec)) => { results = move resVec }
+                            _ => {}
+                        }
+                    }
+                    Err(_) => {
+                        for i in 0..jobs.len() {
+                            let j = jobs.at(i)
+                            results.push(executeSingleIrJob(CompileJobSpec {
+                                unitId: j.unitId,
+                                irPath: String.from(j.irPath.view()),
+                                outPath: String.from(j.outPath.view()),
+                                cacheDir: String.from(j.cacheDir.view()),
+                                objectKey: String.from(j.objectKey.view()),
+                                triple: String.from(j.triple.view()),
+                                optLevel: String.from(j.optLevel.view()),
+                                thinLto: j.thinLto,
+                                pic: j.pic,
+                                emitBitcode: j.emitBitcode,
+                                removeIr: j.removeIr,
+                            }))
+                        }
+                    }
+                }
+            }
+
+            var allOk = true
+            var firstErr = String.empty()
+            var totalCacheWrite: USize = 0
+            for ri in 0..results.len() {
+                let r = results.at(ri)
+                totalCacheWrite += r.cacheWritten
+                if !r.ok && allOk {
+                    allOk = false
+                    firstErr = String.from(r.error.view())
+                }
+            }
+            var w = JsonTextWriter.compact(256 + results.len() * 64)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", allOk)
+            w.putU64("count", results.len() as U64)
+            w.putU64("cacheWritten", totalCacheWrite as U64)
+            w.putU64("wallNs", start.elapsed().nanos)
+            if firstErr.len() > 0 {
+                w.putString("error", firstErr.view())
+            }
+            w.field("results")
+            w.beginArray()
+            for ri in 0..results.len() {
+                let r = results.at(ri)
+                w.beginObject()
+                w.putU64("unitId", r.unitId)
+                w.putBool("ok", r.ok)
+                w.putU64("compileNs", r.compileNanos)
+                w.putU64("cacheWritten", r.cacheWritten as U64)
+                if r.error.len() > 0 {
+                    w.putString("error", r.error.view())
+                }
+                w.endObject()
+            }
+            w.endArray()
+            w.endObject()
+            println(w.finish().view())
+            continue
+        }
+
+        var w = JsonTextWriter.compact(96)
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", false)
+        w.putString("error", "unknown worker method")
+        w.endObject()
+        println(w.finish().view())
+    }
+    return 0
+}
+
+fun lossyUtf8(bytes: Bytes) -> String {
+    var out = String.withCapacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes.at(i)
+        if b < 128 {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+        } else {
+            out.pushChar('?')
+        }
+    }
+    return move out
+}
+
+/// Single-threaded persistent MCJIT test server (strictly 1 thread so `fork()` is 100% POSIX-safe).
+fun runJitServeLoop() -> I32 {
+    var reader = BufReader.new(stdin())
+    loop {
+        var line = String.empty()
+        match reader.readLine(mut line, 4 * 1024 * 1024) {
+            Ok(false) => break
+            Ok(true) => {}
+            Err(_) => break
+        }
+        let trimmed = line.view().trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let val = match parseJson(trimmed) {
+            Ok(v) => move v
+            Err(_) => {
+                println("{{\"ok\":false,\"error\":\"invalid JSON\"}}")
+                continue
+            }
+        }
+        let reqId = jsonU64(val, "id").unwrapOr(0)
+        let method = jsonText(val, "method").unwrapOr(String.empty())
+        if method.view() == "shutdown" {
+            var w = JsonTextWriter.compact(64)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", true)
+            w.endObject()
+            println(w.finish().view())
+            break
+        }
+        if method.view() != "jit_run" {
+            var w = JsonTextWriter.compact(96)
+            w.beginObject()
+            w.putU64("id", reqId)
+            w.putBool("ok", false)
+            w.putString("error", "expected jit_run or shutdown")
+            w.endObject()
+            println(w.finish().view())
+            continue
+        }
+        let irPath = jsonText(val, "irPath").unwrapOr(String.empty())
+        let rtLib = jsonText(val, "runtimeLib").unwrapOr(String.empty())
+        let jitArgs = jsonStringArray(val, "args")
+        let irBytes = match readBytes(irPath.view()) {
+            Ok(b) => move b
+            Err(_) => {
+                var w = JsonTextWriter.compact(128)
+                w.beginObject()
+                w.putU64("id", reqId)
+                w.putBool("ok", false)
+                w.putString("error", "cannot read IR file for JIT")
+                w.endObject()
+                println(w.finish().view())
+                continue
+            }
+        }
+        let res = jitRunIrBufferIsolated(irBytes.view(), rtLib.view(), jitArgs)
+        let stdoutStr = lossyUtf8(res.stdoutBytes.view())
+        let stderrStr = lossyUtf8(res.stderrBytes.view())
+        var w = JsonTextWriter.compact(256 + stdoutStr.len() + stderrStr.len())
+        w.beginObject()
+        w.putU64("id", reqId)
+        w.putBool("ok", res.ok)
+        w.putI64("exitCode", res.exitCode as I64)
+        w.putI64("signal", res.signal as I64)
+        w.putU64("totalNs", res.totalNanos)
+        w.putString("stdout", stdoutStr.view())
+        w.putString("stderr", stderrStr.view())
+        if res.error.len() > 0 {
+            w.putString("error", res.error.view())
+        }
+        w.endObject()
+        println(w.finish().view())
+    }
+    return 0
+}
+
+pub fun main() -> I32 {
+    initNativeLlvmTargets()
+    let args = match env.tryArgs() {
+        Ok(a) => move a
+        Err(_) => return 2
+    }
+    if args.len() < 2 {
+        eprintln("usage: zeno-backend-worker [--probe | --serve | --jit-serve | --jit-run <ir.ll> [--runtime-lib <path>] [-- <args...>]]")
+        return 2
+    }
+    let mode = args.at(1).view()
+    if mode == "--probe" {
+        let triple = defaultTargetTripleText()
+        var w = JsonTextWriter.compact(192)
+        w.beginObject()
+        w.putBool("ok", true)
+        w.putString("engine", "libllvm-inproc")
+        w.putString("defaultTriple", triple.view())
+        w.field("capabilities")
+        w.beginArray()
+        w.string("llvm-fast")
+        w.string("llvm-opt")
+        w.string("llvm-jit")
+        w.string("zmir-direct")
+        w.endArray()
+        w.endObject()
+        println(w.finish().view())
+        return 0
+    }
+    if mode == "--self-test-zmir" {
+        // Build a real diamond CFG with block-parameter SSA (`if a > b { a - b } else { b - a }`),
+        // encode to authenticated ZMW1 binary wire, lower directly via LLVM-C Builder (0 text IR),
+        // and emit a native relocatable `.o` object buffer.
+        var valTypes = Vec::<SsaValueType>.withCapacity(7)
+        valTypes.push(.I32) // v0 = a
+        valTypes.push(.I32) // v1 = b
+        valTypes.push(.Bool) // v2 = a > b
+        valTypes.push(.I32) // v3 = a - b
+        valTypes.push(.I32) // v4 = b - a
+        valTypes.push(.I32) // v5 = merge block param (PHI)
+
+        var bParams = Vec::<SsaBlockParam>.withCapacity(3)
+        bParams.push(SsaBlockParam { value: 0, ty: .I32, sourceLocal: 1 })
+        bParams.push(SsaBlockParam { value: 1, ty: .I32, sourceLocal: 2 })
+        bParams.push(SsaBlockParam { value: 5, ty: .I32, sourceLocal: 0 })
+
+        var insts = Vec::<SsaInst>.withCapacity(3)
+        insts.push(SsaInst {
+            result: 2, ty: .Bool, op: .Binary, subOp: encodeBinaryOp(.Greater),
+            lhs: 0, rhs: 1, auxU32: 0, auxU64: 0, spanId: 0,
+        })
+        insts.push(SsaInst {
+            result: 3, ty: .I32, op: .Binary, subOp: encodeBinaryOp(.Subtract),
+            lhs: 0, rhs: 1, auxU32: 0, auxU64: 0, spanId: 0,
+        })
+        insts.push(SsaInst {
+            result: 4, ty: .I32, op: .Binary, subOp: encodeBinaryOp(.Subtract),
+            lhs: 1, rhs: 0, auxU32: 0, auxU64: 0, spanId: 0,
+        })
+
+        var switches = Vec::<MirSwitchTarget>.withCapacity(1)
+        switches.push(MirSwitchTarget { value: 1, target: 1 })
+
+        var edgeArgs = Vec::<SsaEdgeArgs>.withCapacity(2)
+        edgeArgs.push(SsaEdgeArgs { targetBlock: 3, argStart: 0, argLen: 1 })
+        edgeArgs.push(SsaEdgeArgs { targetBlock: 3, argStart: 1, argLen: 1 })
+
+        var argVals = Vec::<U32>.withCapacity(2)
+        argVals.push(3)
+        argVals.push(4)
+
+        var blocks = Vec::<SsaBlock>.withCapacity(4)
+        blocks.push(SsaBlock {
+            id: 0, isCleanup: false, paramStart: 0, paramLen: 2, instStart: 0, instLen: 1,
+            termKind: .BranchInt, termOperand: 2, termResult: noSsaValue, termNext: 2,
+            termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 1, edgeArgStart: 0, edgeArgLen: 0,
+        })
+        blocks.push(SsaBlock {
+            id: 1, isCleanup: false, paramStart: 0, paramLen: 0, instStart: 1, instLen: 1,
+            termKind: .Jump, termOperand: noSsaValue, termResult: noSsaValue, termNext: 3,
+            termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 0, edgeArgStart: 0, edgeArgLen: 1,
+        })
+        blocks.push(SsaBlock {
+            id: 2, isCleanup: false, paramStart: 0, paramLen: 0, instStart: 2, instLen: 1,
+            termKind: .Jump, termOperand: noSsaValue, termResult: noSsaValue, termNext: 3,
+            termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 0, edgeArgStart: 1, edgeArgLen: 1,
+        })
+        blocks.push(SsaBlock {
+            id: 3, isCleanup: false, paramStart: 2, paramLen: 1, instStart: 0, instLen: 0,
+            termKind: .Return, termOperand: 5, termResult: noSsaValue, termNext: 0,
+            termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 0, edgeArgStart: 0, edgeArgLen: 0,
+        })
+
+        var funcs = Vec::<SsaMirFunction>.withCapacity(1)
+        funcs.push(SsaMirFunction {
+            defId: String.from("test::absDiff"),
+            instanceId: String.from("test::absDiff"),
+            llvmSymbol: String.from("zeno_test_abs_diff"),
+            returnType: .I32,
+            paramCount: 2,
+            returnsSret: false,
+            effects: 0,
+            trustLevel: HirTrustLevel.Safe,
+            entryBlock: 0,
+            stackSlots: Vec::<SsaStackSlot>.withCapacity(0),
+            valueTypes: move valTypes,
+            blockParams: move bParams,
+            insts: move insts,
+            blocks: move blocks,
+            edgeArgs: move edgeArgs,
+            argValues: move argVals,
+            switchTargets: move switches,
+            callTargets: Vec::<String>.withCapacity(0),
+            strings: StringInterner.withCapacity(0, 0),
+        })
+        let batch = ZMirWireBatch {
+            targetTriple: defaultTargetTripleText(),
+            backendMode: backendModeDevLlvmFallback,
+            optLevel: 0,
+            unitId: 0,
+            unitCount: 1,
+            typeLayouts: Vec::<ZMirWireLayout>.withCapacity(0),
+            externSymbols: Vec::<String>.withCapacity(0),
+            functions: move funcs,
+        }
+        let wire = encodeZMirWireBatch(batch)
+        let wireLen = wire.len()
+        let out = compileZMirWireToObject(move wire, true)
+        if !out.ok || out.outputBytes.len() == 0 {
+            eprintln(out.error.view())
+            return 1
+        }
+        var w = JsonTextWriter.compact(192)
+        w.beginObject()
+        w.putBool("ok", true)
+        w.putU64("wireBytes", wireLen as U64)
+        w.putU64("objectBytes", out.outputBytes.len() as U64)
+        w.putU64("compileNs", out.compileNanos)
+        w.endObject()
+        println(w.finish().view())
+        return 0
+    }
+    if mode == "--serve" {
+        return runServeLoop()
+    }
+    if mode == "--jit-serve" {
+        return runJitServeLoop()
+    }
+    if mode == "--jit-run" {
+        if args.len() < 3 {
+            eprintln("error: --jit-run requires an IR file path")
+            return 2
+        }
+        let irPath = args.at(2).view()
+        var rtLib = String.empty()
+        var jitArgs = Vec::<String>.withCapacity(4)
+        var afterSep = false
+        var i: USize = 3
+        while i < args.len() {
+            let a = args.at(i).view()
+            if afterSep {
+                jitArgs.push(String.from(a))
+            } else if a == "--" {
+                afterSep = true
+            } else if a == "--runtime-lib" && i + 1 < args.len() {
+                i += 1
+                rtLib = String.from(args.at(i).view())
+            } else {
+                jitArgs.push(String.from(a))
+            }
+            i += 1
+        }
+        let irBytes = match readBytes(irPath) {
+            Ok(b) => move b
+            Err(_) => {
+                eprintln("error: cannot read IR file")
+                return 2
+            }
+        }
+        let res = jitRunIrBufferIsolated(irBytes.view(), rtLib.view(), jitArgs)
+        if !res.ok {
+            eprintln(res.error.view())
+            return 2
+        }
+        if res.stdoutBytes.len() > 0 {
+            print(lossyUtf8(res.stdoutBytes.view()).view())
+        }
+        if res.stderrBytes.len() > 0 {
+            eprint(lossyUtf8(res.stderrBytes.view()).view())
+        }
+        return res.exitCode
+    }
+    eprintln("error: unknown mode")
+    return 2
+}

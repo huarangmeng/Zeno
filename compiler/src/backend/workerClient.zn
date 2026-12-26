@@ -1,0 +1,489 @@
+//! Persistent IPC client for `zeno-backend-worker` (Stage 3 in-process `libLLVM`
+//! codegen, direct `ZMirWire` lowering, and fork-isolated MCJIT test execution).
+//!
+//! Pure Zeno (zero `trust`): communicates with `zeno-backend-worker` over piped
+//! stdin/stdout NDJSON frames. Falls back cleanly to `clang` whenever the worker
+//! binary is absent or `--backend=clang` is selected.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use core.mem.replace
+use std.env
+use std.fs.{FileKind, metadata}
+use std.path.PathBuf
+use std.process.{Child, Command}
+use zeno.cli.options.CliOptions
+use zeno.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
+use zeno.driver.dependencyGraph.pathJoin
+
+pub fun resolveBackendWorkerPath(options: CliOptions) -> String {
+    match env.var("ZENO_BACKEND_WORKER") {
+        Some(path) => {
+            if path.len() > 0 {
+                match metadata(path.view()) {
+                    Ok(info) => {
+                        if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                            return move path
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        None => {}
+    }
+    if options.programPath.len() > 0 {
+        let pb = PathBuf.from(options.programPath.view())
+        match pb.parent() {
+            Some(parent) => {
+                let dir = parent.asText()
+                if dir.len() > 0 {
+                    let sibling = pathJoin(dir, "zeno-backend-worker")
+                    match metadata(sibling.view()) {
+                        Ok(info) => {
+                            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                                return move sibling
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return String.empty()
+}
+
+pub fun effectiveBackendName(options: CliOptions) -> String {
+    if options.backend.len() > 0 {
+        return String.from(options.backend.view())
+    }
+    match env.var("ZENO_BACKEND") {
+        Some(v) => {
+            if v.len() > 0 {
+                return move v
+            }
+        }
+        None => {}
+    }
+    return String.from("auto")
+}
+
+pub fun shouldUseBackendWorker(options: CliOptions, triple: Text) -> Bool {
+    if triple.contains("windows") {
+        return false
+    }
+    if usesThinLto(options.compile, triple) {
+        return false
+    }
+    let name = effectiveBackendName(options)
+    if name.view() == "clang" {
+        return false
+    }
+    if options.hasClang && name.view() != "worker" {
+        return false
+    }
+    match env.var("ZENO_PGO_GENERATE") {
+        Some(v) => { if v.len() > 0 { return false } }
+        None => {}
+    }
+    match env.var("ZENO_PGO_USE") {
+        Some(v) => { if v.len() > 0 { return false } }
+        None => {}
+    }
+    return resolveBackendWorkerPath(options).len() > 0
+}
+
+pub fun shouldUseJitForTest(options: CliOptions, triple: Text) -> Bool {
+    if options.noJit || options.releaseProfile || triple.contains("windows") {
+        return false
+    }
+    var want = options.useJit
+    if !want {
+        match env.var("ZENO_JIT") {
+            Some(v) => { want = v.view() == "1" || v.view() == "true" }
+            None => {}
+        }
+    }
+    if !want {
+        return false
+    }
+    return resolveBackendWorkerPath(options).len() > 0
+}
+
+pub fun workerOptLevelName(opt: OptimizationLevel) -> Text {
+    match opt {
+        .O0 => return "O0"
+        .O1 => return "O1"
+        .O2 => return "O2"
+        .O3 => return "O3"
+        .Os => return "Os"
+        .Oz => return "Oz"
+    }
+    return "O0"
+}
+
+pub struct WorkerIrJob {
+    pub unitId: USize
+    pub irPath: String
+    pub outPath: String
+    pub cacheDir: String
+    pub objectKey: String
+    pub emitBitcode: Bool
+    pub removeIr: Bool
+}
+
+pub struct WorkerUnitTiming {
+    pub unitId: USize
+    pub ok: Bool
+    pub compileMicros: U64
+    pub cacheWritten: USize
+    pub error: String
+}
+
+pub struct WorkerBatchOutcome {
+    pub ok: Bool
+    pub wallNs: U64
+    pub cacheWritten: USize
+    pub error: String
+    pub units: Vec<WorkerUnitTiming>
+}
+
+pub struct WorkerJitOutcome {
+    pub ok: Bool
+    pub exitCode: I32
+    pub hasSignal: Bool
+    pub signal: I32
+    pub totalNs: U64
+    pub stdoutText: String
+    pub stderrText: String
+    pub error: String
+}
+
+fun jText(v: JsonValue, key: Text) -> Option<String> {
+    let obj = match v.asObject() { Some(o) => o, None => return None }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return None }
+    match obj.at(idx).asString() {
+        Some(s) => return Some(String.from(s))
+        None => return None
+    }
+}
+
+fun jU64(v: JsonValue, key: Text) -> Option<U64> {
+    let obj = match v.asObject() { Some(o) => o, None => return None }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return None }
+    return obj.at(idx).asU64()
+}
+
+fun jI64(v: JsonValue, key: Text) -> Option<I64> {
+    let obj = match v.asObject() { Some(o) => o, None => return None }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return None }
+    return obj.at(idx).asI64()
+}
+
+fun jBool(v: JsonValue, key: Text) -> Bool {
+    let obj = match v.asObject() { Some(o) => o, None => return false }
+    let idx = match obj.indexOf(key) { Some(i) => i, None => return false }
+    return obj.at(idx).asBool().unwrapOr(false)
+}
+
+pub struct BackendWorkerSession {
+    child: Option<Child>
+    readBuf: Buffer
+    nextId: U64
+    pub active: Bool
+}
+
+pub fun emptyBackendWorkerSession() -> BackendWorkerSession {
+    return BackendWorkerSession {
+        child: None,
+        readBuf: Buffer.empty(),
+        nextId: 1,
+        active: false,
+    }
+}
+
+fun readLineFromSession(mut session: BackendWorkerSession) -> Option<String> {
+    loop {
+        // Check if readBuf already has a newline (10)
+        var nlIdx: USize = session.readBuf.len()
+        for i in 0..session.readBuf.len() {
+            if session.readBuf.at(i) == 10 {
+                nlIdx = i
+                break
+            }
+        }
+        if nlIdx < session.readBuf.len() {
+            var lineBuf = Buffer.withCapacity(nlIdx)
+            for i in 0..nlIdx {
+                lineBuf.push(session.readBuf.at(i))
+            }
+            var rem = Buffer.withCapacity(session.readBuf.len() - nlIdx - 1)
+            for i in (nlIdx + 1)..session.readBuf.len() {
+                rem.push(session.readBuf.at(i))
+            }
+            session.readBuf = move rem
+            return match String.fromUtf8(move lineBuf) {
+                Ok(s) => Some(move s)
+                Err(_) => None
+            }
+        }
+        var chunk = Buffer.withCapacity(4096)
+        for _ in 0..4096 {
+            chunk.push(0)
+        }
+        var bytesRead: USize = 0
+        var readOk = false
+        match replace(mut session.child, None) {
+            Some(childVal) => {
+                var c = move childVal
+                var dst = chunk.viewMut()
+                match c.readStdout(mut dst) {
+                    Ok(n) => {
+                        bytesRead = n
+                        readOk = true
+                    }
+                    Err(_) => {}
+                }
+                session.child = Some(move c)
+            }
+            None => {}
+        }
+        if !readOk || bytesRead == 0 {
+            return None
+        }
+        session.readBuf.extendFromSlice(chunk.view().slice(0, bytesRead))
+    }
+}
+
+fun sendJsonRpc(mut session: BackendWorkerSession, payload: Text) -> Option<JsonValue> {
+    var line = String.withCapacity(payload.len() + 1)
+    line.push(payload)
+    line.pushChar('\n')
+    var wroteOk = false
+    match replace(mut session.child, None) {
+        Some(childVal) => {
+            var c = move childVal
+            if c.writeStdinAll(line.asBytes()) is Ok(_) {
+                wroteOk = true
+            }
+            session.child = Some(move c)
+        }
+        None => {}
+    }
+    if !wroteOk {
+        session.active = false
+        return None
+    }
+    let respLine = match readLineFromSession(mut session) {
+        Some(l) => move l
+        None => {
+            session.active = false
+            return None
+        }
+    }
+    match parseJson(respLine.view()) {
+        Ok(v) => return Some(move v)
+        Err(_) => return None
+    }
+}
+
+pub fun spawnBackendWorker(workerPath: Text, modeFlag: Text) -> BackendWorkerSession {
+    if workerPath.len() == 0 {
+        return emptyBackendWorkerSession()
+    }
+    var cmd = Command.new(workerPath)
+    cmd.arg(modeFlag)
+    match cmd.spawn() {
+        Ok(child) => {
+            return BackendWorkerSession {
+                child: Some(move child),
+                readBuf: Buffer.withCapacity(4096),
+                nextId: 1,
+                active: true,
+            }
+        }
+        Err(_) => return emptyBackendWorkerSession()
+    }
+}
+
+pub fun shutdownBackendWorker(mut session: BackendWorkerSession) {
+    if session.active {
+        let _ = sendJsonRpc(mut session, "{{\"id\":0,\"method\":\"shutdown\"}}")
+    }
+    match replace(mut session.child, None) {
+        Some(childVal) => {
+            var c = move childVal
+            let _ = c.closeStdin()
+            let _ = c.wait()
+        }
+        None => {}
+    }
+    session.active = false
+}
+
+/// Compiles a batch of dirty LLVM IR CGUs in parallel inside a single
+/// `zeno-backend-worker --serve` process (0 `clang` spawns).
+pub fun compileIrBatchViaWorker(
+    workerPath: Text,
+    jobs: Vec<WorkerIrJob>,
+    triple: Text,
+    compile: CompileConfig,
+    pic: Bool,
+    workers: USize,
+) -> WorkerBatchOutcome {
+    var session = spawnBackendWorker(workerPath, "--serve")
+    if !session.active {
+        return WorkerBatchOutcome {
+            ok: false,
+            wallNs: 0,
+            cacheWritten: 0,
+            error: String.from("cannot spawn zeno-backend-worker"),
+            units: Vec::<WorkerUnitTiming>.withCapacity(0),
+        }
+    }
+    let thinLto = usesThinLto(compile, triple)
+    let optName = workerOptLevelName(compile.optimization)
+    let id = session.nextId
+    session.nextId += 1
+
+    var w = JsonTextWriter.compact(256 + jobs.len() * 192)
+    w.beginObject()
+    w.putU64("id", id)
+    w.putString("method", "compile_batch")
+    w.putString("triple", triple)
+    w.putString("optLevel", optName)
+    w.putBool("thinLto", thinLto)
+    w.putBool("pic", pic)
+    w.putU64("workers", workers as U64)
+    w.field("jobs")
+    w.beginArray()
+    for i in 0..jobs.len() {
+        let j = jobs.at(i)
+        w.beginObject()
+        w.putU64("unitId", j.unitId as U64)
+        w.putString("irPath", j.irPath.view())
+        w.putString("outPath", j.outPath.view())
+        w.putString("cacheDir", j.cacheDir.view())
+        w.putString("objectKey", j.objectKey.view())
+        w.putBool("emitBitcode", j.emitBitcode)
+        w.putBool("removeIr", j.removeIr)
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    let reqJson = w.finish()
+
+    let respOpt = sendJsonRpc(mut session, reqJson.view())
+    shutdownBackendWorker(mut session)
+
+    let resp = match move respOpt {
+        Some(v) => move v
+        None => {
+            return WorkerBatchOutcome {
+                ok: false,
+                wallNs: 0,
+                cacheWritten: 0,
+                error: String.from("zeno-backend-worker closed unexpectedly"),
+                units: Vec::<WorkerUnitTiming>.withCapacity(0),
+            }
+        }
+    }
+    let ok = jBool(resp, "ok")
+    let wallNs = jU64(resp, "wallNs").unwrapOr(0)
+    let cacheWritten = jU64(resp, "cacheWritten").unwrapOr(0) as USize
+    let errText = jText(resp, "error").unwrapOr(String.empty())
+    var units = Vec::<WorkerUnitTiming>.withCapacity(jobs.len())
+    match resp.asObject() {
+        Some(obj) => {
+            match obj.indexOf("results") {
+                Some(rIdx) => {
+                    match obj.at(rIdx).asArray() {
+                        Some(arr) => {
+                            for i in 0..arr.len() {
+                                let item = arr.at(i)
+                                units.push(WorkerUnitTiming {
+                                    unitId: jU64(item, "unitId").unwrapOr(i as U64) as USize,
+                                    ok: jBool(item, "ok"),
+                                    compileMicros: jU64(item, "compileNs").unwrapOr(0) / 1000,
+                                    cacheWritten: jU64(item, "cacheWritten").unwrapOr(0) as USize,
+                                    error: jText(item, "error").unwrapOr(String.empty()),
+                                })
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return WorkerBatchOutcome {
+        ok: ok,
+        wallNs: wallNs,
+        cacheWritten: cacheWritten,
+        error: move errText,
+        units: move units,
+    }
+}
+
+/// Runs a test harness LLVM IR module via a persistent `--jit-serve` session
+/// (fork-isolated MCJIT in-process, zero clang, zero system linker `ld`).
+pub fun runJitRequestOnSession(
+    mut session: BackendWorkerSession,
+    irPath: Text,
+    runtimeLib: Text,
+    args: Vec<String>,
+) -> WorkerJitOutcome {
+    let id = session.nextId
+    session.nextId += 1
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putU64("id", id)
+    w.putString("method", "jit_run")
+    w.putString("irPath", irPath)
+    w.putString("runtimeLib", runtimeLib)
+    w.field("args")
+    w.beginArray()
+    for i in 0..args.len() {
+        w.string(args.at(i).view())
+    }
+    w.endArray()
+    w.endObject()
+    let reqJson = w.finish()
+    let resp = match sendJsonRpc(mut session, reqJson.view()) {
+        Some(v) => move v
+        None => {
+            return WorkerJitOutcome {
+                ok: false,
+                exitCode: 2,
+                hasSignal: false,
+                signal: 0,
+                totalNs: 0,
+                stdoutText: String.empty(),
+                stderrText: String.empty(),
+                error: String.from("JIT backend worker closed unexpectedly"),
+            }
+        }
+    }
+    let ok = jBool(resp, "ok")
+    let code = I32.truncate(jI64(resp, "exitCode").unwrapOr(2))
+    let sig = I32.truncate(jI64(resp, "signal").unwrapOr(0))
+    return WorkerJitOutcome {
+        ok: ok,
+        exitCode: code,
+        hasSignal: sig != 0,
+        signal: sig,
+        totalNs: jU64(resp, "totalNs").unwrapOr(0),
+        stdoutText: jText(resp, "stdout").unwrapOr(String.empty()),
+        stderrText: jText(resp, "stderr").unwrapOr(String.empty()),
+        error: jText(resp, "error").unwrapOr(String.empty()),
+    }
+}
+
+example workerClientHelpers {
+    expect workerOptLevelName(.O0) == "O0"
+    expect workerOptLevelName(.O2) == "O2"
+    expect workerOptLevelName(.Oz) == "Oz"
+}

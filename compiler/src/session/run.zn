@@ -30,7 +30,13 @@ use zeno.cli.testReport.{
     renderTestMetadata, renderTestReportJson, renderTestReportText, testStatusFailed,
     testStatusPassed, testStatusPending,
 }
-use zeno.backend.link.{executableOutputPath, resolveClangPath}
+use zeno.backend.link.{
+    ensureRuntimeSharedLibPublic, executableOutputPath, resolveClangPath, resolveRuntimeArtifact,
+}
+use zeno.backend.workerClient.{
+    resolveBackendWorkerPath, runJitRequestOnSession, shouldUseJitForTest, shutdownBackendWorker,
+    spawnBackendWorker,
+}
 use zeno.driver.compileConfig.usesThinLto
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultOutputPath,
@@ -58,7 +64,7 @@ use zeno.sema.decls.stageModuleSummaryPublish
 use zeno.sema.parallelCheck.{lowerPendingBodiesLazy, lowerPendingBodiesWithScheduler}
 use zeno.sema.finalize.{finalizeState, packageSemaResult}
 use zeno.sema.prepareDeclarations
-use zeno.session.emit.{compileMultiUnitProduct, compileProduct}
+use zeno.session.emit.{compileMultiUnitProduct, compileProduct, emitTestHarnessIrFile}
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir, snapshotIdForInput}
 use zeno.telemetry.{CompileTelemetry, emitTelemetryStderr, emptyTelemetry, persistScopedTelemetry}
 
@@ -1359,6 +1365,208 @@ fun runTestHarness(
     return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
 }
 
+fun runTestHarnessJit(
+    move entries: Vec<TestCaseEntry>, irPath: Text, runtimeLibPath: Text, workerPath: Text,
+    packageName: Text, options: CliOptions, files: FileTable,
+    mut diagnostics: Vec<Diagnostic>, mut telemetry: CompileTelemetry,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
+) -> I32 {
+    let totalCount = entries.len()
+    var statuses = Vec::<U8>.withCapacity(totalCount)
+    var failureKinds = Vec::<String>.withCapacity(totalCount)
+    var failureMessages = Vec::<String>.withCapacity(totalCount)
+    var failureDetails = Vec::<String>.withCapacity(totalCount)
+    for _ in 0..totalCount {
+        statuses.push(testStatusPending)
+        failureKinds.push(String.empty())
+        failureMessages.push(String.empty())
+        failureDetails.push(String.empty())
+    }
+    var session = spawnBackendWorker(workerPath, "--jit-serve")
+    if !session.active {
+        diagnostics.push(makeError(
+            .CodegenVerificationFailed,
+            "failed to start zeno-backend-worker --jit-serve",
+            "test",
+            "toolchain",
+            zeroSpan(0),
+        ))
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+    }
+    let runStart = Instant.now()
+    var rangeStart: USize = 0
+    while rangeStart < totalCount {
+        var jitArgs = Vec::<String>.withCapacity(2)
+        var startArg = String.from("--zeno-test-start=")
+        startArg.push(usizeToText(rangeStart).view())
+        jitArgs.push(move startArg)
+        var endArg = String.from("--zeno-test-end=")
+        endArg.push(usizeToText(totalCount).view())
+        jitArgs.push(move endArg)
+        let res = runJitRequestOnSession(mut session, irPath, runtimeLibPath, jitArgs)
+        if !res.ok {
+            shutdownBackendWorker(mut session)
+            diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                if res.error.len() > 0 { res.error.view() } else { "JIT test execution failed" },
+                "test",
+                "toolchain",
+                zeroSpan(0),
+            ))
+            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+        }
+        var activeIndex: Option<USize> = None
+        var extraLines = Vec::<String>.withCapacity(16)
+        for line in res.stderrText.view().lines() {
+            match harnessBeginName(line) {
+                Some(name) => {
+                    match findTestIndexByName(entries, name.view()) {
+                        Some(found) => { activeIndex = Some(found) }
+                        None => {}
+                    }
+                }
+                None => {
+                    if line.startsWith("__ZENO_TEST_END__:") {
+                        match activeIndex {
+                            Some(done) => {
+                                let _ = statuses.replaceAt(done, testStatusPassed)
+                                activeIndex = None
+                            }
+                            None => {}
+                        }
+                    } else {
+                        let trimmed = line.trim()
+                        let noisy = trimmed.startsWith("PanicInfo ABI:") ||
+                            trimmed.startsWith("stack frames:") ||
+                            trimmed.startsWith("frame #")
+                        if trimmed.len() > 0 && !noisy && extraLines.len() < 64 {
+                            extraLines.push(String.from(trimmed))
+                        }
+                    }
+                }
+            }
+        }
+        if res.exitCode == 0 && !res.hasSignal {
+            for i in rangeStart..totalCount {
+                if statuses.at(i) == testStatusPending {
+                    let _ = statuses.replaceAt(i, testStatusPassed)
+                }
+            }
+            rangeStart = totalCount
+        } else {
+            for line in res.stdoutText.view().lines() {
+                let trimmed = line.trim()
+                if trimmed.len() > 0 && extraLines.len() < 64 {
+                    extraLines.push(String.from(trimmed))
+                }
+            }
+            var failedIndex = rangeStart
+            match activeIndex {
+                Some(idx) => {
+                    if idx >= rangeStart && idx < totalCount {
+                        failedIndex = idx
+                    }
+                }
+                None => {}
+            }
+            if failedIndex >= totalCount {
+                failedIndex = rangeStart
+            }
+            var statusNote = String.empty()
+            if res.hasSignal {
+                statusNote.push("signal ")
+                statusNote.pushFormat(res.signal)
+            } else {
+                statusNote.push("exit code ")
+                statusNote.pushFormat(res.exitCode)
+            }
+            var message = String.empty()
+            var detail = String.empty()
+            if extraLines.len() > 0 {
+                message = String.from(extraLines.at(0).view())
+                if extraLines.len() > 1 {
+                    detail = joinCapturedLines(extraLines, 1)
+                    detail.pushChar('\n')
+                }
+                detail.push(statusNote.view())
+            } else {
+                var fallback = String.from("example '")
+                fallback.push(entries.at(failedIndex).name.view())
+                fallback.push("' failed")
+                message = move fallback
+                detail = String.from(statusNote.view())
+            }
+            var kind = String.from("panic")
+            if message.view().contains("assertion failed") ||
+                message.view().contains("expect failed") {
+                kind = String.from("assertion")
+            } else if !message.view().contains("panic") && res.hasSignal {
+                kind = String.from("signal")
+            }
+            let _ = statuses.replaceAt(failedIndex, testStatusFailed)
+            let _ = failureKinds.replaceAt(failedIndex, move kind)
+            let _ = failureMessages.replaceAt(failedIndex, move message)
+            let _ = failureDetails.replaceAt(failedIndex, move detail)
+            rangeStart = failedIndex + 1
+        }
+    }
+    shutdownBackendWorker(mut session)
+    for i in 0..totalCount {
+        if statuses.at(i) == testStatusPending {
+            let _ = statuses.replaceAt(i, testStatusPassed)
+        }
+    }
+    let durationNs = runStart.elapsed().nanos
+    let report = TestRunReport {
+        packageName: String.from(packageName),
+        entries: move entries,
+        statuses: move statuses,
+        failureKinds: move failureKinds,
+        failureMessages: move failureMessages,
+        failureDetails: move failureDetails,
+        durationNs: durationNs,
+    }
+    if options.hasReportJson {
+        ensureParentDirectory(options.reportJsonPath.view())
+        let reportText = renderTestReportJson(report)
+        match writeAtomic(options.reportJsonPath.view(), reportText.asBytes()) {
+            Ok(_) => {}
+            Err(_) => {
+                diagnostics.push(makeError(
+                    .CodegenVerificationFailed,
+                    "cannot write test report JSON",
+                    "test",
+                    "io",
+                    zeroSpan(0),
+                ))
+            }
+        }
+    }
+    if options.format == DiagnosticFormat.Text {
+        emitStdoutRaw(renderTestReportText(report, options.input.view()).view(), capture, mut outStdout)
+    }
+    for i in 0..report.entries.len() {
+        if report.statuses.at(i) != testStatusFailed {
+            continue
+        }
+        let entry = report.entries.at(i)
+        var diagMessage = String.from("example '")
+        diagMessage.push(entry.name.view())
+        diagMessage.push("' failed")
+        var diag = makeError(.ContractViolation, diagMessage.view(), "test", "example", entry.span)
+        let failureMessage = report.failureMessages.at(i).view()
+        if failureMessage.len() > 0 {
+            diag.addNote(failureMessage)
+        }
+        let failureDetail = report.failureDetails.at(i).view()
+        if failureDetail.len() > 0 {
+            diag.addNote(failureDetail)
+        }
+        diagnostics.push(move diag)
+    }
+    return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+}
+
 fun writeTestMetadataIfPossible(outputPath: Text, entries: Vec<TestCaseEntry>) {
     let metadataPath = testMetadataPath(outputPath)
     ensureParentDirectory(metadataPath.view())
@@ -1398,6 +1606,71 @@ fun runTestCommand(
             emitStdoutLine(entries.at(i).name.view(), capture, mut outStdout)
         }
         return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+    }
+    let testTriple = package.rootManifest.target.triple.view()
+    if shouldUseJitForTest(options, testTriple) {
+        let workerPath = resolveBackendWorkerPath(options)
+        let clangPath = resolveClangPath(options)
+        let runtimeStatic = resolveRuntimeArtifact(
+            .Hosted,
+            options.programPath.view(),
+            options.compile,
+            testTriple,
+        )
+        let buildRootDir: Text = if layout.buildRoot.len() > 0 { layout.buildRoot.view() } else { "out/dev" }
+        let rtDylibOpt = ensureRuntimeSharedLibPublic(
+            clangPath.view(),
+            testTriple,
+            options.linker.view(),
+            runtimeStatic.view(),
+            buildRootDir,
+            mut diagnostics,
+        )
+        match move rtDylibOpt {
+            Some(rtDylib) => {
+                var jitIrPath = testHarnessOutputPath(
+                    layout.buildRoot.view(),
+                    packageNameCopy.view(),
+                    testTriple,
+                )
+                jitIrPath.push(".jit.ll")
+                let emittedOk = emitTestHarnessIrFile(
+                    options,
+                    package,
+                    move sema,
+                    move preloweredMir,
+                    mut diagnostics,
+                    jitIrPath.view(),
+                    mut telemetry,
+                )
+                if !emittedOk {
+                    let _ = removeFile(jitIrPath.view())
+                    return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+                }
+                if options.explain || options.timings {
+                    eprintln("zeno test-jit engine=libllvm-mcjit objects=0 links=0")
+                }
+                let jitCode = runTestHarnessJit(
+                    move entries,
+                    jitIrPath.view(),
+                    rtDylib.view(),
+                    workerPath.view(),
+                    packageNameCopy.view(),
+                    options,
+                    files,
+                    mut diagnostics,
+                    mut telemetry,
+                    capture,
+                    mut outStdout,
+                    mut outStderr,
+                )
+                let _ = removeFile(jitIrPath.view())
+                return jitCode
+            }
+            None => {
+                return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+            }
+        }
     }
     var testManifest = cloneManifest(package.rootManifest)
     testManifest.target.profile = .Hosted
