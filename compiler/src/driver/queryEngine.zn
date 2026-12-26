@@ -31,7 +31,8 @@ use zeno.driver.depStore.{
 }
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.driver.queryStore.{
-    ColdBodyRow, ColdInstanceRow, DecodedColdShard, HotBodyRow, HotInstanceRow, QueryDepPair,
+    ColdBodyRow, ColdInstanceRow, DecodedColdShard, HotBodyRow, HotInstanceRow, IndexedColdShard,
+    QueryDepPair, loadIndexedColdShard,
     QueryShardDirEntry, RootDeclSnapshot, RootModSnapshot, RootQueryIndex, RootTypeEdge,
     RootUnitRow, appendShardDepEdgesToBuilder, cloneColdBodyRow, cloneColdInstanceRow,
     cloneHotBodyRow, cloneHotInstanceRow, decodeColdQueryShard, decodeHotQueryShard,
@@ -293,6 +294,7 @@ pub struct QuerySession {
     pub queryHotShardsDecoded: USize
     pub queryEffectRowsVisited: USize
     pub queryColdRowsDecoded: USize
+    pub queryColdRowsIndexed: USize
     pub queryColdBytesDecoded: USize
     pub queryColdShardsDecoded: USize
     pub cacheBytesRead: USize
@@ -348,7 +350,8 @@ pub struct QuerySession {
     pub shardBodyRowMap: Vec<Vec<USize>>
     pub shardInstRowMap: Vec<Vec<USize>>
     pub coldShardsLoaded: Vec<Bool>
-    pub coldShardsOk: Vec<Bool>
+    pub coldImageSlots: Vec<USize>
+    pub coldImages: Vec<IndexedColdShard>
     pub coldShards: Vec<DecodedColdShard>
     pub prevModules: Vec<PrevModuleSnapshot>
     pub prevModuleIndex: StringIndexTable
@@ -1350,7 +1353,8 @@ impl QuerySession {
         self.shardBodyRowMap = Vec::<Vec<USize>>.withCapacity(0)
         self.shardInstRowMap = Vec::<Vec<USize>>.withCapacity(0)
         self.coldShardsLoaded = Vec::<Bool>.withCapacity(0)
-        self.coldShardsOk = Vec::<Bool>.withCapacity(0)
+        self.coldImageSlots = Vec::<USize>.empty()
+        self.coldImages = Vec::<IndexedColdShard>.empty()
         self.coldShards = Vec::<DecodedColdShard>.withCapacity(0)
         self.prevModules = Vec::<PrevModuleSnapshot>.withCapacity(0)
         self.prevModuleIndex = StringIndexTable.new(0)
@@ -1830,33 +1834,66 @@ impl QuerySession {
             return false
         }
         if self.coldShardsLoaded.at(shardId) {
-            return self.coldShardsOk.at(shardId)
+            return self.coldImageSlots.at(shardId) != noIdx
         }
         let _ = self.coldShardsLoaded.replaceAt(shardId, true)
         let dir = self.prevShardDirs.at(shardId)
         if dir.coldHash.len() == 0 {
-            let _ = self.coldShardsOk.replaceAt(shardId, false)
             return false
         }
-        match loadColdShardFromDisk(self.cacheDir.view(), dir.coldHash.view()) {
+        match loadIndexedColdShard(self.cacheDir.view(), dir.coldHash.view()) {
             Some((decoded, sz)) => {
                 self.cacheBytesRead += sz
                 self.shardsRead += 1
-                self.queryColdRowsDecoded += decoded.bodies.len() + decoded.instances.len()
                 self.queryColdBytesDecoded += sz
                 self.queryColdShardsDecoded += 1
+                self.queryColdRowsIndexed += decoded.bodies.len() + decoded.instances.len()
                 if decoded.bodies.len() != dir.bodyCount || decoded.instances.len() != dir.instCount {
-                    let _ = self.coldShardsOk.replaceAt(shardId, false)
                     return false
                 }
-                let _ = self.coldShards.replaceAt(shardId, move decoded)
-                let _ = self.coldShardsOk.replaceAt(shardId, true)
+                let _ = self.coldImageSlots.replaceAt(shardId, self.coldImages.len())
+                self.coldImages.push(move decoded)
                 return true
             }
             None => {
-                let _ = self.coldShardsOk.replaceAt(shardId, false)
                 return false
             }
+        }
+    }
+
+    // Returned indices refer to packed rows, not wire slots. Each row is
+    // decoded at most once, including when publication visits an old shard.
+    fun coldRowIndex(mut self, sid: USize, slot: USize, instance: Bool) -> USize {
+        if !self.ensureColdShardLoaded(sid) { return noIdx }
+        let id = self.coldImageSlots.at(sid)
+        let image = self.coldImages.at(id)
+        if instance {
+            if slot >= image.instances.len() { return noIdx }
+            let cached = image.instances.at(slot).cached
+            if cached != 0 { return cached - 1 }
+            match image.instance(slot) {
+                Some(row) => {
+                    let idx = self.coldShards.at(sid).instances.len()
+                    self.coldShards.atMut(sid).instances.push(move row)
+                    self.coldImages.atMut(id).instances.atMut(slot).cached = idx + 1
+                    self.queryColdRowsDecoded += 1
+                    return idx
+                }
+                None => return noIdx
+            }
+        }
+        if slot >= image.bodies.len() { return noIdx }
+        let cached = image.bodies.at(slot).cached
+        if cached != 0 { return cached - 1 }
+        match image.body(slot) {
+            Some(row) => {
+                let idx = self.coldShards.at(sid).bodies.len()
+                self.coldShards.atMut(sid).bodies.push(move row)
+                self.coldImages.atMut(id).bodies.atMut(slot).cached = idx + 1
+                self.queryColdRowsDecoded += 1
+                return idx
+            }
+            None => return noIdx
         }
     }
 
@@ -1866,14 +1903,9 @@ impl QuerySession {
             return None
         }
         let sid = self.hotInsts.at(instIdx).shardId as USize
-        let slot = self.hotInsts.at(instIdx).localSlot as USize
-        if !self.ensureColdShardLoaded(sid) {
-            return None
-        }
+        let slot = self.coldRowIndex(sid, self.hotInsts.at(instIdx).localSlot as USize, true)
+        if slot == noIdx { return None }
         let coldShard = self.coldShards.at(sid)
-        if slot >= coldShard.instances.len() {
-            return None
-        }
         return Some(cloneColdInstanceRow(coldShard.instances.at(slot)))
     }
 
@@ -1901,13 +1933,8 @@ impl QuerySession {
         }
         // Only now lazily open the Cold shard for `rowIndex` to check fine-grained deps.
         let sid = self.hotBodies.at(rowIndex).shardId as USize
-        let slot = self.hotBodies.at(rowIndex).localSlot as USize
-        if !self.ensureColdShardLoaded(sid) {
-            return false
-        }
-        if slot >= self.coldShards.at(sid).bodies.len() {
-            return false
-        }
+        let slot = self.coldRowIndex(sid, self.hotBodies.at(rowIndex).localSlot as USize, false)
+        if slot == noIdx { return false }
         let sigCount = self.coldShards.at(sid).bodies.at(slot).depSigs.len()
         for i in 0..sigCount {
             let k = String.from(self.coldShards.at(sid).bodies.at(slot).depSigs.at(i).key.view())
@@ -2004,13 +2031,8 @@ impl QuerySession {
             }
         }
         let sid = self.hotInsts.at(instIdx).shardId as USize
-        let slot = self.hotInsts.at(instIdx).localSlot as USize
-        if !self.ensureColdShardLoaded(sid) {
-            return false
-        }
-        if slot >= self.coldShards.at(sid).instances.len() {
-            return false
-        }
+        let slot = self.coldRowIndex(sid, self.hotInsts.at(instIdx).localSlot as USize, true)
+        if slot == noIdx { return false }
         let layoutCount = self.coldShards.at(sid).instances.at(slot).argLayouts.len()
         for i in 0..layoutCount {
             let k = String.from(self.coldShards.at(sid).instances.at(slot).argLayouts.at(i).key.view())
@@ -2380,8 +2402,9 @@ impl QuerySession {
                                     continue
                                 }
                                 var differs = true
-                                if self.ensureColdShardLoaded(sid) && slot < self.coldShards.at(sid).bodies.len() {
-                                    match findQueryDepPairHash(self.coldShards.at(sid).bodies.at(slot).depConsts, defId.view()) {
+                                let idxCold = self.coldRowIndex(sid, slot, false)
+                                if idxCold != noIdx {
+                                    match findQueryDepPairHash(self.coldShards.at(sid).bodies.at(idxCold).depConsts, defId.view()) {
                                         Some(prevH) => {
                                             differs = prevH != curConstHash.view()
                                         }
@@ -3357,8 +3380,9 @@ impl QuerySession {
                     let sid = hb.shardId as USize
                     let slot = hb.localSlot as USize
                     var cold = emptyColdBodyRow()
-                    if self.ensureColdShardLoaded(sid) && slot < self.coldShards.at(sid).bodies.len() {
-                        cold = cloneColdBodyRow(self.coldShards.at(sid).bodies.at(slot))
+                    let idxCold = self.coldRowIndex(sid, slot, false)
+                    if idxCold != noIdx {
+                        cold = cloneColdBodyRow(self.coldShards.at(sid).bodies.at(idxCold))
                     } else {
                         return false
                     }
@@ -4151,16 +4175,23 @@ impl QuerySession {
                             oldHotI.push(cloneHotInstanceRow(self.hotInsts.at(gIdx)))
                         }
                     }
-                    let cShard = self.coldShards.at(s)
-                    oldColdB = Vec::<ColdBodyRow>.withCapacity(cShard.bodies.len())
-                    for bi in 0..cShard.bodies.len() {
-                        oldColdB.push(cloneColdBodyRow(cShard.bodies.at(bi)))
+                    oldColdB = Vec::<ColdBodyRow>.withCapacity(oldBodyRows.len())
+                    for bi in 0..oldBodyRows.len() {
+                        let idx = self.coldRowIndex(s, bi, false)
+                        if idx == noIdx { needFullDepRebuild = true
+                            break
+                        }
+                        oldColdB.push(cloneColdBodyRow(self.coldShards.at(s).bodies.at(idx)))
                     }
-                    oldColdI = Vec::<ColdInstanceRow>.withCapacity(cShard.instances.len())
-                    for ii in 0..cShard.instances.len() {
-                        oldColdI.push(cloneColdInstanceRow(cShard.instances.at(ii)))
+                    oldColdI = Vec::<ColdInstanceRow>.withCapacity(oldInstRows.len())
+                    for ii in 0..oldInstRows.len() {
+                        let idx = self.coldRowIndex(s, ii, true)
+                        if idx == noIdx { needFullDepRebuild = true
+                            break
+                        }
+                        oldColdI.push(cloneColdInstanceRow(self.coldShards.at(s).instances.at(idx)))
                     }
-                    hasOldSnap = true
+                    hasOldSnap = !needFullDepRebuild
                 } else {
                     needFullDepRebuild = true
                 }
@@ -5173,7 +5204,7 @@ fun loadShardedQueryCache(mut session: QuerySession) {
     var shardBodyMap = Vec::<Vec<USize>>.withCapacity(sc)
     var shardInstMap = Vec::<Vec<USize>>.withCapacity(sc)
     var coldLoaded = Vec::<Bool>.withCapacity(sc)
-    var coldOk = Vec::<Bool>.withCapacity(sc)
+    var coldSlots = Vec::<USize>.withCapacity(sc)
     var coldShards = Vec::<DecodedColdShard>.withCapacity(sc)
 
     for s in 0..sc {
@@ -5219,7 +5250,7 @@ fun loadShardedQueryCache(mut session: QuerySession) {
         shardBodyMap.push(move bMap)
         shardInstMap.push(move iMap)
         coldLoaded.push(false)
-        coldOk.push(false)
+        coldSlots.push(noIdx)
         coldShards.push(DecodedColdShard {
             bodies: Vec::<ColdBodyRow>.withCapacity(0),
             instances: Vec::<ColdInstanceRow>.withCapacity(0),
@@ -5237,7 +5268,8 @@ fun loadShardedQueryCache(mut session: QuerySession) {
     session.shardBodyRowMap = move shardBodyMap
     session.shardInstRowMap = move shardInstMap
     session.coldShardsLoaded = move coldLoaded
-    session.coldShardsOk = move coldOk
+    session.coldImageSlots = move coldSlots
+    session.coldImages = Vec::<IndexedColdShard>.empty()
     session.coldShards = move coldShards
     session.prevModules = move prevMods
     session.prevModuleIndex = move prevModIdx
@@ -5443,6 +5475,7 @@ pub fun beginQuerySessionInCacheWithDigest(
         queryHotShardsDecoded: 0,
         queryEffectRowsVisited: 0,
         queryColdRowsDecoded: 0,
+        queryColdRowsIndexed: 0,
         queryColdBytesDecoded: 0,
         queryColdShardsDecoded: 0,
         cacheBytesRead: 0,
@@ -5496,7 +5529,8 @@ pub fun beginQuerySessionInCacheWithDigest(
         shardBodyRowMap: Vec::<Vec<USize>>.withCapacity(0),
         shardInstRowMap: Vec::<Vec<USize>>.withCapacity(0),
         coldShardsLoaded: Vec::<Bool>.withCapacity(0),
-        coldShardsOk: Vec::<Bool>.withCapacity(0),
+        coldImageSlots: Vec::<USize>.empty(),
+        coldImages: Vec::<IndexedColdShard>.empty(),
         coldShards: Vec::<DecodedColdShard>.withCapacity(0),
         prevModules: Vec::<PrevModuleSnapshot>.withCapacity(0),
         prevModuleIndex: StringIndexTable.new(0),
