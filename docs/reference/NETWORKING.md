@@ -35,9 +35,9 @@
 
 | 平台 | 选用后端 | 备选方案对比与取舍说明 |
 | --- | --- | --- |
-| **macOS** | `kqueue`（`EVFILT_READ` / `EVFILT_WRITE` + `EV_CLEAR` 边缘触发、`EVFILT_USER` 跨线程唤醒、`SO_NOSIGPIPE`） | 最优原生后端。套接字在首次注册时一次性同时挂载读写边缘事件，稳态收发不产生额外的 `kevent` 注册系统调用；`kevent` 批量收割最多 64 条事件。 |
-| **Linux** | `epoll`（`epoll_create1(EPOLL_CLOEXEC)` + `EPOLLET \| EPOLLIN \| EPOLLOUT \| EPOLLRDHUP`、`eventfd`、`accept4(SOCK_NONBLOCK \| SOCK_CLOEXEC)`、`MSG_NOSIGNAL`） | **为什么不以原始 `io_uring` 作为当前主路径**：(1) 纯 Zeno 运行时无 `liburing` 依赖，原始 `io_uring` 系统调用涉及随内核演进的环形内存结构布局与内存屏障；(2) 容器与 CI 沙箱（如 seccomp 默认策略）常禁用 `io_uring_setup`；(3) 最关键的是 `io_uring` 的 Proactor 模式在 Future 被同步 `drop`（取消）时内核仍持有用户缓冲区指针，若不引入额外内核取消等待或中转缓冲池会引发释放后写入（UAF）。边缘触发 `epoll` 配合 `SocketSlot` 代际句柄表支持 O(1) 原子取消、零缓冲锁定与零稳态 `epoll_ctl` 开销。`ReactorBackend` 契约保留清晰分层，后续可在提供注册缓冲池后再按需加入可选 `io_uring` 后端。 |
-| **Windows** | **IOCP**（`CreateIoCompletionPort` + `GetQueuedCompletionStatusEx` 批量收割 + `PostQueuedCompletionStatus` 唤醒 + `CancelIoEx` 取消 + `AcceptEx` / `ConnectEx` / `WSARecv` / `WSASend` / `WSARecvFrom` / `WSASendTo`） | **避免 `select`/`WSAPoll` 热路径**：`select` 受 `FD_SETSIZE` 限制，`WSAPoll` 扩展性与连接错误语义存在已知缺陷。本设计全部采用公开、文档化的 Win32/Winsock2 IOCP API（不使用未公开 `NtDeviceIoControlFile` / `AFD_POLL`）：(1) 所有套接字设 `FIONBIO = 1`，热路径优先执行非阻塞 `recv`/`send`/`accept`/`recvfrom`/`sendto`，就绪时零 IOCP 往返；(2) TCP `read` 遇到 `WSAEWOULDBLOCK` 时投递**零字节 `WSARecv`**，只借 IOCP 触发可读通知而不锁定用户缓冲区，唤醒后直接非阻塞读入调用方 `Buffer`；(3) `accept`/`connect` 与处于背压/挂起中的 `WSASend`/`WSARecvFrom`/`WSASendTo` 使用内嵌于 `NetSocket` 或由重叠 I/O 持有引用计数的 `OVERLAPPED` 槽与缓冲凭证，确保即使 Future 提前取消并调用 `CancelIoEx`，相关内存也严格延迟到 `GetQueuedCompletionStatusEx` 收割完成包后才释放，彻底杜绝 UAF。 |
+| **macOS** | `kqueue`（`EVFILT_READ` / `EVFILT_WRITE` + `EV_CLEAR` 边缘触发、`EVFILT_USER` 跨线程唤醒、`SO_NOSIGPIPE`） | 最优原生后端。套接字在首次注册时一次性同时挂载读写边缘事件，稳态收发不产生额外的 `kevent` 注册系统调用；每个 Reactor 分片预分配可复用缓冲区，单次 `kevent` 批量收割最多 128 条事件且零栈清零开销。 |
+| **Linux** | `epoll`（`epoll_create1(EPOLL_CLOEXEC)` + `EPOLLET \| EPOLLIN \| EPOLLOUT \| EPOLLRDHUP`、`eventfd`、`accept4(SOCK_NONBLOCK \| SOCK_CLOEXEC)`、`MSG_NOSIGNAL`） | **为什么不以原始 `io_uring` 作为当前主路径**：(1) 纯 Zeno 运行时无 `liburing` 依赖，原始 `io_uring` 系统调用涉及随内核演进的环形内存结构布局与内存屏障；(2) 容器与 CI 沙箱（如 seccomp 默认策略）常禁用 `io_uring_setup`；(3) 最关键的是 `io_uring` 的 Proactor 模式在 Future 被同步 `drop`（取消）时内核仍持有用户缓冲区指针，若不引入额外内核取消等待或中转缓冲池会引发释放后写入（UAF）。边缘触发 `epoll` 配合 `SocketSlot` 代际句柄表与就绪标志双检支持 O(1) 原子取消、零缓冲锁定、每挂起 1 次 syscall 与零稳态 `epoll_ctl` 开销。`ReactorBackend` 契约保留清晰分层，后续可在提供注册缓冲池后再按需加入可选 `io_uring` 后端。 |
+| **Windows** | **IOCP**（`CreateIoCompletionPort` + `GetQueuedCompletionStatusEx` 批量收割 + `PostQueuedCompletionStatus` 唤醒 + `CancelIoEx` 取消 + `AcceptEx` / `ConnectEx` / `WSARecv` / `WSASend` / `WSARecvFrom` / `WSASendTo`） | **避免 `select`/`WSAPoll` 热路径**：`select` 受 `FD_SETSIZE` 限制，`WSAPoll` 扩展性与连接错误语义存在已知缺陷。本设计全部采用公开、文档化的 Win32/Winsock2 IOCP API（不使用未公开 `NtDeviceIoControlFile` / `AFD_POLL`）：(1) 所有套接字设 `FIONBIO = 1`，热路径优先执行非阻塞 `recv`/`send`/`accept`/`recvfrom`/`sendto`，就绪时零 IOCP 往返；(2) TCP `read` 遇到 `WSAEWOULDBLOCK` 时投递**零字节 `WSARecv`**，只借 IOCP 触发可读通知而不锁定用户缓冲区，唤醒后直接非阻塞读入调用方 `Buffer`；(3) `accept`/`connect` 与处于背压/挂起中的 `WSASend`（64 KiB 懒分配中转缓冲）/`WSARecvFrom`/`WSASendTo` 使用内嵌于 `NetSocket` 的 `OVERLAPPED` 槽与双引用计数（`sockRefs` 控制同步关句柄，`sockTotalRefs` 保护在途重叠 I/O 至 IOCP 完成包收割完毕）及 `opCancelling` 取消状态机，彻底杜绝 UAF、双重释放与取消后槽位错乱。 |
 
 ### 2.3 懒启动每执行器多 Reactor 分片与定时器集成
 
@@ -45,7 +45,7 @@
 - **懒初始化**：纯计算型 `Executor` 不预先创建 Reactor 线程或内核事件句柄；仅当首次有异步套接字注册或定时器调度时，才通过双检原子状态与调度器生命周期锁惰性初始化 `ioReactors` 个 Reactor 分片（默认 `1`，可通过 `Executor.withConfig` / `Executor.withIoReactors` 配置）。
 - **分片与无全局锁**：
   - 套接字创建后在首次异步轮询时通过原子轮询计数器绑定到某个 Reactor 分片；`TcpListener` 接受的每个子连接按全局分片轮询独立分配分片，天然将连接负载均衡到所有 Reactor。
-  - 每个 Reactor 分片拥有独立 OS 事件句柄、独立跨线程唤醒通道、独立最小堆定时器与分片局部提交锁，热路径跨分片零锁竞争。
+  - 每个 Reactor 分片拥有独立 OS 事件句柄、独立跨线程唤醒通道、独立预分配事件缓冲区、独立最小堆定时器与分片局部锁，且在无到期定时器时完全跳过定时器锁与时钟系统调用；`poolStop` 与 `poolNextRoundRobin` 按 64 字节缓存行隔离，热路径跨分片零锁竞争。
   - 调度定时器时，仅当新截止时间早于当前分片已知的 `earliestDeadline` 才触发跨线程唤醒系统调用，避免高频超时注册导致的唤醒风暴。
 - **统一收尾**：调度器最后一个引用释放置位 `schedShutdown` 时，向所有已启动的 Reactor 分片发送唤醒信号；Reactor 线程清理全部挂起定时器、释放 OS 事件句柄并同 worker 一道通过 `schedWorkersAlive` 计数协同回收调度器，绝不泄漏线程或句柄。
 
@@ -65,8 +65,8 @@
 
 - **数字地址零系统调用**：`lookupHost`、`lookupHostBlocking`、`Resolver.resolve`、`Resolver.resolveBlocking`、`connectHost` 与 `connectHostBlocking` 在输入为合法 IPv4/IPv6 字面量时直接通过 `core.net.IpAddr.parse` 构造结果，不触发阻塞池投递或系统调用。
 - **主机名解析**：通过 `getaddrinfo` 保持宿主 NSS、`/etc/hosts`、mDNS 与系统缓存语义；异步入口通过 `std.task.offload` 在当前执行器的 `blocking` 池运行，不阻塞 async worker。
-- **无全局锁显式缓存**：提供显式 `Resolver` 对象（自带分实例 `Mutex` 与可配置 TTL 缓存），不引入进程级全局 DNS 锁。
-- **多地址尝试**：`connectHost` / `connectHostBlocking` 将解析结果按 IPv6/IPv4 交错重排（RFC 8305 风格 `orderAddressesHappyEyeballs`）；异步版本对每个候选地址按 `250ms` 超时窗口依次发起 `TcpStream.connectTimeout` 尝试，返回首个成功连接。
+- **无全局锁显式有界缓存**：提供显式 `Resolver` 对象（按主机名去重缓存，自带分实例 `Mutex`、可配置 TTL 与最大容量上限及过期清扫，支持 `Resolver.withCapacity`），不引入进程级全局 DNS 锁。
+- **多地址并发竞速**：`connectHost` / `connectHostBlocking` 将解析结果按 IPv6/IPv4 交错重排（RFC 8305 风格 `orderAddressesHappyEyeballs`）；异步版本通过零协程 `HappyEyeballsConnectFuture` 以 `250ms` 交错间隔**并发竞速**发起连接（保留在途主连接，避免误杀高 RTT 健康连接），首个成功连接胜出并自动取消释放其余候选连接。
 
 ---
 
@@ -103,7 +103,7 @@
 | `runtime.net.socketCreate` / `socketCreateUnix` / `socketPair` / `socketRetain` / `socketRelease` / `socketClose` | 套接字分配、引用计数、同步关句柄与释放 |
 | `runtime.net.socketBind` / `socketListen` / `socketAccept` / `socketConnect` / `socketShutdown` / `socketWaitReady` | 连接建立、监听、接受、半关闭与同步等待 |
 | `runtime.net.socketRead` / `socketWrite` / `socketWriteVectored` / `socketRecvFrom` / `socketSendTo` | 同步/非阻塞数据与数据报收发（`flags = 1` 支持 peek） |
-| `runtime.net.socketPollRead` / `socketPollWrite` / `socketPollAccept` / `socketPollUnixAccept` / `socketPollConnect` / `socketPollRecvFrom` / `socketPollSendTo` / `socketCancelOp` | 统一操作级异步 I/O 与 Waker 登记/取消 |
+| `runtime.net.socketPollRead` / `socketPollWrite` / `socketPollWriteVectored` / `socketPollAccept` / `socketPollUnixAccept` / `socketPollConnect` / `socketPollRecvFrom` / `socketPollSendTo` / `socketCancelOp` | 统一操作级异步 I/O 与 Waker 登记/取消 |
 | `runtime.net.socketSetOption` / `socketGetOption` / `socketLocalAddr` / `socketPeerAddr` / `socketTakeError` / `socketJoinMulticastV4` / `socketLeaveMulticastV4` / `socketJoinMulticastV6` / `socketLeaveMulticastV6` | 集中式套接字选项（含 linger 与内嵌原子超时）、地址查询与多播组成员管理 |
 | `runtime.net.socketUnixBind` / `socketUnixConnect` / `socketUnixAccept` / `socketUnixLocalAddr` / `socketUnixPeerAddr` | Unix Domain Socket 生命周期（Windows 返回 `Unsupported`） |
 | `runtime.net.resolveHost` / `dnsListFree` | 系统 DNS 解析与结果释放 |

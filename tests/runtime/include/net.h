@@ -183,6 +183,14 @@ ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_poll_write(
     size_t *out_written)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketPollWrite");
 
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_poll_write_vectored(
+    zeno_runtime_net_socket *socket,
+    const zeno_runtime_io_vec *iov,
+    size_t iov_count,
+    uint64_t waker_token,
+    size_t *out_written)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketPollWriteVectored");
+
 ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_poll_accept(
     zeno_runtime_net_socket *socket,
     uint64_t waker_token,

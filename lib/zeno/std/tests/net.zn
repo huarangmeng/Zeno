@@ -14,7 +14,7 @@ use std.net.{
 }
 use std.path.PathBuf
 use std.sync.{Atomic, AtomicUsize}
-use std.task.{Executor, Scope, TaskError}
+use std.task.{Executor, Scope, TaskError, spawn}
 use std.temp.TempDir
 use std.test.assertEq
 use std.thread.Thread
@@ -839,12 +839,121 @@ example ipv6LoopbackConditionalAndDnsResolver {
     expect first.len() >= 1
     let second = mustOk(resolver.resolveBlocking("localhost", 80u16))
     assertEq(second.len(), first.len())
+    // Host-keyed cache reuses the cached host record while honoring the newly requested port.
+    let diffPort = mustOk(resolver.resolveBlocking("localhost", 443u16))
+    assertEq(diffPort.len(), first.len())
+    assertEq(diffPort.at(0).port(), 443u16)
     resolver.clear()
+
+    // Bounded capacity resolver still serves repeated queries cleanly.
+    let bounded = Resolver.withCapacity(Duration.fromSecs(30), 1)
+    let b1 = mustOk(bounded.resolveBlocking("localhost", 8080u16))
+    assertTrue(b1.len() >= 1)
+    assertEq(b1.at(0).port(), 8080u16)
+    let b2 = mustOk(bounded.resolveBlocking("localhost", 9090u16))
+    assertEq(b2.at(0).port(), 9090u16)
 
     let lHost = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
     let port = mustOk(lHost.localAddr()).port()
     let executor = mustTaskOk(Executor.withWorkerCount(2))
     let res = executor.run(runConnectHostPair(move lHost, port))
+    expect res is Ok(Ok(()))
+}
+
+struct VectoredWriteTwoFuture<W> {
+    stream: Option<W>
+    partA: Buffer
+    partB: Buffer
+}
+
+impl<W: AsyncWriter> Future<Result<(USize, W), IoError>> for VectoredWriteTwoFuture<W> {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<(USize, W), IoError>> {
+        let taken = replace(mut self.stream, None)
+        var s = match move taken {
+            Some(v) => move v
+            None => {
+                let err: Result<(USize, W), IoError> = Err(IoError.Closed)
+                return .Ready(move err)
+            }
+        }
+        var segs: Array<Bytes, 2> = [self.partA.view(), self.partB.view()]
+        match s.pollWriteVectored(mut cx, segs.view()) {
+            .Pending => {
+                self.stream = Some(move s)
+                return .Pending
+            }
+            .Ready(Ok(n)) => {
+                let ok: Result<(USize, W), IoError> = Ok((n, move s))
+                return .Ready(move ok)
+            }
+            .Ready(Err(e)) => {
+                let err: Result<(USize, W), IoError> = Err(e)
+                return .Ready(move err)
+            }
+        }
+    }
+}
+
+async fun runCancelReuseAndVectored(move listener: TcpListener, addr: SocketAddr) -> Result<Unit, IoError> {
+    // 1. Cancel an in-flight accept via timeout, then immediately accept a real client.
+    match await timeout(Duration.fromMillis(20), listener.accept()) {
+        Err(_) => {}
+        Ok(_) => return Err(IoError.Other)
+    }
+
+    let cTask = spawn(TcpStream.connect(addr))
+    let (sRaw, _) = await listener.accept()?
+    var server = move sRaw
+    let clientRes = match await cTask {
+        Ok(r) => move r
+        Err(_) => return Err(IoError.Other)
+    }
+    var client = clientRes?
+
+    // 2. Cancel an in-flight read via timeout, then immediately read real vectored payload.
+    match await timeout(Duration.fromMillis(20), server.read(Buffer.withCapacity(32))) {
+        Err(_) => {}
+        Ok(_) => return Err(IoError.Other)
+    }
+
+    let (wn, nextClient) = await VectoredWriteTwoFuture {
+        stream: Some(move client),
+        partA: makeBufferFromText("vec-"),
+        partB: makeBufferFromText("async"),
+    }?
+    let _ = move nextClient
+    assertTrue(wn > 0 && wn <= 9)
+
+    var got = Buffer.withCapacity(16)
+    var total: USize = 0
+    while total < wn {
+        let (rnRes, nextBuf) = await server.read(Buffer.withCapacity(16))
+        let rn = rnRes?
+        if rn == 0 {
+            break
+        }
+        var k: USize = 0
+        while k < rn {
+            got.push(nextBuf.at(k))
+            k += 1
+        }
+        total += rn
+    }
+    assertEq(total, wn)
+    let expected = "vec-async".asBytes()
+    var j: USize = 0
+    while j < wn {
+        assertEq(got.at(j), expected.at(j))
+        j += 1
+    }
+    return Ok(())
+}
+
+example asyncCancelReuseAndVectoredWrite {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runCancelReuseAndVectored(move listener, addr))
     expect res is Ok(Ok(()))
 }
 

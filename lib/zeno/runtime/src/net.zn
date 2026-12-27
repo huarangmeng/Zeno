@@ -39,6 +39,7 @@ use runtime.sys.status.{
 use runtime.sys.sync.{
     destroyMutexStorage, initMutexStorage, lockMutex, syncOk, unlockMutex,
 }
+use runtime.sys.thread.yieldThread
 use runtime.sys.types.{
     RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
 }
@@ -86,7 +87,7 @@ const sockPool: ISize = 40
 const sockSched: ISize = 48
 const sockShardIndex: ISize = 56
 const sockToken: ISize = 64
-const sockPendingIo: ISize = 72
+const sockTotalRefs: ISize = 72
 const sockReadTimeoutNanos: ISize = 80
 const sockWriteTimeoutNanos: ISize = 88
 const sockOpMutex: ISize = 128
@@ -119,8 +120,9 @@ const sockStateClosed: U64 = 1u64
 const opIdle: U64 = 0u64
 const opPending: U64 = 1u64
 const opCompleted: U64 = 2u64
+const opCancelling: U64 = 3u64
 
-const winStreamAuxSize: USize = 8192
+const winStreamAuxSize: USize = 65536
 const winDgramAuxSize: USize = 65536
 
 @Pure @NoAlloc @NoPanic @Total
@@ -177,10 +179,15 @@ fun ensureDispatcherRegistered() {
 @NoAlloc @NoPanic
 fun sockTableLockAcquire() {
     let lock = addressOfMut::<U64>(mut sockSlotTableLock)
+    var spins: USize = 0
     while true {
         let res = atomicCompareExchangeU64(lock, 0u64, 1u64)
         if res.0 {
             return
+        }
+        spins +%= 1
+        if (spins & 63) == 0 {
+            let _ = yieldThread()
         }
     }
 }
@@ -342,8 +349,13 @@ fun retireSocketSlot(token: U64) {
             break
         }
     }
+    var spins: USize = 0
     while (atomicLoadU64(ptrAsConst(gateSlot)) & sockSlotReadersMask) != 0u64 {
         // Wait briefly for an active reactor dispatch call to finish reading this slot.
+        spins +%= 1
+        if (spins & 63) == 0 {
+            let _ = yieldThread()
+        }
     }
     writeAtomicWord(slot, sockSlotPtr, 0u64)
     pushSockFreeIndex(indexPlus)
@@ -413,6 +425,17 @@ fun closeNativeHandleIfOpen(sock: CPointer<U8>) -> I32 {
     return st
 }
 
+fun retainTotalSocketRef(sock: CPointer<U8>) {
+    let _ = atomicFetchAddU64(fieldSlot(sock, sockTotalRefs), 1u64)
+}
+
+fun releaseTotalSocketRef(sock: CPointer<U8>) {
+    let prev = atomicFetchSubU64(fieldSlot(sock, sockTotalRefs), 1u64)
+    if prev == 1u64 {
+        destroyNetSocket(sock)
+    }
+}
+
 fun allocateNetSocket(nativeHandle: U64, family: U32, kind: U32) -> CPointer<U8> {
     if nativeHandle == 0u64 {
         return nullPtr::<U8>()
@@ -427,6 +450,7 @@ fun allocateNetSocket(nativeHandle: U64, family: U32, kind: U32) -> CPointer<U8>
         return nullPtr::<U8>()
     }
     writeWord(sock, sockRefs, 1u64)
+    writeWord(sock, sockTotalRefs, 1u64)
     writeWord(sock, sockState, sockStateOpen)
     writeWord(sock, sockHandle, nativeHandle)
     writeWord(sock, sockKind, kind as U64)
@@ -507,13 +531,28 @@ fun finishIocpCompletion(sock: CPointer<U8>, op: CPointer<U8>, ev: ReactorEvent)
     }
     writeWord(op, opIoStatus, st as U64)
     writeWord(op, opBytesTx, ev.bytesTransferred as U64)
-    writeAtomicWord(op, opFlags, opCompleted)
-    wakeOp(op)
-
-    let rem = atomicFetchSubU64(fieldSlot(sock, sockPendingIo), 1u64)
-    if rem == 1u64 && readAtomicWord(sock, sockRefs) == 0u64 {
-        destroyNetSocket(sock)
+    let flagsSlot = fieldSlot(op, opFlags)
+    while true {
+        let cur = atomicLoadU64(ptrAsConst(flagsSlot))
+        if cur == opCancelling {
+            let acc = atomicExchangeU64(fieldSlot(op, opAcceptHandle), 0u64)
+            if acc != 0u64 {
+                let _ = closeSocket(acc)
+            }
+            let cas = atomicCompareExchangeU64(flagsSlot, opCancelling, opIdle)
+            if cas.0 {
+                wakeOp(op)
+                break
+            }
+        } else {
+            let cas = atomicCompareExchangeU64(flagsSlot, cur, opCompleted)
+            if cas.0 {
+                wakeOp(op)
+                break
+            }
+        }
     }
+    releaseTotalSocketRef(sock)
 }
 
 fun socketEventDispatcher(evPtr: CPointer<U8>) {
@@ -702,15 +741,8 @@ pub fun netSocketRelease(socket: CPointer<U8>) {
     if prev != 1u64 {
         return
     }
-    let _ = closeNativeHandleIfOpen(sockPtrOrSelf(socket))
-    if readAtomicWord(socket, sockPendingIo) == 0u64 {
-        destroyNetSocket(socket)
-    }
-}
-
-@Pure @NoAlloc @NoPanic @Total
-fun sockPtrOrSelf(p: CPointer<U8>) -> CPointer<U8> {
-    return p
+    let _ = closeNativeHandleIfOpen(socket)
+    releaseTotalSocketRef(socket)
 }
 
 /// Synchronously closes the OS descriptor of `socket` and wakes any pending async ops.
@@ -1231,7 +1263,13 @@ pub fun netSocketPollRead(
     if reactorIsCompletionBased() {
         let isDgram = readWord(socket, sockKind) == 3u64
         let state = readAtomicWord(rop, opFlags)
-        if state == opPending {
+        if state == opCancelling {
+            writeAtomicWord(rop, opWaker, wakerToken)
+            if readAtomicWord(rop, opFlags) == opCancelling {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(rop, opFlags) == opPending {
             writeAtomicWord(rop, opWaker, wakerToken)
             if readAtomicWord(rop, opFlags) != opCompleted {
                 return statusWouldBlock
@@ -1275,7 +1313,7 @@ pub fun netSocketPollRead(
             }
             writeAtomicWord(rop, opWaker, wakerToken)
             writeAtomicWord(rop, opFlags, opPending)
-            let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+            retainTotalSocketRef(socket)
             subSt = submitRecvFrom(
                 handle,
                 aux,
@@ -1287,32 +1325,52 @@ pub fun netSocketPollRead(
         } else {
             writeAtomicWord(rop, opWaker, wakerToken)
             writeAtomicWord(rop, opFlags, opPending)
-            let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+            retainTotalSocketRef(socket)
             subSt = submitReadReady(handle, ptrByteAdd(rop, opOverlapped))
         }
         if subSt != statusOk {
-            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
             writeAtomicWord(rop, opFlags, opIdle)
             writeAtomicWord(rop, opWaker, 0u64)
+            releaseTotalSocketRef(socket)
             return subSt
         }
         return statusWouldBlock
     }
 
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(rop, opFlags, 0u64)
+    }
     let firstSt = recvSocket(handle, buf, len, flags, outRead)
     if firstSt != statusWouldBlock {
         return firstSt
     }
-    let bindSt = ensureSocketBound(socket)
-    if bindSt != statusOk {
-        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(rop, opFlags, 0u64)
     }
     writeAtomicWord(rop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(rop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(rop, opFlags, 0u64)
     let secondSt = recvSocket(handle, buf, len, flags, outRead)
     if secondSt != statusWouldBlock {
         writeAtomicWord(rop, opWaker, 0u64)
+        return secondSt
     }
-    return secondSt
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
+    }
+    return statusWouldBlock
 }
 
 /// Non-blocking write that registers `wakerToken` with the reactor upon `WouldBlock`.
@@ -1346,7 +1404,13 @@ pub fun netSocketPollWrite(
     let wop = writeOpPtr(socket)
     if reactorIsCompletionBased() {
         let state = readAtomicWord(wop, opFlags)
-        if state == opPending {
+        if state == opCancelling {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) == opCancelling {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(wop, opFlags) == opPending {
             writeAtomicWord(wop, opWaker, wakerToken)
             if readAtomicWord(wop, opFlags) != opCompleted {
                 return statusWouldBlock
@@ -1381,31 +1445,183 @@ pub fun netSocketPollWrite(
         ptrCopyNonOverlapping::<U8>(data, aux, copyLen)
         writeAtomicWord(wop, opWaker, wakerToken)
         writeAtomicWord(wop, opFlags, opPending)
-        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        retainTotalSocketRef(socket)
         let subSt = submitWrite(handle, ptrAsConst(aux), U32.truncate(copyLen), ptrByteAdd(wop, opOverlapped))
         if subSt != statusOk {
-            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
             writeAtomicWord(wop, opFlags, opIdle)
             writeAtomicWord(wop, opWaker, 0u64)
+            releaseTotalSocketRef(socket)
             return subSt
         }
         return statusWouldBlock
     }
 
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(wop, opFlags, 0u64)
+    }
     let firstSt = sendSocket(handle, data, len, outWritten)
     if firstSt != statusWouldBlock {
         return firstSt
     }
-    let bindSt = ensureSocketBound(socket)
-    if bindSt != statusOk {
-        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(wop, opFlags, 0u64)
     }
     writeAtomicWord(wop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(wop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(wop, opFlags, 0u64)
     let secondSt = sendSocket(handle, data, len, outWritten)
     if secondSt != statusWouldBlock {
         writeAtomicWord(wop, opWaker, 0u64)
+        return secondSt
     }
-    return secondSt
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
+    return statusWouldBlock
+}
+
+/// Non-blocking vectored write that registers `wakerToken` with the reactor upon `WouldBlock`.
+@Export("runtime.net.socketPollWriteVectored") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollWriteVectored(
+    socket: CPointer<U8>,
+    iov: CConstPointer<RuntimeIoVec>,
+    iovCount: USize,
+    wakerToken: U64,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    if iovCount == 0 {
+        return statusOk
+    }
+    if isNullConst::<RuntimeIoVec>(iov) {
+        return statusInvalidArgument
+    }
+
+    let wop = writeOpPtr(socket)
+    if reactorIsCompletionBased() {
+        let state = readAtomicWord(wop, opFlags)
+        if state == opCancelling {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) == opCancelling {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(wop, opFlags) == opPending {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(wop, opFlags) == opCompleted {
+            writeAtomicWord(wop, opFlags, opIdle)
+            let ioSt = I32.truncate(readWord(wop, opIoStatus))
+            let tx = readWord(wop, opBytesTx) as USize
+            if ioSt != statusOk {
+                return ioSt
+            }
+            ptrWrite::<USize>(outWritten, tx)
+            return statusOk
+        }
+        let fastSt = writeVectoredSocket(handle, iov, iovCount, outWritten)
+        if fastSt != statusWouldBlock {
+            return fastSt
+        }
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        let aux = ensureAuxBuffer(wop, winStreamAuxSize)
+        if isNull::<U8>(aux) {
+            return statusOutOfMemory
+        }
+        var copied: USize = 0
+        var idx: USize = 0
+        while idx < iovCount && copied < winStreamAuxSize {
+            let entry = ptrReadMut::<RuntimeIoVec>(ptrAdd(ptrCast::<U8, RuntimeIoVec>(ptrFromAddr::<U8>(constPtrAddr::<RuntimeIoVec>(iov))), idx))
+            if entry.length > 0 && !isNullConst::<U8>(entry.data) {
+                var take = entry.length
+                let rem = winStreamAuxSize -% copied
+                if take > rem {
+                    take = rem
+                }
+                ptrCopyNonOverlapping::<U8>(entry.data, ptrByteAdd(aux, copied as ISize), take)
+                copied +%= take
+            }
+            idx +%= 1
+        }
+        if copied == 0 {
+            return statusOk
+        }
+        writeAtomicWord(wop, opWaker, wakerToken)
+        writeAtomicWord(wop, opFlags, opPending)
+        retainTotalSocketRef(socket)
+        let subSt = submitWrite(handle, ptrAsConst(aux), U32.truncate(copied), ptrByteAdd(wop, opOverlapped))
+        if subSt != statusOk {
+            writeAtomicWord(wop, opFlags, opIdle)
+            writeAtomicWord(wop, opWaker, 0u64)
+            releaseTotalSocketRef(socket)
+            return subSt
+        }
+        return statusWouldBlock
+    }
+
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(wop, opFlags, 0u64)
+    }
+    let firstSt = writeVectoredSocket(handle, iov, iovCount, outWritten)
+    if firstSt != statusWouldBlock {
+        return firstSt
+    }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(wop, opFlags, 0u64)
+    }
+    writeAtomicWord(wop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(wop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(wop, opFlags, 0u64)
+    let secondSt = writeVectoredSocket(handle, iov, iovCount, outWritten)
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return secondSt
+    }
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
+    return statusWouldBlock
 }
 
 /// Non-blocking accept that registers `wakerToken` with the reactor upon `WouldBlock`.
@@ -1433,7 +1649,13 @@ pub fun netSocketPollAccept(
 
     if reactorIsCompletionBased() {
         let state = readAtomicWord(rop, opFlags)
-        if state == opPending {
+        if state == opCancelling {
+            writeAtomicWord(rop, opWaker, wakerToken)
+            if readAtomicWord(rop, opFlags) == opCancelling {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(rop, opFlags) == opPending {
             writeAtomicWord(rop, opWaker, wakerToken)
             if readAtomicWord(rop, opFlags) != opCompleted {
                 return statusWouldBlock
@@ -1442,8 +1664,7 @@ pub fun netSocketPollAccept(
         if readAtomicWord(rop, opFlags) == opCompleted {
             writeAtomicWord(rop, opFlags, opIdle)
             let ioSt = I32.truncate(readWord(rop, opIoStatus))
-            let accHandle = readWord(rop, opAcceptHandle)
-            writeWord(rop, opAcceptHandle, 0u64)
+            let accHandle = atomicExchangeU64(fieldSlot(rop, opAcceptHandle), 0u64)
             if ioSt != statusOk {
                 if accHandle != 0u64 {
                     let _ = closeSocket(accHandle)
@@ -1488,10 +1709,10 @@ pub fun netSocketPollAccept(
         if crtSt != statusOk {
             return crtSt
         }
-        writeWord(rop, opAcceptHandle, accNative)
+        writeAtomicWord(rop, opAcceptHandle, accNative)
         writeAtomicWord(rop, opWaker, wakerToken)
         writeAtomicWord(rop, opFlags, opPending)
-        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        retainTotalSocketRef(socket)
         let subSt = submitAccept(
             handle,
             accNative,
@@ -1499,16 +1720,22 @@ pub fun netSocketPollAccept(
             ptrByteAdd(rop, opOverlapped),
         )
         if subSt != statusOk {
-            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
             writeAtomicWord(rop, opFlags, opIdle)
             writeAtomicWord(rop, opWaker, 0u64)
-            writeWord(rop, opAcceptHandle, 0u64)
-            let _ = closeSocket(accNative)
+            let leaked = atomicExchangeU64(fieldSlot(rop, opAcceptHandle), 0u64)
+            if leaked != 0u64 {
+                let _ = closeSocket(leaked)
+            }
+            releaseTotalSocketRef(socket)
             return subSt
         }
         return statusWouldBlock
     }
 
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(rop, opFlags, 0u64)
+    }
     var clientNative: U64 = 0u64
     let firstSt = acceptSocket(handle, addressOfMut::<U64>(mut clientNative), outAddr)
     if firstSt != statusWouldBlock {
@@ -1523,11 +1750,22 @@ pub fun netSocketPollAccept(
         ptrWrite::<CPointer<U8>>(outClient, cell)
         return statusOk
     }
-    let bindSt = ensureSocketBound(socket)
-    if bindSt != statusOk {
-        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(rop, opFlags, 0u64)
     }
     writeAtomicWord(rop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(rop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(rop, opFlags, 0u64)
     let secondSt = acceptSocket(handle, addressOfMut::<U64>(mut clientNative), outAddr)
     if secondSt != statusWouldBlock {
         writeAtomicWord(rop, opWaker, 0u64)
@@ -1541,6 +1779,10 @@ pub fun netSocketPollAccept(
         }
         ptrWrite::<CPointer<U8>>(outClient, cell)
         return statusOk
+    }
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
     }
     return statusWouldBlock
 }
@@ -1564,6 +1806,11 @@ pub fun netSocketPollUnixAccept(
     if handle == 0u64 {
         return statusClosed
     }
+    let rop = readOpPtr(socket)
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(rop, opFlags, 0u64)
+    }
     var clientNative: U64 = 0u64
     let firstSt = unixAcceptSocket(handle, addressOfMut::<U64>(mut clientNative))
     if firstSt != statusWouldBlock {
@@ -1578,12 +1825,22 @@ pub fun netSocketPollUnixAccept(
         ptrWrite::<CPointer<U8>>(outClient, cell)
         return statusOk
     }
-    let bindSt = ensureSocketBound(socket)
-    if bindSt != statusOk {
-        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(rop, opFlags, 0u64)
     }
-    let rop = readOpPtr(socket)
     writeAtomicWord(rop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(rop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(rop, opFlags, 0u64)
     let secondSt = unixAcceptSocket(handle, addressOfMut::<U64>(mut clientNative))
     if secondSt != statusWouldBlock {
         writeAtomicWord(rop, opWaker, 0u64)
@@ -1597,6 +1854,10 @@ pub fun netSocketPollUnixAccept(
         }
         ptrWrite::<CPointer<U8>>(outClient, cell)
         return statusOk
+    }
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
     }
     return statusWouldBlock
 }
@@ -1635,14 +1896,20 @@ pub fun netSocketPollConnect(
             if bindSt != statusOk {
                 return statusUnsupported
             }
+            if readAtomicWord(wop, opFlags) == opCancelling {
+                writeAtomicWord(wop, opWaker, wakerToken)
+                if readAtomicWord(wop, opFlags) == opCancelling {
+                    return statusWouldBlock
+                }
+            }
             writeAtomicWord(wop, opWaker, wakerToken)
             writeAtomicWord(wop, opFlags, opPending)
-            let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+            retainTotalSocketRef(socket)
             let subSt = submitConnect(handle, addr, ptrByteAdd(wop, opOverlapped))
             if subSt != statusOk {
-                let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
                 writeAtomicWord(wop, opFlags, opIdle)
                 writeAtomicWord(wop, opWaker, 0u64)
+                releaseTotalSocketRef(socket)
                 return subSt
             }
             ptrWrite::<U64>(phase, 1u64)
@@ -1666,6 +1933,10 @@ pub fun netSocketPollConnect(
     if curPhase == 0u64 {
         writeAtomicWord(wop, opFlags, 0u64)
         writeAtomicWord(wop, opWaker, wakerToken)
+        if readAtomicWord(socket, sockState) != sockStateOpen {
+            writeAtomicWord(wop, opWaker, 0u64)
+            return statusClosed
+        }
         let st = connectSocket(handle, addr)
         if st == statusOk {
             writeAtomicWord(wop, opWaker, 0u64)
@@ -1680,6 +1951,7 @@ pub fun netSocketPollConnect(
         // Check once immediately in case connect completed right before returning WouldBlock.
         var errCheck: I32 = 0
         if takeSocketError(handle, addressOfMut::<I32>(mut errCheck)) == statusOk && errCheck != 0 {
+            writeAtomicWord(wop, opWaker, 0u64)
             return errCheck
         }
         var dummy = RuntimeNetAddr {
@@ -1690,12 +1962,21 @@ pub fun netSocketPollConnect(
             addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         }
         if peerAddrSocket(handle, addressOfMut::<RuntimeNetAddr>(mut dummy)) == statusOk {
+            writeAtomicWord(wop, opWaker, 0u64)
             return statusOk
+        }
+        if readAtomicWord(socket, sockState) != sockStateOpen {
+            writeAtomicWord(wop, opWaker, 0u64)
+            return statusClosed
         }
         return statusWouldBlock
     }
 
     writeAtomicWord(wop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
     let chk = checkConnectComplete(handle)
     if chk != statusOk {
         writeAtomicWord(wop, opWaker, 0u64)
@@ -1711,6 +1992,10 @@ pub fun netSocketPollConnect(
     if peerAddrSocket(handle, addressOfMut::<RuntimeNetAddr>(mut dummy2)) == statusOk {
         writeAtomicWord(wop, opWaker, 0u64)
         return statusOk
+    }
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
     }
     return statusWouldBlock
 }
@@ -1742,7 +2027,13 @@ pub fun netSocketPollRecvFrom(
 
     if reactorIsCompletionBased() {
         let state = readAtomicWord(rop, opFlags)
-        if state == opPending {
+        if state == opCancelling {
+            writeAtomicWord(rop, opWaker, wakerToken)
+            if readAtomicWord(rop, opFlags) == opCancelling {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(rop, opFlags) == opPending {
             writeAtomicWord(rop, opWaker, wakerToken)
             if readAtomicWord(rop, opFlags) != opCompleted {
                 return statusWouldBlock
@@ -1793,7 +2084,7 @@ pub fun netSocketPollRecvFrom(
         }
         writeAtomicWord(rop, opWaker, wakerToken)
         writeAtomicWord(rop, opFlags, opPending)
-        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        retainTotalSocketRef(socket)
         let subSt = submitRecvFrom(
             handle,
             aux,
@@ -1803,28 +2094,48 @@ pub fun netSocketPollRecvFrom(
             ptrByteAdd(rop, opOverlapped),
         )
         if subSt != statusOk {
-            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
             writeAtomicWord(rop, opFlags, opIdle)
             writeAtomicWord(rop, opWaker, 0u64)
+            releaseTotalSocketRef(socket)
             return subSt
         }
         return statusWouldBlock
     }
 
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(rop, opFlags, 0u64)
+    }
     let firstSt = recvFromSocket(handle, buf, len, flags, outRead, outAddr)
     if firstSt != statusWouldBlock {
         return firstSt
     }
-    let bindSt = ensureSocketBound(socket)
-    if bindSt != statusOk {
-        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(rop, opFlags, 0u64)
     }
     writeAtomicWord(rop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(rop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(rop, opFlags, 0u64)
     let secondSt = recvFromSocket(handle, buf, len, flags, outRead, outAddr)
     if secondSt != statusWouldBlock {
         writeAtomicWord(rop, opWaker, 0u64)
+        return secondSt
     }
-    return secondSt
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(rop, opWaker, 0u64)
+        return statusClosed
+    }
+    return statusWouldBlock
 }
 
 /// Non-blocking `sendto` with reactor registration on `WouldBlock`.
@@ -1852,7 +2163,13 @@ pub fun netSocketPollSendTo(
     let wop = writeOpPtr(socket)
     if reactorIsCompletionBased() {
         let state = readAtomicWord(wop, opFlags)
-        if state == opPending {
+        if state == opCancelling {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) == opCancelling {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(wop, opFlags) == opPending {
             writeAtomicWord(wop, opWaker, wakerToken)
             if readAtomicWord(wop, opFlags) != opCompleted {
                 return statusWouldBlock
@@ -1888,7 +2205,7 @@ pub fun netSocketPollSendTo(
         }
         writeAtomicWord(wop, opWaker, wakerToken)
         writeAtomicWord(wop, opFlags, opPending)
-        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        retainTotalSocketRef(socket)
         let subSt = submitSendTo(
             handle,
             ptrAsConst(aux),
@@ -1898,33 +2215,54 @@ pub fun netSocketPollSendTo(
             ptrByteAdd(wop, opOverlapped),
         )
         if subSt != statusOk {
-            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
             writeAtomicWord(wop, opFlags, opIdle)
             writeAtomicWord(wop, opWaker, 0u64)
+            releaseTotalSocketRef(socket)
             return subSt
         }
         return statusWouldBlock
     }
 
+    let wasBound = readAtomicWord(socket, sockToken) != 0u64
+    if wasBound {
+        writeAtomicWord(wop, opFlags, 0u64)
+    }
     let firstSt = sendToSocket(handle, data, len, target, outWritten)
     if firstSt != statusWouldBlock {
         return firstSt
     }
-    let bindSt = ensureSocketBound(socket)
-    if bindSt != statusOk {
-        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    if !wasBound {
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        writeAtomicWord(wop, opFlags, 0u64)
     }
     writeAtomicWord(wop, opWaker, wakerToken)
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
+    if wasBound && readAtomicWord(wop, opFlags) == 0u64 {
+        return statusWouldBlock
+    }
+    writeAtomicWord(wop, opFlags, 0u64)
     let secondSt = sendToSocket(handle, data, len, target, outWritten)
     if secondSt != statusWouldBlock {
         writeAtomicWord(wop, opWaker, 0u64)
+        return secondSt
     }
-    return secondSt
+    if readAtomicWord(socket, sockState) != sockStateOpen {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusClosed
+    }
+    return statusWouldBlock
 }
 
 /// Clears the waiter token registered on the read (`isWrite = 0`) or write (`isWrite != 0`)
-/// operation slot when a future is dropped before completion.
-@Export("runtime.net.socketCancelOp") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+/// operation slot when a future is dropped before completion, cancelling any in-flight
+/// completion-based overlapped operation cleanly.
+@Export("runtime.net.socketCancelOp") @May(Sync, State, IO) @NoAlloc @NoPanic @NoBlock
 @Abi(C)
 pub fun netSocketCancelOp(socket: CPointer<U8>, isWrite: I32) {
     if isNull::<U8>(socket) {
@@ -1932,6 +2270,37 @@ pub fun netSocketCancelOp(socket: CPointer<U8>, isWrite: I32) {
     }
     let op = if isWrite != 0 { writeOpPtr(socket) } else { readOpPtr(socket) }
     writeAtomicWord(op, opWaker, 0u64)
+    if !reactorIsCompletionBased() {
+        return
+    }
+    let flagsSlot = fieldSlot(op, opFlags)
+    while true {
+        let cur = atomicLoadU64(ptrAsConst(flagsSlot))
+        if cur == opIdle || cur == opCancelling {
+            return
+        }
+        if cur == opPending {
+            let cas = atomicCompareExchangeU64(flagsSlot, opPending, opCancelling)
+            if cas.0 {
+                let handle = readAtomicWord(socket, sockHandle)
+                if handle != 0u64 {
+                    cancelIo(handle, ptrByteAdd(op, opOverlapped))
+                }
+                return
+            }
+        } else if cur == opCompleted {
+            let cas = atomicCompareExchangeU64(flagsSlot, opCompleted, opIdle)
+            if cas.0 {
+                let acc = atomicExchangeU64(fieldSlot(op, opAcceptHandle), 0u64)
+                if acc != 0u64 {
+                    let _ = closeSocket(acc)
+                }
+                return
+            }
+        } else {
+            return
+        }
+    }
 }
 
 /// Resolves `hostPtr[0..hostLen]` and `port` into a freshly allocated `RuntimeDnsAddrList`.

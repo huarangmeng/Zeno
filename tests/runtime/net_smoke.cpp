@@ -215,7 +215,14 @@ int main() {
   zeno_runtime_net_socket_release(udp_a);
   zeno_runtime_net_socket_release(udp_b);
 
-  // 4. DNS numeric + localhost lookup & free
+  // 4. DNS numeric + localhost lookup & free + ABI status code invariants
+  static_assert(ZENO_RUNTIME_HOST_WOULD_BLOCK == 12);
+  static_assert(ZENO_RUNTIME_HOST_NETWORK_UNREACHABLE == 19);
+  static_assert(ZENO_RUNTIME_HOST_TIMED_OUT == 20);
+  static_assert(ZENO_RUNTIME_HOST_BROKEN_PIPE == 21);
+  static_assert(ZENO_RUNTIME_HOST_UNSUPPORTED == 22);
+  static_assert(ZENO_RUNTIME_HOST_HOST_RESOLUTION_FAILED == 23);
+  static_assert(ZENO_RUNTIME_HOST_MESSAGE_TOO_LARGE == 24);
   zeno_runtime_dns_addr_list dns{};
   const char host[] = "127.0.0.1";
   assert(zeno_runtime_net_resolve_host(
@@ -227,7 +234,41 @@ int main() {
   zeno_runtime_net_dns_list_free(&dns);
   assert(dns.addrs == nullptr && dns.count == 0);
 
-  // 5. Unix socket pair (POSIX) or Unsupported (Windows)
+  // 5. Async vectored poll write & cancel-op safety smoke on loopback TCP
+  zeno_runtime_net_socket *vl = nullptr;
+  assert(zeno_runtime_net_socket_create(4, 1, &vl) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_addr vbind = make_ipv4_addr(127, 0, 0, 1, 0);
+  assert(zeno_runtime_net_socket_bind(vl, &vbind) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_listen(vl, 8) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_addr vaddr{};
+  assert(zeno_runtime_net_socket_local_addr(vl, &vaddr) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_socket *vc = nullptr;
+  assert(zeno_runtime_net_socket_create(4, 1, &vc) == ZENO_RUNTIME_HOST_OK);
+  int32_t vcst = zeno_runtime_net_socket_connect(vc, &vaddr);
+  assert(vcst == ZENO_RUNTIME_HOST_OK || vcst == ZENO_RUNTIME_HOST_WOULD_BLOCK);
+  assert(zeno_runtime_net_socket_wait_ready(vl, 0, 2000000000ULL) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_socket *vs = nullptr;
+  zeno_runtime_net_addr vpeer{};
+  assert(zeno_runtime_net_socket_accept(vl, &vs, &vpeer) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_wait_ready(vc, 1, 2000000000ULL) == ZENO_RUNTIME_HOST_OK);
+  const uint8_t seg0[] = {'a', 'b'};
+  const uint8_t seg1[] = {'c', 'd', 'e'};
+  zeno_runtime_io_vec iovs[2] = {{seg0, 2}, {seg1, 3}};
+  size_t vw = 0;
+  assert(zeno_runtime_net_socket_poll_write_vectored(vc, iovs, 2, 0, &vw) == ZENO_RUNTIME_HOST_OK);
+  assert(vw == 5);
+  assert(zeno_runtime_net_socket_wait_ready(vs, 0, 2000000000ULL) == ZENO_RUNTIME_HOST_OK);
+  uint8_t vbuf[8]{};
+  size_t vr = 0;
+  assert(zeno_runtime_net_socket_read(vs, vbuf, sizeof(vbuf), 0, &vr) == ZENO_RUNTIME_HOST_OK);
+  assert(vr == 5 && std::memcmp(vbuf, "abcde", 5) == 0);
+  zeno_runtime_net_socket_cancel_op(vs, 0);
+  zeno_runtime_net_socket_cancel_op(vc, 1);
+  zeno_runtime_net_socket_release(vs);
+  zeno_runtime_net_socket_release(vc);
+  zeno_runtime_net_socket_release(vl);
+
+  // 6. Unix socket pair (POSIX) or Unsupported (Windows)
   zeno_runtime_net_socket *u0 = nullptr;
   zeno_runtime_net_socket *u1 = nullptr;
   int32_t ust = zeno_runtime_net_socket_pair(&u0, &u1);

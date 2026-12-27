@@ -19,7 +19,7 @@ use runtime.sys.reactor.{
     createReactor, destroyReactor, isCompletionBased, pollReactor, registerSocket,
     unregisterSocket, wakeReactor,
 }
-use runtime.sys.status.statusOk
+use runtime.sys.status.{statusInterrupted, statusOk, statusWouldBlock}
 use runtime.sys.sync.{
     destroyMutexStorage, initMutexStorage, lockMutex, syncOk, unlockMutex,
 }
@@ -27,16 +27,20 @@ use runtime.sys.thread.{join, spawnUnit}
 use runtime.sys.time.monotonicNanos
 
 const maxReactorShards: USize = 64
-const reactorEventBatch: USize = 64
+const reactorEventBatch: USize = 128
+const shardEventBufBytes: USize = 4096
+const shardPalScratchBytes: USize = 4096
+const shardIoArenaBytes: USize = 8192
 const infiniteWaitNanos: U64 = 18446744073709551615u64
 const maxTimerHeapCap: USize = 1048576
 
-// ReactorPool header layout (64-byte aligned, followed inline by `shardCount * shardSize` bytes).
+// ReactorPool header layout (192 bytes, isolating read-mostly `poolStop` and
+// write-heavy `poolNextRoundRobin` onto distinct 64-byte cache lines).
 const poolShardCount: ISize = 0
-const poolStop: ISize = 8
-const poolNextRoundRobin: ISize = 16
-const poolWakeFn: ISize = 24
-const poolHeaderSize: USize = 64
+const poolWakeFn: ISize = 8
+const poolStop: ISize = 64
+const poolNextRoundRobin: ISize = 128
+const poolHeaderSize: USize = 192
 
 // ReactorShard layout (256 bytes, hot atomic flags isolated from timerLock cache line).
 const shardPool: ISize = 0
@@ -50,6 +54,8 @@ const shardThreadStarted: ISize = 56
 const shardHeapData: ISize = 64
 const shardHeapLen: ISize = 72
 const shardHeapCap: ISize = 80
+const shardEventBuf: ISize = 88
+const shardPalScratch: ISize = 96
 const shardTimerLock: ISize = 128
 const shardSize: USize = 256
 
@@ -166,6 +172,13 @@ pkg fun reactorPoolCreate(shardCount: USize, wakeFn: CPointer<U8>) -> CPointer<U
             reactorPoolDestroy(pool)
             return nullPtr::<U8>()
         }
+        let ioArena = allocBytes(shardIoArenaBytes)
+        if isNull::<U8>(ioArena) {
+            reactorPoolDestroy(pool)
+            return nullPtr::<U8>()
+        }
+        writeWord(shard, shardEventBuf, ptrAddr::<U8>(ioArena) as U64)
+        writeWord(shard, shardPalScratch, ptrAddr::<U8>(ptrByteAdd(ioArena, shardEventBufBytes as ISize)) as U64)
         var handle = ReactorHandle { first: 0u64, second: 0u64 }
         if createReactor(addressOfMut::<ReactorHandle>(mut handle)) != statusOk {
             reactorPoolDestroy(pool)
@@ -238,32 +251,20 @@ pkg fun reactorPoolDestroy(pool: CPointer<U8>) {
         let shard = shardAt(pool, idx)
         if isCompletionBased() {
             let handle = shardHandle(shard)
-            if handle.first != 0u64 {
-                var drainEvents: Array<ReactorEvent, 16> = [
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                    ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-                ]
+            let evWord = readWord(shard, shardEventBuf)
+            let scWord = readWord(shard, shardPalScratch)
+            if handle.first != 0u64 && evWord != 0u64 && scWord != 0u64 {
+                let drainEvents = ptrFromAddr::<ReactorEvent>(evWord as USize)
+                let drainScratch = ptrFromAddr::<U8>(scWord as USize)
                 while true {
                     var drained: USize = 0
                     let dst = pollReactor(
                         handle,
                         0u64,
-                        addressOfMut::<ReactorEvent>(mut drainEvents[0]),
-                        16,
+                        drainEvents,
+                        reactorEventBatch,
+                        drainScratch,
+                        shardPalScratchBytes,
                         addressOfMut::<USize>(mut drained),
                     )
                     if dst != statusOk || drained == 0 {
@@ -271,8 +272,9 @@ pkg fun reactorPoolDestroy(pool: CPointer<U8>) {
                     }
                     var dIdx: USize = 0
                     while dIdx < drained {
-                        if (drainEvents[dIdx].kind & 8u32) == 0u32 {
-                            dispatchReactorEvent(addressOfMut::<ReactorEvent>(mut drainEvents[dIdx]))
+                        let evPtr = ptrAdd(drainEvents, dIdx)
+                        if (ptrReadMut::<ReactorEvent>(evPtr).kind & 8u32) == 0u32 {
+                            dispatchReactorEvent(evPtr)
                         }
                         dIdx += 1
                     }
@@ -307,6 +309,12 @@ pkg fun reactorPoolDestroy(pool: CPointer<U8>) {
             destroyReactor(handle)
             writeWord(shard, shardHandleFirst, 0u64)
             writeWord(shard, shardHandleSecond, 0u64)
+        }
+        let ioArenaWord = readWord(shard, shardEventBuf)
+        if ioArenaWord != 0u64 {
+            freeBytes(ptrFromAddr::<U8>(ioArenaWord as USize))
+            writeWord(shard, shardEventBuf, 0u64)
+            writeWord(shard, shardPalScratch, 0u64)
         }
         let _ = destroyMutexStorage(timerLock)
         idx += 1
@@ -687,6 +695,13 @@ fun wakeTaskToken(wakeFn: CPointer<U8>, token: U64) {
 }
 
 fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> U64 {
+    let knownNext = readAtomicWord(shard, shardNextDeadline)
+    if knownNext == infiniteWaitNanos {
+        return infiniteWaitNanos
+    }
+    if readMonotonicNow() < knownNext {
+        return knownNext
+    }
     let timerLock = ptrByteAdd(shard, shardTimerLock)
     while true {
         var batchTokens: Array<U64, 64> = [
@@ -759,73 +774,8 @@ fun reactorWorkerMain(shard: CPointer<U8>) {
     let pool = ptrFromAddr::<U8>(readWord(shard, shardPool) as USize)
     let wakeFn = ptrFromAddr::<U8>(readWord(pool, poolWakeFn) as USize)
     let handle = shardHandle(shard)
-
-    var events: Array<ReactorEvent, 64> = [
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-        ReactorEvent { token: 0, kind: 0, ioStatus: 0, overlapped: nullPtr::<U8>(), bytesTransferred: 0, reserved: 0 },
-    ]
+    let events = ptrFromAddr::<ReactorEvent>(readWord(shard, shardEventBuf) as USize)
+    let scratch = ptrFromAddr::<U8>(readWord(shard, shardPalScratch) as USize)
 
     while readAtomicWord(pool, poolStop) == 0u64 {
         let nextDeadline = fireDueTimers(shard, wakeFn)
@@ -857,18 +807,24 @@ fun reactorWorkerMain(shard: CPointer<U8>) {
         let pollSt = pollReactor(
             handle,
             timeoutNanos,
-            addressOfMut::<ReactorEvent>(mut events[0]),
+            events,
             reactorEventBatch,
+            scratch,
+            shardPalScratchBytes,
             addressOfMut::<USize>(mut count),
         )
         writeAtomicWord(shard, shardSleeping, 0u64)
         if pollSt != statusOk {
+            if pollSt == statusInterrupted || pollSt == statusWouldBlock {
+                continue
+            }
             break
         }
         var i: USize = 0
         while i < count {
-            if (events[i].kind & 8u32) == 0u32 {
-                dispatchReactorEvent(addressOfMut::<ReactorEvent>(mut events[i]))
+            let evPtr = ptrAdd(events, i)
+            if (ptrReadMut::<ReactorEvent>(evPtr).kind & 8u32) == 0u32 {
+                dispatchReactorEvent(evPtr)
             }
             i += 1
         }
