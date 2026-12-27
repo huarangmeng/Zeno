@@ -31,6 +31,23 @@ typedef struct zeno_runtime_dns_addr_list {
   size_t count;
 } zeno_runtime_dns_addr_list;
 
+typedef struct zeno_runtime_udp_packet {
+  uint8_t *data;
+  size_t len;
+  size_t transferred;
+  zeno_runtime_net_addr addr;
+} zeno_runtime_udp_packet;
+
+typedef struct zeno_runtime_net_metrics {
+  uint64_t active_sockets;
+  uint64_t reactor_shards;
+  uint64_t poll_batches;
+  uint64_t events_dispatched;
+  uint64_t active_timers;
+  uint64_t timer_pool_hits;
+  uint64_t timer_pool_misses;
+} zeno_runtime_net_metrics;
+
 ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_create(
     uint32_t family, uint32_t kind, zeno_runtime_net_socket **out_socket)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketCreate");
@@ -42,6 +59,10 @@ ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_create_unix(
 ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_pair(
     zeno_runtime_net_socket **out_first, zeno_runtime_net_socket **out_second)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketPair");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_pair_dgram(
+    zeno_runtime_net_socket **out_first, zeno_runtime_net_socket **out_second)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketPairDgram");
 
 ZENO_RUNTIME_API void zeno_runtime_net_socket_retain(zeno_runtime_net_socket *socket)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketRetain");
@@ -244,6 +265,57 @@ ZENO_RUNTIME_API int32_t zeno_runtime_net_resolve_host(
 ZENO_RUNTIME_API void zeno_runtime_net_dns_list_free(
     zeno_runtime_dns_addr_list *list)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.dnsListFree");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_unix_send_to(
+    zeno_runtime_net_socket *socket,
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *path_ptr,
+    size_t path_len,
+    size_t *out_written)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketUnixSendTo");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_unix_recv_from(
+    zeno_runtime_net_socket *socket,
+    uint8_t *buf,
+    size_t len,
+    uint32_t flags,
+    size_t *out_read,
+    zeno_runtime_host_buffer *out_path)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketUnixRecvFrom");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_set_keepalive_config(
+    zeno_runtime_net_socket *socket,
+    uint32_t idle_secs,
+    uint32_t interval_secs,
+    uint32_t retries)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketSetKeepaliveConfig");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_send_file(
+    zeno_runtime_net_socket *socket,
+    void *runtime_file,
+    uint64_t offset,
+    size_t length,
+    size_t *out_sent)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketSendFile");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_recv_batch(
+    zeno_runtime_net_socket *socket,
+    zeno_runtime_udp_packet *packets,
+    size_t count,
+    size_t *out_received)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketRecvBatch");
+
+ZENO_RUNTIME_API int32_t zeno_runtime_net_socket_send_batch(
+    zeno_runtime_net_socket *socket,
+    zeno_runtime_udp_packet *packets,
+    size_t count,
+    size_t *out_sent)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.socketSendBatch");
+
+ZENO_RUNTIME_API void zeno_runtime_net_metrics_snapshot(
+    zeno_runtime_net_metrics *out_metrics)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.net.metricsSnapshot");
 
 #ifdef __cplusplus
 }

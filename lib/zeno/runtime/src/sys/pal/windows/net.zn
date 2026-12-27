@@ -15,6 +15,7 @@ use core.raw.{
 
 use runtime.sys.error.lastError
 use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.io.{readHandle, seekHandle}
 use runtime.sys.pal.contract.{NetBackend, ReactorBackend, ReactorEvent, ReactorHandle}
 use runtime.sys.status.{
     statusAddrInUse, statusAddrNotAvailable, statusAlreadyExists, statusBrokenPipe, statusClosed,
@@ -26,6 +27,7 @@ use runtime.sys.status.{
 use runtime.sys.time.monotonicNanos
 use runtime.sys.types.{
     RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+    RuntimeUdpPacket,
 }
 
 const winInvalidSocket: U64 = 18446744073709551615u64
@@ -40,6 +42,7 @@ const winIpprotoTcp: I32 = 6
 const winIpprotoIpv6: I32 = 41
 const winFionbio: I32 = -2147195266 // 0x8004667E
 const winSioGetExtFn: U32 = 0xC8000006u32
+const winSioKeepaliveVals: U32 = 0x98000004u32
 const winWsaFlagOverlapped: U32 = 0x01u32
 const winWsaFlagNoInherit: U32 = 0x80u32
 const winSoUpdateAcceptContext: I32 = 0x700B
@@ -208,6 +211,13 @@ static fnConnectEx: U64 = 0u64
 copy struct WinWsaBuf {
     len: U32
     buf: CPointer<U8>
+}
+
+@Layout(C)
+copy struct WinTcpKeepalive {
+    onoff: U32
+    keepalivetime: U32
+    keepaliveinterval: U32
 }
 
 @Layout(C)
@@ -1535,6 +1545,249 @@ impl NetBackend for OsNet {
 
     fun decodeSockaddr(storage: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
         return decodeWinSockaddr(storage, outAddr)
+    }
+
+    fun createSocketPairDgram(outFirst: CPointer<U64>, outSecond: CPointer<U64>) -> I32 {
+        if !isNull::<U64>(outFirst) {
+            trust { ptrWrite::<U64>(outFirst, 0u64) }
+        }
+        if !isNull::<U64>(outSecond) {
+            trust { ptrWrite::<U64>(outSecond, 0u64) }
+        }
+        return statusUnsupported
+    }
+
+    fun unixSendToSocket(
+        socket: U64,
+        data: CConstPointer<U8>,
+        len: USize,
+        path: RuntimeBytes,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        let _ = socket
+        let _ = data
+        let _ = len
+        let _ = path
+        if !isNull::<USize>(outWritten) {
+            trust { ptrWrite::<USize>(outWritten, 0) }
+        }
+        return statusUnsupported
+    }
+
+    fun unixRecvFromSocket(
+        socket: U64,
+        buf: CPointer<U8>,
+        len: USize,
+        flags: U32,
+        outRead: CPointer<USize>,
+        outPath: CPointer<RuntimeHostBuffer>,
+    ) -> I32 {
+        let _ = socket
+        let _ = buf
+        let _ = len
+        let _ = flags
+        let _ = outPath
+        if !isNull::<USize>(outRead) {
+            trust { ptrWrite::<USize>(outRead, 0) }
+        }
+        return statusUnsupported
+    }
+
+    fun setKeepaliveConfig(socket: U64, idleSecs: U32, intervalSecs: U32, retries: U32) -> I32 {
+        let _ = retries
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        let enabled = idleSecs != 0u32 || intervalSecs != 0u32
+        var timeMs: U64 = (idleSecs as U64) *% 1000u64
+        if enabled && timeMs == 0u64 {
+            timeMs = 7200000u64
+        }
+        if timeMs > 4294967295u64 {
+            timeMs = 4294967295u64
+        }
+        var intvlMs: U64 = (intervalSecs as U64) *% 1000u64
+        if enabled && intvlMs == 0u64 {
+            intvlMs = 1000u64
+        }
+        if intvlMs > 4294967295u64 {
+            intvlMs = 4294967295u64
+        }
+        var ka = WinTcpKeepalive {
+            onoff: if enabled { 1u32 } else { 0u32 },
+            keepalivetime: U32.truncate(timeMs),
+            keepaliveinterval: U32.truncate(intvlMs),
+        }
+        var returned: U32 = 0u32
+        let rc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaIoctl) }
+            let pair = WinFnPair {
+                arg0: sockArg(sock),
+                vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)),
+            }
+            (pair as dyn WinCall9WsaIoctl).call(
+                winSioKeepaliveVals,
+                ptrCast::<WinTcpKeepalive, U8>(addressOfMut::<WinTcpKeepalive>(mut ka)),
+                12u32,
+                nullPtr::<U8>(),
+                0u32,
+                addressOfMut::<U32>(mut returned),
+                nullPtr::<U8>(),
+                nullPtr::<U8>(),
+            )
+        }
+        if rc != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun sendFileSocket(
+        socket: U64,
+        fileHandle: U64,
+        offset: U64,
+        length: USize,
+        outSent: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outSent) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outSent, 0) }
+        if socket == 0u64 || fileHandle == 0u64 {
+            return statusClosed
+        }
+        if length == 0 {
+            return statusOk
+        }
+        var chunkCap: USize = length
+        if chunkCap > 65536 {
+            chunkCap = 65536
+        }
+        let buf = allocBytes(chunkCap)
+        if isNull::<U8>(buf) {
+            return statusOutOfMemory
+        }
+        var origPos: U64 = 0u64
+        let saveSt = seekHandle(fileHandle, 0i64, 1u32, addressOfMut::<U64>(mut origPos))
+        if saveSt != statusOk {
+            freeBytes(buf)
+            return saveSt
+        }
+        var soughtPos: U64 = 0u64
+        let seekSt = seekHandle(fileHandle, offset as I64, 0u32, addressOfMut::<U64>(mut soughtPos))
+        if seekSt != statusOk {
+            freeBytes(buf)
+            return seekSt
+        }
+        var nRead: USize = 0
+        let readSt = readHandle(fileHandle, buf, chunkCap, addressOfMut::<USize>(mut nRead))
+        var restoredPos: U64 = 0u64
+        let _ = seekHandle(fileHandle, origPos as I64, 0u32, addressOfMut::<U64>(mut restoredPos))
+        if readSt != statusOk {
+            freeBytes(buf)
+            return readSt
+        }
+        if nRead == 0 {
+            freeBytes(buf)
+            return statusOk
+        }
+        let sendSt = OsNet.sendSocket(socket, ptrAsConst(buf), nRead, outSent)
+        freeBytes(buf)
+        return sendSt
+    }
+
+    fun recvBatchSocket(
+        socket: U64,
+        packets: CPointer<RuntimeUdpPacket>,
+        count: USize,
+        outReceived: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outReceived) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outReceived, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if count == 0 {
+            return statusOk
+        }
+        if isNull::<RuntimeUdpPacket>(packets) {
+            return statusInvalidArgument
+        }
+        var received: USize = 0
+        while received < count {
+            let slot: CPointer<RuntimeUdpPacket> = ptrAdd::<RuntimeUdpPacket>(packets, received)
+            var pkt: RuntimeUdpPacket = ptrReadMut::<RuntimeUdpPacket>(slot)
+            var n: USize = 0
+            let st = OsNet.recvFromSocket(
+                socket,
+                pkt.data,
+                pkt.len,
+                0u32,
+                addressOfMut::<USize>(mut n),
+                addressOfMut::<RuntimeNetAddr>(mut pkt.addr),
+            )
+            if st != statusOk {
+                if received > 0 {
+                    trust { ptrWrite::<USize>(outReceived, received) }
+                    return statusOk
+                }
+                return st
+            }
+            pkt.transferred = n
+            ptrWrite::<RuntimeUdpPacket>(slot, pkt)
+            received +%= 1
+        }
+        trust { ptrWrite::<USize>(outReceived, received) }
+        return statusOk
+    }
+
+    fun sendBatchSocket(
+        socket: U64,
+        packets: CPointer<RuntimeUdpPacket>,
+        count: USize,
+        outSent: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outSent) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outSent, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if count == 0 {
+            return statusOk
+        }
+        if isNull::<RuntimeUdpPacket>(packets) {
+            return statusInvalidArgument
+        }
+        var sent: USize = 0
+        while sent < count {
+            let slot: CPointer<RuntimeUdpPacket> = ptrAdd::<RuntimeUdpPacket>(packets, sent)
+            var pkt: RuntimeUdpPacket = ptrReadMut::<RuntimeUdpPacket>(slot)
+            var n: USize = 0
+            let st = OsNet.sendToSocket(
+                socket,
+                ptrAsConst(pkt.data),
+                pkt.len,
+                ptrAsConst(addressOfMut::<RuntimeNetAddr>(mut pkt.addr)),
+                addressOfMut::<USize>(mut n),
+            )
+            if st != statusOk {
+                if sent > 0 {
+                    trust { ptrWrite::<USize>(outSent, sent) }
+                    return statusOk
+                }
+                return st
+            }
+            pkt.transferred = n
+            ptrWrite::<RuntimeUdpPacket>(slot, pkt)
+            sent +%= 1
+        }
+        trust { ptrWrite::<USize>(outSent, sent) }
+        return statusOk
     }
 }
 

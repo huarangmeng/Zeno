@@ -12,10 +12,12 @@ use core.raw.{
     atomicLoadU64, atomicStoreU64, isNull, nullPtr, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast,
     ptrFromAddr, ptrReadMut, ptrWrite,
 }
+use runtime.alloc.{runtimeAllocatorAllocate, runtimeAllocatorDeallocate}
 use runtime.task.{
     taskCancel, taskCurrentCancelled, taskCurrentScheduler, taskCurrentTask, taskRegisterWaiter,
-    taskRelease, taskRuntimeCreateWithConfig, taskRuntimeRelease, taskSpawn, taskSpawnBlocking,
-    taskSpawnLocal, taskTimerCreate, taskTimerPoll, taskTimerRelease, taskWait,
+    taskRelease, taskRuntimeCreateSingleThread, taskRuntimeCreateWithConfig, taskRuntimeRelease,
+    taskSpawn, taskSpawnBlocking, taskSpawnLocal, taskTimerCreate, taskTimerPoll,
+    taskTimerRelease, taskWait, taskWake,
 }
 
 struct TaskCellHeader {
@@ -900,6 +902,23 @@ impl Executor {
         return Executor.withConfig(asyncWorkers, blockingWorkers, 1)
     }
 
+    /// Creates a single-thread inline-reactor executor that polls async tasks and OS I/O
+    /// directly on the thread calling [Executor.run], with 1 blocking worker for `offload`/DNS.
+    pub fun singleThread() -> Result<Executor, TaskError> {
+        return Executor.singleThreadWithBlocking(1)
+    }
+
+    /// Creates a single-thread inline-reactor executor with `blockingWorkers` threads for `offload`.
+    pub fun singleThreadWithBlocking(blockingWorkers: USize) -> Result<Executor, TaskError> {
+        let scheduler: CPointer<U8> = taskRuntimeCreateSingleThread(blockingWorkers)
+        if isNull::<U8>(scheduler) {
+            return Err(TaskError.SpawnFailed)
+        }
+        return Ok(Executor {
+            reserved: Shared.new(ExecutorHandle { scheduler: scheduler, asyncWorkers: 1 }),
+        })
+    }
+
     /// Runs `future` to completion on this executor and returns its result synchronously.
     /// This is the single synchronous boundary into async code.
     pub fun run<T: Send + Escapable, F: Future<T> + Send + Escapable>(self, move future: F) -> Result<T, TaskError> {
@@ -1270,7 +1289,8 @@ impl<T, F: Future<T>> Future<Result<T, TimeoutError>> for TimeoutFuture<T, F> {
             let err: Result<T, TimeoutError> = Err(TimeoutError.Elapsed)
             return .Ready(move err)
         }
-        match self.future.poll(mut cx) {
+        let polled = self.future.poll(mut cx)
+        match move polled {
             .Ready(value) => {
                 self.finished = true
                 if !isNull::<U8>(self.timer) {
@@ -1323,5 +1343,192 @@ pub fun timeoutNanos<T, F: Future<T>>(nanos: U64, move future: F) -> TimeoutFutu
         delayNanos: nanos,
         timer: nullPtr::<U8>(),
         finished: false,
+    }
+}
+
+struct CancellationState {
+    cancelled: U64
+    lock: U64
+    waitersPtr: U64
+    waitersLen: U64
+    waitersCap: U64
+}
+
+fun cancelWordSlot(state: CPointer<U8>, offset: USize) -> CPointer<U64> {
+    return trust { ptrCast::<U8, U64>(ptrByteAdd(state, offset as ISize)) }
+}
+
+fun cancelSpinLock(state: CPointer<U8>) {
+    let lock = cancelWordSlot(state, offsetOf::<CancellationState>("lock") as USize)
+    while true {
+        let cas = atomicCompareExchangeU64(lock, 0u64, 1u64)
+        if cas.0 {
+            return
+        }
+    }
+}
+
+fun cancelSpinUnlock(state: CPointer<U8>) {
+    let lock = cancelWordSlot(state, offsetOf::<CancellationState>("lock") as USize)
+    atomicStoreU64(lock, 0u64)
+}
+
+impl CancellationState {
+    destroy {
+        if self.waitersPtr != 0u64 && self.waitersCap > 0u64 {
+            let ptr: CPointer<U8> = pointerFromU64(self.waitersPtr)
+            runtimeAllocatorDeallocate(ptr, (self.waitersCap as USize) *% sizeOf::<U64>(), alignOf::<U64>())
+        }
+    }
+}
+
+/// Cooperative cancellation signal shareable across tasks and servers.
+pub struct CancellationToken {
+    state: Shared<CancellationState>
+}
+
+/// Future returned by [CancellationToken.cancelled] that completes when cancelled.
+pub struct CancelledFuture {
+    state: Shared<CancellationState>
+}
+
+impl CancellationToken {
+    /// Creates a new uncancelled [CancellationToken].
+    pub fun new() -> CancellationToken {
+        return CancellationToken {
+            state: Shared.new(CancellationState {
+                cancelled: 0u64,
+                lock: 0u64,
+                waitersPtr: 0u64,
+                waitersLen: 0u64,
+                waitersCap: 0u64,
+            }),
+        }
+    }
+
+    /// Clones a handle pointing to the same cancellation signal.
+    pub fun clone(self) -> CancellationToken {
+        return CancellationToken { state: self.state.clone() }
+    }
+
+    /// Returns `true` if [CancellationToken.cancel] has been called.
+    @NoAlloc @NoPanic @NoBlock
+    pub fun isCancelled(self) -> Bool {
+        let base: CPointer<U8> = trust { ptrCast::<CancellationState, U8>(self.state.dataPointer()) }
+        let slot = cancelWordSlot(base, offsetOf::<CancellationState>("cancelled") as USize)
+        return atomicLoadU64(ptrAsConst(slot)) != 0u64
+    }
+
+    /// Marks the token cancelled and wakes all awaiting [CancelledFuture] tasks.
+    pub fun cancel(self) {
+        let base: CPointer<U8> = trust { ptrCast::<CancellationState, U8>(self.state.dataPointer()) }
+        let cancelSlot = cancelWordSlot(base, offsetOf::<CancellationState>("cancelled") as USize)
+        if atomicExchangeU64(cancelSlot, 1u64) != 0u64 {
+            return
+        }
+        cancelSpinLock(base)
+        let ptrSlot = cancelWordSlot(base, offsetOf::<CancellationState>("waitersPtr") as USize)
+        let lenSlot = cancelWordSlot(base, offsetOf::<CancellationState>("waitersLen") as USize)
+        let capSlot = cancelWordSlot(base, offsetOf::<CancellationState>("waitersCap") as USize)
+        let rawPtr: U64 = scopeReadWord(base, offsetOf::<CancellationState>("waitersPtr") as USize)
+        let count: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersLen") as USize) as USize
+        let cap: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersCap") as USize) as USize
+        scopeWriteWord(base, offsetOf::<CancellationState>("waitersPtr") as USize, 0u64)
+        scopeWriteWord(base, offsetOf::<CancellationState>("waitersLen") as USize, 0u64)
+        scopeWriteWord(base, offsetOf::<CancellationState>("waitersCap") as USize, 0u64)
+        let _ = ptrSlot
+        let _ = lenSlot
+        let _ = capSlot
+        cancelSpinUnlock(base)
+        if rawPtr != 0u64 {
+            var i: USize = 0
+            while i < count {
+                let tok: U64 = scopeReadWord(pointerFromU64(rawPtr), i *% 8)
+                if tok != 0u64 {
+                    taskWake(tok)
+                }
+                i += 1
+            }
+            if cap > 0 {
+                runtimeAllocatorDeallocate(
+                    pointerFromU64(rawPtr),
+                    cap *% sizeOf::<U64>(),
+                    alignOf::<U64>(),
+                )
+            }
+        }
+    }
+
+    /// Returns a future that resolves once [CancellationToken.cancel] is invoked.
+    pub fun cancelled(self) -> CancelledFuture {
+        return CancelledFuture { state: self.state.clone() }
+    }
+}
+
+impl Future<Unit> for CancelledFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<Unit> {
+        let base: CPointer<U8> = trust { ptrCast::<CancellationState, U8>(self.state.dataPointer()) }
+        let cancelSlot = cancelWordSlot(base, offsetOf::<CancellationState>("cancelled") as USize)
+        if atomicLoadU64(ptrAsConst(cancelSlot)) != 0u64 {
+            return .Ready(())
+        }
+        let token = cx.waker().id()
+        if token == 0u64 {
+            return .Pending
+        }
+        cancelSpinLock(base)
+        if atomicLoadU64(ptrAsConst(cancelSlot)) != 0u64 {
+            cancelSpinUnlock(base)
+            return .Ready(())
+        }
+        var rawPtr: U64 = scopeReadWord(base, offsetOf::<CancellationState>("waitersPtr") as USize)
+        var len: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersLen") as USize) as USize
+        var cap: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersCap") as USize) as USize
+        // Avoid duplicating an already-registered waker token on re-poll.
+        var exists = false
+        if rawPtr != 0u64 {
+            var i: USize = 0
+            while i < len {
+                let existingTok: U64 = scopeReadWord(pointerFromU64(rawPtr), i *% 8)
+                if existingTok == token {
+                    exists = true
+                    break
+                }
+                i += 1
+            }
+        }
+        if !exists {
+            if len >= cap {
+                let newCap: USize = if cap == 0 { 8 } else { cap *% 2 }
+                let newPtr = runtimeAllocatorAllocate(newCap *% sizeOf::<U64>(), alignOf::<U64>())
+                if isNull::<U8>(newPtr) {
+                    cancelSpinUnlock(base)
+                    return .Pending
+                }
+                let newRaw = pointerToU64(newPtr)
+                if rawPtr != 0u64 && len > 0 {
+                    var j: USize = 0
+                    while j < len {
+                        let v: U64 = scopeReadWord(pointerFromU64(rawPtr), j *% 8)
+                        scopeWriteWord(newPtr, j *% 8, v)
+                        j += 1
+                    }
+                    runtimeAllocatorDeallocate(
+                        pointerFromU64(rawPtr),
+                        cap *% sizeOf::<U64>(),
+                        alignOf::<U64>(),
+                    )
+                }
+                rawPtr = newRaw
+                cap = newCap
+                scopeWriteWord(base, offsetOf::<CancellationState>("waitersPtr") as USize, rawPtr)
+                scopeWriteWord(base, offsetOf::<CancellationState>("waitersCap") as USize, cap as U64)
+            }
+            scopeWriteWord(pointerFromU64(rawPtr), len *% 8, token)
+            len += 1
+            scopeWriteWord(base, offsetOf::<CancellationState>("waitersLen") as USize, len as U64)
+        }
+        cancelSpinUnlock(base)
+        return .Pending
     }
 }

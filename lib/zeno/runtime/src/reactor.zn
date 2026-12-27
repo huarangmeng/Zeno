@@ -23,7 +23,7 @@ use runtime.sys.status.{statusInterrupted, statusOk, statusWouldBlock}
 use runtime.sys.sync.{
     destroyMutexStorage, initMutexStorage, lockMutex, syncOk, unlockMutex,
 }
-use runtime.sys.thread.{join, spawnUnit}
+use runtime.sys.thread.{join, spawnUnit, yieldThread}
 use runtime.sys.time.monotonicNanos
 
 const maxReactorShards: USize = 64
@@ -33,6 +33,25 @@ const shardPalScratchBytes: USize = 4096
 const shardIoArenaBytes: USize = 8192
 const infiniteWaitNanos: U64 = 18446744073709551615u64
 const maxTimerHeapCap: USize = 1048576
+
+// 16-bucket sharded TimerEntry freelist (up to 64 recycled entries per bucket = 1024 total).
+const timerPoolBucketCount: USize = 16
+const timerPoolBucketMax: USize = 64
+const timerBucketLockOff: ISize = 0
+const timerBucketHeadOff: ISize = 8
+const timerBucketLenOff: ISize = 16
+const timerBucketSize: USize = 64
+
+static timerPoolBucketsWord: U64 = 0u64
+static timerPoolInitLock: U64 = 0u64
+
+// Process-wide read-only reactor telemetry counters.
+static metricReactorShards: U64 = 0u64
+static metricPollBatches: U64 = 0u64
+static metricEventsDispatched: U64 = 0u64
+static metricActiveTimers: U64 = 0u64
+static metricTimerPoolHits: U64 = 0u64
+static metricTimerPoolMisses: U64 = 0u64
 
 // ReactorPool header layout (192 bytes, isolating read-mostly `poolStop` and
 // write-heavy `poolNextRoundRobin` onto distinct 64-byte cache lines).
@@ -66,6 +85,7 @@ const timerState: ISize = 16
 const timerRefs: ISize = 24
 const timerShard: ISize = 32
 const timerHeapIndex: ISize = 40
+const timerBucket: ISize = 48
 const timerEntrySize: USize = 64
 
 const timerScheduled: U64 = 0u64
@@ -136,10 +156,124 @@ pkg fun reactorIsCompletionBased() -> Bool {
     return isCompletionBased()
 }
 
-/// Allocates and starts a `ReactorPool` with `shardCount` shards.
-///
-/// Returns null on invalid arguments, OOM, OS reactor failure, or thread creation failure.
-pkg fun reactorPoolCreate(shardCount: USize, wakeFn: CPointer<U8>) -> CPointer<U8> {
+/// Snapshots reactor-wide telemetry counters into caller-provided out pointers.
+@NoAlloc @NoPanic @Total
+pkg fun reactorMetricsSnapshot(
+    outShards: CPointer<U64>,
+    outPollBatches: CPointer<U64>,
+    outEventsDispatched: CPointer<U64>,
+    outActiveTimers: CPointer<U64>,
+    outTimerPoolHits: CPointer<U64>,
+    outTimerPoolMisses: CPointer<U64>,
+) {
+    if !isNull::<U64>(outShards) {
+        ptrWrite::<U64>(outShards, atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricReactorShards))))
+    }
+    if !isNull::<U64>(outPollBatches) {
+        ptrWrite::<U64>(outPollBatches, atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricPollBatches))))
+    }
+    if !isNull::<U64>(outEventsDispatched) {
+        ptrWrite::<U64>(outEventsDispatched, atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricEventsDispatched))))
+    }
+    if !isNull::<U64>(outActiveTimers) {
+        ptrWrite::<U64>(outActiveTimers, atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricActiveTimers))))
+    }
+    if !isNull::<U64>(outTimerPoolHits) {
+        ptrWrite::<U64>(outTimerPoolHits, atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricTimerPoolHits))))
+    }
+    if !isNull::<U64>(outTimerPoolMisses) {
+        ptrWrite::<U64>(outTimerPoolMisses, atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricTimerPoolMisses))))
+    }
+}
+
+fun spinAcquireWord(lock: CPointer<U64>) {
+    var spins: USize = 0
+    while true {
+        let cas = atomicCompareExchangeU64(lock, 0u64, 1u64)
+        if cas.0 {
+            return
+        }
+        spins +%= 1
+        if (spins & 63) == 0 {
+            let _ = yieldThread()
+        }
+    }
+}
+
+fun ensureTimerPoolBuckets() -> CPointer<U8> {
+    let existing = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut timerPoolBucketsWord)))
+    if existing != 0u64 {
+        return ptrFromAddr::<U8>(existing as USize)
+    }
+    let initLock = addressOfMut::<U64>(mut timerPoolInitLock)
+    spinAcquireWord(initLock)
+    let recheck = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut timerPoolBucketsWord)))
+    if recheck != 0u64 {
+        atomicStoreU64(initLock, 0u64)
+        return ptrFromAddr::<U8>(recheck as USize)
+    }
+    let bytes = timerPoolBucketCount *% timerBucketSize
+    let mem = allocBytes(bytes)
+    if !isNull::<U8>(mem) {
+        ptrWriteBytes(mem, 0, bytes)
+        atomicStoreU64(addressOfMut::<U64>(mut timerPoolBucketsWord), ptrAddr::<U8>(mem) as U64)
+    }
+    atomicStoreU64(initLock, 0u64)
+    return mem
+}
+
+fun allocTimerEntry(bucketHint: USize) -> CPointer<U8> {
+    let buckets = ensureTimerPoolBuckets()
+    if !isNull::<U8>(buckets) {
+        let bucket = ptrByteAdd(buckets, ((bucketHint & (timerPoolBucketCount - 1)) *% timerBucketSize) as ISize)
+        let lock = fieldSlot(bucket, timerBucketLockOff)
+        spinAcquireWord(lock)
+        let head = readWord(bucket, timerBucketHeadOff)
+        if head != 0u64 {
+            let entry = ptrFromAddr::<U8>(head as USize)
+            let next = readWord(entry, timerDeadline)
+            writeWord(bucket, timerBucketHeadOff, next)
+            let len = readWord(bucket, timerBucketLenOff)
+            if len > 0u64 {
+                writeWord(bucket, timerBucketLenOff, len -% 1u64)
+            }
+            atomicStoreU64(lock, 0u64)
+            let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricTimerPoolHits), 1u64)
+            return entry
+        }
+        atomicStoreU64(lock, 0u64)
+    }
+    let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricTimerPoolMisses), 1u64)
+    return allocBytes(timerEntrySize)
+}
+
+@NoAlloc @NoPanic
+fun freeTimerEntry(entry: CPointer<U8>) {
+    if isNull::<U8>(entry) {
+        return
+    }
+    let bucketsWord = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut timerPoolBucketsWord)))
+    if bucketsWord != 0u64 {
+        let buckets = ptrFromAddr::<U8>(bucketsWord as USize)
+        let bucketIdx = (readWord(entry, timerBucket) as USize) & (timerPoolBucketCount - 1)
+        let bucket = ptrByteAdd(buckets, (bucketIdx *% timerBucketSize) as ISize)
+        let lock = fieldSlot(bucket, timerBucketLockOff)
+        spinAcquireWord(lock)
+        let len = readWord(bucket, timerBucketLenOff) as USize
+        if len < timerPoolBucketMax {
+            let head = readWord(bucket, timerBucketHeadOff)
+            writeWord(entry, timerDeadline, head)
+            writeWord(bucket, timerBucketHeadOff, ptrAddr::<U8>(entry) as U64)
+            writeWord(bucket, timerBucketLenOff, (len +% 1) as U64)
+            atomicStoreU64(lock, 0u64)
+            return
+        }
+        atomicStoreU64(lock, 0u64)
+    }
+    freeBytes(entry)
+}
+
+fun reactorPoolCreateInternal(shardCount: USize, wakeFn: CPointer<U8>, spawnThreads: Bool) -> CPointer<U8> {
     if isNull::<U8>(wakeFn) {
         return nullPtr::<U8>()
     }
@@ -188,25 +322,42 @@ pkg fun reactorPoolCreate(shardCount: USize, wakeFn: CPointer<U8>) -> CPointer<U
         writeWord(shard, shardHandleSecond, handle.second)
         initIdx += 1
     }
+    let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricReactorShards), count as U64)
 
-    var spawnIdx: USize = 0
-    while spawnIdx < count {
-        let shard = shardAt(pool, spawnIdx)
-        var tid: U64 = 0u64
-        let status = spawnUnit(
-            reactorWorkerMain as CFunction<fun(CPointer<U8>) -> Unit>,
-            shard,
-            addressOfMut::<U64>(mut tid),
-        )
-        if status != 0 {
-            reactorPoolDestroy(pool)
-            return nullPtr::<U8>()
+    if spawnThreads {
+        var spawnIdx: USize = 0
+        while spawnIdx < count {
+            let shard = shardAt(pool, spawnIdx)
+            var tid: U64 = 0u64
+            let status = spawnUnit(
+                reactorWorkerMain as CFunction<fun(CPointer<U8>) -> Unit>,
+                shard,
+                addressOfMut::<U64>(mut tid),
+            )
+            if status != 0 {
+                reactorPoolDestroy(pool)
+                return nullPtr::<U8>()
+            }
+            writeWord(shard, shardThreadId, tid)
+            writeWord(shard, shardThreadStarted, 1u64)
+            spawnIdx += 1
         }
-        writeWord(shard, shardThreadId, tid)
-        writeWord(shard, shardThreadStarted, 1u64)
-        spawnIdx += 1
     }
     return pool
+}
+
+/// Allocates and starts a `ReactorPool` with `shardCount` background reactor threads.
+///
+/// Returns null on invalid arguments, OOM, OS reactor failure, or thread creation failure.
+pkg fun reactorPoolCreate(shardCount: USize, wakeFn: CPointer<U8>) -> CPointer<U8> {
+    return reactorPoolCreateInternal(shardCount, wakeFn, true)
+}
+
+/// Allocates a single-shard inline `ReactorPool` without spawning a background thread.
+///
+/// The owning single-thread executor drives events directly via `reactorPoolPollOnceInline`.
+pkg fun reactorPoolCreateInline(wakeFn: CPointer<U8>) -> CPointer<U8> {
+    return reactorPoolCreateInternal(1, wakeFn, false)
 }
 
 /// Signals every reactor shard in `pool` to stop polling.
@@ -293,6 +444,7 @@ pkg fun reactorPoolDestroy(pool: CPointer<U8>) {
                     if !isNull::<U8>(entry) {
                         writeSignedWord(entry, timerHeapIndex, -1i64)
                         writeWord(entry, timerShard, 0u64)
+                        let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
                         releaseTimerEntryRef(entry)
                     }
                     hIdx += 1
@@ -319,6 +471,7 @@ pkg fun reactorPoolDestroy(pool: CPointer<U8>) {
         let _ = destroyMutexStorage(timerLock)
         idx += 1
     }
+    let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricReactorShards), count as U64)
     freeBytes(pool)
 }
 
@@ -387,6 +540,21 @@ pkg fun reactorPoolWakeShard(pool: CPointer<U8>, shardIndex: USize) {
     }
     let shard = shardAt(pool, shardIndex)
     let _ = wakeReactor(shardHandle(shard))
+}
+
+/// Wakes shard `shardIndex` only when it is currently parked inside `pollReactor`.
+pkg fun reactorPoolWakeShardIfSleeping(pool: CPointer<U8>, shardIndex: USize) {
+    if isNull::<U8>(pool) {
+        return
+    }
+    let count = readWord(pool, poolShardCount) as USize
+    if count == 0 || shardIndex >= count {
+        return
+    }
+    let shard = shardAt(pool, shardIndex)
+    if readAtomicWord(shard, shardSleeping) != 0u64 {
+        let _ = wakeReactor(shardHandle(shard))
+    }
 }
 
 // ============================================================================
@@ -523,7 +691,7 @@ fun releaseTimerEntryRef(entry: CPointer<U8>) {
     }
     let prev = atomicFetchSubU64(fieldSlot(entry, timerRefs), 1u64)
     if prev == 1u64 {
-        freeBytes(entry)
+        freeTimerEntry(entry)
     }
 }
 
@@ -543,11 +711,13 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
     if isNull::<U8>(pool) || readAtomicWord(pool, poolStop) != 0u64 {
         return nullPtr::<U8>()
     }
-    let entry = allocBytes(timerEntrySize)
+    let shardIdx: USize = if delayNanos == 0u64 { 0 as USize } else { reactorPoolNextShard(pool) }
+    let entry = allocTimerEntry(shardIdx)
     if isNull::<U8>(entry) {
         return nullPtr::<U8>()
     }
     ptrWriteBytes(entry, 0, timerEntrySize)
+    writeWord(entry, timerBucket, (shardIdx & (timerPoolBucketCount - 1)) as U64)
 
     let now = readMonotonicNow()
     var deadline = infiniteWaitNanos - 1u64
@@ -564,7 +734,6 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
         return entry
     }
 
-    let shardIdx = reactorPoolNextShard(pool)
     let shard = shardAt(pool, shardIdx)
     writeWord(entry, timerState, timerScheduled)
     writeWord(entry, timerRefs, 2u64)
@@ -573,23 +742,24 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
 
     let timerLock = ptrByteAdd(shard, shardTimerLock)
     if lockMutex(timerLock) != syncOk {
-        freeBytes(entry)
+        freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
     if readAtomicWord(pool, poolStop) != 0u64 {
         let _ = unlockMutex(timerLock)
-        freeBytes(entry)
+        freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
     let curLen = readWord(shard, shardHeapLen) as USize
     if !ensureTimerHeapCapacity(shard, curLen +% 1) {
         let _ = unlockMutex(timerLock)
-        freeBytes(entry)
+        freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
     let entries = heapPtr(shard)
     setHeapEntryAt(entries, curLen, entry)
     writeWord(shard, shardHeapLen, (curLen +% 1) as U64)
+    let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
     heapSiftUp(entries, curLen)
 
     let minEntry = heapEntryAt(entries, 0)
@@ -669,6 +839,7 @@ pkg fun reactorTimerCancel(timer: CPointer<U8>) {
     }
     let _ = unlockMutex(timerLock)
     if removedHeapRef {
+        let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
         releaseTimerEntryRef(timer)
     }
 }
@@ -734,6 +905,7 @@ fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> U64 {
             }
             removeHeapIndexLocked(shard, 0)
             len = readWord(shard, shardHeapLen) as USize
+            let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
             let cas = atomicCompareExchangeU64(fieldSlot(top, timerState), timerScheduled, timerFired)
             if cas.0 {
                 let tok = atomicExchangeU64(fieldSlot(top, timerWaker), 0u64)
@@ -768,6 +940,79 @@ fun dispatchReactorEvent(ev: CPointer<ReactorEvent>) {
         return
     }
     invokeUnitCallback(ptrFromAddr::<U8>(fnWord as USize), ptrCast::<ReactorEvent, U8>(ev))
+}
+
+/// Executes a single reactor poll-and-dispatch cycle on shard 0 for an inline single-thread executor.
+///
+/// Returns `statusOk` when polled (or stopped/interrupted), or an OS reactor error status.
+pkg fun reactorPoolPollOnceInline(pool: CPointer<U8>) -> I32 {
+    if isNull::<U8>(pool) || readAtomicWord(pool, poolStop) != 0u64 {
+        return statusOk
+    }
+    let wakeFn = ptrFromAddr::<U8>(readWord(pool, poolWakeFn) as USize)
+    let shard = shardAt(pool, 0)
+    let handle = shardHandle(shard)
+    let events = ptrFromAddr::<ReactorEvent>(readWord(shard, shardEventBuf) as USize)
+    let scratch = ptrFromAddr::<U8>(readWord(shard, shardPalScratch) as USize)
+
+    let nextDeadline = fireDueTimers(shard, wakeFn)
+    if readAtomicWord(pool, poolStop) != 0u64 {
+        return statusOk
+    }
+    writeAtomicWord(shard, shardSleeping, 1u64)
+    if readAtomicWord(pool, poolStop) != 0u64 {
+        writeAtomicWord(shard, shardSleeping, 0u64)
+        return statusOk
+    }
+    let observedDeadline = readAtomicWord(shard, shardNextDeadline)
+    var effectiveDeadline = nextDeadline
+    if observedDeadline < effectiveDeadline {
+        effectiveDeadline = observedDeadline
+    }
+    var timeoutNanos = infiniteWaitNanos
+    if effectiveDeadline != infiniteWaitNanos {
+        let now = readMonotonicNow()
+        if effectiveDeadline <= now {
+            timeoutNanos = 0u64
+        } else {
+            timeoutNanos = effectiveDeadline -% now
+        }
+    }
+    var count: USize = 0
+    let pollSt = pollReactor(
+        handle,
+        timeoutNanos,
+        events,
+        reactorEventBatch,
+        scratch,
+        shardPalScratchBytes,
+        addressOfMut::<USize>(mut count),
+    )
+    writeAtomicWord(shard, shardSleeping, 0u64)
+    if pollSt != statusOk {
+        if pollSt == statusInterrupted || pollSt == statusWouldBlock {
+            return statusOk
+        }
+        return pollSt
+    }
+    if count > 0 {
+        let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricPollBatches), 1u64)
+        var dispatched: U64 = 0u64
+        var i: USize = 0
+        while i < count {
+            let evPtr = ptrAdd(events, i)
+            if (ptrReadMut::<ReactorEvent>(evPtr).kind & 8u32) == 0u32 {
+                dispatchReactorEvent(evPtr)
+                dispatched +%= 1u64
+            }
+            i += 1
+        }
+        if dispatched > 0u64 {
+            let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricEventsDispatched), dispatched)
+        }
+    }
+    let _ = fireDueTimers(shard, wakeFn)
+    return statusOk
 }
 
 fun reactorWorkerMain(shard: CPointer<U8>) {
@@ -820,13 +1065,21 @@ fun reactorWorkerMain(shard: CPointer<U8>) {
             }
             break
         }
-        var i: USize = 0
-        while i < count {
-            let evPtr = ptrAdd(events, i)
-            if (ptrReadMut::<ReactorEvent>(evPtr).kind & 8u32) == 0u32 {
-                dispatchReactorEvent(evPtr)
+        if count > 0 {
+            let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricPollBatches), 1u64)
+            var dispatched: U64 = 0u64
+            var i: USize = 0
+            while i < count {
+                let evPtr = ptrAdd(events, i)
+                if (ptrReadMut::<ReactorEvent>(evPtr).kind & 8u32) == 0u32 {
+                    dispatchReactorEvent(evPtr)
+                    dispatched +%= 1u64
+                }
+                i += 1
             }
-            i += 1
+            if dispatched > 0u64 {
+                let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricEventsDispatched), dispatched)
+            }
         }
     }
 }

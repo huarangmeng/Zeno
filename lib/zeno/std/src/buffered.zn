@@ -12,12 +12,14 @@
 
 use core.alloc.{AllocError, Allocator}
 use core.format.{FormatError, FormatSink}
+use core.future.{Context, Future, Poll}
 use core.mem.replace
 use core.raw.{
-    constPtrAdd, mutSliceAsPtr, mutSliceFromRawParts, ptrAdd, ptrAsConst, ptrCopyNonOverlapping,
-    ptrCopyOverlapping, ptrRead, ptrWriteBytes, sliceAsPtr, sliceFromRawParts,
+    addressOfMut, constPtrAdd, mutSliceAsPtr, mutSliceFromRawParts, ptrAdd, ptrAsConst,
+    ptrCopyNonOverlapping, ptrCopyOverlapping, ptrRead, ptrWriteBytes, sliceAsPtr,
+    sliceFromRawParts,
 }
-use std.io.{IoError, Reader, Writer}
+use std.io.{AsyncReader, AsyncWriter, IoError, Reader, Writer}
 
 /// Default buffer size used by [BufReader.new] and [BufWriter.new] (8 KiB).
 const defaultBufferCapacity: USize = 8192
@@ -960,4 +962,693 @@ example bufferedCopyResumesAtCountLimit {
     let bytes = destination.asBytes()
     expect bytes.len() == 4
     expect bytes[0] == 97 && bytes[1] == 98 && bytes[2] == 99 && bytes[3] == 100
+}
+
+// ============================================================================
+// Asynchronous buffered adapters: AsyncBufReader, AsyncBufWriter, asyncCopy
+// ============================================================================
+
+struct AsyncPollReadOnce<R: AsyncReader> {
+    reader: Option<R>
+    buf: Option<Buffer>
+    offset: USize
+    maxLen: USize
+}
+
+impl<R: AsyncReader> Future<(Result<USize, IoError>, Option<R>, Buffer)> for AsyncPollReadOnce<R> {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<USize, IoError>, Option<R>, Buffer)> {
+        let takenR = replace(mut self.reader, None)
+        var r = match move takenR {
+            Some(v) => move v
+            None => {
+                let takenB = replace(mut self.buf, None)
+                let b = match move takenB {
+                    Some(v) => move v
+                    None => Buffer.empty()
+                }
+                let err: Result<USize, IoError> = Err(.Closed)
+                return .Ready((move err, None, move b))
+            }
+        }
+        let takenB = replace(mut self.buf, None)
+        var b = match move takenB {
+            Some(v) => move v
+            None => {
+                let err: Result<USize, IoError> = Err(.Closed)
+                return .Ready((move err, Some(move r), Buffer.empty()))
+            }
+        }
+        let dstPtr = ptrAdd::<U8>(mutSliceAsPtr(b.spareCapacityMutBytes()), self.offset)
+        var dst = mutSliceFromRawParts(dstPtr, self.maxLen)
+        match r.pollRead(mut cx, mut dst) {
+            .Pending => {
+                self.reader = Some(move r)
+                self.buf = Some(move b)
+                return .Pending
+            }
+            .Ready(res) => {
+                return .Ready((move res, Some(move r), move b))
+            }
+        }
+    }
+}
+
+/// Asynchronous buffered reader wrapping any [AsyncReader] with an internal read-ahead buffer.
+pub struct AsyncBufReader<R: AsyncReader> {
+    inner: Option<R>
+    buf: Buffer
+    readSize: USize
+    pos: USize
+    filled: USize
+}
+
+impl<R: AsyncReader> AsyncBufReader<R> {
+    /// Wraps `reader` with an 8 KiB read-ahead buffer.
+    pub fun new(move reader: R) -> AsyncBufReader<R> {
+        return AsyncBufReader.withCapacity(move reader, defaultBufferCapacity)
+    }
+
+    /// Wraps `reader` with a read-ahead buffer of at least `capacity` bytes.
+    pub fun withCapacity(move reader: R, capacity: USize) -> AsyncBufReader<R> {
+        let cap: USize = if capacity == 0 { 1 } else { capacity }
+        return AsyncBufReader {
+            inner: Some(move reader),
+            buf: zeroedReadBuffer(cap),
+            readSize: cap,
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    /// Returns the number of unread bytes currently buffered in memory.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun buffered(self) -> USize {
+        if self.pos < self.filled {
+            return self.filled - self.pos
+        }
+        return 0
+    }
+
+    /// Unwraps and returns the underlying [AsyncReader], discarding any buffered bytes.
+    pub fun intoInner(move self) -> Option<R> {
+        let me = move self
+        return move me.inner
+    }
+
+    /// Discards up to `amount` unread buffered bytes.
+    pub fun consume(mut self, amount: USize) {
+        let available = self.buffered()
+        if amount >= available {
+            self.pos = self.filled
+            return
+        }
+        self.pos += amount
+    }
+
+    async fun refillOnce(mut self) -> Result<USize, IoError> {
+        if self.pos < self.filled {
+            return Ok(self.filled - self.pos)
+        }
+        self.pos = 0
+        self.filled = 0
+        while true {
+            let reader = replace(mut self.inner, None)
+            let buf = replace(mut self.buf, Buffer.empty())
+            let readLen = buf.capacity()
+            let (res, returnedReader, returnedBuf) = await AsyncPollReadOnce<R> {
+                reader: move reader,
+                buf: Some(move buf),
+                offset: 0,
+                maxLen: readLen,
+            }
+            self.inner = move returnedReader
+            self.buf = move returnedBuf
+            match res {
+                Ok(n) => {
+                    if n > readLen {
+                        return Err(.Other)
+                    }
+                    self.filled = n
+                    return Ok(n)
+                }
+                Err(.Interrupted) => continue
+                Err(err) => return Err(err)
+            }
+        }
+        return Err(.Other)
+    }
+
+    /// Asynchronously reads up to `count` bytes into a freshly returned [Buffer] (empty on EOF).
+    pub async fun readChunk(mut self, maxBytes: USize) -> Result<Buffer, IoError> {
+        if maxBytes == 0 {
+            return Ok(Buffer.empty())
+        }
+        if self.pos >= self.filled {
+            let n = await self.refillOnce()?
+            if n == 0 {
+                return Ok(Buffer.empty())
+            }
+        }
+        let avail = self.filled - self.pos
+        let take = if avail < maxBytes { avail } else { maxBytes }
+        var out = Buffer.empty()
+        if out.tryReserve(take) is Err(e) {
+            return Err(bufferAllocationError(e))
+        }
+        let src = sliceFromRawParts(constPtrAdd(sliceAsPtr(self.buf.view()), self.pos), take)
+        out.extendFromSlice(src)
+        self.pos += take
+        return Ok(move out)
+    }
+
+    /// Asynchronously reads exactly `count` bytes, returning `IoError.UnexpectedEof` on short EOF.
+    pub async fun readExact(mut self, count: USize) -> Result<Buffer, IoError> {
+        var out = Buffer.empty()
+        if count == 0 {
+            return Ok(move out)
+        }
+        if out.tryReserve(count) is Err(e) {
+            return Err(bufferAllocationError(e))
+        }
+        while out.len() < count {
+            if self.pos >= self.filled {
+                let n = await self.refillOnce()?
+                if n == 0 {
+                    return Err(.UnexpectedEof)
+                }
+            }
+            let avail = self.filled - self.pos
+            let need = count - out.len()
+            let take = if avail < need { avail } else { need }
+            let src = sliceFromRawParts(constPtrAdd(sliceAsPtr(self.buf.view()), self.pos), take)
+            out.extendFromSlice(src)
+            self.pos += take
+        }
+        return Ok(move out)
+    }
+
+    /// Asynchronously reads bytes until `delimiter` (inclusive) or EOF, capped at `maxBytes`.
+    ///
+    /// Returns `IoError.LineTooLong` if `maxBytes` is exceeded before `delimiter` is found.
+    pub async fun readUntil(mut self, delimiter: U8, maxBytes: USize) -> Result<Buffer, IoError> {
+        var out = Buffer.empty()
+        while true {
+            if self.pos >= self.filled {
+                let n = await self.refillOnce()?
+                if n == 0 {
+                    return Ok(move out)
+                }
+            }
+            let avail = self.filled - self.pos
+            let start = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+            var foundIdx: USize = avail
+            var i: USize = 0
+            while i < avail {
+                if ptrRead::<U8>(constPtrAdd(start, i)) == delimiter {
+                    foundIdx = i + 1
+                    break
+                }
+                i += 1
+            }
+            let chunkLen = foundIdx
+            if out.len() + chunkLen > maxBytes {
+                return Err(.LineTooLong)
+            }
+            if out.tryReserve(chunkLen) is Err(e) {
+                return Err(bufferAllocationError(e))
+            }
+            out.extendFromSlice(sliceFromRawParts(start, chunkLen))
+            self.pos += chunkLen
+            if foundIdx <= avail && i < avail {
+                return Ok(move out)
+            }
+        }
+        return Ok(move out)
+    }
+
+    /// Asynchronously reads one UTF-8 line (preserving trailing `\n`) up to `maxBytes`.
+    ///
+    /// Returns `Ok(None)` at clean EOF, `Err(IoError.LineTooLong)` if the line exceeds `maxBytes`,
+    /// or `Err(IoError.InvalidUtf8)` if the line bytes are not valid UTF-8.
+    pub async fun readLine(mut self, maxBytes: USize) -> Result<Option<String>, IoError> {
+        let raw = await self.readUntil(10u8, maxBytes)?
+        if raw.len() == 0 {
+            return Ok(None)
+        }
+        match String.fromUtf8(move raw) {
+            Ok(line) => return Ok(Some(move line))
+            Err(_) => return Err(.InvalidUtf8)
+        }
+    }
+}
+
+impl<R: AsyncReader> AsyncReader for AsyncBufReader<R> {
+    fun pollRead(mut self, mut cx: Context, mut buf: MutBytes) -> Poll<Result<USize, IoError>> {
+        if buf.len() == 0 {
+            return .Ready(Ok(0))
+        }
+        if self.pos < self.filled {
+            let avail = self.filled - self.pos
+            let take = if avail < buf.len() { avail } else { buf.len() }
+            let src = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+            ptrCopyNonOverlapping::<U8>(src, mutSliceAsPtr(buf), take)
+            self.pos += take
+            return .Ready(Ok(take))
+        }
+        self.pos = 0
+        self.filled = 0
+        let takenR = replace(mut self.inner, None)
+        var r = match move takenR {
+            Some(v) => move v
+            None => return .Ready(Err(.Closed))
+        }
+        // Bypass internal buffer when caller asks for at least `readSize` bytes.
+        if buf.len() >= self.readSize {
+            let res = r.pollRead(mut cx, mut buf)
+            self.inner = Some(move r)
+            return move res
+        }
+        let cap = self.buf.capacity()
+        var slot = mutSliceFromRawParts(mutSliceAsPtr(self.buf.spareCapacityMutBytes()), cap)
+        match r.pollRead(mut cx, mut slot) {
+            .Pending => {
+                self.inner = Some(move r)
+                return .Pending
+            }
+            .Ready(Ok(n)) => {
+                self.inner = Some(move r)
+                if n == 0 {
+                    return .Ready(Ok(0))
+                }
+                self.filled = n
+                let take = if n < buf.len() { n } else { buf.len() }
+                ptrCopyNonOverlapping::<U8>(
+                    sliceAsPtr(self.buf.view()),
+                    mutSliceAsPtr(buf),
+                    take,
+                )
+                self.pos = take
+                return .Ready(Ok(take))
+            }
+            .Ready(Err(err)) => {
+                self.inner = Some(move r)
+                return .Ready(Err(err))
+            }
+        }
+    }
+}
+
+struct AsyncFlushBufFuture<W: AsyncWriter> {
+    writer: Option<W>
+    buf: Option<Buffer>
+    offset: USize
+    callFlush: Bool
+    callShutdown: Bool
+}
+
+impl<W: AsyncWriter> Future<(Result<Unit, IoError>, Option<W>, Buffer)> for AsyncFlushBufFuture<W> {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<Unit, IoError>, Option<W>, Buffer)> {
+        let takenW = replace(mut self.writer, None)
+        var w = match move takenW {
+            Some(v) => move v
+            None => {
+                let takenB = replace(mut self.buf, None)
+                let b = match move takenB {
+                    Some(v) => move v
+                    None => Buffer.empty()
+                }
+                return .Ready((Err(.Closed), None, move b))
+            }
+        }
+        let takenB = replace(mut self.buf, None)
+        var b = match move takenB {
+            Some(v) => move v
+            None => return .Ready((Err(.Closed), Some(move w), Buffer.empty()))
+        }
+        let total = b.len()
+        while self.offset < total {
+            let sub = b.view().slice(self.offset, total)
+            match w.pollWrite(mut cx, sub) {
+                .Pending => {
+                    self.writer = Some(move w)
+                    self.buf = Some(move b)
+                    return .Pending
+                }
+                .Ready(Ok(n)) => {
+                    if n == 0 {
+                        return .Ready((Err(.Closed), Some(move w), move b))
+                    }
+                    self.offset += n
+                }
+                .Ready(Err(.Interrupted)) => continue
+                .Ready(Err(err)) => {
+                    // Compact unwritten tail to front so caller can retry without losing data.
+                    let rem = total - self.offset
+                    if self.offset > 0 && rem > 0 {
+                        let ptr = mutSliceAsPtr(b.spareCapacityMutBytes())
+                        ptrCopyOverlapping::<U8>(constPtrAdd(ptrAsConst(ptr), self.offset), ptr, rem)
+                    }
+                    b.setByteLength(rem)
+                    return .Ready((Err(err), Some(move w), move b))
+                }
+            }
+        }
+        b.setByteLength(0)
+        if self.callFlush {
+            match w.pollFlush(mut cx) {
+                .Pending => {
+                    self.writer = Some(move w)
+                    self.buf = Some(move b)
+                    return .Pending
+                }
+                .Ready(Err(err)) => return .Ready((Err(err), Some(move w), move b))
+                .Ready(Ok(_)) => { self.callFlush = false }
+            }
+        }
+        if self.callShutdown {
+            match w.pollShutdown(mut cx) {
+                .Pending => {
+                    self.writer = Some(move w)
+                    self.buf = Some(move b)
+                    return .Pending
+                }
+                .Ready(res) => return .Ready((move res, Some(move w), move b))
+            }
+        }
+        return .Ready((Ok(()), Some(move w), move b))
+    }
+}
+
+/// Asynchronous buffered writer wrapping any [AsyncWriter] to coalesce small writes
+/// and use vectored I/O ([AsyncWriter.pollWriteVectored]) on overflow.
+pub struct AsyncBufWriter<W: AsyncWriter> {
+    inner: Option<W>
+    buf: Buffer
+    cap: USize
+}
+
+impl<W: AsyncWriter> AsyncBufWriter<W> {
+    /// Wraps `writer` with an 8 KiB write buffer.
+    pub fun new(move writer: W) -> AsyncBufWriter<W> {
+        return AsyncBufWriter.withCapacity(move writer, defaultBufferCapacity)
+    }
+
+    /// Wraps `writer` with a write buffer of `capacity` bytes (minimum 1).
+    pub fun withCapacity(move writer: W, capacity: USize) -> AsyncBufWriter<W> {
+        let cap: USize = if capacity == 0 { 1 } else { capacity }
+        return AsyncBufWriter {
+            inner: Some(move writer),
+            buf: Buffer.withCapacity(cap),
+            cap: cap,
+        }
+    }
+
+    /// Returns the number of bytes currently buffered waiting to be flushed.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun buffered(self) -> USize {
+        return self.buf.len()
+    }
+
+    /// Unwraps and returns the underlying [AsyncWriter] without flushing remaining bytes.
+    pub fun intoInner(move self) -> Option<W> {
+        let me = move self
+        return move me.inner
+    }
+
+    /// Asynchronously buffers or writes all bytes of `data`.
+    pub async fun writeAll(mut self, data: Bytes) -> Result<Unit, IoError> {
+        var remaining = data
+        while remaining.len() > 0 {
+            let space = self.cap - self.buf.len()
+            if remaining.len() <= space {
+                self.buf.extendFromSlice(remaining)
+                return Ok(())
+            }
+            if self.buf.len() > 0 {
+                // Fill remaining buffer space and flush once.
+                if space > 0 {
+                    self.buf.extendFromSlice(remaining.slice(0, space))
+                    remaining = remaining.slice(space, remaining.len())
+                }
+                await self.flushBuffer(false, false)?
+            } else {
+                // Buffer is empty and chunk exceeds capacity: write directly in chunks of `self.cap`.
+                let take = if remaining.len() > self.cap { self.cap } else { remaining.len() }
+                self.buf.extendFromSlice(remaining.slice(0, take))
+                remaining = remaining.slice(take, remaining.len())
+                await self.flushBuffer(false, false)?
+            }
+        }
+        return Ok(())
+    }
+
+    async fun flushBuffer(mut self, callFlush: Bool, callShutdown: Bool) -> Result<Unit, IoError> {
+        let w = replace(mut self.inner, None)
+        let b = replace(mut self.buf, Buffer.empty())
+        let (res, retW, retB) = await AsyncFlushBufFuture<W> {
+            writer: move w,
+            buf: Some(move b),
+            offset: 0,
+            callFlush: callFlush,
+            callShutdown: callShutdown,
+        }
+        self.inner = move retW
+        self.buf = move retB
+        return move res
+    }
+
+    /// Asynchronously flushes all buffered bytes and invokes `inner.pollFlush`.
+    pub async fun flush(mut self) -> Result<Unit, IoError> {
+        return await self.flushBuffer(true, false)
+    }
+
+    /// Asynchronously flushes all buffered bytes and invokes `inner.pollShutdown`.
+    pub async fun shutdown(mut self) -> Result<Unit, IoError> {
+        return await self.flushBuffer(true, true)
+    }
+}
+
+impl<W: AsyncWriter> AsyncWriter for AsyncBufWriter<W> {
+    fun pollWrite(mut self, mut cx: Context, data: Bytes) -> Poll<Result<USize, IoError>> {
+        if data.len() == 0 {
+            return .Ready(Ok(0))
+        }
+        let space = self.cap - self.buf.len()
+        if data.len() <= space {
+            self.buf.extendFromSlice(data)
+            return .Ready(Ok(data.len()))
+        }
+        // Flush buffered + incoming together using pollWriteVectored when possible.
+        let takenW = replace(mut self.inner, None)
+        var w = match move takenW {
+            Some(v) => move v
+            None => return .Ready(Err(.Closed))
+        }
+        if self.buf.len() > 0 {
+            var segs: Array<Bytes, 2> = [self.buf.view(), data]
+            let slice = sliceFromRawParts(ptrAsConst(addressOfMut::<Bytes>(mut segs[0])), 2)
+            match w.pollWriteVectored(mut cx, slice) {
+                .Pending => {
+                    self.inner = Some(move w)
+                    return .Pending
+                }
+                .Ready(Ok(n)) => {
+                    self.inner = Some(move w)
+                    let curLen = self.buf.len()
+                    if n >= curLen {
+                        self.buf.setByteLength(0)
+                        return .Ready(Ok(n - curLen))
+                    }
+                    // Partial drain of internal buffer; compact and buffer what fits of `data`.
+                    let rem = curLen - n
+                    let ptr = mutSliceAsPtr(self.buf.spareCapacityMutBytes())
+                    ptrCopyOverlapping::<U8>(constPtrAdd(ptrAsConst(ptr), n), ptr, rem)
+                    self.buf.setByteLength(rem)
+                    let newSpace = self.cap - rem
+                    let take = if data.len() < newSpace { data.len() } else { newSpace }
+                    if take > 0 {
+                        self.buf.extendFromSlice(data.slice(0, take))
+                        return .Ready(Ok(take))
+                    }
+                    return .Pending
+                }
+                .Ready(Err(err)) => {
+                    self.inner = Some(move w)
+                    return .Ready(Err(err))
+                }
+            }
+        }
+        let res = w.pollWrite(mut cx, data)
+        self.inner = Some(move w)
+        return move res
+    }
+
+    fun pollWriteVectored(
+        mut self,
+        mut cx: Context,
+        bufs: Slice<Bytes>,
+    ) -> Poll<Result<USize, IoError>> {
+        if bufs.len() == 0 {
+            return .Ready(Ok(0))
+        }
+        return self.pollWrite(mut cx, bufs.at(0))
+    }
+
+    fun pollFlush(mut self, mut cx: Context) -> Poll<Result<Unit, IoError>> {
+        let takenW = replace(mut self.inner, None)
+        var w = match move takenW {
+            Some(v) => move v
+            None => return .Ready(Err(.Closed))
+        }
+        while self.buf.len() > 0 {
+            match w.pollWrite(mut cx, self.buf.view()) {
+                .Pending => {
+                    self.inner = Some(move w)
+                    return .Pending
+                }
+                .Ready(Ok(n)) => {
+                    if n == 0 {
+                        self.inner = Some(move w)
+                        return .Ready(Err(.Closed))
+                    }
+                    let curLen = self.buf.len()
+                    let rem = curLen - n
+                    if rem > 0 {
+                        let ptr = mutSliceAsPtr(self.buf.spareCapacityMutBytes())
+                        ptrCopyOverlapping::<U8>(constPtrAdd(ptrAsConst(ptr), n), ptr, rem)
+                    }
+                    self.buf.setByteLength(rem)
+                }
+                .Ready(Err(.Interrupted)) => continue
+                .Ready(Err(err)) => {
+                    self.inner = Some(move w)
+                    return .Ready(Err(err))
+                }
+            }
+        }
+        let res = w.pollFlush(mut cx)
+        self.inner = Some(move w)
+        return move res
+    }
+
+    fun pollShutdown(mut self, mut cx: Context) -> Poll<Result<Unit, IoError>> {
+        match self.pollFlush(mut cx) {
+            .Pending => return .Pending
+            .Ready(Err(err)) => return .Ready(Err(err))
+            .Ready(Ok(_)) => {}
+        }
+        let takenW = replace(mut self.inner, None)
+        var w = match move takenW {
+            Some(v) => move v
+            None => return .Ready(Err(.Closed))
+        }
+        let res = w.pollShutdown(mut cx)
+        self.inner = Some(move w)
+        return move res
+    }
+}
+
+/// Zero-coroutine future returned by [asyncCopy] that streams all bytes from `R` to `W`
+/// using a 16 KiB buffer and returns `(Result<bytesCopied, IoError>, reader, writer)`.
+pub struct AsyncCopyFuture<R: AsyncReader, W: AsyncWriter> {
+    src: Option<R>
+    dst: Option<W>
+    buf: Buffer
+    pos: USize
+    filled: USize
+    total: U64
+    eof: Bool
+}
+
+impl<R: AsyncReader, W: AsyncWriter> Future<(Result<U64, IoError>, R, W)> for AsyncCopyFuture<R, W> {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<U64, IoError>, R, W)> {
+        let takenSrc = replace(mut self.src, None)
+        var src = match move takenSrc {
+            Some(v) => move v
+            None => return .Pending
+        }
+        let takenDst = replace(mut self.dst, None)
+        var dst = match move takenDst {
+            Some(v) => move v
+            None => {
+                self.src = Some(move src)
+                return .Pending
+            }
+        }
+        let cap = self.buf.capacity()
+        while true {
+            while self.pos < self.filled {
+                let pending = sliceFromRawParts(
+                    constPtrAdd(sliceAsPtr(self.buf.view()), self.pos),
+                    self.filled - self.pos,
+                )
+                match dst.pollWrite(mut cx, pending) {
+                    .Pending => {
+                        self.src = Some(move src)
+                        self.dst = Some(move dst)
+                        return .Pending
+                    }
+                    .Ready(Ok(n)) => {
+                        if n == 0 {
+                            let err: Result<U64, IoError> = Err(.Closed)
+                            return .Ready((move err, move src, move dst))
+                        }
+                        self.pos += n
+                        self.total +%= n as U64
+                    }
+                    .Ready(Err(.Interrupted)) => continue
+                    .Ready(Err(err)) => {
+                        let out: Result<U64, IoError> = Err(err)
+                        return .Ready((move out, move src, move dst))
+                    }
+                }
+            }
+            if self.eof {
+                let ok: Result<U64, IoError> = Ok(self.total)
+                return .Ready((move ok, move src, move dst))
+            }
+            self.pos = 0
+            self.filled = 0
+            var slot = mutSliceFromRawParts(mutSliceAsPtr(self.buf.spareCapacityMutBytes()), cap)
+            match src.pollRead(mut cx, mut slot) {
+                .Pending => {
+                    self.src = Some(move src)
+                    self.dst = Some(move dst)
+                    return .Pending
+                }
+                .Ready(Ok(0)) => {
+                    self.eof = true
+                    let ok: Result<U64, IoError> = Ok(self.total)
+                    return .Ready((move ok, move src, move dst))
+                }
+                .Ready(Ok(n)) => {
+                    self.filled = n
+                }
+                .Ready(Err(.Interrupted)) => continue
+                .Ready(Err(err)) => {
+                    let out: Result<U64, IoError> = Err(err)
+                    return .Ready((move out, move src, move dst))
+                }
+            }
+        }
+        let ok: Result<U64, IoError> = Ok(self.total)
+        return .Ready((move ok, move src, move dst))
+    }
+}
+
+/// Asynchronously copies all bytes from `src` to `dst` through EOF using a 16 KiB buffer,
+/// returning `(Result<bytesCopied, IoError>, src, dst)`.
+pub fun asyncCopy<R: AsyncReader, W: AsyncWriter>(
+    move src: R,
+    move dst: W,
+) -> AsyncCopyFuture<R, W> {
+    return AsyncCopyFuture<R, W> {
+        src: Some(move src),
+        dst: Some(move dst),
+        buf: zeroedReadBuffer(16384),
+        pos: 0,
+        filled: 0,
+        total: 0u64,
+        eof: false,
+    }
 }

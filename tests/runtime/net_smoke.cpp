@@ -268,12 +268,14 @@ int main() {
   zeno_runtime_net_socket_release(vc);
   zeno_runtime_net_socket_release(vl);
 
-  // 6. Unix socket pair (POSIX) or Unsupported (Windows)
+  // 6. Unix socket pair & Unix datagram pair (POSIX) or Unsupported (Windows)
   zeno_runtime_net_socket *u0 = nullptr;
   zeno_runtime_net_socket *u1 = nullptr;
   int32_t ust = zeno_runtime_net_socket_pair(&u0, &u1);
 #if defined(_WIN32)
   assert(ust == ZENO_RUNTIME_HOST_UNSUPPORTED);
+  int32_t udst = zeno_runtime_net_socket_pair_dgram(&u0, &u1);
+  assert(udst == ZENO_RUNTIME_HOST_UNSUPPORTED);
 #else
   assert(ust == ZENO_RUNTIME_HOST_OK);
   const uint8_t umsg[] = {'u', 'x'};
@@ -287,7 +289,72 @@ int main() {
   assert(urn == 2 && urbuf[0] == 'u' && urbuf[1] == 'x');
   zeno_runtime_net_socket_release(u0);
   zeno_runtime_net_socket_release(u1);
+
+  zeno_runtime_net_socket *d0 = nullptr;
+  zeno_runtime_net_socket *d1 = nullptr;
+  assert(zeno_runtime_net_socket_pair_dgram(&d0, &d1) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_write(d0, umsg, 2, &uwn) == ZENO_RUNTIME_HOST_OK);
+  assert(uwn == 2);
+  assert(zeno_runtime_net_socket_wait_ready(d1, 0, 2000000000ULL) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_read(d1, urbuf, sizeof(urbuf), 0, &urn) == ZENO_RUNTIME_HOST_OK);
+  assert(urn == 2 && urbuf[0] == 'u' && urbuf[1] == 'x');
+  zeno_runtime_net_socket_release(d0);
+  zeno_runtime_net_socket_release(d1);
 #endif
+
+  // 7. Keepalive config, UDP batch send/recv, single-thread inline scheduler & metrics
+  zeno_runtime_net_socket *ka_sock = nullptr;
+  assert(zeno_runtime_net_socket_create(4, 1, &ka_sock) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_set_keepalive_config(ka_sock, 30, 5, 3) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_socket_release(ka_sock);
+
+  zeno_runtime_net_socket *bu0 = nullptr;
+  zeno_runtime_net_socket *bu1 = nullptr;
+  assert(zeno_runtime_net_socket_create(4, 3, &bu0) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_create(4, 3, &bu1) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_addr bu_bind = make_ipv4_addr(127, 0, 0, 1, 0);
+  assert(zeno_runtime_net_socket_bind(bu0, &bu_bind) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_net_socket_bind(bu1, &bu_bind) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_net_addr bu1_addr{};
+  assert(zeno_runtime_net_socket_local_addr(bu1, &bu1_addr) == ZENO_RUNTIME_HOST_OK);
+
+  uint8_t p0[] = {'p', '0'};
+  uint8_t p1[] = {'p', '1', '!'};
+  zeno_runtime_udp_packet tx_pkts[2] = {
+      {p0, 2, 0, bu1_addr},
+      {p1, 3, 0, bu1_addr},
+  };
+  size_t batch_sent = 0;
+  assert(zeno_runtime_net_socket_send_batch(bu0, tx_pkts, 2, &batch_sent) == ZENO_RUNTIME_HOST_OK);
+  assert(batch_sent == 2);
+  assert(zeno_runtime_net_socket_wait_ready(bu1, 0, 2000000000ULL) == ZENO_RUNTIME_HOST_OK);
+  uint8_t r0[16]{};
+  uint8_t r1[16]{};
+  zeno_runtime_udp_packet rx_pkts[2] = {
+      {r0, sizeof(r0), 0, {}},
+      {r1, sizeof(r1), 0, {}},
+  };
+  size_t batch_recv = 0;
+  assert(zeno_runtime_net_socket_recv_batch(bu1, rx_pkts, 2, &batch_recv) == ZENO_RUNTIME_HOST_OK);
+  assert(batch_recv >= 1);
+  assert(rx_pkts[0].transferred == 2);
+  zeno_runtime_net_socket_release(bu0);
+  zeno_runtime_net_socket_release(bu1);
+
+  auto *inline_sched = zeno_runtime_task_scheduler_create_single_thread(1);
+  assert(inline_sched != nullptr);
+  TimerCtx tctx_inline{};
+  auto *itask = zeno_runtime_task_spawn(inline_sched, timer_wait_task, &tctx_inline);
+  assert(itask != nullptr);
+  assert(zeno_runtime_task_wait(itask) == 0);
+  assert(tctx_inline.fires.load() == 1);
+  zeno_runtime_task_timer_release(tctx_inline.timer);
+  zeno_runtime_task_release(itask);
+  zeno_runtime_task_scheduler_release(inline_sched);
+
+  zeno_runtime_net_metrics metrics{};
+  zeno_runtime_net_metrics_snapshot(&metrics);
+  assert(metrics.timer_pool_hits + metrics.timer_pool_misses >= 1);
 
   zeno_runtime_task_scheduler_release(sched);
   return 0;

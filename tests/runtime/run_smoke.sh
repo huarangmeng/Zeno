@@ -93,6 +93,7 @@ EXPECTED_SYMBOLS=(
     runtime.io.writeStderr
     runtime.io.writeStdout
     runtime.net.dnsListFree
+    runtime.net.metricsSnapshot
     runtime.net.resolveHost
     runtime.net.socketAccept
     runtime.net.socketBind
@@ -109,6 +110,7 @@ EXPECTED_SYMBOLS=(
     runtime.net.socketListen
     runtime.net.socketLocalAddr
     runtime.net.socketPair
+    runtime.net.socketPairDgram
     runtime.net.socketPeerAddr
     runtime.net.socketPollAccept
     runtime.net.socketPollConnect
@@ -119,10 +121,14 @@ EXPECTED_SYMBOLS=(
     runtime.net.socketPollWrite
     runtime.net.socketPollWriteVectored
     runtime.net.socketRead
+    runtime.net.socketRecvBatch
     runtime.net.socketRecvFrom
     runtime.net.socketRelease
     runtime.net.socketRetain
+    runtime.net.socketSendBatch
+    runtime.net.socketSendFile
     runtime.net.socketSendTo
+    runtime.net.socketSetKeepaliveConfig
     runtime.net.socketSetOption
     runtime.net.socketShutdown
     runtime.net.socketTakeError
@@ -131,6 +137,8 @@ EXPECTED_SYMBOLS=(
     runtime.net.socketUnixConnect
     runtime.net.socketUnixLocalAddr
     runtime.net.socketUnixPeerAddr
+    runtime.net.socketUnixRecvFrom
+    runtime.net.socketUnixSendTo
     runtime.net.socketWaitReady
     runtime.net.socketWrite
     runtime.net.socketWriteVectored
@@ -203,6 +211,7 @@ EXPECTED_SYMBOLS=(
     runtime.task.registerWaiter
     runtime.task.release
     runtime.task.runtimeCreate
+    runtime.task.runtimeCreateSingleThread
     runtime.task.runtimeCreateWithConfig
     runtime.task.runtimeRelease
     runtime.task.spawn

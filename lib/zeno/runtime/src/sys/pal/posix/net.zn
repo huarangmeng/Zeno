@@ -22,6 +22,7 @@ use runtime.sys.status.{
 use runtime.sys.time.monotonicNanos
 use runtime.sys.types.{
     RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+    RuntimeUdpPacket,
 }
 use runtime.sys.util.{cStringLength, copyToHostBuffer, zeroHostBuffer}
 
@@ -188,12 +189,19 @@ impl NetBackend for OsNet {
     }
 
     fun createUnixSocket(kind: U32, outSocket: CPointer<U64>) -> I32 {
-        let _ = kind
         if isNull::<U64>(outSocket) {
             return statusInvalidArgument
         }
         trust { ptrWrite::<U64>(outSocket, 0u64) }
-        let fd = OsPosixNet.openNonblockingSocket(OsPosixNet.afUnix(), OsPosixNet.sockStream(), 0)
+        var sockType: I32 = 0
+        if kind == 1u32 || kind == 2u32 {
+            sockType = OsPosixNet.sockStream()
+        } else if kind == 3u32 {
+            sockType = OsPosixNet.sockDgram()
+        } else {
+            return statusInvalidArgument
+        }
+        let fd = OsPosixNet.openNonblockingSocket(OsPosixNet.afUnix(), sockType, 0)
         if fd < 0 {
             return OsPosixNet.socketStatusFromErrno(lastError())
         }
@@ -1138,5 +1146,318 @@ impl NetBackend for OsNet {
 
     fun decodeSockaddr(storage: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
         return OsPosixNet.decodeSockaddr(storage, outAddr)
+    }
+
+    fun createSocketPairDgram(outFirst: CPointer<U64>, outSecond: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outFirst) || isNull::<U64>(outSecond) {
+            return statusInvalidArgument
+        }
+        trust {
+            ptrWrite::<U64>(outFirst, 0u64)
+            ptrWrite::<U64>(outSecond, 0u64)
+        }
+        var fds: Array<I32, 2> = [-1, -1]
+        let rc = OsPosixNet.openNonblockingSocketPair(
+            OsPosixNet.afUnix(),
+            OsPosixNet.sockDgram(),
+            addressOfMut::<I32>(mut fds[0]),
+        )
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        trust {
+            ptrWrite::<U64>(outFirst, encodePosixHandle(fds[0]))
+            ptrWrite::<U64>(outSecond, encodePosixHandle(fds[1]))
+        }
+        return statusOk
+    }
+
+    fun unixSendToSocket(
+        socket: U64,
+        data: CConstPointer<U8>,
+        len: USize,
+        path: RuntimeBytes,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len > 0 && isNullConst::<U8>(data) {
+            return statusInvalidArgument
+        }
+        var scratch: Array<U8, 256> = zeroPathScratch
+        let encoded = encodePosixPath(path, addressOfMut::<U8>(mut scratch[0]))
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let addrLen = OsPosixNet.encodeUnixSockaddr(ptrAsConst(encoded.data), path.length, buf)
+        freeEncodedPath(encoded)
+        if addrLen == 0u32 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        while true {
+            let n: ISize = trust { cSendTo(fd, data, len, OsPosixNet.sendFlags(), ptrAsConst(buf), addrLen) }
+            if n >= 0 {
+                trust { ptrWrite::<USize>(outWritten, n as USize) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun unixRecvFromSocket(
+        socket: U64,
+        buf: CPointer<U8>,
+        len: USize,
+        flags: U32,
+        outRead: CPointer<USize>,
+        outPath: CPointer<RuntimeHostBuffer>,
+    ) -> I32 {
+        if isNull::<USize>(outRead) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outRead, 0) }
+        if !isNull::<RuntimeHostBuffer>(outPath) {
+            trust { ptrWrite::<RuntimeHostBuffer>(outPath, zeroHostBuffer()) }
+        }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len > 0 && isNull::<U8>(buf) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let recvFlags = if (flags & 1u32) != 0u32 { OsPosixNet.msgPeek() } else { 0 }
+        var storage = zeroAddrStorage()
+        let addrBuf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        while true {
+            var addrLen: U32 = 128u32
+            let n: ISize = trust { cRecvFrom(fd, buf, len, recvFlags, addrBuf, addressOfMut::<U32>(mut addrLen)) }
+            if n >= 0 {
+                trust { ptrWrite::<USize>(outRead, n as USize) }
+                if !isNull::<RuntimeHostBuffer>(outPath) {
+                    let offset = OsPosixNet.unixSockaddrPathOffset()
+                    if (addrLen as USize) <= offset {
+                        let _ = copyToHostBuffer(nullConstPtr::<U8>(), 0, outPath)
+                    } else {
+                        let pathPtr: CConstPointer<U8> = trust { ptrAsConst(ptrByteAdd(addrBuf, offset as ISize)) }
+                        let maxLen = (addrLen as USize) -% offset
+                        var plen = cStringLength(pathPtr)
+                        if plen > maxLen {
+                            plen = maxLen
+                        }
+                        let cpSt = copyToHostBuffer(pathPtr, plen, outPath)
+                        if cpSt != statusOk {
+                            return cpSt
+                        }
+                    }
+                }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun setKeepaliveConfig(socket: U64, idleSecs: U32, intervalSecs: U32, retries: U32) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        let onoff: I64 = if idleSecs == 0u32 && intervalSecs == 0u32 && retries == 0u32 { 0i64 } else { 1i64 }
+        let st0 = OsNet.setSocketOption(socket, 4, onoff)
+        if st0 != statusOk {
+            return st0
+        }
+        if onoff == 0i64 {
+            return statusOk
+        }
+        if idleSecs > 0u32 {
+            var v = I32.truncate(idleSecs)
+            let rc1: I32 = trust {
+                cSetsockopt(
+                    fd,
+                    OsPosixNet.ipprotoTcp(),
+                    OsPosixNet.tcpKeepIdleOpt(),
+                    ptrAsConst(ptrCast::<I32, U8>(addressOfMut::<I32>(mut v))),
+                    4u32,
+                )
+            }
+            if rc1 != 0 {
+                return OsPosixNet.socketStatusFromErrno(lastError())
+            }
+        }
+        if intervalSecs > 0u32 {
+            var v = I32.truncate(intervalSecs)
+            let rc2: I32 = trust {
+                cSetsockopt(
+                    fd,
+                    OsPosixNet.ipprotoTcp(),
+                    OsPosixNet.tcpKeepIntvlOpt(),
+                    ptrAsConst(ptrCast::<I32, U8>(addressOfMut::<I32>(mut v))),
+                    4u32,
+                )
+            }
+            if rc2 != 0 {
+                return OsPosixNet.socketStatusFromErrno(lastError())
+            }
+        }
+        if retries > 0u32 {
+            var v = I32.truncate(retries)
+            let rc3: I32 = trust {
+                cSetsockopt(
+                    fd,
+                    OsPosixNet.ipprotoTcp(),
+                    OsPosixNet.tcpKeepCntOpt(),
+                    ptrAsConst(ptrCast::<I32, U8>(addressOfMut::<I32>(mut v))),
+                    4u32,
+                )
+            }
+            if rc3 != 0 {
+                return OsPosixNet.socketStatusFromErrno(lastError())
+            }
+        }
+        return statusOk
+    }
+
+    fun sendFileSocket(
+        socket: U64,
+        fileHandle: U64,
+        offset: U64,
+        length: USize,
+        outSent: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outSent) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outSent, 0) }
+        if socket == 0u64 || fileHandle == 0u64 {
+            return statusClosed
+        }
+        if length == 0 {
+            return statusOk
+        }
+        let sockFd = decodePosixHandle(socket)
+        let fileFd = decodePosixHandle(fileHandle)
+        return OsPosixNet.sendFileFd(sockFd, fileFd, offset, length, outSent)
+    }
+
+    fun recvBatchSocket(
+        socket: U64,
+        packets: CPointer<RuntimeUdpPacket>,
+        count: USize,
+        outReceived: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outReceived) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outReceived, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if count == 0 {
+            return statusOk
+        }
+        if isNull::<RuntimeUdpPacket>(packets) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let nativeSt = OsPosixNet.recvMmsgFd(fd, packets, count, outReceived)
+        if nativeSt != statusUnsupported {
+            return nativeSt
+        }
+        var received: USize = 0
+        while received < count {
+            let slot: CPointer<RuntimeUdpPacket> = ptrAdd::<RuntimeUdpPacket>(packets, received)
+            var pkt: RuntimeUdpPacket = ptrReadMut::<RuntimeUdpPacket>(slot)
+            var n: USize = 0
+            let st = OsNet.recvFromSocket(
+                socket,
+                pkt.data,
+                pkt.len,
+                0u32,
+                addressOfMut::<USize>(mut n),
+                addressOfMut::<RuntimeNetAddr>(mut pkt.addr),
+            )
+            if st != statusOk {
+                if received > 0 {
+                    trust { ptrWrite::<USize>(outReceived, received) }
+                    return statusOk
+                }
+                return st
+            }
+            pkt.transferred = n
+            ptrWrite::<RuntimeUdpPacket>(slot, pkt)
+            received +%= 1
+        }
+        trust { ptrWrite::<USize>(outReceived, received) }
+        return statusOk
+    }
+
+    fun sendBatchSocket(
+        socket: U64,
+        packets: CPointer<RuntimeUdpPacket>,
+        count: USize,
+        outSent: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outSent) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outSent, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if count == 0 {
+            return statusOk
+        }
+        if isNull::<RuntimeUdpPacket>(packets) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let nativeSt = OsPosixNet.sendMmsgFd(fd, packets, count, outSent)
+        if nativeSt != statusUnsupported {
+            return nativeSt
+        }
+        var sent: USize = 0
+        while sent < count {
+            let slot: CPointer<RuntimeUdpPacket> = ptrAdd::<RuntimeUdpPacket>(packets, sent)
+            var pkt: RuntimeUdpPacket = ptrReadMut::<RuntimeUdpPacket>(slot)
+            var n: USize = 0
+            let st = OsNet.sendToSocket(
+                socket,
+                ptrAsConst(pkt.data),
+                pkt.len,
+                ptrAsConst(addressOfMut::<RuntimeNetAddr>(mut pkt.addr)),
+                addressOfMut::<USize>(mut n),
+            )
+            if st != statusOk {
+                if sent > 0 {
+                    trust { ptrWrite::<USize>(outSent, sent) }
+                    return statusOk
+                }
+                return st
+            }
+            pkt.transferred = n
+            ptrWrite::<RuntimeUdpPacket>(slot, pkt)
+            sent +%= 1
+        }
+        trust { ptrWrite::<USize>(outSent, sent) }
+        return statusOk
     }
 }

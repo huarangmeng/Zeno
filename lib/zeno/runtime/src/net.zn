@@ -14,18 +14,19 @@ use core.raw.{
 }
 
 use runtime.reactor.{
-    reactorIsCompletionBased, reactorPoolNextShard, reactorPoolRegisterSocket,
-    reactorPoolUnregisterSocket, reactorSetNetDispatch,
+    reactorIsCompletionBased, reactorMetricsSnapshot, reactorPoolNextShard,
+    reactorPoolRegisterSocket, reactorPoolUnregisterSocket, reactorSetNetDispatch,
 }
 use runtime.sys.mem.{allocBytes, freeBytes}
 use runtime.sys.net.{
     acceptSocket, bindSocket, checkConnectComplete, closeSocket, connectSocket, createSocket,
-    createSocketPair, createUnixSocket, decodeSockaddr, getSocketOption, initNetwork,
-    joinMulticastV4, joinMulticastV6, leaveMulticastV4, leaveMulticastV6, listenSocket,
-    localAddrSocket, peerAddrSocket, recvFromSocket, recvSocket, resolveHost, sendSocket,
-    sendToSocket, setSocketOption, shutdownSocket, takeSocketError, unixAcceptSocket,
-    unixBindSocket, unixConnectSocket, unixLocalAddr, unixPeerAddr, waitSocketReady,
-    writeVectoredSocket,
+    createSocketPair, createSocketPairDgram, createUnixSocket, decodeSockaddr, getSocketOption,
+    initNetwork, joinMulticastV4, joinMulticastV6, leaveMulticastV4, leaveMulticastV6,
+    listenSocket, localAddrSocket, peerAddrSocket, recvBatchSocket, recvFromSocket, recvSocket,
+    resolveHost, sendBatchSocket, sendFileSocket, sendSocket, sendToSocket, setKeepaliveConfig,
+    setSocketOption, shutdownSocket, takeSocketError, unixAcceptSocket, unixBindSocket,
+    unixConnectSocket, unixLocalAddr, unixPeerAddr, unixRecvFromSocket, unixSendToSocket,
+    waitSocketReady, writeVectoredSocket,
 }
 use runtime.sys.pal.contract.ReactorEvent
 use runtime.sys.reactor.{
@@ -42,6 +43,7 @@ use runtime.sys.sync.{
 use runtime.sys.thread.yieldThread
 use runtime.sys.types.{
     RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+    RuntimeNetMetrics, RuntimeUdpPacket,
 }
 use runtime.task.{
     ensureSchedulerReactorPool, releaseSchedulerHandle, retainSchedulerHandle, taskCurrentScheduler,
@@ -73,6 +75,7 @@ static sockSlotChunkCount: U64 = 0u64
 static sockSlotFreeHead: U64 = 0u64
 static sockSlotTableLock: U64 = 0u64
 static netDispatchInitialized: U64 = 0u64
+static metricActiveSockets: U64 = 0u64
 
 // ============================================================================
 // Single-allocation NetSocket layout (640 bytes)
@@ -393,6 +396,7 @@ fun destroyNetSocket(sock: CPointer<U8>) {
     freeOpAux(readOpPtr(sock))
     freeOpAux(writeOpPtr(sock))
     let _ = destroyMutexStorage(ptrByteAdd(sock, sockOpMutex))
+    let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveSockets), 1u64)
     freeBytes(sock)
 }
 
@@ -457,6 +461,7 @@ fun allocateNetSocket(nativeHandle: U64, family: U32, kind: U32) -> CPointer<U8>
     writeWord(sock, sockFamily, family as U64)
     writeAtomicWord(sock, sockReadTimeoutNanos, infiniteTimeoutNanosWord)
     writeAtomicWord(sock, sockWriteTimeoutNanos, infiniteTimeoutNanosWord)
+    let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricActiveSockets), 1u64)
     return sock
 }
 
@@ -675,7 +680,8 @@ pub fun netSocketCreate(family: U32, kind: U32, outSocket: CPointer<CPointer<U8>
     return statusOk
 }
 
-/// Creates a non-blocking Unix domain stream socket (`statusUnsupported` on Windows).
+/// Creates a non-blocking Unix domain socket (`kind = 2` stream, `kind = 3` datagram;
+/// `statusUnsupported` on Windows).
 @Export("runtime.net.socketCreateUnix") @May(Alloc, Sync, State, IO) @NoPanic
 @Abi(C)
 pub fun netSocketCreateUnix(kind: U32, outSocket: CPointer<CPointer<U8>>) -> I32 {
@@ -688,12 +694,49 @@ pub fun netSocketCreateUnix(kind: U32, outSocket: CPointer<CPointer<U8>>) -> I32
     if st != statusOk {
         return st
     }
-    let cell = allocateNetSocket(handle, 1u32, 2u32)
+    let storedKind = if kind == 3u32 { 3u32 } else { 2u32 }
+    let cell = allocateNetSocket(handle, 1u32, storedKind)
     if isNull::<U8>(cell) {
         let _ = closeSocket(handle)
         return statusOutOfMemory
     }
     ptrWrite::<CPointer<U8>>(outSocket, cell)
+    return statusOk
+}
+
+/// Creates a connected pair of Unix datagram sockets (`statusUnsupported` on Windows).
+@Export("runtime.net.socketPairDgram") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPairDgram(
+    outFirst: CPointer<CPointer<U8>>,
+    outSecond: CPointer<CPointer<U8>>,
+) -> I32 {
+    if isNull::<CPointer<U8>>(outFirst) || isNull::<CPointer<U8>>(outSecond) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outFirst, nullPtr::<U8>())
+    ptrWrite::<CPointer<U8>>(outSecond, nullPtr::<U8>())
+    var h0: U64 = 0u64
+    var h1: U64 = 0u64
+    let st = createSocketPairDgram(addressOfMut::<U64>(mut h0), addressOfMut::<U64>(mut h1))
+    if st != statusOk {
+        return st
+    }
+    let c0 = allocateNetSocket(h0, 1u32, 3u32)
+    if isNull::<U8>(c0) {
+        let _ = closeSocket(h0)
+        let _ = closeSocket(h1)
+        return statusOutOfMemory
+    }
+    let c1 = allocateNetSocket(h1, 1u32, 3u32)
+    if isNull::<U8>(c1) {
+        let _ = closeNativeHandleIfOpen(c0)
+        destroyNetSocket(c0)
+        let _ = closeSocket(h1)
+        return statusOutOfMemory
+    }
+    ptrWrite::<CPointer<U8>>(outFirst, c0)
+    ptrWrite::<CPointer<U8>>(outSecond, c1)
     return statusOk
 }
 
@@ -2342,4 +2385,178 @@ pub fun netDnsListFree(list: CPointer<RuntimeDnsAddrList>) {
         addrs: nullPtr::<RuntimeNetAddr>(),
         count: 0,
     })
+}
+
+/// Non-blocking datagram send on a Unix domain socket to filesystem `pathPtr[0..pathLen]`.
+@Export("runtime.net.socketUnixSendTo") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixSendTo(
+    socket: CPointer<U8>,
+    data: CConstPointer<U8>,
+    len: USize,
+    pathPtr: CConstPointer<U8>,
+    pathLen: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return unixSendToSocket(
+        handle,
+        data,
+        len,
+        RuntimeBytes { data: pathPtr, length: pathLen },
+        outWritten,
+    )
+}
+
+/// Non-blocking datagram receive on a Unix domain socket, optionally copying sender path into `outPath`.
+@Export("runtime.net.socketUnixRecvFrom") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixRecvFrom(
+    socket: CPointer<U8>,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: U32,
+    outRead: CPointer<USize>,
+    outPath: CPointer<RuntimeHostBuffer>,
+) -> I32 {
+    if isNull::<USize>(outRead) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return unixRecvFromSocket(handle, buf, len, flags, outRead, outPath)
+}
+
+/// Configures TCP keepalive idle time, probe interval, and retry count.
+@Export("runtime.net.socketSetKeepaliveConfig") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketSetKeepaliveConfig(
+    socket: CPointer<U8>,
+    idleSecs: U32,
+    intervalSecs: U32,
+    retries: U32,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return setKeepaliveConfig(handle, idleSecs, intervalSecs, retries)
+}
+
+/// Transfers up to `length` bytes from `runtimeFile` (opaque `runtime_file` pointer)
+/// starting at `offset` onto `socket` using zero-copy OS `sendfile` where available.
+@Export("runtime.net.socketSendFile") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketSendFile(
+    socket: CPointer<U8>,
+    runtimeFile: CPointer<U8>,
+    offset: U64,
+    length: USize,
+    outSent: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outSent) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outSent, 0)
+    if isNull::<U8>(socket) || isNull::<U8>(runtimeFile) {
+        return statusClosed
+    }
+    let sockHandleVal = readAtomicWord(socket, sockHandle)
+    let fileHandleVal = ptrReadMut::<U64>(ptrCast::<U8, U64>(runtimeFile))
+    if sockHandleVal == 0u64 || fileHandleVal == 0u64 {
+        return statusClosed
+    }
+    return sendFileSocket(sockHandleVal, fileHandleVal, offset, length, outSent)
+}
+
+/// Receives up to `count` UDP datagrams in one batch call (`recvmmsg` on Linux).
+@Export("runtime.net.socketRecvBatch") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketRecvBatch(
+    socket: CPointer<U8>,
+    packets: CPointer<RuntimeUdpPacket>,
+    count: USize,
+    outReceived: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outReceived) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outReceived, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return recvBatchSocket(handle, packets, count, outReceived)
+}
+
+/// Sends up to `count` UDP datagrams in one batch call (`sendmmsg` on Linux).
+@Export("runtime.net.socketSendBatch") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketSendBatch(
+    socket: CPointer<U8>,
+    packets: CPointer<RuntimeUdpPacket>,
+    count: USize,
+    outSent: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outSent) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outSent, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return sendBatchSocket(handle, packets, count, outSent)
+}
+
+/// Snapshots process-wide reactor and networking telemetry counters into `outMetrics`.
+@Export("runtime.net.metricsSnapshot") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+@Abi(C)
+pub fun netMetricsSnapshot(outMetrics: CPointer<RuntimeNetMetrics>) {
+    if isNull::<RuntimeNetMetrics>(outMetrics) {
+        return
+    }
+    var m = RuntimeNetMetrics {
+        reactorShards: 0u64,
+        pollBatches: 0u64,
+        eventsDispatched: 0u64,
+        activeTimers: 0u64,
+        timerPoolHits: 0u64,
+        timerPoolMisses: 0u64,
+        activeSockets: atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut metricActiveSockets))),
+    }
+    reactorMetricsSnapshot(
+        addressOfMut::<U64>(mut m.reactorShards),
+        addressOfMut::<U64>(mut m.pollBatches),
+        addressOfMut::<U64>(mut m.eventsDispatched),
+        addressOfMut::<U64>(mut m.activeTimers),
+        addressOfMut::<U64>(mut m.timerPoolHits),
+        addressOfMut::<U64>(mut m.timerPoolMisses),
+    )
+    ptrWrite::<RuntimeNetMetrics>(outMetrics, m)
 }

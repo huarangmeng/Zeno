@@ -15,28 +15,32 @@ use core.future.{Context, Future, Poll}
 use core.mem.replace
 use core.net.{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrKind}
 use core.raw.{
-    addressOfMut, isNull, mutSliceAsPtr, mutSliceFromRawParts, nullPtr, ptrAdd, ptrAsConst,
-    ptrByteAdd, ptrCast, ptrReadMut, ptrWrite, sliceAsPtr, textAsPtr, textFromRawParts,
+    addressOfMut, constPtrAddr, isNull, mutSliceAsPtr, mutSliceFromRawParts, nullPtr, ptrAdd,
+    ptrAsConst, ptrByteAdd, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite, sliceAsPtr, textAsPtr,
+    textFromRawParts,
 }
 use runtime.io.hostBufferFree
 use runtime.net.{
-    netDnsListFree, netResolveHost, netSocketAccept, netSocketBind, netSocketCancelOp,
-    netSocketClose, netSocketConnect, netSocketCreate, netSocketCreateUnix, netSocketGetOption,
-    netSocketJoinMulticastV4, netSocketJoinMulticastV6, netSocketLeaveMulticastV4,
-    netSocketLeaveMulticastV6, netSocketListen, netSocketLocalAddr, netSocketPair,
-    netSocketPeerAddr, netSocketPollAccept, netSocketPollConnect, netSocketPollRead,
-    netSocketPollRecvFrom, netSocketPollSendTo, netSocketPollUnixAccept, netSocketPollWrite,
-    netSocketPollWriteVectored, netSocketRead, netSocketRecvFrom, netSocketRelease, netSocketRetain, netSocketSendTo,
-    netSocketSetOption, netSocketShutdown, netSocketTakeError, netSocketUnixAccept,
-    netSocketUnixBind, netSocketUnixConnect, netSocketUnixLocalAddr, netSocketUnixPeerAddr,
-    netSocketWaitReady, netSocketWrite, netSocketWriteVectored,
+    netDnsListFree, netMetricsSnapshot, netResolveHost, netSocketAccept, netSocketBind,
+    netSocketCancelOp, netSocketClose, netSocketConnect, netSocketCreate, netSocketCreateUnix,
+    netSocketGetOption, netSocketJoinMulticastV4, netSocketJoinMulticastV6,
+    netSocketLeaveMulticastV4, netSocketLeaveMulticastV6, netSocketListen, netSocketLocalAddr,
+    netSocketPair, netSocketPairDgram, netSocketPeerAddr, netSocketPollAccept,
+    netSocketPollConnect, netSocketPollRead, netSocketPollRecvFrom, netSocketPollSendTo,
+    netSocketPollUnixAccept, netSocketPollWrite, netSocketPollWriteVectored, netSocketRead,
+    netSocketRecvBatch, netSocketRecvFrom, netSocketRelease, netSocketRetain, netSocketSendBatch,
+    netSocketSendFile, netSocketSendTo, netSocketSetKeepaliveConfig, netSocketSetOption,
+    netSocketShutdown, netSocketTakeError, netSocketUnixAccept, netSocketUnixBind,
+    netSocketUnixConnect, netSocketUnixLocalAddr, netSocketUnixPeerAddr, netSocketUnixRecvFrom,
+    netSocketUnixSendTo, netSocketWaitReady, netSocketWrite, netSocketWriteVectored,
 }
 use runtime.sys.types.{
-    RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+    RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr, RuntimeNetMetrics,
+    RuntimeUdpPacket,
 }
-use runtime.task.{taskTimerCreate, taskTimerPoll, taskTimerRelease}
+use runtime.task.{taskTimerCreate, taskTimerPoll, taskTimerRelease, taskWake}
 use runtime.time.timeMonotonicNanos
-use std.io.{AsyncReader, AsyncWriter, IoError, Reader, Writer, hostIoError}
+use std.io.{AsyncReader, AsyncWriter, IoError, OwnedFile, Reader, Writer, hostIoError}
 use std.sync.{Mutex, MutexGuard}
 use std.task.{
     SleepFuture, Task, TaskError, TimeoutError, TimeoutFuture, offload, sleepNanos, timeoutNanos,
@@ -106,6 +110,79 @@ pub fun sleep(duration: Duration) -> SleepFuture {
 /// Wraps `future` with a reactor-backed deadline of `duration`.
 pub fun timeout<T, F: Future<T>>(duration: Duration, move future: F) -> TimeoutFuture<T, F> {
     return timeoutNanos(duration.nanos, move future)
+}
+
+/// TCP keepalive probe configuration passed to [TcpStream.setKeepaliveConfig] and
+/// [TcpSocket.setKeepaliveConfig].
+@Derive(Eq, Debug)
+pub copy struct KeepaliveConfig {
+    /// Seconds a connection must remain idle before probes begin (`0` uses OS default when enabled).
+    pub idleSecs: U32
+    /// Seconds between individual keepalive probes (`0` uses OS default).
+    pub intervalSecs: U32
+    /// Number of unacknowledged probes before dropping the connection (`0` uses OS default; ignored on Windows).
+    pub retries: U32
+}
+
+impl KeepaliveConfig {
+    /// Creates an enabled keepalive configuration with explicit idle time, interval, and retries.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun new(idleSecs: U32, intervalSecs: U32, retries: U32) -> KeepaliveConfig {
+        return KeepaliveConfig {
+            idleSecs: idleSecs,
+            intervalSecs: intervalSecs,
+            retries: retries,
+        }
+    }
+
+    /// Creates a configuration that disables TCP keepalive probes.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun disabled() -> KeepaliveConfig {
+        return KeepaliveConfig { idleSecs: 0u32, intervalSecs: 0u32, retries: 0u32 }
+    }
+}
+
+/// Snapshot of process-wide reactor and networking telemetry counters.
+@Derive(Eq, Debug)
+pub copy struct NetworkMetrics {
+    /// Currently live runtime socket cells across the process.
+    pub activeSockets: U64
+    /// Currently live reactor shards across active executors.
+    pub reactorShards: U64
+    /// Total non-empty reactor poll batches processed.
+    pub pollBatches: U64
+    /// Total socket I/O events dispatched by reactors.
+    pub eventsDispatched: U64
+    /// Currently pending scheduled timers across all reactor shards.
+    pub activeTimers: U64
+    /// Timer entry allocations served from the zero-alloc sharded freelist pool.
+    pub timerPoolHits: U64
+    /// Timer entry allocations requiring fresh heap allocation.
+    pub timerPoolMisses: U64
+}
+
+/// Returns a point-in-time snapshot of process-wide reactor and networking telemetry.
+@NoAlloc @NoPanic @NoBlock
+pub fun networkMetrics() -> NetworkMetrics {
+    var raw = RuntimeNetMetrics {
+        activeSockets: 0u64,
+        reactorShards: 0u64,
+        pollBatches: 0u64,
+        eventsDispatched: 0u64,
+        activeTimers: 0u64,
+        timerPoolHits: 0u64,
+        timerPoolMisses: 0u64,
+    }
+    netMetricsSnapshot(addressOfMut::<RuntimeNetMetrics>(mut raw))
+    return NetworkMetrics {
+        activeSockets: raw.activeSockets,
+        reactorShards: raw.reactorShards,
+        pollBatches: raw.pollBatches,
+        eventsDispatched: raw.eventsDispatched,
+        activeTimers: raw.activeTimers,
+        timerPoolHits: raw.timerPoolHits,
+        timerPoolMisses: raw.timerPoolMisses,
+    }
 }
 
 // ============================================================================
@@ -752,7 +829,8 @@ impl Future<Result<TcpStream, IoError>> for TcpConnectTimeoutFuture {
             let err: Result<TcpStream, IoError> = Err(IoError.TimedOut)
             return .Ready(move err)
         }
-        match self.inner.poll(mut cx) {
+        let polled = self.inner.poll(mut cx)
+        match move polled {
             .Ready(res) => {
                 self.done = true
                 if !isNull::<U8>(self.timer) {
@@ -853,6 +931,279 @@ impl Future<(Result<USize, IoError>, Buffer)> for SocketReadFuture {
 }
 
 trust impl Send for SocketReadFuture {}
+
+/// Future returned by `readAppend`, reading into `buffer`'s spare capacity beyond its
+/// existing length without overwriting previously buffered bytes.
+pub struct SocketReadAppendFuture {
+    socket: SocketHandle
+    buffer: Option<Buffer>
+    done: Bool
+}
+
+impl SocketReadAppendFuture {
+    destroy {
+        if !self.done && !isNull::<U8>(self.socket.raw) {
+            netSocketCancelOp(self.socket.raw, 0)
+        }
+    }
+}
+
+impl Future<(Result<USize, IoError>, Buffer)> for SocketReadAppendFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<USize, IoError>, Buffer)> {
+        let taken = replace(mut self.buffer, None)
+        var buf = match move taken {
+            Some(b) => move b
+            None => {
+                self.done = true
+                let err: Result<USize, IoError> = Err(IoError.Closed)
+                return .Ready((move err, Buffer.empty()))
+            }
+        }
+        if self.done {
+            let err: Result<USize, IoError> = Err(IoError.Closed)
+            return .Ready((move err, move buf))
+        }
+        let oldLen = buf.len()
+        let cap = buf.capacity()
+        if oldLen >= cap {
+            self.done = true
+            let ok: Result<USize, IoError> = Ok(0)
+            return .Ready((move ok, move buf))
+        }
+        let spareLen = cap - oldLen
+        let dstPtr: CPointer<U8> = trust {
+            ptrByteAdd(mutSliceAsPtr(buf.spareCapacityMutBytes()), oldLen as ISize)
+        }
+        var count: USize = 0
+        let st = netSocketPollRead(
+            self.socket.raw,
+            dstPtr,
+            spareLen,
+            0u32,
+            cx.waker().id(),
+            addressOfMut::<USize>(mut count),
+        )
+        if st == statusWouldBlock {
+            self.buffer = Some(move buf)
+            return .Pending
+        }
+        self.done = true
+        if st != statusOk {
+            let err: Result<USize, IoError> = Err(hostIoError(st))
+            return .Ready((move err, move buf))
+        }
+        if count > spareLen {
+            let err: Result<USize, IoError> = Err(IoError.Other)
+            return .Ready((move err, move buf))
+        }
+        buf.setByteLength(oldLen + count)
+        let ok: Result<USize, IoError> = Ok(count)
+        return .Ready((move ok, move buf))
+    }
+}
+
+trust impl Send for SocketReadAppendFuture {}
+
+/// Future returned by `readExact`, reading exactly `targetLen` bytes into `buffer`
+/// (starting at offset 0) or failing with `IoError.UnexpectedEof`.
+pub struct SocketReadExactFuture {
+    socket: SocketHandle
+    buffer: Option<Buffer>
+    offset: USize
+    targetLen: USize
+    done: Bool
+}
+
+impl SocketReadExactFuture {
+    destroy {
+        if !self.done && !isNull::<U8>(self.socket.raw) {
+            netSocketCancelOp(self.socket.raw, 0)
+        }
+    }
+}
+
+impl Future<(Result<Unit, IoError>, Buffer)> for SocketReadExactFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<Unit, IoError>, Buffer)> {
+        let taken = replace(mut self.buffer, None)
+        var buf = match move taken {
+            Some(b) => move b
+            None => {
+                self.done = true
+                let err: Result<Unit, IoError> = Err(IoError.Closed)
+                return .Ready((move err, Buffer.empty()))
+            }
+        }
+        if self.done {
+            let err: Result<Unit, IoError> = Err(IoError.Closed)
+            return .Ready((move err, move buf))
+        }
+        if self.targetLen > buf.capacity() {
+            if buf.tryReserve(self.targetLen - buf.len()) is Err(_) {
+                self.done = true
+                let err: Result<Unit, IoError> = Err(IoError.OutOfMemory)
+                return .Ready((move err, move buf))
+            }
+        }
+        let tok = cx.waker().id()
+        while self.offset < self.targetLen {
+            let remaining = self.targetLen - self.offset
+            let dstPtr: CPointer<U8> = trust {
+                ptrByteAdd(mutSliceAsPtr(buf.spareCapacityMutBytes()), self.offset as ISize)
+            }
+            var count: USize = 0
+            let st = netSocketPollRead(
+                self.socket.raw,
+                dstPtr,
+                remaining,
+                0u32,
+                tok,
+                addressOfMut::<USize>(mut count),
+            )
+            if st == statusWouldBlock {
+                buf.setByteLength(self.offset)
+                self.buffer = Some(move buf)
+                return .Pending
+            }
+            if st != statusOk {
+                self.done = true
+                buf.setByteLength(self.offset)
+                let err: Result<Unit, IoError> = Err(hostIoError(st))
+                return .Ready((move err, move buf))
+            }
+            if count == 0 {
+                self.done = true
+                buf.setByteLength(self.offset)
+                let err: Result<Unit, IoError> = Err(IoError.UnexpectedEof)
+                return .Ready((move err, move buf))
+            }
+            self.offset += count
+        }
+        self.done = true
+        buf.setByteLength(self.targetLen)
+        let ok: Result<Unit, IoError> = Ok(())
+        return .Ready((move ok, move buf))
+    }
+}
+
+trust impl Send for SocketReadExactFuture {}
+
+/// Future returned by `writeAllVectored`, gathering up to 16 non-empty [Buffer]
+/// segments per syscall until every byte is written and returning the buffers.
+pub struct SocketWriteAllVectoredFuture {
+    socket: SocketHandle
+    buffers: Option<Vec<Buffer>>
+    bufIdx: USize
+    byteOffset: USize
+    done: Bool
+}
+
+impl SocketWriteAllVectoredFuture {
+    destroy {
+        if !self.done && !isNull::<U8>(self.socket.raw) {
+            netSocketCancelOp(self.socket.raw, 1)
+        }
+    }
+}
+
+impl Future<(Result<Unit, IoError>, Vec<Buffer>)> for SocketWriteAllVectoredFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<Unit, IoError>, Vec<Buffer>)> {
+        let taken = replace(mut self.buffers, None)
+        let bufs = match move taken {
+            Some(b) => move b
+            None => {
+                self.done = true
+                let err: Result<Unit, IoError> = Err(IoError.Closed)
+                return .Ready((move err, Vec::<Buffer>.empty()))
+            }
+        }
+        if self.done {
+            let err: Result<Unit, IoError> = Err(IoError.Closed)
+            return .Ready((move err, move bufs))
+        }
+        let tok = cx.waker().id()
+        while self.bufIdx < bufs.len() {
+            while self.bufIdx < bufs.len() && self.byteOffset >= bufs.at(self.bufIdx).len() {
+                self.bufIdx += 1
+                self.byteOffset = 0
+            }
+            if self.bufIdx >= bufs.len() {
+                break
+            }
+            var vecs: Array<RuntimeIoVec, 16> = [
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+                RuntimeIoVec { data: ptrAsConst(nullPtr::<U8>()), length: 0 },
+            ]
+            var iovCount: USize = 0
+            var scan = self.bufIdx
+            while scan < bufs.len() && iovCount < 16 {
+                let v = bufs.at(scan).view()
+                let off: USize = if scan == self.bufIdx { self.byteOffset } else { 0 }
+                if off < v.len() {
+                    let sub = v.slice(off, v.len())
+                    vecs[iovCount] = RuntimeIoVec { data: sliceAsPtr(sub), length: sub.len() }
+                    iovCount += 1
+                }
+                scan += 1
+            }
+            if iovCount == 0 {
+                break
+            }
+            var written: USize = 0
+            let st = netSocketPollWriteVectored(
+                self.socket.raw,
+                ptrAsConst(addressOfMut::<RuntimeIoVec>(mut vecs[0])),
+                iovCount,
+                tok,
+                addressOfMut::<USize>(mut written),
+            )
+            if st == statusWouldBlock {
+                self.buffers = Some(move bufs)
+                return .Pending
+            }
+            if st != statusOk {
+                self.done = true
+                let err: Result<Unit, IoError> = Err(hostIoError(st))
+                return .Ready((move err, move bufs))
+            }
+            if written == 0 {
+                self.done = true
+                let err: Result<Unit, IoError> = Err(IoError.Closed)
+                return .Ready((move err, move bufs))
+            }
+            var adv = written
+            while adv > 0 && self.bufIdx < bufs.len() {
+                let rem = bufs.at(self.bufIdx).len() - self.byteOffset
+                if adv >= rem {
+                    adv -= rem
+                    self.bufIdx += 1
+                    self.byteOffset = 0
+                } else {
+                    self.byteOffset += adv
+                    adv = 0
+                }
+            }
+        }
+        self.done = true
+        let ok: Result<Unit, IoError> = Ok(())
+        return .Ready((move ok, move bufs))
+    }
+}
+
+trust impl Send for SocketWriteAllVectoredFuture {}
 
 /// Future returned by [TcpStream.write], [TcpWriteHalf.write], [UdpSocket.send],
 /// [UnixStream.write], and [UnixWriteHalf.write].
@@ -1176,6 +1527,252 @@ impl Future<Result<UnixStream, IoError>> for UnixConnectFuture {
 trust impl Send for UnixConnectFuture {}
 
 // ============================================================================
+// Pre-bind socket builders: TcpSocket & UdpSocketBuilder
+// ============================================================================
+
+/// Pre-bind / pre-connect TCP socket builder allowing options such as `SO_REUSEADDR`,
+/// `SO_REUSEPORT`, `IPV6_V6ONLY`, buffer sizes, and keepalive to be configured before
+/// `bind`, `listen`, or `connect`.
+pub struct TcpSocket {
+    handle: SocketHandle
+}
+
+/// Pre-bind UDP socket builder allowing options such as `SO_REUSEADDR`, `SO_REUSEPORT`,
+/// `IPV6_V6ONLY`, broadcast, and buffer sizes to be configured before `bind`.
+pub struct UdpSocketBuilder {
+    handle: SocketHandle
+}
+
+trust impl Send for TcpSocket {}
+trust impl Send for UdpSocketBuilder {}
+
+impl TcpSocket {
+    /// Creates an unbound IPv4 TCP socket.
+    pub fun newV4() -> Result<TcpSocket, IoError> {
+        var raw = nullPtr::<U8>()
+        let st = netSocketCreate(sockFamilyV4, sockKindTcp, addressOfMut::<CPointer<U8>>(mut raw))
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(TcpSocket { handle: SocketHandle.fromOwned(raw) })
+    }
+
+    /// Creates an unbound IPv6 TCP socket.
+    pub fun newV6() -> Result<TcpSocket, IoError> {
+        var raw = nullPtr::<U8>()
+        let st = netSocketCreate(sockFamilyV6, sockKindTcp, addressOfMut::<CPointer<U8>>(mut raw))
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(TcpSocket { handle: SocketHandle.fromOwned(raw) })
+    }
+
+    /// Sets `SO_REUSEADDR`.
+    pub fun setReuseAddr(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optReuseAddr, enabled)
+    }
+
+    /// Sets `SO_REUSEPORT` (`IoError.Unsupported` on Windows).
+    pub fun setReusePort(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optReusePort, enabled)
+    }
+
+    /// Sets `IPV6_V6ONLY` on IPv6 sockets prior to `bind`.
+    pub fun setIpv6Only(self, only: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optIpv6Only, only)
+    }
+
+    /// Sets `TCP_NODELAY`.
+    pub fun setNodelay(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optTcpNoDelay, enabled)
+    }
+
+    /// Sets `SO_KEEPALIVE`.
+    pub fun setKeepalive(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optKeepAlive, enabled)
+    }
+
+    /// Configures TCP keepalive idle time, probe interval, and retries.
+    pub fun setKeepaliveConfig(self, config: KeepaliveConfig) -> Result<Unit, IoError> {
+        return statusResult(netSocketSetKeepaliveConfig(
+            self.handle.raw,
+            config.idleSecs,
+            config.intervalSecs,
+            config.retries,
+        ))
+    }
+
+    /// Sets `SO_LINGER`.
+    pub fun setLinger(self, duration: Option<Duration>) -> Result<Unit, IoError> {
+        let secs: I64 = match duration {
+            Some(d) => (d.nanos / 1000000000u64) as I64
+            None => -1i64
+        }
+        return setIntOpt(self.handle.raw, optLinger, secs)
+    }
+
+    /// Sets `SO_RCVBUF`.
+    pub fun setRecvBufferSize(self, size: USize) -> Result<Unit, IoError> {
+        return setIntOpt(self.handle.raw, optRcvBuf, size as I64)
+    }
+
+    /// Sets `SO_SNDBUF`.
+    pub fun setSendBufferSize(self, size: USize) -> Result<Unit, IoError> {
+        return setIntOpt(self.handle.raw, optSndBuf, size as I64)
+    }
+
+    /// Sets `IP_TTL`.
+    pub fun setTtl(self, ttl: U32) -> Result<Unit, IoError> {
+        return setIntOpt(self.handle.raw, optIpTtl, ttl as I64)
+    }
+
+    /// Binds this socket to local `addr`.
+    pub fun bind(self, addr: SocketAddr) -> Result<Unit, IoError> {
+        var rtAddr = toRuntimeAddr(addr)
+        return statusResult(netSocketBind(
+            self.handle.raw,
+            ptrAsConst(addressOfMut::<RuntimeNetAddr>(mut rtAddr)),
+        ))
+    }
+
+    /// Transitions this bound socket into a [TcpListener] with default backlog.
+    pub fun listen(move self) -> Result<TcpListener, IoError> {
+        return (move self).listenWithBacklog(defaultListenBacklog)
+    }
+
+    /// Transitions this bound socket into a [TcpListener] with an explicit `backlog`.
+    pub fun listenWithBacklog(move self, backlog: U32) -> Result<TcpListener, IoError> {
+        let sock = move self
+        let st = netSocketListen(sock.handle.raw, backlog)
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(TcpListener { handle: sock.handle.retain() })
+    }
+
+    /// Consumes this socket and asynchronously connects to `addr`.
+    pub fun connect(move self, addr: SocketAddr) -> TcpConnectFuture {
+        let sock = move self
+        let raw = sock.handle.raw
+        netSocketRetain(raw)
+        return TcpConnectFuture {
+            socketRaw: raw,
+            target: toRuntimeAddr(addr),
+            phase: 0u64,
+            initError: statusOk,
+            done: false,
+        }
+    }
+
+    /// Consumes this socket and synchronously connects to `addr`.
+    pub fun connectBlocking(move self, addr: SocketAddr) -> Result<TcpStream, IoError> {
+        let sock = move self
+        let stream = TcpStream { handle: sock.handle.retain() }
+        var rtAddr = toRuntimeAddr(addr)
+        let st = netSocketConnect(
+            stream.handle.raw,
+            ptrAsConst(addressOfMut::<RuntimeNetAddr>(mut rtAddr)),
+        )
+        if st == statusOk {
+            return Ok(move stream)
+        }
+        if st != statusWouldBlock {
+            return Err(hostIoError(st))
+        }
+        while true {
+            let waitSt = netSocketWaitReady(stream.handle.raw, 1, infiniteTimeoutNanos)
+            if waitSt != statusOk {
+                return Err(hostIoError(waitSt))
+            }
+            var errSt: I32 = 0
+            let takeSt = netSocketTakeError(stream.handle.raw, addressOfMut::<I32>(mut errSt))
+            if takeSt != statusOk {
+                return Err(hostIoError(takeSt))
+            }
+            if errSt != statusOk {
+                return Err(hostIoError(errSt))
+            }
+            var peerRaw = zeroRuntimeAddr()
+            if netSocketPeerAddr(stream.handle.raw, addressOfMut::<RuntimeNetAddr>(mut peerRaw)) == statusOk {
+                return Ok(move stream)
+            }
+        }
+        return Err(IoError.Other)
+    }
+}
+
+impl UdpSocketBuilder {
+    /// Creates an unbound IPv4 UDP socket.
+    pub fun newV4() -> Result<UdpSocketBuilder, IoError> {
+        var raw = nullPtr::<U8>()
+        let st = netSocketCreate(sockFamilyV4, sockKindUdp, addressOfMut::<CPointer<U8>>(mut raw))
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(UdpSocketBuilder { handle: SocketHandle.fromOwned(raw) })
+    }
+
+    /// Creates an unbound IPv6 UDP socket.
+    pub fun newV6() -> Result<UdpSocketBuilder, IoError> {
+        var raw = nullPtr::<U8>()
+        let st = netSocketCreate(sockFamilyV6, sockKindUdp, addressOfMut::<CPointer<U8>>(mut raw))
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(UdpSocketBuilder { handle: SocketHandle.fromOwned(raw) })
+    }
+
+    /// Sets `SO_REUSEADDR`.
+    pub fun setReuseAddr(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optReuseAddr, enabled)
+    }
+
+    /// Sets `SO_REUSEPORT` (`IoError.Unsupported` on Windows).
+    pub fun setReusePort(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optReusePort, enabled)
+    }
+
+    /// Sets `IPV6_V6ONLY` prior to `bind`.
+    pub fun setIpv6Only(self, only: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optIpv6Only, only)
+    }
+
+    /// Sets `SO_BROADCAST`.
+    pub fun setBroadcast(self, enabled: Bool) -> Result<Unit, IoError> {
+        return setBoolOpt(self.handle.raw, optBroadcast, enabled)
+    }
+
+    /// Sets `SO_RCVBUF`.
+    pub fun setRecvBufferSize(self, size: USize) -> Result<Unit, IoError> {
+        return setIntOpt(self.handle.raw, optRcvBuf, size as I64)
+    }
+
+    /// Sets `SO_SNDBUF`.
+    pub fun setSendBufferSize(self, size: USize) -> Result<Unit, IoError> {
+        return setIntOpt(self.handle.raw, optSndBuf, size as I64)
+    }
+
+    /// Sets `IP_TTL`.
+    pub fun setTtl(self, ttl: U32) -> Result<Unit, IoError> {
+        return setIntOpt(self.handle.raw, optIpTtl, ttl as I64)
+    }
+
+    /// Consumes this builder, binds to `addr`, and returns a ready [UdpSocket].
+    pub fun bind(move self, addr: SocketAddr) -> Result<UdpSocket, IoError> {
+        let sock = move self
+        var rtAddr = toRuntimeAddr(addr)
+        let st = netSocketBind(
+            sock.handle.raw,
+            ptrAsConst(addressOfMut::<RuntimeNetAddr>(mut rtAddr)),
+        )
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(UdpSocket { handle: sock.handle.retain() })
+    }
+}
+
+// ============================================================================
 // TcpListener, TcpStream, TcpReadHalf, TcpWriteHalf
 // ============================================================================
 
@@ -1355,6 +1952,56 @@ impl TcpListener {
         let listener = move self
         return statusResult(netSocketClose(listener.handle.raw))
     }
+
+    /// Non-blocking batch accept draining up to `maxCount` queued incoming connections.
+    ///
+    /// Returns an empty list on `WouldBlock` if no connections are currently queued.
+    @NoBlock
+    pub fun tryAcceptBatch(self, maxCount: USize) -> Result<Vec<(TcpStream, SocketAddr)>, IoError> {
+        var accepted = Vec::<(TcpStream, SocketAddr)>.withCapacity(maxCount)
+        var i: USize = 0
+        while i < maxCount {
+            match self.tryAccept() {
+                Ok(pair) => {
+                    accepted.push(move pair)
+                    i += 1
+                }
+                Err(IoError.WouldBlock) => break
+                Err(err) => {
+                    if accepted.len() > 0 {
+                        break
+                    }
+                    return Err(err)
+                }
+            }
+        }
+        return Ok(move accepted)
+    }
+
+    /// Accepts a connection asynchronously, backing off exponentially (5 ms .. 100 ms)
+    /// on transient resource errors (`OutOfMemory`, `ConnectionAborted`, `Interrupted`)
+    /// so accept loops never busy-spin under descriptor pressure (EMFILE/ENFILE).
+    pub async fun acceptWithBackoff(self) -> Result<(TcpStream, SocketAddr), IoError> {
+        var backoffMs: U64 = 5u64
+        while true {
+            let acc = await self.accept()
+            match move acc {
+                Ok(pair) => return Ok(move pair)
+                Err(IoError.Interrupted) | Err(IoError.ConnectionAborted) => continue
+                Err(IoError.OutOfMemory) => {
+                    await sleepNanos(backoffMs *% 1000000u64)
+                    if backoffMs < 100u64 {
+                        backoffMs = backoffMs *% 2u64
+                        if backoffMs > 100u64 {
+                            backoffMs = 100u64
+                        }
+                    }
+                }
+                Err(err) => return Err(err)
+            }
+        }
+        return Err(IoError.Other)
+    }
 }
 
 impl TcpStream {
@@ -1453,6 +2100,26 @@ impl TcpStream {
         }
     }
 
+    /// Asynchronously appends available bytes into `buffer`'s spare capacity beyond `buffer.len()`.
+    pub fun readAppend(mut self, move buffer: Buffer) -> SocketReadAppendFuture {
+        return SocketReadAppendFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            done: false,
+        }
+    }
+
+    /// Asynchronously reads exactly `count` bytes into `buffer`, returning `IoError.UnexpectedEof` on short EOF.
+    pub fun readExact(mut self, move buffer: Buffer, count: USize) -> SocketReadExactFuture {
+        return SocketReadExactFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            offset: 0,
+            targetLen: count,
+            done: false,
+        }
+    }
+
     /// Asynchronously peeks into `buffer` without consuming stream bytes.
     pub fun peek(self, move buffer: Buffer) -> SocketReadFuture {
         return SocketReadFuture {
@@ -1478,6 +2145,17 @@ impl TcpStream {
             socket: self.handle.retain(),
             buffer: Some(move buffer),
             offset: 0,
+            done: false,
+        }
+    }
+
+    /// Asynchronously gathers and writes all bytes from `buffers` via vectored I/O, returning ownership afterwards.
+    pub fun writeAllVectored(mut self, move buffers: Vec<Buffer>) -> SocketWriteAllVectoredFuture {
+        return SocketWriteAllVectoredFuture {
+            socket: self.handle.retain(),
+            buffers: Some(move buffers),
+            bufIdx: 0,
+            byteOffset: 0,
             done: false,
         }
     }
@@ -1689,6 +2367,73 @@ impl TcpStream {
     pub fun takeError(self) -> Result<Option<IoError>, IoError> {
         return queryTakeError(self.handle.raw)
     }
+
+    /// Configures TCP keepalive idle time, probe interval, and retry count.
+    pub fun setKeepaliveConfig(self, config: KeepaliveConfig) -> Result<Unit, IoError> {
+        return statusResult(netSocketSetKeepaliveConfig(
+            self.handle.raw,
+            config.idleSecs,
+            config.intervalSecs,
+            config.retries,
+        ))
+    }
+
+    /// Synchronously transfers up to `length` bytes from `file` starting at `offset` onto this
+    /// stream using OS zero-copy `sendfile` on Darwin/Linux and a portable chunked path on Windows.
+    ///
+    /// Does not modify `file`'s current seek position. Returns the total number of bytes sent
+    /// (stopping early only at file EOF).
+    pub fun sendFileBlocking(
+        mut self,
+        file: OwnedFile,
+        offset: U64,
+        length: USize,
+    ) -> Result<USize, IoError> {
+        if length == 0 {
+            return Ok(0)
+        }
+        let rawFile = file.rawRuntimeFile()
+        let timeoutNanos = loadTimeoutNanos(self.handle.raw, optWriteTimeoutNanos)
+        var started: Option<Instant> = None
+        if timeoutNanos != infiniteTimeoutNanos {
+            started = Some(Instant.now())
+        }
+        var totalSent: USize = 0
+        var curOffset = offset
+        while totalSent < length {
+            var chunkSent: USize = 0
+            let st = netSocketSendFile(
+                self.handle.raw,
+                rawFile,
+                curOffset,
+                length - totalSent,
+                addressOfMut::<USize>(mut chunkSent),
+            )
+            if st == statusOk {
+                if chunkSent == 0 {
+                    break
+                }
+                totalSent += chunkSent
+                curOffset +%= chunkSent as U64
+                continue
+            }
+            if st != statusWouldBlock {
+                if totalSent > 0 {
+                    return Ok(totalSent)
+                }
+                return Err(hostIoError(st))
+            }
+            let rem = remainingTimeoutNanos(started, timeoutNanos)?
+            let waitSt = netSocketWaitReady(self.handle.raw, 1, rem)
+            if waitSt != statusOk {
+                if totalSent > 0 {
+                    return Ok(totalSent)
+                }
+                return Err(hostIoError(waitSt))
+            }
+        }
+        return Ok(totalSent)
+    }
 }
 
 impl Reader for TcpStream {
@@ -1773,6 +2518,26 @@ impl TcpReadHalf {
             socket: self.handle.retain(),
             buffer: Some(move buffer),
             flags: 0u32,
+            done: false,
+        }
+    }
+
+    /// Asynchronously appends available bytes into `buffer`'s spare capacity beyond `buffer.len()`.
+    pub fun readAppend(mut self, move buffer: Buffer) -> SocketReadAppendFuture {
+        return SocketReadAppendFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            done: false,
+        }
+    }
+
+    /// Asynchronously reads exactly `count` bytes into `buffer`.
+    pub fun readExact(mut self, move buffer: Buffer, count: USize) -> SocketReadExactFuture {
+        return SocketReadExactFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            offset: 0,
+            targetLen: count,
             done: false,
         }
     }
@@ -1875,6 +2640,17 @@ impl TcpWriteHalf {
             socket: self.handle.retain(),
             buffer: Some(move buffer),
             offset: 0,
+            done: false,
+        }
+    }
+
+    /// Asynchronously gathers and writes all bytes from `buffers` via vectored I/O.
+    pub fun writeAllVectored(mut self, move buffers: Vec<Buffer>) -> SocketWriteAllVectoredFuture {
+        return SocketWriteAllVectoredFuture {
+            socket: self.handle.retain(),
+            buffers: Some(move buffers),
+            bufIdx: 0,
+            byteOffset: 0,
             done: false,
         }
     }
@@ -2370,11 +3146,359 @@ impl UdpSocket {
         let sock = move self
         return statusResult(netSocketClose(sock.handle.raw))
     }
+
+    /// Non-blocking batch receive of up to `packets.len()` UDP datagrams in a single call
+    /// (uses Linux `recvmmsg` when available, falling back to a single-FFI loop elsewhere).
+    ///
+    /// On success, returns the number of datagrams received; each received packet's `buffer`
+    /// length is updated to the datagram size and `addr` is set to the sender's [SocketAddr].
+    @NoBlock
+    pub fun tryRecvBatch(mut self, mut packets: Vec<UdpBatchPacket>) -> Result<USize, IoError> {
+        var count = packets.len()
+        if count == 0 {
+            return Ok(0)
+        }
+        if count > 16 {
+            count = 16
+        }
+        var rawPkts: Array<RuntimeUdpPacket, 16> = [
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+        ]
+        var i: USize = 0
+        while i < count {
+            var p = packets.atMut(i)
+            rawPkts[i] = RuntimeUdpPacket {
+                data: mutSliceAsPtr(p.buffer.spareCapacityMutBytes()),
+                len: p.buffer.capacity(),
+                transferred: 0,
+                addr: zeroRuntimeAddr(),
+            }
+            i += 1
+        }
+        var received: USize = 0
+        let st = netSocketRecvBatch(
+            self.handle.raw,
+            addressOfMut::<RuntimeUdpPacket>(mut rawPkts[0]),
+            count,
+            addressOfMut::<USize>(mut received),
+        )
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        var j: USize = 0
+        while j < received {
+            var p = packets.atMut(j)
+            var tx = rawPkts[j].transferred
+            if tx > p.buffer.capacity() {
+                tx = p.buffer.capacity()
+            }
+            p.buffer.setByteLength(tx)
+            match fromRuntimeAddr(rawPkts[j].addr) {
+                Some(a) => { p.addr = a }
+                None => {}
+            }
+            j += 1
+        }
+        return Ok(received)
+    }
+
+    /// Non-blocking batch send of up to `packets.len()` UDP datagrams in a single call
+    /// (uses Linux `sendmmsg` when available, falling back to a single-FFI loop elsewhere).
+    @NoBlock
+    pub fun trySendBatch(mut self, packets: Slice<UdpBatchPacket>) -> Result<USize, IoError> {
+        var count = packets.len()
+        if count == 0 {
+            return Ok(0)
+        }
+        if count > 16 {
+            count = 16
+        }
+        var rawPkts: Array<RuntimeUdpPacket, 16> = [
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+            RuntimeUdpPacket { data: nullPtr::<U8>(), len: 0, transferred: 0, addr: zeroRuntimeAddr() },
+        ]
+        var i: USize = 0
+        while i < count {
+            let p = packets.at(i)
+            let v = p.buffer.view()
+            rawPkts[i] = RuntimeUdpPacket {
+                data: trust { ptrFromAddr::<U8>(constPtrAddr::<U8>(sliceAsPtr(v))) },
+                len: v.len(),
+                transferred: 0,
+                addr: toRuntimeAddr(p.addr),
+            }
+            i += 1
+        }
+        var sent: USize = 0
+        let st = netSocketSendBatch(
+            self.handle.raw,
+            addressOfMut::<RuntimeUdpPacket>(mut rawPkts[0]),
+            count,
+            addressOfMut::<USize>(mut sent),
+        )
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(sent)
+    }
 }
 
+/// Owned datagram entry used with [UdpSocket.tryRecvBatch] and [UdpSocket.trySendBatch].
+pub struct UdpBatchPacket {
+    /// Datagram payload buffer (capacity used for receive, active bytes used for send).
+    pub buffer: Buffer
+    /// Source address (populated by receive) or destination address (read by send).
+    pub addr: SocketAddr
+}
+
+trust impl Send for UdpBatchPacket {}
+
 // ============================================================================
-// Unix Domain Sockets (UnixListener, UnixStream, UnixReadHalf, UnixWriteHalf)
+// Unix Domain Sockets (UnixListener, UnixStream, UnixReadHalf, UnixWriteHalf, UnixDatagram)
 // ============================================================================
+
+/// Non-blocking Unix domain datagram socket (POSIX). Returns `IoError.Unsupported` on Windows.
+pub struct UnixDatagram {
+    handle: SocketHandle
+}
+
+trust impl Send for UnixDatagram {}
+
+impl UnixDatagram {
+    /// Creates an unbound Unix datagram socket.
+    pub fun unbound() -> Result<UnixDatagram, IoError> {
+        var raw = nullPtr::<U8>()
+        let st = netSocketCreateUnix(sockKindUdp, addressOfMut::<CPointer<U8>>(mut raw))
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(UnixDatagram { handle: SocketHandle.fromOwned(raw) })
+    }
+
+    /// Creates and binds a Unix datagram socket to filesystem `path`.
+    pub fun bind(path: Text) -> Result<UnixDatagram, IoError> {
+        let sock = UnixDatagram.unbound()?
+        let st = netSocketUnixBind(sock.handle.raw, textAsPtr(path), path.len())
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(move sock)
+    }
+
+    /// Creates a connected pair of anonymous Unix datagram sockets (`socketpair(AF_UNIX, SOCK_DGRAM)`).
+    pub fun pair() -> Result<(UnixDatagram, UnixDatagram), IoError> {
+        var r0 = nullPtr::<U8>()
+        var r1 = nullPtr::<U8>()
+        let st = netSocketPairDgram(
+            addressOfMut::<CPointer<U8>>(mut r0),
+            addressOfMut::<CPointer<U8>>(mut r1),
+        )
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok((
+            UnixDatagram { handle: SocketHandle.fromOwned(r0) },
+            UnixDatagram { handle: SocketHandle.fromOwned(r1) },
+        ))
+    }
+
+    /// Associates a default destination filesystem `path` for [UnixDatagram.send]/[UnixDatagram.recv].
+    pub fun connect(self, path: Text) -> Result<Unit, IoError> {
+        return statusResult(netSocketUnixConnect(self.handle.raw, textAsPtr(path), path.len()))
+    }
+
+    /// Asynchronously receives one datagram on a connected or bound socket.
+    pub fun recv(mut self, move buffer: Buffer) -> SocketReadFuture {
+        return SocketReadFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            flags: 0u32,
+            done: false,
+        }
+    }
+
+    /// Asynchronously sends `buffer` to the connected peer.
+    pub fun send(mut self, move buffer: Buffer) -> SocketWriteFuture {
+        return SocketWriteFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            done: false,
+        }
+    }
+
+    /// Synchronously receives a datagram on a connected or bound socket.
+    pub fun recvBlocking(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+        return blockingReadOnce(self.handle.retain(), mut buf, 0u32)
+    }
+
+    /// Synchronously sends a datagram to the connected peer.
+    pub fun sendBlocking(mut self, data: Bytes) -> Result<USize, IoError> {
+        return blockingWriteOnce(self.handle.retain(), data)
+    }
+
+    /// Synchronously sends a datagram to filesystem `path`.
+    pub fun sendToBlocking(mut self, data: Bytes, path: Text) -> Result<USize, IoError> {
+        let timeoutNanos = loadTimeoutNanos(self.handle.raw, optWriteTimeoutNanos)
+        var started: Option<Instant> = None
+        if timeoutNanos != infiniteTimeoutNanos {
+            started = Some(Instant.now())
+        }
+        while true {
+            var written: USize = 0
+            let st = netSocketUnixSendTo(
+                self.handle.raw,
+                sliceAsPtr(data),
+                data.len(),
+                textAsPtr(path),
+                path.len(),
+                addressOfMut::<USize>(mut written),
+            )
+            if st == statusOk {
+                return Ok(written)
+            }
+            if st != statusWouldBlock {
+                return Err(hostIoError(st))
+            }
+            let rem = remainingTimeoutNanos(started, timeoutNanos)?
+            let waitSt = netSocketWaitReady(self.handle.raw, 1, rem)
+            if waitSt != statusOk {
+                return Err(hostIoError(waitSt))
+            }
+        }
+        return Err(IoError.Other)
+    }
+
+    /// Synchronously receives a datagram along with the sender's bound filesystem path (empty if unbound).
+    pub fun recvFromBlocking(mut self, mut buf: MutBytes) -> Result<(USize, String), IoError> {
+        let timeoutNanos = loadTimeoutNanos(self.handle.raw, optReadTimeoutNanos)
+        var started: Option<Instant> = None
+        if timeoutNanos != infiniteTimeoutNanos {
+            started = Some(Instant.now())
+        }
+        while true {
+            var count: USize = 0
+            var hostBuf = RuntimeHostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
+            let st = netSocketUnixRecvFrom(
+                self.handle.raw,
+                mutSliceAsPtr(buf),
+                buf.len(),
+                0u32,
+                addressOfMut::<USize>(mut count),
+                addressOfMut::<RuntimeHostBuffer>(mut hostBuf),
+            )
+            if st == statusOk {
+                let path = decodeHostBufferString(mut hostBuf)?
+                return Ok((count, move path))
+            }
+            hostBufferFree(addressOfMut::<RuntimeHostBuffer>(mut hostBuf))
+            if st != statusWouldBlock {
+                return Err(hostIoError(st))
+            }
+            let rem = remainingTimeoutNanos(started, timeoutNanos)?
+            let waitSt = netSocketWaitReady(self.handle.raw, 0, rem)
+            if waitSt != statusOk {
+                return Err(hostIoError(waitSt))
+            }
+        }
+        return Err(IoError.Other)
+    }
+
+    /// Attempts one non-blocking send to `path`.
+    @NoBlock
+    pub fun trySendTo(mut self, data: Bytes, path: Text) -> Result<USize, IoError> {
+        var written: USize = 0
+        let st = netSocketUnixSendTo(
+            self.handle.raw,
+            sliceAsPtr(data),
+            data.len(),
+            textAsPtr(path),
+            path.len(),
+            addressOfMut::<USize>(mut written),
+        )
+        if st != statusOk {
+            return Err(hostIoError(st))
+        }
+        return Ok(written)
+    }
+
+    /// Attempts one non-blocking receive, returning `(bytesRead, senderPath)`.
+    @NoBlock
+    pub fun tryRecvFrom(mut self, mut buf: MutBytes) -> Result<(USize, String), IoError> {
+        var count: USize = 0
+        var hostBuf = RuntimeHostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
+        let st = netSocketUnixRecvFrom(
+            self.handle.raw,
+            mutSliceAsPtr(buf),
+            buf.len(),
+            0u32,
+            addressOfMut::<USize>(mut count),
+            addressOfMut::<RuntimeHostBuffer>(mut hostBuf),
+        )
+        if st != statusOk {
+            hostBufferFree(addressOfMut::<RuntimeHostBuffer>(mut hostBuf))
+            return Err(hostIoError(st))
+        }
+        let path = decodeHostBufferString(mut hostBuf)?
+        return Ok((count, move path))
+    }
+
+    /// Returns the local bound filesystem path (empty if unbound).
+    pub fun localAddr(self) -> Result<String, IoError> {
+        var buf = RuntimeHostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
+        let st = netSocketUnixLocalAddr(self.handle.raw, addressOfMut::<RuntimeHostBuffer>(mut buf))
+        if st != statusOk {
+            hostBufferFree(addressOfMut::<RuntimeHostBuffer>(mut buf))
+            return Err(hostIoError(st))
+        }
+        return decodeHostBufferString(mut buf)
+    }
+
+    /// Returns the connected peer filesystem path.
+    pub fun peerAddr(self) -> Result<String, IoError> {
+        var buf = RuntimeHostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
+        let st = netSocketUnixPeerAddr(self.handle.raw, addressOfMut::<RuntimeHostBuffer>(mut buf))
+        if st != statusOk {
+            hostBufferFree(addressOfMut::<RuntimeHostBuffer>(mut buf))
+            return Err(hostIoError(st))
+        }
+        return decodeHostBufferString(mut buf)
+    }
+
+    /// Synchronously closes this Unix datagram socket.
+    pub fun close(move self) -> Result<Unit, IoError> {
+        let sock = move self
+        return statusResult(netSocketClose(sock.handle.raw))
+    }
+}
 
 /// Non-blocking Unix domain socket listener (POSIX). Returns `IoError.Unsupported` on Windows.
 pub struct UnixListener {
@@ -2543,6 +3667,26 @@ impl UnixStream {
         }
     }
 
+    /// Asynchronously appends available bytes into `buffer`'s spare capacity beyond `buffer.len()`.
+    pub fun readAppend(mut self, move buffer: Buffer) -> SocketReadAppendFuture {
+        return SocketReadAppendFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            done: false,
+        }
+    }
+
+    /// Asynchronously reads exactly `count` bytes into `buffer`.
+    pub fun readExact(mut self, move buffer: Buffer, count: USize) -> SocketReadExactFuture {
+        return SocketReadExactFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            offset: 0,
+            targetLen: count,
+            done: false,
+        }
+    }
+
     /// Asynchronously writes `buffer.asBytes()`, returning `(Result<bytesWritten, IoError>, buffer)`.
     pub fun write(mut self, move buffer: Buffer) -> SocketWriteFuture {
         return SocketWriteFuture {
@@ -2558,6 +3702,17 @@ impl UnixStream {
             socket: self.handle.retain(),
             buffer: Some(move buffer),
             offset: 0,
+            done: false,
+        }
+    }
+
+    /// Asynchronously gathers and writes all bytes from `buffers` via vectored I/O.
+    pub fun writeAllVectored(mut self, move buffers: Vec<Buffer>) -> SocketWriteAllVectoredFuture {
+        return SocketWriteAllVectoredFuture {
+            socket: self.handle.retain(),
+            buffers: Some(move buffers),
+            bufIdx: 0,
+            byteOffset: 0,
             done: false,
         }
     }
@@ -2748,6 +3903,26 @@ impl UnixReadHalf {
         }
     }
 
+    /// Asynchronously appends available bytes into `buffer`'s spare capacity beyond `buffer.len()`.
+    pub fun readAppend(mut self, move buffer: Buffer) -> SocketReadAppendFuture {
+        return SocketReadAppendFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            done: false,
+        }
+    }
+
+    /// Asynchronously reads exactly `count` bytes into `buffer`.
+    pub fun readExact(mut self, move buffer: Buffer, count: USize) -> SocketReadExactFuture {
+        return SocketReadExactFuture {
+            socket: self.handle.retain(),
+            buffer: Some(move buffer),
+            offset: 0,
+            targetLen: count,
+            done: false,
+        }
+    }
+
     /// Synchronously reads up to `buf.len()` bytes.
     pub fun readBlocking(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
         return blockingReadOnce(self.handle.retain(), mut buf, 0u32)
@@ -2826,6 +4001,17 @@ impl UnixWriteHalf {
             socket: self.handle.retain(),
             buffer: Some(move buffer),
             offset: 0,
+            done: false,
+        }
+    }
+
+    /// Asynchronously gathers and writes all bytes from `buffers` via vectored I/O.
+    pub fun writeAllVectored(mut self, move buffers: Vec<Buffer>) -> SocketWriteAllVectoredFuture {
+        return SocketWriteAllVectoredFuture {
+            socket: self.handle.retain(),
+            buffers: Some(move buffers),
+            bufIdx: 0,
+            byteOffset: 0,
             done: false,
         }
     }
@@ -2989,16 +4175,68 @@ struct DnsCacheEntry {
     addrs: Vec<SocketAddr>
 }
 
+struct DnsInFlight {
+    host: String
+    waiters: Vec<U64>
+    done: Bool
+    result: Option<Result<Vec<SocketAddr>, IoError>>
+}
+
 /// Opt-in DNS resolver maintaining a bounded, host-keyed per-instance TTL cache
-/// protected by its own mutex.
+/// with async singleflight deduplication for concurrent lookups of the same hostname.
 pub struct Resolver {
     ttlNanos: U64
     maxEntries: USize
     cache: Shared<Mutex<Vec<DnsCacheEntry>>>
+    flights: Shared<Mutex<Vec<Shared<Mutex<DnsInFlight>>>>>
 }
 
 trust impl Send for Resolver {}
 trust impl Sync for Resolver {}
+
+struct DnsFlightWaitFuture {
+    flight: Shared<Mutex<DnsInFlight>>
+    port: U16
+    done: Bool
+}
+
+impl Future<Result<Vec<SocketAddr>, IoError>> for DnsFlightWaitFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<Vec<SocketAddr>, IoError>> {
+        if self.done {
+            return .Ready(Err(IoError.Closed))
+        }
+        var guard = self.flight.lock()
+        if guard.value.done {
+            self.done = true
+            let out: Result<Vec<SocketAddr>, IoError> = match guard.value.result {
+                Some(Ok(addrs)) => Ok(cloneAddrsWithPort(addrs, self.port))
+                Some(Err(err)) => Err(err)
+                None => Err(IoError.HostResolutionFailed)
+            }
+            MutexGuard.unlock(move guard)
+            return .Ready(move out)
+        }
+        let tok = cx.waker().id()
+        if tok != 0u64 {
+            var present = false
+            var i: USize = 0
+            while i < guard.value.waiters.len() {
+                if guard.value.waiters.at(i) == tok {
+                    present = true
+                    break
+                }
+                i += 1
+            }
+            if !present {
+                guard.value.waiters.push(tok)
+            }
+        }
+        MutexGuard.unlock(move guard)
+        return .Pending
+    }
+}
+
+trust impl Send for DnsFlightWaitFuture {}
 
 fun clockNowNanos() -> U64 {
     var ticks: U64 = 0
@@ -3030,6 +4268,7 @@ impl Resolver {
             ttlNanos: ttl.nanos,
             maxEntries: maxEntries,
             cache: Shared.new(Mutex.new(Vec::<DnsCacheEntry>.withCapacity(8))),
+            flights: Shared.new(Mutex.new(Vec::<Shared<Mutex<DnsInFlight>>>.withCapacity(4))),
         }
     }
 
@@ -3120,7 +4359,8 @@ impl Resolver {
         return Ok(move resolved)
     }
 
-    /// Asynchronously resolves `host:port`, offloading OS lookups to the blocking pool.
+    /// Asynchronously resolves `host:port`, coalescing concurrent lookups for the same
+    /// hostname (singleflight) and offloading OS lookups to the blocking pool.
     pub async fun resolve(self, host: Text, port: U16) -> Result<Vec<SocketAddr>, IoError> {
         if host.len() == 0 {
             return Err(IoError.InvalidInput)
@@ -3138,10 +4378,140 @@ impl Resolver {
             Some(hit) => return Ok(move hit)
             None => {}
         }
-        let resolved = await lookupHost(host, port)?
-        let cachedCopy = cloneAddrsWithPort(resolved, 0u16)
-        self.storeCached(host, move cachedCopy, clockNowNanos())
-        return Ok(move resolved)
+
+        // Singleflight check: join an existing in-flight lookup for `host` if one is active.
+        var existingFlight: Option<Shared<Mutex<DnsInFlight>>> = None
+        var ownedFlight: Option<Shared<Mutex<DnsInFlight>>> = None
+        if true {
+            var fg = self.flights.lock()
+            var i: USize = 0
+            while i < fg.value.len() {
+                let candidate = fg.value.at(i).clone()
+                var cg = candidate.lock()
+                let same = cg.value.host.view() == host && !cg.value.done
+                MutexGuard.unlock(move cg)
+                if same {
+                    existingFlight = Some(move candidate)
+                    break
+                }
+                i += 1
+            }
+            if existingFlight is None {
+                let created = Shared.new(Mutex.new(DnsInFlight {
+                    host: String.from(host),
+                    waiters: Vec::<U64>.withCapacity(2),
+                    done: false,
+                    result: None,
+                }))
+                fg.value.push(created.clone())
+                ownedFlight = Some(move created)
+            }
+            MutexGuard.unlock(move fg)
+        }
+
+        match move existingFlight {
+            Some(flight) => {
+                return await DnsFlightWaitFuture {
+                    flight: move flight,
+                    port: port,
+                    done: false,
+                }
+            }
+            None => {}
+        }
+
+        let resolvedRes = await lookupHost(host, port)
+        let flightOutcome: Result<Vec<SocketAddr>, IoError> = match resolvedRes {
+            Ok(addrs) => {
+                let cachedCopy = cloneAddrsWithPort(addrs, 0u16)
+                self.storeCached(host, cloneAddrsWithPort(cachedCopy, 0u16), clockNowNanos())
+                Ok(move cachedCopy)
+            }
+            Err(err) => Err(err)
+        }
+
+        // Publish result to coalesced waiters and remove from active flights table.
+        match move ownedFlight {
+            Some(flight) => {
+                var toWake = Vec::<U64>.empty()
+                if true {
+                    var cg = flight.lock()
+                    cg.value.done = true
+                    cg.value.result = Some(move flightOutcome)
+                    while cg.value.waiters.len() > 0 {
+                        match cg.value.waiters.pop() {
+                            Some(tok) => toWake.push(tok)
+                            None => break
+                        }
+                    }
+                    MutexGuard.unlock(move cg)
+                }
+                if true {
+                    var fg = self.flights.lock()
+                    var idx: USize = 0
+                    while idx < fg.value.len() {
+                        let c = fg.value.at(idx).clone()
+                        var cg = c.lock()
+                        let matchHost = cg.value.host.view() == host && cg.value.done
+                        MutexGuard.unlock(move cg)
+                        if matchHost {
+                            let _ = fg.value.removeAt(idx)
+                        } else {
+                            idx += 1
+                        }
+                    }
+                    MutexGuard.unlock(move fg)
+                }
+                var wi: USize = 0
+                while wi < toWake.len() {
+                    taskWake(toWake.at(wi))
+                    wi += 1
+                }
+            }
+            None => {}
+        }
+        return move resolvedRes
+    }
+
+    /// Synchronously resolves `host:port` through this resolver's cache and connects in Happy Eyeballs order.
+    pub fun connectBlocking(self, host: Text, port: U16) -> Result<TcpStream, IoError> {
+        let resolved = self.resolveBlocking(host, port)?
+        let ordered = orderAddressesHappyEyeballs(move resolved)
+        var lastErr = IoError.HostResolutionFailed
+        var i: USize = 0
+        while i < ordered.len() {
+            match TcpStream.connectBlocking(ordered.at(i)) {
+                Ok(stream) => return Ok(move stream)
+                Err(err) => { lastErr = err }
+            }
+            i += 1
+        }
+        return Err(lastErr)
+    }
+
+    /// Asynchronously resolves `host:port` through this resolver's cache (with singleflight)
+    /// and connects using RFC 8305 staggered Happy Eyeballs.
+    pub async fun connect(self, host: Text, port: U16) -> Result<TcpStream, IoError> {
+        let resolved = await self.resolve(host, port)?
+        let ordered = orderAddressesHappyEyeballs(move resolved)
+        return await HappyEyeballsConnectFuture.new(move ordered)
+    }
+
+    /// Asynchronously resolves and connects to `host:port` with an overall deadline `limit`.
+    pub async fun connectTimeout(
+        self,
+        host: Text,
+        port: U16,
+        limit: Duration,
+    ) -> Result<TcpStream, IoError> {
+        let started = Instant.now()
+        let resolved = await self.resolve(host, port)?
+        let elapsed = started.elapsed().nanos
+        if elapsed >= limit.nanos {
+            return Err(IoError.TimedOut)
+        }
+        let ordered = orderAddressesHappyEyeballs(move resolved)
+        return await HappyEyeballsConnectFuture.newWithTimeout(move ordered, limit.nanos -% elapsed)
     }
 }
 
@@ -3184,17 +4554,25 @@ pub struct HappyEyeballsConnectFuture {
     nextIdx: USize
     attempts: Vec<TcpConnectFuture>
     staggerTimer: CPointer<U8>
+    overallTimeoutNanos: U64
+    overallTimer: CPointer<U8>
     lastErr: IoError
     done: Bool
 }
 
 impl HappyEyeballsConnectFuture {
     fun new(move addrs: Vec<SocketAddr>) -> HappyEyeballsConnectFuture {
+        return HappyEyeballsConnectFuture.newWithTimeout(move addrs, infiniteTimeoutNanos)
+    }
+
+    fun newWithTimeout(move addrs: Vec<SocketAddr>, timeoutNanos: U64) -> HappyEyeballsConnectFuture {
         return HappyEyeballsConnectFuture {
             addrs: move addrs,
             nextIdx: 0,
             attempts: Vec::<TcpConnectFuture>.withCapacity(4),
             staggerTimer: nullPtr::<U8>(),
+            overallTimeoutNanos: timeoutNanos,
+            overallTimer: nullPtr::<U8>(),
             lastErr: IoError.HostResolutionFailed,
             done: false,
         }
@@ -3207,9 +4585,20 @@ impl HappyEyeballsConnectFuture {
         }
     }
 
+    fun releaseAllTimers(mut self) {
+        self.releaseTimer()
+        if !isNull::<U8>(self.overallTimer) {
+            taskTimerRelease(self.overallTimer)
+            self.overallTimer = nullPtr::<U8>()
+        }
+    }
+
     destroy {
         if !isNull::<U8>(self.staggerTimer) {
             taskTimerRelease(self.staggerTimer)
+        }
+        if !isNull::<U8>(self.overallTimer) {
+            taskTimerRelease(self.overallTimer)
         }
     }
 }
@@ -3221,11 +4610,18 @@ impl Future<Result<TcpStream, IoError>> for HappyEyeballsConnectFuture {
             return .Ready(move err)
         }
         let tok = cx.waker().id()
+        if self.overallTimeoutNanos == 0u64 {
+            self.done = true
+            self.releaseAllTimers()
+            self.attempts.clear()
+            let err: Result<TcpStream, IoError> = Err(IoError.TimedOut)
+            return .Ready(move err)
+        }
         while true {
             if self.attempts.len() == 0 {
                 if self.nextIdx >= self.addrs.len() {
                     self.done = true
-                    self.releaseTimer()
+                    self.releaseAllTimers()
                     let err: Result<TcpStream, IoError> = Err(self.lastErr)
                     return .Ready(move err)
                 }
@@ -3240,10 +4636,11 @@ impl Future<Result<TcpStream, IoError>> for HappyEyeballsConnectFuture {
 
             var idx: USize = 0
             while idx < self.attempts.len() {
-                match self.attempts.atMut(idx).poll(mut cx) {
+                let polled = self.attempts.atMut(idx).poll(mut cx)
+                match move polled {
                     .Ready(Ok(stream)) => {
                         self.done = true
-                        self.releaseTimer()
+                        self.releaseAllTimers()
                         self.attempts.clear()
                         let ok: Result<TcpStream, IoError> = Ok(move stream)
                         return .Ready(move ok)
@@ -3260,6 +4657,19 @@ impl Future<Result<TcpStream, IoError>> for HappyEyeballsConnectFuture {
 
             if self.attempts.len() == 0 {
                 continue
+            }
+
+            if self.overallTimeoutNanos != infiniteTimeoutNanos {
+                if isNull::<U8>(self.overallTimer) {
+                    self.overallTimer = taskTimerCreate(self.overallTimeoutNanos, tok)
+                }
+                if !isNull::<U8>(self.overallTimer) && taskTimerPoll(self.overallTimer, tok) != 0 {
+                    self.done = true
+                    self.releaseAllTimers()
+                    self.attempts.clear()
+                    let err: Result<TcpStream, IoError> = Err(IoError.TimedOut)
+                    return .Ready(move err)
+                }
             }
 
             if self.nextIdx < self.addrs.len() {
@@ -3309,4 +4719,20 @@ pub async fun connectHost(host: Text, port: U16) -> Result<TcpStream, IoError> {
     let resolved = await lookupHost(host, port)?
     let ordered = orderAddressesHappyEyeballs(move resolved)
     return await HappyEyeballsConnectFuture.new(move ordered)
+}
+
+/// Asynchronously resolves and connects to `host:port` with an overall deadline `limit`.
+pub async fun connectHostTimeout(
+    host: Text,
+    port: U16,
+    limit: Duration,
+) -> Result<TcpStream, IoError> {
+    let started = Instant.now()
+    let resolved = await lookupHost(host, port)?
+    let elapsed = started.elapsed().nanos
+    if elapsed >= limit.nanos {
+        return Err(IoError.TimedOut)
+    }
+    let ordered = orderAddressesHappyEyeballs(move resolved)
+    return await HappyEyeballsConnectFuture.newWithTimeout(move ordered, limit.nanos -% elapsed)
 }

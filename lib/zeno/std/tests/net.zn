@@ -6,18 +6,21 @@ use alloc.vec.Vec
 use core.future.{Context, Future, Poll}
 use core.mem.{replace, swap}
 use core.net.{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}
-use std.buffered.BufReader
-use std.io.{AsyncReader, AsyncWriter, IoError, Reader, Writer}
+use std.buffered.{AsyncBufReader, AsyncBufWriter, BufReader, asyncCopy}
+use std.fs.writeBytes
+use std.io.{AsyncReader, AsyncWriter, IoError, OwnedFile, Reader, SeekWhence, Writer}
 use std.net.{
-    Resolver, Shutdown, TcpListener, TcpReadHalf, TcpStream, TcpWriteHalf, UdpSocket,
-    UnixListener, UnixStream, connectHost, lookupHostBlocking, sleep, timeout,
+    KeepaliveConfig, Resolver, Shutdown, TcpListener, TcpReadHalf, TcpSocket, TcpStream,
+    TcpWriteHalf, UdpBatchPacket, UdpSocket, UdpSocketBuilder, UnixDatagram, UnixListener,
+    UnixStream, connectHost, connectHostTimeout, lookupHostBlocking, networkMetrics, sleep,
+    timeout,
 }
 use std.path.PathBuf
 use std.sync.{Atomic, AtomicUsize}
-use std.task.{Executor, Scope, TaskError, spawn}
+use std.task.{CancellationToken, Executor, Scope, TaskError, spawn}
 use std.temp.TempDir
 use std.test.assertEq
-use std.thread.Thread
+use std.thread.{Thread, yieldNow}
 use std.time.{Duration, Instant}
 
 @Os(Darwin, Linux)
@@ -1037,5 +1040,476 @@ example multiReactorConcurrentTcpStress {
     let addr = mustOk(listener.localAddr())
     let executor = mustTaskOk(Executor.withIoReactors(4, 4))
     let res = executor.run(runMultiReactorStress(move listener, addr, 16usize))
+    expect res is Ok(Ok(()))
+}
+
+// ============================================================================
+// 7. Wave-2: singleThread inline executor, timer pool, CancellationToken,
+//    pre-bind builders, KeepaliveConfig, sendFile, readAppend/readExact/
+//    writeAllVectored, AsyncBufReader/Writer/asyncCopy, UDP batch,
+//    UnixDatagram, and Resolver singleflight/connectTimeout
+// ============================================================================
+
+async fun inlinePingServer(move listener: TcpListener, rounds: USize) -> Result<Unit, IoError> {
+    let (conn0, _) = await listener.acceptWithBackoff()?
+    var conn = move conn0
+    var buf = Buffer.withCapacity(32)
+    var i: USize = 0
+    while i < rounds {
+        let (rRes, b1) = await conn.read(move buf)
+        let n = rRes?
+        if n == 0 {
+            return Err(IoError.UnexpectedEof)
+        }
+        let (wRes, b2) = await conn.writeAll(move b1)
+        wRes?
+        buf = move b2
+        i += 1
+    }
+    return Ok(())
+}
+
+async fun inlinePingClient(addr: SocketAddr, rounds: USize) -> Result<Unit, IoError> {
+    var conn = await TcpStream.connect(addr)?
+    mustOk(conn.setNodelay(true))
+    var i: USize = 0
+    while i < rounds {
+        let (wRes, _) = await conn.writeAll(makeBufferFromText("ping"))
+        wRes?
+        let (rRes, rb) = await conn.readExact(Buffer.withCapacity(8), 4)
+        rRes?
+        assertTrue(slicesEqual(rb.view(), "ping".asBytes()))
+        i += 1
+    }
+    return Ok(())
+}
+
+async fun runSingleThreadWorkload(move listener: TcpListener, addr: SocketAddr) -> Result<Unit, IoError> {
+    var group = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut group, inlinePingServer(move listener, 8usize))?
+    mustSpawn(mut group, inlinePingClient(addr, 8usize))?
+    let done = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(done.at(0), Ok(()))
+    assertEq(done.at(1), Ok(()))
+
+    // Exercise timer pool reuse on inline reactor and blocking-pool DNS wakeup.
+    var t: USize = 0
+    while t < 6 {
+        await sleep(Duration.fromMillis(1))
+        t += 1
+    }
+    let resolver = Resolver.withDefaultTtl()
+    let addrs = await resolver.resolve("localhost", addr.port())?
+    assertTrue(addrs.len() >= 1)
+    return Ok(())
+}
+
+example singleThreadInlineExecutorAndTimerPool {
+    let before = networkMetrics()
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let executor = mustTaskOk(Executor.singleThread())
+    let res = executor.run(runSingleThreadWorkload(move listener, addr))
+    expect res is Ok(Ok(()))
+    let after = networkMetrics()
+    assertTrue(after.timerPoolHits > before.timerPoolHits)
+    assertTrue(after.eventsDispatched >= before.eventsDispatched)
+}
+
+async fun waitForCancel(move token: CancellationToken) -> Bool {
+    await token.cancelled()
+    return token.isCancelled()
+}
+
+async fun triggerCancelSoon(move token: CancellationToken) -> Bool {
+    await sleep(Duration.fromMillis(10))
+    token.cancel()
+    return token.isCancelled()
+}
+
+async fun runCancellationTest() -> Result<Unit, IoError> {
+    let token = CancellationToken.new()
+    assertTrue(!token.isCancelled())
+    var group = Scope::<Bool>.withCapacity(4)
+    let _ = group.spawn(waitForCancel(token.clone()))
+    let _ = group.spawn(waitForCancel(token.clone()))
+    let _ = group.spawn(waitForCancel(token.clone()))
+    let _ = group.spawn(triggerCancelSoon(token.clone()))
+    let results = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(results.len(), 4)
+    assertTrue(results.at(0) && results.at(1) && results.at(2) && results.at(3))
+    assertTrue(token.isCancelled())
+    // Already-cancelled token resolves immediately without suspending.
+    await token.cancelled()
+    return Ok(())
+}
+
+example cancellationTokenGracefulShutdown {
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runCancellationTest())
+    expect res is Ok(Ok(()))
+}
+
+example preBindBuildersKeepaliveAndAcceptBatch {
+    let sock = mustOk(TcpSocket.newV4())
+    mustOk(sock.setReuseAddr(true))
+    mustOk(sock.setNodelay(true))
+    mustOk(sock.setRecvBufferSize(32768))
+    mustOk(sock.setSendBufferSize(32768))
+    mustOk(sock.setKeepaliveConfig(KeepaliveConfig.new(30u32, 5u32, 3u32)))
+    mustOk(sock.bind(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let listener = mustOk((move sock).listenWithBacklog(16u32))
+    let addr = mustOk(listener.localAddr())
+
+    // Connect two clients and drain them with tryAcceptBatch.
+    let cSock1 = mustOk(TcpSocket.newV4())
+    mustOk(cSock1.setNodelay(true))
+    let c1 = mustOk((move cSock1).connectBlocking(addr))
+    let c2 = mustOk(TcpStream.connectBlocking(addr))
+    mustOk(c1.setKeepaliveConfig(KeepaliveConfig.new(60u32, 10u32, 5u32)))
+    mustOk(c1.setKeepaliveConfig(KeepaliveConfig.disabled()))
+
+    var totalAccepted: USize = 0
+    var attempts: USize = 0
+    while totalAccepted < 2 && attempts < 200 {
+        let batch = mustOk(listener.tryAcceptBatch(4))
+        totalAccepted += batch.len()
+        if totalAccepted < 2 {
+            let _ = yieldNow()
+        }
+        attempts += 1
+    }
+    assertEq(totalAccepted, 2)
+    let _ = move c1
+    let _ = move c2
+
+    let ub = mustOk(UdpSocketBuilder.newV4())
+    mustOk(ub.setReuseAddr(true))
+    mustOk(ub.setBroadcast(true))
+    let u = mustOk((move ub).bind(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    assertTrue(mustOk(u.broadcast()))
+}
+
+async fun readAppendExactAndVectoredServer(move listener: TcpListener) -> Result<Unit, IoError> {
+    let (s0, _) = await listener.accept()?
+    var s = move s0
+    var buf = Buffer.withCapacity(32)
+    buf.extendFromSlice("pre:".asBytes())
+    // readAppend preserves "pre:" and appends incoming bytes after it.
+    let (r1, b1) = await s.readAppend(move buf)
+    let n1 = r1?
+    assertTrue(n1 > 0)
+    assertTrue(slicesEqual(b1.view().slice(0, 4), "pre:".asBytes()))
+    var collected = move b1
+    while collected.len() < 4 + 12 {
+        let (rn, bn) = await s.readAppend(move collected)
+        let got = rn?
+        if got == 0 {
+            return Err(IoError.UnexpectedEof)
+        }
+        collected = move bn
+    }
+    assertTrue(slicesEqual(collected.view(), "pre:aaabbbbccccc".asBytes()))
+    return Ok(())
+}
+
+async fun readAppendExactAndVectoredClient(addr: SocketAddr) -> Result<Unit, IoError> {
+    var c = await TcpStream.connect(addr)?
+    var vecs = Vec::<Buffer>.withCapacity(3)
+    vecs.push(makeBufferFromText("aaa"))
+    vecs.push(makeBufferFromText("bbbb"))
+    vecs.push(makeBufferFromText("ccccc"))
+    let (wRes, returned) = await c.writeAllVectored(move vecs)
+    wRes?
+    assertEq(returned.len(), 3)
+    return Ok(())
+}
+
+async fun runReadAppendAndVectored(move listener: TcpListener, addr: SocketAddr) -> Result<Unit, IoError> {
+    var group = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut group, readAppendExactAndVectoredServer(move listener))?
+    mustSpawn(mut group, readAppendExactAndVectoredClient(addr))?
+    let out = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(out.at(0), Ok(()))
+    assertEq(out.at(1), Ok(()))
+    return Ok(())
+}
+
+example readAppendReadExactVectoredAndSendFile {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runReadAppendAndVectored(move listener, addr))
+    expect res is Ok(Ok(()))
+
+    // Zero-copy sendFileBlocking preserving file cursor.
+    let dir = mustOk(TempDir.create("zeno-sendfile"))
+    let fpath = PathBuf.from(dir.path()).join("payload.bin")
+    let payload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    mustOk(writeBytes(fpath.asText(), payload.asBytes()))
+
+    let l2 = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let a2 = mustOk(l2.localAddr())
+    var sender = mustOk(TcpStream.connectBlocking(a2))
+    let (recvr0, _) = mustOk(l2.acceptBlocking())
+    var recvr = move recvr0
+
+    let file = mustOk(OwnedFile.open(fpath.asText()))
+    assertEq(file.seek(5i64, SeekWhence.Start), Ok(5u64))
+    let sent = mustOk(sender.sendFileBlocking(file, 10u64, 26))
+    assertEq(sent, 26)
+    // Verify file cursor remained at 5.
+    assertEq(file.seek(0i64, SeekWhence.Current), Ok(5u64))
+    var dst: Array<U8, 26> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    var dv = dst.viewMut()
+    mustOk(recvr.readExactBlocking(mut dv))
+    assertTrue(slicesEqual(dst.view(), "abcdefghijklmnopqrstuvwxyz".asBytes()))
+}
+
+async fun asyncBufferedServer(move listener: TcpListener) -> Result<Unit, IoError> {
+    let (s0, _) = await listener.accept()?
+    var reader = AsyncBufReader.withCapacity(move s0, 16)
+    let line1 = await reader.readLine(64)?
+    match line1 {
+        Some(text) => assertTrue(slicesEqual(text.asBytes(), "hello\n".asBytes()))
+        None => return Err(IoError.UnexpectedEof)
+    }
+    let line2 = await reader.readLine(64)?
+    match line2 {
+        Some(text) => assertTrue(slicesEqual(text.asBytes(), "world\n".asBytes()))
+        None => return Err(IoError.UnexpectedEof)
+    }
+    let exact = await reader.readExact(5)?
+    assertTrue(slicesEqual(exact.view(), "12345".asBytes()))
+    let eof = await reader.readLine(64)?
+    assertTrue(eof is None)
+    return Ok(())
+}
+
+async fun asyncBufferedClient(addr: SocketAddr) -> Result<Unit, IoError> {
+    let c0 = await TcpStream.connect(addr)?
+    var writer = AsyncBufWriter.withCapacity(move c0, 8)
+    await writer.writeAll("hel".asBytes())?
+    await writer.writeAll("lo\nwor".asBytes())?
+    await writer.writeAll("ld\n12345".asBytes())?
+    await writer.shutdown()?
+    return Ok(())
+}
+
+async fun asyncCopyRelay(move listener: TcpListener) -> Result<Unit, IoError> {
+    let (s0, _) = await listener.accept()?
+    let (rHalf, wHalf) = (move s0).intoSplit()
+    let (copiedRes, rBack, wBack) = await asyncCopy(move rHalf, move wHalf)
+    let _ = move rBack
+    let copied = copiedRes?
+    assertEq(copied, 32768u64)
+    let _ = wBack.shutdown(.Write)
+    return Ok(())
+}
+
+async fun asyncCopyClient(addr: SocketAddr) -> Result<Unit, IoError> {
+    let c = await TcpStream.connect(addr)?
+    let (r0, w0) = (move c).intoSplit()
+    var r = move r0
+    var w = move w0
+    var payload = Buffer.withCapacity(32768)
+    var i: USize = 0
+    while i < 32768 {
+        payload.push(U8.truncate(i & 255))
+        i += 1
+    }
+    let writeTask = spawn(w.writeAll(move payload))
+    var total: USize = 0
+    var rb = Buffer.withCapacity(4096)
+    while total < 32768 {
+        let (rnRes, nextB) = await r.read(move rb)
+        let n = rnRes?
+        if n == 0 {
+            break
+        }
+        total += n
+        rb = move nextB
+    }
+    let (wRes, _) = match await writeTask {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    wRes?
+    assertEq(total, 32768)
+    return Ok(())
+}
+
+async fun runAsyncBufferedAndCopy(
+    move l1: TcpListener,
+    a1: SocketAddr,
+    move l2: TcpListener,
+    a2: SocketAddr,
+) -> Result<Unit, IoError> {
+    var g1 = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut g1, asyncBufferedServer(move l1))?
+    mustSpawn(mut g1, asyncBufferedClient(a1))?
+    let o1 = match await g1.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(o1.at(0), Ok(()))
+    assertEq(o1.at(1), Ok(()))
+
+    var g2 = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut g2, asyncCopyRelay(move l2))?
+    mustSpawn(mut g2, asyncCopyClient(a2))?
+    let o2 = match await g2.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(o2.at(0), Ok(()))
+    assertEq(o2.at(1), Ok(()))
+    return Ok(())
+}
+
+example asyncBufReaderWriterAndAsyncCopy {
+    let l1 = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let a1 = mustOk(l1.localAddr())
+    let l2 = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let a2 = mustOk(l2.localAddr())
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runAsyncBufferedAndCopy(move l1, a1, move l2, a2))
+    expect res is Ok(Ok(()))
+}
+
+async fun singleflightResolveOne(resolver: Resolver, port: U16) -> Result<USize, IoError> {
+    let addrs = await resolver.resolve("localhost", port)?
+    return Ok(addrs.len())
+}
+
+async fun runResolverSingleflightAndConnect(move listener: TcpListener, port: U16) -> Result<Unit, IoError> {
+    let resolver = Resolver.withDefaultTtl()
+    var g = Scope::<Result<USize, IoError>>.withCapacity(4)
+    let _ = g.spawn(singleflightResolveOne(resolver, port))
+    let _ = g.spawn(singleflightResolveOne(resolver, port))
+    let _ = g.spawn(singleflightResolveOne(resolver, port))
+    let _ = g.spawn(singleflightResolveOne(resolver, port))
+    let outs = match await g.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    var i: USize = 0
+    while i < 4 {
+        let cnt = outs.at(i)?
+        assertTrue(cnt >= 1)
+        i += 1
+    }
+
+    var srv = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut srv, sendByteAndClose(move listener))?
+    var c = await resolver.connectTimeout("127.0.0.1", port, Duration.fromSecs(2))?
+    let (rRes, _) = await c.read(Buffer.withCapacity(8))
+    assertEq(rRes?, 1)
+    let srvOut = match await srv.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(srvOut.at(0), Ok(()))
+
+    let l2 = TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16))?
+    let p2 = l2.localAddr()?.port()
+    var srv2 = Scope::<Result<Unit, IoError>>.withCapacity(1)
+    mustSpawn(mut srv2, sendByteAndClose(move l2))?
+    var c2 = await connectHostTimeout("127.0.0.1", p2, Duration.fromSecs(2))?
+    let (r2, _) = await c2.read(Buffer.withCapacity(8))
+    assertEq(r2?, 1)
+    let _ = await srv2.joinAll()
+    return Ok(())
+}
+
+example udpBatchUnixDatagramAndResolverSingleflight {
+    // 1. UDP batch send/recv
+    var txSock = mustOk(UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    var rxSock = mustOk(UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let rxAddr = mustOk(rxSock.localAddr())
+
+    var txBatch = Vec::<UdpBatchPacket>.withCapacity(4)
+    txBatch.push(UdpBatchPacket { buffer: makeBufferFromText("m0"), addr: rxAddr })
+    txBatch.push(UdpBatchPacket { buffer: makeBufferFromText("m1!"), addr: rxAddr })
+    txBatch.push(UdpBatchPacket { buffer: makeBufferFromText("m2!!"), addr: rxAddr })
+    txBatch.push(UdpBatchPacket { buffer: makeBufferFromText("m3!!!"), addr: rxAddr })
+    let sent = mustOk(txSock.trySendBatch(txBatch.view()))
+    assertEq(sent, 4)
+
+    var rxBatch = Vec::<UdpBatchPacket>.withCapacity(4)
+    var k: USize = 0
+    while k < 4 {
+        rxBatch.push(UdpBatchPacket {
+            buffer: Buffer.withCapacity(32),
+            addr: SocketAddr.v4(Ipv4Addr.unspecified(), 0u16),
+        })
+        k += 1
+    }
+    var gotTotal: USize = 0
+    var tries: USize = 0
+    while gotTotal < 4 && tries < 200 {
+        match rxSock.tryRecvBatch(mut rxBatch) {
+            Ok(n) => {
+                assertTrue(n >= 1)
+                gotTotal += n
+            }
+            Err(IoError.WouldBlock) => {
+                let _ = yieldNow()
+            }
+            Err(_) => panic("unexpected recvBatch error")
+        }
+        tries += 1
+    }
+    assertTrue(gotTotal >= 4)
+
+    // 2. UnixDatagram (POSIX) / Unsupported (Windows)
+    if isWindowsHost() {
+        match UnixDatagram.pair() {
+            Err(e) => assertEq(e, IoError.Unsupported)
+            Ok(_) => panic("expected Unsupported on Windows")
+        }
+    } else {
+        let (d0raw, d1raw) = mustOk(UnixDatagram.pair())
+        var d0 = move d0raw
+        var d1 = move d1raw
+        assertEq(d0.sendBlocking("udg".asBytes()), Ok(3))
+        var ubuf: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        var uv = ubuf.viewMut()
+        assertEq(d1.recvBlocking(mut uv), Ok(3))
+        expect ubuf[0] == 117u8 && ubuf[2] == 103u8
+
+        let dir = mustOk(TempDir.create("zeno-udg"))
+        let pA = PathBuf.from(dir.path()).join("a.sock")
+        let pB = PathBuf.from(dir.path()).join("b.sock")
+        var sA = mustOk(UnixDatagram.bind(pA.asText()))
+        var sB = mustOk(UnixDatagram.bind(pB.asText()))
+        assertEq(sA.sendToBlocking("hello-dgram".asBytes(), pB.asText()), Ok(11))
+        var rbuf: Array<U8, 32> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        var rv = rbuf.viewMut()
+        let (rn, fromPath) = mustOk(sB.recvFromBlocking(mut rv))
+        assertEq(rn, 11)
+        assertTrue(fromPath.len() > 0)
+    }
+
+    // 3. Resolver singleflight + connectTimeout + connectHostTimeout
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let port = mustOk(listener.localAddr()).port()
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runResolverSingleflightAndConnect(move listener, port))
     expect res is Ok(Ok(()))
 }

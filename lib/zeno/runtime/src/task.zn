@@ -13,8 +13,9 @@ use core.raw.{
 }
 
 use runtime.reactor.{
-    reactorPoolCreate, reactorPoolDestroy, reactorPoolWakeAll, reactorTimerCancel,
-    reactorTimerCreate, reactorTimerPoll, reactorTimerRelease,
+    reactorPoolCreate, reactorPoolCreateInline, reactorPoolDestroy, reactorPoolPollOnceInline,
+    reactorPoolWakeAll, reactorPoolWakeShard, reactorTimerCancel, reactorTimerCreate,
+    reactorTimerPoll, reactorTimerRelease,
 }
 use runtime.sys.callback.invokeIntCallback
 use runtime.sys.mem.{allocBytes, freeBytes}
@@ -23,7 +24,7 @@ use runtime.sys.sync.{
     lockMutex, signalCondvar, syncOk, unlockMutex, waitCondvar,
 }
 use runtime.sys.thread.{
-    currentTaskPointer, detachSelf, setCurrentTaskPointer, spawnUnit,
+    currentTaskPointer, currentThreadIdentity, detachSelf, setCurrentTaskPointer, spawnUnit,
 }
 
 // Scheduler layout (byte offsets from the scheduler base).
@@ -48,6 +49,8 @@ const schedWaitFree: ISize = 200
 const schedWaitBuckets: ISize = 208
 const schedReactorConfig: ISize = 216
 const schedReactorPool: ISize = 224
+const schedInlineMode: ISize = 232
+const schedInlineThreadId: ISize = 240
 const schedSize: USize = 320
 
 // Task node layout. State/cancel/waiter/queue link share one line; cold
@@ -128,6 +131,7 @@ const tokenIndexBits: U64 = 18
 const freeIndexMask: U64 = 262143
 const freeTagMask: U64 = 70368744177663
 const spinBeforePark: USize = 64
+const spinBeforeParkAsync: USize = 256
 const stealBatch: USize = 4
 
 const nodeQueued: U64 = 1
@@ -565,10 +569,20 @@ fun wakeOneIdlePeer(sched: CPointer<U8>, kind: U64) {
 /// Enqueues `node` on `worker` and wakes that worker or an idle peer.
 fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
     pushWorkerStack(worker, node)
+    let sched = workerSched(worker)
+    if readU64(worker, workerKind) == kindAsync && readU64(sched, schedInlineMode) != 0 {
+        if readAtomicU64(sched, schedInlineThreadId) != currentThreadIdentity() {
+            let poolWord = readAtomicU64(sched, schedReactorPool)
+            if poolWord != 0u64 {
+                reactorPoolWakeShard(pointerFromU64(poolWord), 0)
+            }
+        }
+        return
+    }
     if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0 {
         wakeWorkerIfParked(worker)
     } else {
-        wakeOneIdlePeer(workerSched(worker), readU64(worker, workerKind))
+        wakeOneIdlePeer(sched, readU64(worker, workerKind))
     }
 }
 
@@ -1167,6 +1181,14 @@ fun completeNode(node: CPointer<U8>) {
         wakeNode(waiter)
         releaseNode(waiter)
     }
+    if readU64(sched, schedInlineMode) != 0 {
+        if readAtomicU64(sched, schedInlineThreadId) != currentThreadIdentity() {
+            let poolWord = readAtomicU64(sched, schedReactorPool)
+            if poolWord != 0u64 {
+                reactorPoolWakeShard(pointerFromU64(poolWord), 0)
+            }
+        }
+    }
     // Releasing the scheduler-owned run reference may reclaim the node.
     releaseNode(node)
 }
@@ -1241,8 +1263,13 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
             node = stealFromPeers(worker)
         }
         if isNull::<U8>(node) {
+            let maxSpins = if readU64(worker, workerKind) == kindAsync {
+                spinBeforeParkAsync
+            } else {
+                spinBeforePark
+            }
             var spun: USize = 0
-            while spun < spinBeforePark {
+            while spun < maxSpins {
                 if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
                     break
                 }
@@ -1471,6 +1498,7 @@ fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize, ioReactors
     writeU64(sched, schedShutdown, 0)
     writeU64(sched, schedReactorConfig, ioReactors as U64)
     writeU64(sched, schedReactorPool, 0)
+    writeU64(sched, schedInlineMode, 0)
     // The creator holds one setup reference until workers are fully started.
     writeU64(sched, schedWorkersAlive, 1)
     if !initWorkerPool(sched, kindAsync, asyncWorkers) {
@@ -1552,14 +1580,21 @@ pkg fun ensureSchedulerReactorPool(sched: CPointer<U8>) -> CPointer<U8> {
         let _ = unlockMutex(lifeMutex)
         return nullPtr::<U8>()
     }
-    var cfg = readU64(sched, schedReactorConfig) as USize
-    if cfg == 0 {
-        cfg = 1
+    var pool = nullPtr::<U8>()
+    if readU64(sched, schedInlineMode) != 0 {
+        pool = reactorPoolCreateInline(
+            (reactorWakeCallback as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
+        )
+    } else {
+        var cfg = readU64(sched, schedReactorConfig) as USize
+        if cfg == 0 {
+            cfg = 1
+        }
+        pool = reactorPoolCreate(
+            cfg,
+            (reactorWakeCallback as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
+        )
     }
-    let pool = reactorPoolCreate(
-        cfg,
-        (reactorWakeCallback as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
-    )
     if !isNull::<U8>(pool) {
         atomicStoreU64(slotU64(sched, schedReactorPool), pointerToU64(pool))
     }
@@ -1600,6 +1635,24 @@ pub fun taskRuntimeCreateWithConfig(
     if !spawnPoolWorkers(sched, kindAsync) {
         return failSchedulerCreate(sched)
     }
+    if !spawnPoolWorkers(sched, kindBlocking) {
+        return failSchedulerCreate(sched)
+    }
+    releaseWorkerRef(sched)
+    return sched
+}
+
+/// Creates a single-thread inline-reactor scheduler: async tasks and OS I/O polling run
+/// directly on the thread calling `taskWait` with zero cross-thread wakeups, while
+/// `blockingWorkers` threads serve `spawnBlocking` / DNS offloads.
+@Export("runtime.task.runtimeCreateSingleThread") @May(Alloc, Sync, State, Block) @NoPanic
+@Abi(C)
+pub fun taskRuntimeCreateSingleThread(blockingWorkers: USize) -> CPointer<U8> {
+    let sched = initSchedulerStorage(1, blockingWorkers, 1)
+    if isNull::<U8>(sched) {
+        return nullPtr::<U8>()
+    }
+    writeU64(sched, schedInlineMode, 1u64)
     if !spawnPoolWorkers(sched, kindBlocking) {
         return failSchedulerCreate(sched)
     }
@@ -1791,6 +1844,47 @@ pub fun taskWait(task: CPointer<U8>) -> I32 {
         return 0
     }
     let sched = nodeSched(task)
+    if readU64(sched, schedInlineMode) != 0 {
+        let prevTid = atomicExchangeU64(slotU64(sched, schedInlineThreadId), currentThreadIdentity())
+        let worker0 = workerAt(poolArray(sched, kindAsync), 0)
+        var waitRes: I32 = 0
+        while (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) == 0 {
+            var ranAny = false
+            while (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) == 0 {
+                let nextNode = popOwnWorker(worker0)
+                if isNull::<U8>(nextNode) {
+                    break
+                }
+                ranAny = true
+                runNode(nextNode)
+            }
+            if (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) != 0 {
+                break
+            }
+            if ranAny {
+                continue
+            }
+            let pool = ensureSchedulerReactorPool(sched)
+            if isNull::<U8>(pool) {
+                waitRes = 1
+                break
+            }
+            let lateNode = popOwnWorker(worker0)
+            if !isNull::<U8>(lateNode) {
+                runNode(lateNode)
+                continue
+            }
+            if (atomicLoadU64(ptrAsConst(slotU64(task, nodeState))) & nodeCompleted) != 0 {
+                break
+            }
+            if reactorPoolPollOnceInline(pool) != 0 {
+                waitRes = 1
+                break
+            }
+        }
+        atomicStoreU64(slotU64(sched, schedInlineThreadId), prevTid)
+        return waitRes
+    }
     let bucket = waitBucketPointer(sched, task)
     if isNull::<U8>(bucket) {
         return 1

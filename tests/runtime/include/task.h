@@ -35,6 +35,10 @@ zeno_runtime_task_scheduler_create_with_config(size_t async_workers,
                                                size_t io_reactors)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeCreateWithConfig");
 
+ZENO_RUNTIME_API zeno_runtime_task_scheduler *
+zeno_runtime_task_scheduler_create_single_thread(size_t blocking_workers)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeCreateSingleThread");
+
 ZENO_RUNTIME_API void
 zeno_runtime_task_scheduler_release(zeno_runtime_task_scheduler *scheduler)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeRelease");
