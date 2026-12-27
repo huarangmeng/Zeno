@@ -1,0 +1,218 @@
+//! Link-plan (`ZLN3`) persistence, link-input fingerprinting, and `ZLO1` link-skip verification.
+
+use std.fs.{exists, readBytes}
+use zeno.cache.store.{
+    cachedToolContentDigest,
+    isValidHex64,
+    linkOutputReceiptPath,
+    linkPlanPath,
+    writeBytesAtomicSafe,
+}
+use zeno.stableId.{Digest256, fastDigestBytes, hash256ToHex}
+
+pub fun devLinkSignatureHex(clangPath: Text, linkArgs: Vec<String>) -> String {
+    var buf = Buffer.withCapacity(clangPath.len() + linkArgs.len() * 24 + 16)
+    let cBytes = clangPath.asBytes()
+    for i in 0..cBytes.len() {
+        buf.push(cBytes.at(i))
+    }
+    for ai in 0..linkArgs.len() {
+        buf.push(0)
+        let aBytes = linkArgs.at(ai).view().asBytes()
+        for j in 0..aBytes.len() {
+            buf.push(aBytes.at(j))
+        }
+    }
+    return hash256ToHex(fastDigestBytes(buf.view()))
+}
+
+fun parseUsizeStrict(text: Text) -> Option<USize> {
+    if text.len() == 0 {
+        return None
+    }
+    var val: USize = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        val = val *% 10 +% ((b - 48) as USize)
+    }
+    return Some(val)
+}
+
+/// Computes the complete 64-hex fingerprint of all final link inputs:
+/// clang path & content digest, runtime path & content digest, ordered link flags,
+/// and the exact ordered list of `(storeDir, objectKey64)` entries.
+pub fun computeDevLinkInputFingerprint(
+    cache: Text,
+    clangPath: Text,
+    runtimePath: Text,
+    linkArgs: Vec<String>,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZLO1_LINK_INPUT_V1")
+    d.updateField(clangPath)
+    d.updateField(cachedToolContentDigest(cache, clangPath).view())
+    d.updateField(runtimePath)
+    if runtimePath.len() > 0 {
+        d.updateField(cachedToolContentDigest(cache, runtimePath).view())
+    } else {
+        d.updateField("")
+    }
+    d.updateU64(linkArgs.len() as U64)
+    for i in 0..linkArgs.len() {
+        d.updateField(linkArgs.at(i).view())
+    }
+    d.updateU64(orderedObjectKeys.len() as U64)
+    for i in 0..orderedObjectKeys.len() {
+        let sd: Text = if i < orderedStoreDirs.len() {
+            orderedStoreDirs.at(i).view()
+        } else {
+            ""
+        }
+        d.updateField(sd)
+        d.updateField(orderedObjectKeys.at(i).view())
+    }
+    return d.finishHex()
+}
+
+/// Records the verified output receipt (`ZLO1`) for `actualOutput` after a successful link.
+pub fun writeLinkOutputReceipt(cache: Text, actualOutput: Text, linkInputHash: Text) {
+    if cache.len() == 0 || actualOutput.len() == 0 || !isValidHex64(linkInputHash) {
+        return
+    }
+    match readBytes(actualOutput) {
+        Ok(outBytes) => {
+            let outSize = outBytes.len()
+            let outDigest = hash256ToHex(fastDigestBytes(outBytes.view()))
+            var receiptText = String.from("ZLO1\n")
+            receiptText.push(linkInputHash)
+            receiptText.push("\n")
+            receiptText.pushFormat(outSize)
+            receiptText.push("\n")
+            receiptText.push(outDigest.view())
+            receiptText.push("\n")
+            let p = linkOutputReceiptPath(cache, actualOutput)
+            let _ = writeBytesAtomicSafe(p.view(), receiptText.asBytes())
+        }
+        Err(_) => {}
+    }
+}
+
+/// Returns true iff `<cache>/links/out_<hash>.zout` matches `expectedLinkInputHash` AND
+/// `actualOutput` exists on disk with exact matching byte size and content digest.
+pub fun verifyLinkOutputReceiptMatches(
+    cache: Text,
+    actualOutput: Text,
+    expectedLinkInputHash: Text,
+) -> Bool {
+    if cache.len() == 0 || actualOutput.len() == 0 || !isValidHex64(expectedLinkInputHash) {
+        return false
+    }
+    let p = linkOutputReceiptPath(cache, actualOutput)
+    if !exists(p.view()) || !exists(actualOutput) {
+        return false
+    }
+    let recBytes = match readBytes(p.view()) {
+        Ok(b) => move b
+        Err(_) => return false
+    }
+    let recText = match String.fromUtf8(move recBytes) {
+        Ok(t) => move t
+        Err(_) => return false
+    }
+    var lines = Vec::<Text>.withCapacity(4)
+    for line in recText.view().lines() {
+        if line.len() > 0 {
+            lines.push(line)
+        }
+    }
+    if lines.len() != 4 || lines.at(0) != "ZLO1" {
+        return false
+    }
+    if lines.at(1) != expectedLinkInputHash {
+        return false
+    }
+    let expectedSize = match parseUsizeStrict(lines.at(2)) {
+        Some(v) => v
+        None => return false
+    }
+    let expectedDigest = lines.at(3)
+    if !isValidHex64(expectedDigest) {
+        return false
+    }
+    match readBytes(actualOutput) {
+        Ok(outBytes) => {
+            if outBytes.len() != expectedSize {
+                return false
+            }
+            let actualDigest = hash256ToHex(fastDigestBytes(outBytes.view()))
+            return actualDigest.view() == expectedDigest
+        }
+        Err(_) => return false
+    }
+}
+
+pub fun writeZln3LinkPlan(
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    linkArgs: Vec<String>,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+) {
+    if cache.len() == 0 || receipt.len() != 64 {
+        return
+    }
+    let linkSignature = devLinkSignatureHex(clangPath, linkArgs)
+    var planText = String.from("ZLN3\n")
+    planText.push(linkSignature.view())
+    planText.push("\n")
+    var hasDylibArg = false
+    for ai in 0..linkArgs.len() {
+        let a = linkArgs.at(ai).view()
+        if a.endsWith(".dylib") || a.endsWith(".so") {
+            hasDylibArg = true
+            break
+        }
+    }
+    if hasDylibArg {
+        for ai in 0..linkArgs.len() {
+            planText.push("@arg\t")
+            planText.push(linkArgs.at(ai).view())
+            planText.push("\n")
+        }
+    }
+    for i in 0..orderedObjectKeys.len() {
+        planText.push(orderedStoreDirs.at(i).view())
+        planText.pushChar('\t')
+        planText.push(orderedObjectKeys.at(i).view())
+        planText.push("\n")
+    }
+    let planPath = linkPlanPath(cache, receipt)
+    let _ = writeBytesAtomicSafe(planPath.view(), planText.asBytes())
+}
+
+
+pub fun verifyLinkOutputMatchesForSkip(
+    cache: Text,
+    actualOutput: Text,
+    expectedLinkInputHash: Text,
+) -> Bool {
+    return verifyLinkOutputReceiptMatches(cache, actualOutput, expectedLinkInputHash)
+}
+
+pub fun persistZln3LinkPlan(
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    linkArgs: Vec<String>,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+) {
+    writeZln3LinkPlan(cache, receipt, clangPath, linkArgs, orderedStoreDirs, orderedObjectKeys)
+}
+

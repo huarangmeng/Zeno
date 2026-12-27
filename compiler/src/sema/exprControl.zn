@@ -1,0 +1,852 @@
+//! Control-flow expression and block lowering: `if`, `match`, `loop`, and block expressions.
+
+use zeno.ast.{
+    AccessMode,
+    AstArena,
+    Block,
+    BlockId,
+    Expr,
+    LoopExpr,
+    MatchExpr,
+    NodeId,
+    noBlock,
+    noNode,
+    noStmt,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAccessMode,
+    HirBodyId,
+    HirExprId,
+    HirMatchArm,
+    HirReturnMode,
+    HirStmt,
+    HirStmtKind,
+    HirTypeId,
+    HirTypeKind,
+    ResolvedPackage,
+    noHirBody,
+    noHirExpr,
+    noHirLocal,
+    noHirType,
+}
+use zeno.sema.astTypes.{
+    errorExprResult,
+    exprResultFromType,
+}
+use zeno.sema.borrow.checkPackedBorrow
+use zeno.sema.effectBounds.{
+    canRefineSlotMatch,
+    enterSlotMatch,
+    leaveSlotMatch,
+    mapFindReceiver,
+    refineMapFindPattern,
+    refineSlotCondition,
+}
+use zeno.sema.facts.{
+    addConditionFacts,
+    combineCondFacts,
+    copyCondFacts,
+    copySlotFacts,
+    intersectSlotFacts,
+    invalidateSlotPlace,
+    snapshotCondFacts,
+    snapshotSlotFacts,
+}
+use zeno.sema.locals.{
+    ctxGetLocal,
+    ctxInheritPatternSource,
+    ctxMarkBorrowedPatternBindings,
+    ctxPopScope,
+    ctxPushScope,
+    ctxSetPatternBindingAccess,
+}
+use zeno.sema.ownership.{
+    beginLoopFieldMoves,
+    ctxFindLocalById,
+    ctxMarkMoved,
+    ctxMergeMovedOr,
+    ctxRecordMovedField,
+    ctxRestoreMoved,
+    ctxSnapshotMoved,
+    fieldPlace,
+    mergeOuterMoved,
+    MoveSnapshot,
+}
+use zeno.sema.patterns.lowerPattern
+use zeno.sema.state.{
+    BodyContext,
+    ExprResult,
+    SemaState,
+    SlotFact,
+}
+use zeno.sema.support.{
+    makeEmptyExprResult,
+    semaError,
+    zeroHirSpan,
+}
+use zeno.sema.typeInfer.typesCompatible
+use zeno.sema.types.{
+    boolHirTypeId,
+    freshInferredType,
+    isBoolType,
+    isNeverType,
+    isUnitType,
+    primitiveHirTypeId,
+    typeIsCopy,
+    typeKindOf,
+    unitHirTypeId,
+}
+use zeno.sema.exprHelpers.{
+    BlockLowerResult,
+    IfChainFrame,
+    addCallConditionFacts,
+    checkClosureCaptureWrite,
+    checkCustomDestroyFieldMove,
+    checkMoveAgainstViews,
+    checkOwnedDestroyPattern,
+    checkScopeValue,
+    finishLoopMoves,
+    joinIfSlotFacts,
+    mergeValueSources,
+}
+use zeno.sema.exprStmts.lowerStatementInto
+
+fun finishIfExpr(
+    mut state: SemaState,
+    mut ctx: BodyContext,
+    span: Span,
+    condExpr: HirExprId,
+    thenResult: BlockLowerResult,
+    beforeMoved: MoveSnapshot,
+    thenMoved: MoveSnapshot,
+    hasElse: Bool,
+    elseBodyId: HirBodyId,
+    elseType: HirTypeId,
+    elseValue: ExprResult,
+    elseMoved: MoveSnapshot,
+) -> ExprResult {
+    let thenDiverges = isNeverType(state, thenResult.typeId)
+    let elseDiverges = hasElse && isNeverType(state, elseType)
+    if !hasElse {
+        if thenDiverges {
+            ctxRestoreMoved(mut ctx, beforeMoved)
+        } else {
+            ctxRestoreMoved(mut ctx, thenMoved)
+            ctxMergeMovedOr(mut ctx, beforeMoved)
+        }
+    } else if thenDiverges && elseDiverges {
+        ctxRestoreMoved(mut ctx, beforeMoved)
+    } else if thenDiverges {
+        ctxRestoreMoved(mut ctx, elseMoved)
+    } else if elseDiverges {
+        ctxRestoreMoved(mut ctx, thenMoved)
+    } else {
+        ctxRestoreMoved(mut ctx, thenMoved)
+        ctxMergeMovedOr(mut ctx, elseMoved)
+    }
+    var resultType = thenResult.typeId
+    if !hasElse {
+        resultType = unitHirTypeId(mut state, span)
+    } else {
+        let thenNever = isNeverType(state, thenResult.typeId)
+        let elseNever = isNeverType(state, elseType)
+        if thenNever {
+            resultType = elseType
+        } else if elseNever {
+            resultType = thenResult.typeId
+        } else if thenResult.typeId == elseType {
+            resultType = thenResult.typeId
+        } else if typesCompatible(mut state, thenResult.typeId, elseType) {
+            resultType = thenResult.typeId
+        } else if typesCompatible(mut state, elseType, thenResult.typeId) {
+            resultType = elseType
+        } else {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "if branches have incompatible types",
+                "type",
+                span,
+            )
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, resultType, .If)
+    hirExpr.lhs = condExpr
+    hirExpr.bodyId = thenResult.bodyId
+    hirExpr.elseBodyId = elseBodyId
+    hirExpr.targetType = resultType
+    let exprId = state.hir.addExpr(hirExpr)
+    var result = exprResultFromType(mut state, exprId, resultType, span)
+    if hasElse {
+        if !thenDiverges {
+            mergeValueSources(mut result, thenResult.tail)
+        }
+        if !elseDiverges {
+            mergeValueSources(mut result, elseValue)
+        }
+    }
+    return move result
+}
+
+pub fun lowerIfExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    ifNodeId: NodeId,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    var nodeId = ifNodeId
+    var expected = expectedType
+    var frames = Vec::<IfChainFrame>.withCapacity(4)
+    while true {
+        let nodeExpr = arena.exprs.at(nodeId)
+        let span = nodeExpr.span
+        match nodeExpr.kind {
+            .If(ifExpr) => {
+                let boolType = boolHirTypeId(mut state, span)
+                let condResult = state.lowerExprOnState(package, arena, mut ctx, ifExpr.condition, boolType)
+                if !isBoolType(state, condResult.typeId) {
+                    semaError(
+                        mut state,
+                        .TypeMismatch,
+                        "if condition must have type Bool",
+                        "type",
+                        condResult.span,
+                    )
+                }
+                var branchExpected = expected
+                if branchExpected == noHirType && (ifExpr.hasElseIf || ifExpr.hasElseBlock) {
+                    branchExpected = freshInferredType(mut state, span)
+                }
+                let beforeMoved = ctxSnapshotMoved(ctx)
+                let beforeSlots = snapshotSlotFacts(ctx)
+                let beforeQueryFacts = snapshotCondFacts(ctx)
+                refineSlotCondition(state, package, mut ctx, condResult.exprId, true)
+                addConditionFacts(mut ctx, arena, ifExpr.condition, true, "branch")
+                addCallConditionFacts(
+                    state, arena, mut ctx, ifExpr.condition, condResult.exprId, true, "branch",
+                )
+                ctxPushScope(mut ctx)
+                let thenResult = lowerBlockToResult(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    ifExpr.thenBlock,
+                    branchExpected,
+                )
+                ctxPopScope(mut ctx)
+                let thenMoved = ctxSnapshotMoved(ctx)
+                let thenSlots = snapshotSlotFacts(ctx)
+                let thenQueryFacts = snapshotCondFacts(ctx)
+                ctx.hasSlotFacts = move beforeSlots
+                ctx.condFacts = copyCondFacts(beforeQueryFacts)
+                refineSlotCondition(state, package, mut ctx, condResult.exprId, false)
+                addConditionFacts(mut ctx, arena, ifExpr.condition, false, "branch")
+                addCallConditionFacts(
+                    state, arena, mut ctx, ifExpr.condition, condResult.exprId, false, "branch",
+                )
+                let thenDiverges = isNeverType(state, thenResult.typeId)
+                var elseExpected = branchExpected
+                if elseExpected != noHirType && typeKindOf(state, elseExpected) == HirTypeKind.Inferred && !thenDiverges {
+                    elseExpected = thenResult.typeId
+                }
+                if ifExpr.hasElseIf && ifExpr.elseIf != noNode {
+                    ctxRestoreMoved(mut ctx, beforeMoved)
+                    frames.push(IfChainFrame {
+                        span: span,
+                        condExpr: condResult.exprId,
+                        thenResult: move thenResult,
+                        beforeMoved: move beforeMoved,
+                        thenMoved: move thenMoved,
+                        thenSlots: move thenSlots,
+                        thenQueryFacts: move thenQueryFacts,
+                    })
+                    nodeId = ifExpr.elseIf
+                    expected = elseExpected
+                    continue
+                }
+                var hasElse = false
+                var elseType = unitHirTypeId(mut state, span)
+                var elseBodyId = noHirBody
+                var elseValue = makeEmptyExprResult()
+                if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+                    hasElse = true
+                    ctxRestoreMoved(mut ctx, beforeMoved)
+                    let elseResult = lowerBlockToResult(
+                        mut state,
+                        package,
+                        arena,
+                        mut ctx,
+                        ifExpr.elseBlock,
+                        elseExpected,
+                    )
+                    elseType = elseResult.typeId
+                    elseBodyId = elseResult.bodyId
+                    elseValue = move elseResult.tail
+                }
+                let elseMoved = ctxSnapshotMoved(ctx)
+                let elseQueryFacts = snapshotCondFacts(ctx)
+                let elseDiverges = hasElse && isNeverType(state, elseType)
+                joinIfSlotFacts(mut ctx, move thenSlots, thenDiverges, elseDiverges)
+                combineCondFacts(mut ctx, thenQueryFacts, elseQueryFacts, thenDiverges, elseDiverges)
+                var result = finishIfExpr(
+                    mut state,
+                    mut ctx,
+                    span,
+                    condResult.exprId,
+                    thenResult,
+                    beforeMoved,
+                    thenMoved,
+                    hasElse,
+                    elseBodyId,
+                    elseType,
+                    elseValue,
+                    elseMoved,
+                )
+                while frames.len() > 0 {
+                    match frames.pop() {
+                        Some(frame) => {
+                            let parentElseBodyId = state.hir.addBodyWithStmts(
+                                frame.span,
+                                Vec::<HirStmt>.withCapacity(0),
+                                true,
+                                result.exprId,
+                            )
+                            let parentElseMoved = ctxSnapshotMoved(ctx)
+                            let parentThenDiverges = isNeverType(state, frame.thenResult.typeId)
+                            let parentElseDiverges = isNeverType(state, result.typeId)
+                            let parentElseQueryFacts = snapshotCondFacts(ctx)
+                            joinIfSlotFacts(mut ctx, move frame.thenSlots,
+                                parentThenDiverges, parentElseDiverges)
+                            combineCondFacts(mut ctx, frame.thenQueryFacts,
+                                parentElseQueryFacts, parentThenDiverges, parentElseDiverges)
+                            let parentResult = finishIfExpr(
+                                mut state,
+                                mut ctx,
+                                frame.span,
+                                frame.condExpr,
+                                frame.thenResult,
+                                frame.beforeMoved,
+                                frame.thenMoved,
+                                true,
+                                parentElseBodyId,
+                                result.typeId,
+                                result,
+                                parentElseMoved,
+                            )
+                            result = move parentResult
+                        }
+                        None => {}
+                    }
+                }
+                return move result
+            }
+            _ => {
+                return errorExprResult(mut state, span)
+            }
+        }
+    }
+    return errorExprResult(mut state, zeroHirSpan())
+}
+
+pub fun lowerMatchExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    matchExpr: MatchExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    var scrutineeResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        matchExpr.scrutinee,
+        noHirType,
+    )
+    if matchExpr.hasAccess {
+        if matchExpr.access == AccessMode.Move {
+            checkCustomDestroyFieldMove(mut state, ctx, scrutineeResult.exprId, scrutineeResult.typeId,
+                arena.exprs.at(matchExpr.scrutinee).span)
+            checkMoveAgainstViews(
+                mut state, arena, ctx, scrutineeResult.placeLocal, scrutineeResult.borrowFieldPath,
+                scrutineeResult.typeId, arena.exprs.at(matchExpr.scrutinee).span,
+            )
+            var isWholeLocalName = false
+            match arena.exprs.at(matchExpr.scrutinee).kind {
+                .Name(_) => {
+                    isWholeLocalName = true
+                }
+                _ => {}
+            }
+            if isWholeLocalName && scrutineeResult.placeLocal != noHirLocal {
+                match ctxFindLocalById(ctx, scrutineeResult.placeLocal) {
+                    Some(ref) => {
+                        let binding = ctxGetLocal(ctx, ref)
+                        if !typeIsCopy(state, binding.typeId) && !binding.moved {
+                            ctxMarkMoved(mut ctx, binding.name.view(), arena.exprs.at(matchExpr.scrutinee).span)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !isWholeLocalName && !typeIsCopy(state, scrutineeResult.typeId) {
+                let moved = fieldPlace(state.hir, scrutineeResult.exprId)
+                if moved.local != noHirLocal && moved.path.len() > 0 {
+                    ctxRecordMovedField(mut ctx, move moved, arena.exprs.at(matchExpr.scrutinee).span)
+                }
+            }
+            if scrutineeResult.exprId != noHirExpr {
+                var stored = state.hir.exprMut(scrutineeResult.exprId)
+                stored.access = .Move
+            }
+            scrutineeResult.access = .Move
+            scrutineeResult.mutablePlace = false
+        } else if matchExpr.access == AccessMode.Mut {
+            invalidateSlotPlace(mut ctx, scrutineeResult, span, 1)
+            checkClosureCaptureWrite(mut state, ctx, scrutineeResult.placeLocal, span)
+            var mutablePlace = scrutineeResult.mutablePlace
+            if scrutineeResult.placeLocal != noHirLocal {
+                match ctxFindLocalById(ctx, scrutineeResult.placeLocal) {
+                    Some(ref) => {
+                        let binding = ctxGetLocal(ctx, ref)
+                        if !binding.isMutable {
+                            semaError(
+                                mut state,
+                                .MissingMutableAccess,
+                                "mutable match requires a mutable binding",
+                                "view",
+                                span,
+                            )
+                        }
+                        mutablePlace = binding.isMutable
+                    }
+                    None => {}
+                }
+            }
+            if scrutineeResult.exprId != noHirExpr {
+                var stored = state.hir.exprMut(scrutineeResult.exprId)
+                stored.access = .ReadWrite
+            }
+            scrutineeResult.access = .ReadWrite
+            scrutineeResult.mutablePlace = mutablePlace
+        }
+    }
+    var arms = Vec::<HirMatchArm>.withCapacity(matchExpr.arms.len())
+    var resultType = noHirType
+    var mergedValue = makeEmptyExprResult()
+    let beforeMatchMoved = ctxSnapshotMoved(ctx)
+    var nextArmMoved = ctxSnapshotMoved(ctx)
+    var mergedArmMoved = ctxSnapshotMoved(ctx)
+    let findReceiver = mapFindReceiver(state, package, scrutineeResult.exprId)
+    enterSlotMatch(mut ctx, findReceiver, scrutineeResult.exprId, scrutineeResult.span)
+    var nextArmSlots = snapshotSlotFacts(ctx)
+    var mergedArmSlots = Vec::<SlotFact>.empty()
+    var anyNonDivergingArm = false
+    for armIndex in 0..matchExpr.arms.len() {
+        let arm = matchExpr.arms.at(armIndex)
+        ctxRestoreMoved(mut ctx, nextArmMoved)
+        ctx.hasSlotFacts = copySlotFacts(nextArmSlots)
+        ctxPushScope(mut ctx)
+        let firstLocal = ctx.nextLocal
+        let patternId = lowerPattern(
+            mut state,
+            package,
+            arena,
+            mut ctx,
+            arm.pattern,
+            scrutineeResult.typeId,
+            false,
+        )
+        ctxInheritPatternSource(mut ctx, firstLocal, scrutineeResult)
+        if canRefineSlotMatch(ctx, findReceiver, scrutineeResult.exprId) {
+            refineMapFindPattern(state, package, mut ctx, scrutineeResult.exprId, patternId)
+        }
+        let borrowedBindings = scrutineeResult.returnMode != HirReturnMode.Owned ||
+            (scrutineeResult.placeLocal != noHirLocal && scrutineeResult.access != HirAccessMode.Move)
+        if borrowedBindings {
+            ctxMarkBorrowedPatternBindings(mut ctx, firstLocal)
+        } else {
+            checkOwnedDestroyPattern(mut state, ctx, patternId)
+        }
+        var hasGuard = false
+        var guardExpr = noHirExpr
+        if arm.hasGuard && arm.guard != noNode {
+            hasGuard = true
+            let endPatternLocal = ctx.nextLocal
+            if !borrowedBindings {
+                ctxSetPatternBindingAccess(mut ctx, firstLocal, endPatternLocal, .BorrowShared)
+            }
+            let boolType = boolHirTypeId(mut state, span)
+            let guardResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                arm.guard,
+                boolType,
+            )
+            if !borrowedBindings {
+                ctxSetPatternBindingAccess(mut ctx, firstLocal, endPatternLocal, .Read)
+            }
+            guardExpr = guardResult.exprId
+            if !isBoolType(state, guardResult.typeId) {
+                semaError(
+                    mut state,
+                    .TypeMismatch,
+                    "match guard must have type Bool",
+                    "type",
+                    guardResult.span,
+                )
+            }
+            // A failed guard can consume outer values before the next pattern
+            // is tried. A pattern miss can also bypass that guard entirely.
+            let guardMoved = ctxSnapshotMoved(ctx)
+            mergeOuterMoved(mut nextArmMoved, guardMoved, firstLocal)
+            let afterGuardSlots = snapshotSlotFacts(ctx)
+            ctx.hasSlotFacts = move nextArmSlots
+            intersectSlotFacts(mut ctx, afterGuardSlots)
+            nextArmSlots = snapshotSlotFacts(ctx)
+            ctx.hasSlotFacts = move afterGuardSlots
+            refineSlotCondition(state, package, mut ctx, guardExpr, true)
+        }
+        var armType = unitHirTypeId(mut state, span)
+        var bodyId = noHirBody
+        if arm.hasStatementBody && arm.statementBody != noStmt {
+            var armStatements = Vec::<HirStmt>.withCapacity(2)
+            lowerStatementInto(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                arm.statementBody,
+                mut armStatements,
+                noHirType,
+            )
+            let statement = arena.statement(arm.statementBody)
+            match statement.kind {
+                .Return(_) => {
+                    armType = primitiveHirTypeId(mut state, .Never, arm.span)
+                }
+                .Break(_) => {
+                    armType = primitiveHirTypeId(mut state, .Never, arm.span)
+                }
+                .Continue(_) => {
+                    armType = primitiveHirTypeId(mut state, .Never, arm.span)
+                }
+                _ => {}
+            }
+            bodyId = state.hir.addBodyWithStmts(arm.span, armStatements, false, noHirExpr)
+        } else if arm.body != noNode {
+            let armResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                arm.body,
+                expectedType,
+            )
+            armType = armResult.typeId
+            if armResult.access != HirAccessMode.Move && !typeIsCopy(state, armType) {
+                checkPackedBorrow(mut state, armResult.exprId, armResult.span)
+            }
+            if !isNeverType(state, armType) && checkScopeValue(mut state, armResult, firstLocal) {
+                mergeValueSources(mut mergedValue, armResult)
+            }
+            bodyId = state.hir.addBodyWithStmts(
+                arm.span,
+                Vec::<HirStmt>.withCapacity(0),
+                true,
+                armResult.exprId,
+            )
+        } else {
+            bodyId = state.hir.addBodyWithStmts(
+                arm.span,
+                Vec::<HirStmt>.withCapacity(0),
+                false,
+                noHirExpr,
+            )
+        }
+        ctxPopScope(mut ctx)
+        if !isNeverType(state, armType) {
+            let armMoved = ctxSnapshotMoved(ctx)
+            if !anyNonDivergingArm {
+                mergedArmMoved = move armMoved
+                mergedArmSlots = snapshotSlotFacts(ctx)
+                anyNonDivergingArm = true
+            } else {
+                mergeOuterMoved(mut mergedArmMoved, armMoved, firstLocal)
+                intersectSlotFacts(mut ctx, mergedArmSlots)
+                mergedArmSlots = snapshotSlotFacts(ctx)
+            }
+        }
+        arms.push(HirMatchArm {
+            spanId: state.hir.internSpan(arm.span),
+            pattern: patternId,
+            hasGuard: hasGuard,
+            guardExpr: guardExpr,
+            body: bodyId,
+        })
+        if !isNeverType(state, armType) {
+            if resultType == noHirType {
+                resultType = armType
+            } else if !typesCompatible(mut state, armType, resultType) {
+                semaError(
+                    mut state,
+                    .TypeMismatch,
+                    "match arms have incompatible types",
+                    "type",
+                    arm.span,
+                )
+            }
+        }
+    }
+    if anyNonDivergingArm {
+        ctxRestoreMoved(mut ctx, mergedArmMoved)
+        ctx.hasSlotFacts = move mergedArmSlots
+    } else {
+        ctxRestoreMoved(mut ctx, beforeMatchMoved)
+        ctx.hasSlotFacts.clear()
+    }
+    leaveSlotMatch(mut ctx, scrutineeResult.exprId)
+    if resultType == noHirType {
+        if expectedType != noHirType {
+            resultType = expectedType
+        } else {
+            resultType = unitHirTypeId(mut state, span)
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, resultType, .Match)
+    hirExpr.lhs = scrutineeResult.exprId
+    hirExpr.targetType = resultType
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArms(exprId, arms)
+    var result = exprResultFromType(mut state, exprId, resultType, span)
+    mergeValueSources(mut result, mergedValue)
+    return move result
+}
+
+pub fun lowerLoopExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    loopExpr: LoopExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    var breakExpected = noHirType
+    if expectedType != noHirType && !isUnitType(state, expectedType) {
+        breakExpected = expectedType
+    }
+    ctx.loopBreakTypes.push(breakExpected)
+    ctx.loopLabels.push(if loopExpr.hasLabel { String.from(loopExpr.label.name.view()) } else { String.empty() })
+    ctx.loopSpans.push(span)
+    beginLoopFieldMoves(mut ctx)
+    ctx.hasSlotFacts.clear()
+    ctxPushScope(mut ctx)
+    let bodyResult = lowerBlockToResult(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        loopExpr.body,
+        noHirType,
+    )
+    ctxPopScope(mut ctx)
+    finishLoopMoves(mut state, mut ctx, .Loop, noHirExpr, bodyResult.bodyId)
+    let _ = ctx.loopSpans.pop()
+    let _ = ctx.loopLabels.pop()
+    var breakType = noHirType
+    match ctx.loopBreakTypes.pop() {
+        Some(value) => {
+            breakType = value
+        }
+        None => {}
+    }
+    if breakType == noHirType {
+        if expectedType != noHirType {
+            breakType = expectedType
+        } else {
+            breakType = unitHirTypeId(mut state, span)
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, breakType, .Loop)
+    hirExpr.bodyId = bodyResult.bodyId
+    hirExpr.targetType = breakType
+    let exprId = state.hir.addExpr(hirExpr)
+    return exprResultFromType(mut state, exprId, breakType, span)
+}
+
+pub fun lowerBlockExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    blockId: BlockId,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    let blockResult = lowerBlockToResult(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        blockId,
+        expectedType,
+    )
+    var hirExpr = state.hir.newExpr(span, blockResult.typeId, .Block)
+    hirExpr.bodyId = blockResult.bodyId
+    let exprId = state.hir.addExpr(hirExpr)
+    var result = exprResultFromType(mut state, exprId, blockResult.typeId, span)
+    mergeValueSources(mut result, blockResult.tail)
+    return move result
+}
+
+pub fun lowerBlockToResult(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    blockId: BlockId,
+    expectedType: HirTypeId,
+) -> BlockLowerResult {
+    if blockId == noBlock {
+        let unitType = unitHirTypeId(mut state, zeroHirSpan())
+        let bodyId = state.hir.addBodyWithStmts(
+            zeroHirSpan(),
+            Vec::<HirStmt>.withCapacity(0),
+            false,
+            noHirExpr,
+        )
+        return BlockLowerResult { bodyId: bodyId, typeId: unitType, tail: makeEmptyExprResult() }
+    }
+    let block = arena.block(blockId)
+    let blockSpan = block.span
+    let firstLocal = ctx.nextLocal
+    ctxPushScope(mut ctx)
+    var statements = Vec::<HirStmt>.withCapacity(block.statements.len())
+    var hasTail = false
+    var tailExpr = noHirExpr
+    var tailValue = makeEmptyExprResult()
+    var resultType = unitHirTypeId(mut state, blockSpan)
+    let statementCount = block.statements.len()
+    var i: USize = 0
+    while i < statementCount {
+        let statementId = block.statements.at(i)
+        let isLast = i + 1 == statementCount
+        let statement = arena.statement(statementId)
+        var usedAsTail = false
+        if isLast && expectedType != noHirType && !isUnitType(state, expectedType) {
+            match statement.kind {
+                .Expression(operand) => {
+                    let tailResult = state.lowerExprOnState(package,
+                        arena,
+                        mut ctx,
+                        operand.operand,
+                        expectedType,
+                    )
+                    if !typesCompatible(mut state, tailResult.typeId, expectedType) {
+                        semaError(
+                            mut state,
+                            .TypeMismatch,
+                            "block tail expression type does not match expected type",
+                            "type",
+                            tailResult.span,
+                        )
+                    }
+                    hasTail = true
+                    tailExpr = tailResult.exprId
+                    resultType = tailResult.typeId
+                    if tailResult.access != HirAccessMode.Move && !typeIsCopy(state, resultType) {
+                        checkPackedBorrow(mut state, tailExpr, tailResult.span)
+                    }
+                    if checkScopeValue(mut state, tailResult, firstLocal) {
+                        tailValue = move tailResult
+                    }
+                    usedAsTail = true
+                }
+                _ => {}
+            }
+        }
+        if !usedAsTail {
+            lowerStatementInto(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                statementId,
+                mut statements,
+                noHirType,
+            )
+        }
+        i += 1
+    }
+    ctxPopScope(mut ctx)
+    if !hasTail {
+        if statementCount > 0 {
+            let lastStatement = arena.statement(block.statements.at(statementCount - 1))
+            match lastStatement.kind {
+                .Return(_) => {
+                    resultType = primitiveHirTypeId(mut state, .Never, blockSpan)
+                }
+                .Break(_) => {
+                    resultType = primitiveHirTypeId(mut state, .Never, blockSpan)
+                }
+                .Continue(_) => {
+                    resultType = primitiveHirTypeId(mut state, .Never, blockSpan)
+                }
+                .Expression(_) => {
+                    if statements.len() > 0 {
+                        let lastHir = statements.at(statements.len() - 1)
+                        if lastHir.kind == HirStmtKind.Expr {
+                            let loweredType = state.hir.expr(lastHir.expr).typeId
+                            if isNeverType(state, loweredType) {
+                                resultType = loweredType
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let bodyId = state.hir.addBodyWithStmts(blockSpan, statements, hasTail, tailExpr)
+    return BlockLowerResult {
+        bodyId: bodyId,
+        typeId: resultType,
+        tail: move tailValue,
+    }
+}
+
+impl SemaState {
+    pub fun lowerBlockExprOnState(
+        mut self,
+        package: ResolvedPackage,
+        arena: AstArena,
+        mut ctx: BodyContext,
+        blockId: BlockId,
+        expectedType: HirTypeId,
+        span: Span,
+    ) -> ExprResult {
+        return lowerBlockExpr(
+            mut self,
+            package,
+            arena,
+            mut ctx,
+            blockId,
+            expectedType,
+            span,
+        )
+    }
+
+    pub fun lowerBlockToResultOnState(
+        mut self,
+        package: ResolvedPackage,
+        arena: AstArena,
+        mut ctx: BodyContext,
+        blockId: BlockId,
+        expectedType: HirTypeId,
+    ) -> BlockLowerResult {
+        return lowerBlockToResult(mut self, package, arena, mut ctx, blockId, expectedType)
+    }
+}

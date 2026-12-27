@@ -1,0 +1,1776 @@
+//! Call expression lowering: builtins, direct functions, methods, indirect calls, and constructors.
+
+use core.mem.replace
+use zeno.ast.{
+    AstArena,
+    CallExpr,
+    EnumVariant,
+    FieldExpr,
+    GenericArgument,
+    Identifier,
+    NamedType,
+    NodeId,
+}
+use zeno.diag.{DiagnosticLabel, Span}
+use zeno.hir.{
+    HirAbi,
+    HirAccessMode,
+    HirBuiltinTypeRole,
+    HirCallKind,
+    HirDeclKind,
+    HirExprId,
+    HirFnId,
+    HirGenericArg,
+    HirReturnMode,
+    HirTypeId,
+    HirTypeKind,
+    HirViewKind,
+    ResolvedPackage,
+    ResolvedSymbolKind,
+    SymbolId,
+    effectMayPanic,
+    effectOom,
+    noHirDecl,
+    noHirExpr,
+    noHirFn,
+    noHirLocal,
+    noHirType,
+    noModule,
+    noSymbol,
+}
+use zeno.manifest.{OomStrategy, TargetProfile}
+use zeno.sema.annotations.hasAnnotationKind
+use zeno.sema.astTypes.{
+    errorExprResult,
+    exprResultFromType,
+    lowerGenericArgumentTypeList,
+    lowerNamedTypeNode,
+    primitiveKindForSourceName,
+}
+use zeno.sema.borrow.{activeViewConflict, activeViewConflictDetail, checkPackedBorrow}
+use zeno.sema.builtins.{OptionalExprResult, isBuiltinCallName}
+use zeno.sema.call.{
+    checkCallArgument,
+    checkCallGenerics,
+    checkCallableArgumentSignature,
+    contributesToReturn,
+    expectedFnArgType,
+    recordCallEffects,
+}
+use zeno.sema.contractFacts.contractTermText
+use zeno.sema.contractParse.semaRequiresStatus
+use zeno.sema.contractRuntime.{buildRequiresCheckHir, requiresHasCheckableConjunct}
+use zeno.sema.effectBounds.{
+    applySlotPostconditions,
+    callPreservesSlotFacts,
+    checkSlotPrecondition,
+    directSlotLocal,
+}
+use zeno.sema.facts.{
+    invalidateSlotPlace,
+    queryFactsInvalidateLocal,
+    snapshotSlotFacts,
+}
+use zeno.sema.instances.declInstantiationBindings
+use zeno.sema.locals.{
+    ctxAddDirectEffect,
+    ctxFindLocal,
+    ctxGetLocal,
+}
+use zeno.sema.method.{
+    findMethodInGenericBounds,
+    findMethodIndexByOwner,
+    methodOwnerDeclForType,
+    resolveMethodForType,
+    resolveMethodOnReceiver,
+}
+use zeno.sema.ownership.ctxFindLocalById
+use zeno.sema.state.{
+    BodyContext,
+    BorrowSource,
+    ExprResult,
+    FnMeta,
+    InferBinding,
+    SemaState,
+}
+use zeno.sema.support.{
+    cloneHirAccessModes,
+    cloneHirTypeIds,
+    cloneInferBindings,
+    cloneTypeIds,
+    enqueueMonoRequest,
+    makeEmptyExprResult,
+    recordMethodLookup,
+    recordNameLookup,
+    semaError,
+    semaErrorWith,
+    zeroHirSpan,
+}
+use zeno.sema.symbols.{
+    fieldIsVisible,
+    findFieldInDecl,
+    findVariantInEnumSymbol,
+    findVariantSymbolByName,
+    moduleTopLevelSymbolByName,
+    resolveNamespaceSymbol,
+    scopeLookupSymbol,
+}
+use zeno.sema.typeBounds.checkOwnerCopyBounds
+use zeno.sema.typeInfer.{setInferBinding, typeContainsInferred, typesCompatible, unifyHirTypes}
+use zeno.sema.typeOps.{cloneTypeSubst, substituteType}
+use zeno.sema.types.{
+    boolHirTypeId,
+    declOfNamedType,
+    declRoleOf,
+    freshInferredType,
+    makeNamedType,
+    primitiveHirTypeId,
+    projectedInnerType,
+    typeContainsView,
+    typeGenericTypeArgs,
+    typeIsCopy,
+    typeIsInferred,
+    typeKindOf,
+    typeRecordName,
+    typeViewKind,
+    unitHirTypeId,
+    usizeHirTypeId,
+}
+use zeno.sema.exprHelpers.{
+    asyncFutureTypeOf,
+    canBorrowArgumentStorage,
+    checkClosureCaptureWrite,
+    checkOwnedAggregateInput,
+    checkTemplateAccess,
+    hasHiddenLoan,
+    isGenericTemplateContext,
+    mergeCallSource,
+    mergeValueSources,
+    recordCallBorrow,
+}
+
+fun lowerBuiltinFunctionCall(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    symbolName: Text,
+    qualifiedName: Text,
+    argNodes: Vec<NodeId>,
+    explicitTypes: Vec<HirTypeId>,
+    span: Span,
+) -> OptionalExprResult {
+    var optional = OptionalExprResult {
+        found: false,
+        value: makeEmptyExprResult(),
+    }
+    if !isBuiltinCallName(symbolName, qualifiedName) {
+        return move optional
+    }
+    if symbolName == "panic" {
+        optional.found = true
+        if argNodes.len() != 1 {
+            semaError(mut state, .TypeMismatch, "panic expects one Text argument", "type", span)
+        }
+        let textType = primitiveHirTypeId(mut state, .Text, span)
+        var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+        for i in 0..argNodes.len() {
+            let argResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                argNodes.at(i),
+                textType,
+            )
+            if !typesCompatible(mut state, argResult.typeId, textType) {
+                semaError(mut state, .TypeMismatch, "panic message must have type Text", "type", argResult.span)
+            }
+            argIds.push(argResult.exprId)
+        }
+        let neverType = primitiveHirTypeId(mut state, .Never, span)
+        ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+        var hirExpr = state.hir.newExpr(span, neverType, .Call)
+        hirExpr.callKind = .Builtin
+        hirExpr.builtinOp = .Panic
+        hirExpr.nameId = state.hir.internSymbol("panic")
+        let id = state.hir.addExpr(hirExpr)
+        state.hir.setExprArgs(id, argIds)
+        optional.value = exprResultFromType(mut state, id, neverType, span)
+        return move optional
+    }
+    if symbolName == "assert" {
+        optional.found = true
+        var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+        let boolType = boolHirTypeId(mut state, span)
+        for i in 0..argNodes.len() {
+            let argResult = state.lowerExprOnState(package, arena, mut ctx, argNodes.at(i), boolType)
+            argIds.push(argResult.exprId)
+        }
+        let unitType = unitHirTypeId(mut state, span)
+        ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+        var hirExpr = state.hir.newExpr(span, unitType, .Call)
+        hirExpr.callKind = .Builtin
+        hirExpr.builtinOp = .Assert
+        hirExpr.nameId = state.hir.internSymbol("assert")
+        let id = state.hir.addExpr(hirExpr)
+        state.hir.setExprArgs(id, argIds)
+        optional.value = exprResultFromType(mut state, id, unitType, span)
+        return move optional
+    }
+    if symbolName == "sizeOf" || symbolName == "alignOf" || symbolName == "offsetOf" {
+        optional.found = true
+        let needsField = symbolName == "offsetOf"
+        let argCount: USize = if needsField { 1 } else { 0 }
+        if explicitTypes.len() != 1 || argNodes.len() != argCount {
+            semaError(mut state, .TypeMismatch, "layout query requires one explicit type and the declared value arguments", "layout", span)
+            optional.value = errorExprResult(mut state, span)
+            return move optional
+        }
+        let targetType = explicitTypes.at(0)
+        let usizeType = usizeHirTypeId(mut state, span)
+        var hirExpr = state.hir.newExpr(span, usizeType, .Call)
+        hirExpr.callKind = .Builtin
+        if symbolName == "sizeOf" {
+            hirExpr.builtinOp = .SizeOf
+        } else if symbolName == "alignOf" {
+            hirExpr.builtinOp = .AlignOf
+        } else {
+            let declId = declOfNamedType(state, targetType)
+            if declId == noHirDecl || state.hir.decl(declId).kind != HirDeclKind.Struct {
+                semaError(mut state, .TypeMismatch, "offsetOf requires a struct type", "layout", span)
+                optional.value = errorExprResult(mut state, span)
+                return move optional
+            }
+            let fieldNode = argNodes.at(0)
+            var fieldName = String.empty()
+            var isLiteral = false
+            match arena.exprs.at(fieldNode).kind {
+                .StringLiteral(literal) => {
+                    if !literal.hasInterpolation {
+                        isLiteral = true
+                        for i in 0..literal.parts.len() {
+                            fieldName.push(literal.parts.at(i).text.view())
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !isLiteral {
+                semaError(mut state, .TypeMismatch, "offsetOf requires a field name string literal", "layout", span)
+                optional.value = errorExprResult(mut state, span)
+                return move optional
+            }
+            let lookup = findFieldInDecl(state, declId, fieldName.view())
+            if !lookup.found {
+                semaError(mut state, .UnknownField, "offsetOf could not find the declared field", "layout", span)
+                optional.value = errorExprResult(mut state, span)
+                return move optional
+            }
+            if !fieldIsVisible(state, package, declId, lookup.index) {
+                semaError(mut state, .InvisibleName, "field is not visible in this module", "layout", span)
+            }
+            hirExpr.builtinOp = .OffsetOf
+            hirExpr.indexValue = U32.truncate(lookup.index as U64)
+        }
+        hirExpr.nameId = state.hir.internSymbol(symbolName)
+        hirExpr.targetType = targetType
+        let id = state.hir.addExpr(hirExpr)
+        var layoutGenArgs = Vec::<HirGenericArg>.withCapacity(1)
+        layoutGenArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: targetType,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+        state.hir.setExprGenericArgs(id, move layoutGenArgs)
+        optional.value = exprResultFromType(mut state, id, usizeType, span)
+        return move optional
+    }
+    return move optional
+}
+
+fun lowerDirectFunctionCall(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    fnId: HirFnId,
+    symbolId: SymbolId,
+    argNodes: Vec<NodeId>,
+    explicitTypes: Vec<HirTypeId>,
+    span: Span,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    if fnId == noHirFn || (fnId as USize) >= state.fnMetaCount() {
+        semaError(mut state, .UndefinedName, "callee has no lowered function", "type", span)
+        return errorExprResult(mut state, span)
+    }
+    let meta = state.fnMetaAt(fnId)
+    let inConstCtx = ctx.fnId == noHirFn ||
+        ((ctx.fnId as USize) < state.fnMetaCount() && state.fnMetaAt(ctx.fnId).isConst)
+    if inConstCtx && !meta.isConst {
+        semaError(
+            mut state,
+            .CompileTimeEvalFailed,
+            "const context cannot call non-const function",
+            "lowering",
+            span,
+        )
+    }
+    if meta.isExtern && meta.abi == HirAbi.C {
+        if !ctx.isTrusted && ctx.trustDepth == 0 {
+            semaError(
+                mut state,
+                .MissingTrustBoundary,
+                "foreign call requires a trust block",
+                "trust",
+                span,
+            )
+        }
+        let inBuiltin = state.currentModuleId < package.modules.len() &&
+            package.modules.at(state.currentModuleId).builtin
+        if !state.trustFfi && !inBuiltin {
+            semaError(
+                mut state,
+                .MissingAuthorization,
+                "foreign call requires trust.ffi capability",
+                "trust",
+                span,
+            )
+        }
+    }
+    if argNodes.len() != meta.paramTypes.len() {
+        var message = String.from("call argument count mismatch: expected ")
+        message.pushFormat(meta.paramTypes.len())
+        message.push(", got ")
+        message.pushFormat(argNodes.len())
+        semaError(mut state, .TypeMismatch, message.view(), "type", span)
+    }
+    var bindings = Vec::<InferBinding>.withCapacity(4)
+    for i in 0..meta.genericParams.len() {
+        if i < explicitTypes.len() {
+            let placeholderType = meta.genericParams.at(i).typeId
+            if typeIsInferred(state, placeholderType) {
+                let placeholder = state.hir.typeAt(placeholderType)
+                setInferBinding(mut bindings, placeholder.inferVar, explicitTypes.at(i))
+            }
+        }
+    }
+    var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+    var sources = makeEmptyExprResult()
+    let callStart = ctx.callBorrows.len()
+    var writes = Vec::<BorrowSource>.empty()
+    for i in 0..argNodes.len() {
+        let argNode = argNodes.at(i)
+        var rawParamType = noHirType
+        var paramAccess = HirAccessMode.Read
+        let metaPre = state.fnMetaAt(fnId)
+        if i < metaPre.paramTypes.len() {
+            rawParamType = metaPre.paramTypes.at(i)
+        }
+        if i < metaPre.paramAccess.len() {
+            paramAccess = metaPre.paramAccess.at(i)
+        }
+        var expectedArg = noHirType
+        if rawParamType != noHirType {
+            expectedArg = expectedFnArgType(mut state, metaPre, rawParamType, bindings)
+        }
+        let argResult = state.lowerExprOnState(package, arena, mut ctx, argNode, expectedArg)
+        // Re-fetch FnMeta after lowerExpr because closure arguments push into `state.fnMetas`
+        // and may reallocate its backing buffer, invalidating borrows taken before `lowerExpr`.
+        let metaPost = state.fnMetaAt(fnId)
+        checkCallableArgumentSignature(mut state, ctx, metaPost, rawParamType, argResult, mut bindings)
+        checkCallArgument(
+            mut state, arena, ctx, argNode, argResult, rawParamType, paramAccess, mut bindings,
+            "call argument type does not match parameter",
+        )
+        checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
+        if paramAccess == HirAccessMode.ReadWrite {
+            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal, argResult.span, "mutable argument")
+        }
+        recordCallBorrow(state, mut ctx, argResult)
+        if contributesToReturn(metaPost, i) {
+            if metaPost.hasExplicitFrom ||
+                (paramAccess != HirAccessMode.Move && canBorrowArgumentStorage(state, argResult.typeId)) {
+                mergeCallSource(mut sources, state, ctx, argResult)
+            } else {
+                mergeValueSources(mut sources, argResult)
+            }
+        }
+        argIds.push(argResult.exprId)
+    }
+    let metaAfter = state.fnMetaAt(fnId)
+    let callerInBuiltin = state.currentModuleId < package.modules.len() &&
+        package.modules.at(state.currentModuleId).builtin
+    let callerNoPanic = (ctx.fnId as USize) < state.fnMetaCount() &&
+        hasAnnotationKind(state.fnMetaAt(ctx.fnId).annotations, .NoPanic)
+    var contractCheckExpr: HirExprId = noHirExpr
+    if !callerInBuiltin && hasAnnotationKind(metaAfter.annotations, .Requires) {
+        var argTerms = Vec::<String>.withCapacity(argNodes.len())
+        for i in 0..argNodes.len() {
+            argTerms.push(contractTermText(arena, argNodes.at(i)))
+        }
+        let obligationStatus = semaRequiresStatus(state, ctx, metaAfter, "", argTerms)
+        if obligationStatus == 1 || (callerNoPanic && obligationStatus == 2) {
+            semaError(
+                mut state,
+                .ContractViolation,
+                "call may violate @Requires precondition",
+                "contract",
+                span,
+            )
+        } else if obligationStatus == 2 {
+            ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+            let checked = buildRequiresCheckHir(
+                mut state, package, metaAfter, noHirExpr, argIds, span,
+            )
+            if checked == noHirExpr {
+                if requiresHasCheckableConjunct(metaAfter) {
+                    semaError(
+                        mut state,
+                        .ContractViolation,
+                        "unproven @Requires precondition cannot be checked at runtime",
+                        "contract",
+                        span,
+                    )
+                }
+            } else {
+                contractCheckExpr = checked
+            }
+        }
+    }
+    ctx.callBorrows.truncate(callStart)
+    let metaFinal = state.fnMetaAt(fnId)
+    var returnType = substituteType(mut state, metaFinal.returnType, bindings)
+    if metaFinal.isAsync {
+        returnType = asyncFutureTypeOf(mut state, returnType, span)
+    }
+    let inferred = checkCallGenerics(mut state, package, ctx, metaFinal, bindings, explicitTypes, span)
+    let genericArgs = move inferred.args
+    let genericArgTypes = move inferred.types
+    var monoIdx = noModule
+    if metaFinal.genericParams.len() > 0 {
+        monoIdx = enqueueMonoRequest(
+            mut state,
+            fnId,
+            genericArgTypes,
+            noHirDecl,
+            Vec::<HirTypeId>.withCapacity(0),
+            noHirType,
+        )
+    }
+    var hirExpr = state.hir.newExpr(span, returnType, .Call)
+    hirExpr.callKind = .Direct
+    hirExpr.fnId = fnId
+    if metaFinal.qualifiedName.view() == "core.panic.oom" &&
+        metaFinal.moduleId < package.modules.len() && package.modules.at(metaFinal.moduleId).builtin {
+        hirExpr.callKind = .Builtin
+        hirExpr.builtinOp = .Oom
+        ctxAddDirectEffect(mut ctx, effectOom, span)
+        if package.rootManifest.oom.strategy == OomStrategy.Panic {
+            ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+        }
+    } else {
+        recordCallEffects(mut state, package, mut ctx, fnId, span)
+    }
+    hirExpr.declId = noHirDecl
+    hirExpr.nameId = state.hir.internSymbol(metaFinal.name.view())
+    hirExpr.third = contractCheckExpr
+    let recordCallExpr = hirExpr.callKind == HirCallKind.Direct
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(exprId, argIds)
+    state.hir.setExprGenericArgs(exprId, move genericArgs)
+    if recordCallExpr {
+        ctx.effectExprs.push(exprId)
+    }
+    if monoIdx != noModule && !isGenericTemplateContext(state, ctx) {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(monoIdx)
+    }
+    var result = exprResultFromType(mut state, exprId, returnType, span)
+    if typeContainsView(state, returnType) || metaFinal.returnMode != HirReturnMode.Owned {
+        mergeValueSources(mut result, sources)
+    }
+    result.returnMode = metaFinal.returnMode
+    return move result
+}
+
+fun lowerMethodCallWithInfo(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    methodIndex: USize,
+    hasReceiver: Bool,
+    receiverTerm: Text,
+    receiverResult: ExprResult,
+    argNodes: Vec<NodeId>,
+    explicitTypes: Vec<HirTypeId>,
+    span: Span,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    if methodIndex >= state.methodCount() {
+        semaError(mut state, .UndefinedName, "unknown method", "type", span)
+        return errorExprResult(mut state, span)
+    }
+    let mi = state.methodAt(methodIndex)
+    let fnId = mi.fnId
+    if (fnId as USize) >= state.fnMetaCount() {
+        return errorExprResult(mut state, span)
+    }
+    let meta = state.fnMetaAt(fnId)
+    let isDynamic = mi.isInterfaceMethod && hasReceiver &&
+        typeKindOf(state, receiverResult.typeId) == HirTypeKind.DynInterface
+    if isDynamic {
+        let hosted = if state.currentModuleId < package.modules.len() {
+            package.modules.at(state.currentModuleId).hosted
+        } else { state.profile == TargetProfile.Hosted }
+        if !hosted {
+            semaError(
+                mut state,
+                .NoDynamicDispatch,
+                "dynamic dispatch is not available in this target profile",
+                "type",
+                span,
+            )
+        }
+        if meta.genericParams.len() > 0 {
+            semaError(
+                mut state,
+                .NoDynamicDispatch,
+                "generic interface methods cannot be dynamically dispatched",
+                "type",
+                span,
+            )
+        }
+    }
+    var receiverBorrowConflicted = false
+    if hasReceiver {
+        let receiverType = receiverResult.typeId
+        let outerOwner = declOfNamedType(state, receiverType)
+        let outerRole = declRoleOf(state, outerOwner)
+        let qualified = meta.qualifiedName.view()
+        let intrinsicBorrow = qualified == "core.mem.Interior.asPointer" ||
+            qualified.startsWith("std.sync.Atomic") ||
+            (typeKindOf(state, receiverType) == HirTypeKind.Array && meta.name.view() == "view")
+        if receiverResult.access != HirAccessMode.ReadWrite &&
+            (mi.receiverAccess == HirAccessMode.ReadWrite || intrinsicBorrow) {
+            checkPackedBorrow(mut state, receiverResult.exprId, receiverResult.span)
+        }
+        if mi.receiverAccess == HirAccessMode.ReadWrite && receiverResult.placeLocal != noHirLocal {
+            if receiverResult.access != HirAccessMode.ReadWrite {
+                checkClosureCaptureWrite(mut state, ctx, receiverResult.placeLocal, receiverResult.span)
+            }
+            match ctxFindLocalById(ctx, receiverResult.placeLocal) {
+                Some(ref) => {
+                    let binding = ctxGetLocal(ctx, ref)
+                    if !binding.isMutable {
+                        semaError(
+                            mut state,
+                            .MissingMutableAccess,
+                            "argument requires mutable access; binding is immutable",
+                            "type",
+                            span,
+                        )
+                    }
+                    if binding.viewKind == HirViewKind.Shared && !binding.isMutable {
+                        semaError(
+                            mut state,
+                            .MissingMutableAccess,
+                            "shared view cannot be mutated",
+                            "view",
+                            span,
+                        )
+                    }
+                    if activeViewConflict(
+                        arena,
+                        ctx,
+                        binding.localId,
+                        receiverResult.borrowFieldPath,
+                        span,
+                        false,
+                    ) {
+                        receiverBorrowConflicted = true
+                        let conflict = activeViewConflictDetail(
+                            arena,
+                            ctx,
+                            binding.localId,
+                            receiverResult.borrowFieldPath,
+                            span,
+                            false,
+                        )
+                        var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+                        if conflict.hasSpan {
+                            labels.push(DiagnosticLabel {
+                                span: conflict.span,
+                                message: String.from("view declared here and still used after this position"),
+                            })
+                        }
+                        var notes = Vec::<String>.withCapacity(1)
+                        notes.push(String.from("wait until the view is no longer used, or restructure the borrow"))
+                        semaErrorWith(
+                            mut state,
+                            .AccessConflict,
+                            "value is written while borrowed",
+                            "ownership",
+                            span,
+                            move labels,
+                            move notes,
+                        )
+                    }
+                }
+                None => {}
+            }
+        }
+        if (mi.receiverAccess == HirAccessMode.ReadWrite || mi.receiverAccess == HirAccessMode.Move) &&
+            outerRole == HirBuiltinTypeRole.Shared {
+            semaError(
+                mut state,
+                .MissingMutableAccess,
+                "Shared projection is always read-only even on var handles",
+                "view",
+                span,
+            )
+        }
+        if meta.isExtern && meta.abi == HirAbi.C {
+            if !ctx.isTrusted && ctx.trustDepth == 0 {
+                semaError(
+                    mut state,
+                    .MissingTrustBoundary,
+                    "foreign call requires a trust block",
+                    "trust",
+                    span,
+                )
+            }
+            let inBuiltin = state.currentModuleId < package.modules.len() &&
+                package.modules.at(state.currentModuleId).builtin
+            if !state.trustFfi && !inBuiltin {
+                semaError(
+                    mut state,
+                    .MissingAuthorization,
+                    "foreign call requires trust.ffi capability",
+                    "trust",
+                    span,
+                )
+            }
+        }
+    }
+    var bindings = Vec::<InferBinding>.withCapacity(4)
+    var projectedReceiver = noHirType
+    if hasReceiver {
+        if mi.isInterfaceMethod {
+            let payload = projectedInnerType(state, receiverResult.typeId)
+            if payload != noHirType &&
+                resolveMethodOnReceiver(mut state, package, receiverResult.typeId, meta.name.view(), false) != Some(methodIndex) {
+                if resolveMethodOnReceiver(mut state, package, payload, meta.name.view(), false) == Some(methodIndex) ||
+                    (typeIsInferred(state, payload) &&
+                        findMethodInGenericBounds(state, package, ctx.genericParams, payload, meta.name.view()) == Some(methodIndex)) {
+                    projectedReceiver = payload
+                }
+            }
+        } else {
+            var mutUnify = Vec::<InferBinding>.withCapacity(4)
+            if !unifyHirTypes(mut state, mi.receiverType, receiverResult.typeId, mut mutUnify) {
+                let projected = projectedInnerType(state, receiverResult.typeId)
+                if projected != noHirType {
+                    var mutUnifyProjected = Vec::<InferBinding>.withCapacity(4)
+                    if unifyHirTypes(mut state, mi.receiverType, projected, mut mutUnifyProjected) {
+                        projectedReceiver = projected
+                        bindings = move mutUnifyProjected
+                    }
+                }
+            } else {
+                bindings = move mutUnify
+            }
+        }
+    } else {
+        if explicitTypes.len() > 0 && meta.genericParams.len() == 0 && mi.receiverType != noHirType {
+            let ownerArgs = typeGenericTypeArgs(state, mi.receiverType)
+            for i in 0..ownerArgs.len() {
+                if i < explicitTypes.len() {
+                    let placeholderType = ownerArgs.at(i)
+                    if typeIsInferred(state, placeholderType) {
+                        let placeholder = state.hir.typeAt(placeholderType)
+                        setInferBinding(mut bindings, placeholder.inferVar, explicitTypes.at(i))
+                    }
+                }
+            }
+        }
+        if expectedType != noHirType {
+            var expectedUnify = cloneInferBindings(bindings)
+            if unifyHirTypes(mut state, meta.returnType, expectedType, mut expectedUnify) {
+                bindings = move expectedUnify
+            }
+        }
+    }
+    for i in 0..meta.genericParams.len() {
+        if i < explicitTypes.len() {
+            let placeholderType = meta.genericParams.at(i).typeId
+            if typeIsInferred(state, placeholderType) {
+                let placeholder = state.hir.typeAt(placeholderType)
+                setInferBinding(mut bindings, placeholder.inferVar, explicitTypes.at(i))
+            }
+        }
+    }
+    let effectiveReceiverType = if projectedReceiver == noHirType { receiverResult.typeId } else { projectedReceiver }
+    var paramOffset: USize = 0
+    if meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self" {
+        paramOffset = 1
+    }
+    let expectedArgCount = if meta.paramTypes.len() >= paramOffset {
+        meta.paramTypes.len() - paramOffset
+    } else {
+        0
+    }
+    if argNodes.len() != expectedArgCount {
+        var message = String.from("method argument count mismatch: expected ")
+        message.pushFormat(expectedArgCount)
+        message.push(", got ")
+        message.pushFormat(argNodes.len())
+        semaError(mut state, .TypeMismatch, message.view(), "type", span)
+    }
+    var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+    var argSources = makeEmptyExprResult()
+    let callStart = ctx.callBorrows.len()
+    var writes = Vec::<BorrowSource>.empty()
+    if hasReceiver {
+        checkTemplateAccess(mut state, package, receiverResult, mi.receiverAccess, mut writes)
+        recordCallBorrow(state, mut ctx, receiverResult)
+    }
+    for i in 0..argNodes.len() {
+        let argNode = argNodes.at(i)
+        let paramIndex = i + paramOffset
+        var rawParamType = noHirType
+        var paramAccess = HirAccessMode.Read
+        let metaPre = state.fnMetaAt(fnId)
+        if paramIndex < metaPre.paramTypes.len() {
+            rawParamType = metaPre.paramTypes.at(paramIndex)
+        }
+        if hasReceiver && mi.isInterfaceMethod && rawParamType == mi.receiverType {
+            rawParamType = effectiveReceiverType
+        }
+        if paramIndex < metaPre.paramAccess.len() {
+            paramAccess = metaPre.paramAccess.at(paramIndex)
+        }
+        var expectedArg = noHirType
+        if rawParamType != noHirType {
+            expectedArg = expectedFnArgType(mut state, metaPre, rawParamType, bindings)
+        }
+        let argResult = state.lowerExprOnState(package, arena, mut ctx, argNode, expectedArg)
+        // Re-fetch FnMeta after lowerExpr because closure arguments push into `state.fnMetas`
+        // and may reallocate its backing buffer, invalidating borrows taken before `lowerExpr`.
+        let metaPost = state.fnMetaAt(fnId)
+        checkCallableArgumentSignature(mut state, ctx, metaPost, rawParamType, argResult, mut bindings)
+        checkCallArgument(
+            mut state, arena, ctx, argNode, argResult, rawParamType, paramAccess, mut bindings,
+            "method argument type does not match parameter",
+        )
+        checkTemplateAccess(mut state, package, argResult, paramAccess, mut writes)
+        if paramAccess == HirAccessMode.ReadWrite {
+            queryFactsInvalidateLocal(mut ctx, argResult.placeLocal, argResult.span, "mutable argument")
+        }
+        recordCallBorrow(state, mut ctx, argResult)
+        if contributesToReturn(metaPost, paramIndex) {
+            if metaPost.hasExplicitFrom {
+                mergeCallSource(mut argSources, state, ctx, argResult)
+            } else {
+                mergeValueSources(mut argSources, argResult)
+            }
+        }
+        argIds.push(argResult.exprId)
+    }
+    let metaAfter = state.fnMetaAt(fnId)
+    let callerInBuiltin = state.currentModuleId < package.modules.len() &&
+        package.modules.at(state.currentModuleId).builtin
+    let callerNoPanic = (ctx.fnId as USize) < state.fnMetaCount() &&
+        hasAnnotationKind(state.fnMetaAt(ctx.fnId).annotations, .NoPanic)
+    var contractCheckExpr: HirExprId = noHirExpr
+    if !callerInBuiltin && hasAnnotationKind(metaAfter.annotations, .Requires) {
+        var argTerms = Vec::<String>.withCapacity(argNodes.len())
+        for i in 0..argNodes.len() {
+            argTerms.push(contractTermText(arena, argNodes.at(i)))
+        }
+        var receiverText = String.empty()
+        if hasReceiver && receiverTerm.len() > 0 {
+            receiverText = String.from(receiverTerm)
+        }
+        let obligationStatus = semaRequiresStatus(
+            state, ctx, metaAfter, receiverText.view(), argTerms,
+        )
+        if obligationStatus == 1 || (callerNoPanic && obligationStatus == 2) {
+            semaError(
+                mut state,
+                .ContractViolation,
+                "call may violate @Requires precondition",
+                "contract",
+                span,
+            )
+        } else if obligationStatus == 2 {
+            ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+            var receiverExprId = noHirExpr
+            if hasReceiver {
+                receiverExprId = receiverResult.exprId
+            }
+            let checked = buildRequiresCheckHir(
+                mut state, package, metaAfter, receiverExprId, argIds, span,
+            )
+            if checked == noHirExpr {
+                if requiresHasCheckableConjunct(metaAfter) {
+                    semaError(
+                        mut state,
+                        .ContractViolation,
+                        "unproven @Requires precondition cannot be checked at runtime",
+                        "contract",
+                        span,
+                    )
+                }
+            } else {
+                contractCheckExpr = checked
+            }
+        }
+    }
+    let metaFinal = state.fnMetaAt(fnId)
+    let preCallSlots = snapshotSlotFacts(ctx)
+    checkSlotPrecondition(
+        mut state,
+        ctx,
+        metaFinal,
+        directSlotLocal(state, receiverResult.exprId),
+        argIds,
+        span,
+    )
+    if hasReceiver && mi.receiverAccess == .ReadWrite {
+        if !callPreservesSlotFacts(metaFinal) {
+            invalidateSlotPlace(mut ctx, receiverResult, span, 3)
+        }
+        queryFactsInvalidateLocal(mut ctx, receiverResult.placeLocal, span, "call receiver")
+    }
+    if hasReceiver {
+        applySlotPostconditions(
+            state, mut ctx, metaFinal, directSlotLocal(state, receiverResult.exprId), argIds, preCallSlots, span,
+        )
+    }
+    ctx.callBorrows.truncate(callStart)
+    if hasReceiver && mi.isInterfaceMethod && mi.receiverType != noHirType {
+        for g in 0..ctx.genericParams.len() {
+            let gp = ctx.genericParams.at(g)
+            if gp.boundTypes.len() == 0 {
+                continue
+            }
+            for b in 0..gp.boundTypes.len() {
+                let boundType = gp.boundTypes.at(b)
+                if boundType == noHirType || (boundType as USize) >= state.hir.typeCount() {
+                    continue
+                }
+                let boundTy = state.hir.typeAt(boundType)
+                let recvTy = state.hir.typeAt(mi.receiverType)
+                if boundTy.kind == HirTypeKind.Named && recvTy.kind == HirTypeKind.Named &&
+                    boundTy.declId == recvTy.declId {
+                    var mergedBindings = cloneInferBindings(bindings)
+                    if unifyHirTypes(mut state, mi.receiverType, boundType, mut mergedBindings) {
+                        let _ = replace(mut bindings, move mergedBindings)
+                    }
+                }
+            }
+        }
+    }
+    var rawReturnType = metaFinal.returnType
+    if hasReceiver && mi.isInterfaceMethod && rawReturnType != noHirType {
+        if rawReturnType == mi.receiverType {
+            rawReturnType = effectiveReceiverType
+        } else if (rawReturnType as USize) < state.hir.typeCount() &&
+            mi.receiverType != noHirType && (mi.receiverType as USize) < state.hir.typeCount() {
+            let rawRetTy = state.hir.typeAt(rawReturnType)
+            let recvTy = state.hir.typeAt(mi.receiverType)
+            if rawRetTy.kind == HirTypeKind.Named && recvTy.kind == HirTypeKind.Named &&
+                rawRetTy.declId == recvTy.declId {
+                rawReturnType = effectiveReceiverType
+            }
+        }
+    }
+    var returnType = substituteType(mut state, rawReturnType, bindings)
+    if metaFinal.isAsync {
+        returnType = asyncFutureTypeOf(mut state, returnType, span)
+    }
+    let inferred = checkCallGenerics(mut state, package, ctx, metaFinal, bindings, explicitTypes, span)
+    let genericArgs = move inferred.args
+    let genericArgTypes = move inferred.types
+    var ownerHasGenerics = false
+    if mi.ownerDecl != noHirDecl && (mi.ownerDecl as USize) < state.hir.declCount() {
+        ownerHasGenerics = state.hir.decl(mi.ownerDecl).genericParams.len() > 0
+    }
+    // The owner of an associated method may differ from its result type.
+    // Keep the substituted owner for calls cloned during monomorphization.
+    if projectedReceiver != noHirType && mi.receiverAccess == HirAccessMode.Move {
+        semaError(mut state, .AccessConflict, "cannot consume the payload through a container projection",
+            "ownership", span)
+    }
+    var callOwner = projectedReceiver
+    if ownerHasGenerics && !hasReceiver && mi.receiverType != noHirType {
+        callOwner = substituteType(mut state, mi.receiverType, bindings)
+        checkOwnerCopyBounds(mut state, callOwner, span)
+    }
+    var methodHasInferred = false
+    if metaFinal.receiverType != noHirType && typeContainsInferred(state, metaFinal.receiverType) {
+        methodHasInferred = true
+    }
+    if !methodHasInferred {
+        for i in 0..metaFinal.paramTypes.len() {
+            if typeContainsInferred(state, metaFinal.paramTypes.at(i)) {
+                methodHasInferred = true
+                break
+            }
+        }
+    }
+    var monoIdx = noModule
+    if !isDynamic && (metaFinal.genericParams.len() > 0 || mi.genericParams.len() > 0 ||
+        ownerHasGenerics || methodHasInferred) {
+        var concreteRecv = if callOwner != noHirType { callOwner } else { returnType }
+        if hasReceiver && callOwner == noHirType {
+            concreteRecv = receiverResult.typeId
+        }
+        var ownerArgs = typeGenericTypeArgs(state, concreteRecv)
+        if ownerArgs.len() == 0 && explicitTypes.len() > 0 {
+            ownerArgs = cloneTypeIds(explicitTypes)
+        }
+        monoIdx = enqueueMonoRequest(
+            mut state,
+            fnId,
+            genericArgTypes,
+            mi.ownerDecl,
+            ownerArgs,
+            concreteRecv,
+        )
+    }
+    recordCallEffects(mut state, package, mut ctx, fnId, span)
+    var callKind = HirCallKind.Method
+    if isDynamic {
+        callKind = .DynamicDispatch
+    }
+    var hirExpr = state.hir.newExpr(span, returnType, .Call)
+    hirExpr.callKind = callKind
+    hirExpr.fnId = fnId
+    hirExpr.declId = mi.ownerDecl
+    hirExpr.targetType = callOwner
+    hirExpr.nameId = state.hir.internSymbol(metaFinal.name.view())
+    hirExpr.third = contractCheckExpr
+    if hasReceiver {
+        hirExpr.lhs = receiverResult.exprId
+    }
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(exprId, argIds)
+    state.hir.setExprGenericArgs(exprId, move genericArgs)
+    ctx.effectExprs.push(exprId)
+    if monoIdx != noModule && !isGenericTemplateContext(state, ctx) {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(monoIdx)
+    }
+    var result = exprResultFromType(mut state, exprId, returnType, span)
+    if metaFinal.returnMode == HirReturnMode.MutableBorrow {
+        result.mutablePlace = true
+        if hasReceiver && receiverResult.placeLocal != noHirLocal {
+            result.placeLocal = receiverResult.placeLocal
+        }
+    }
+    if hasReceiver && contributesToReturn(metaFinal, 0) && !receiverBorrowConflicted &&
+        (typeContainsView(state, returnType) || metaFinal.returnMode != HirReturnMode.Owned) {
+        if typeKindOf(state, receiverResult.typeId) == HirTypeKind.DynInterface {
+            // Dynamic dispatch returns an owned temporary unless the method returns a borrow with 'from self'.
+        }
+        result.returnMode = metaFinal.returnMode
+        mergeCallSource(mut result, state, ctx, receiverResult)
+        result.returnMode = metaFinal.returnMode
+        result.guardSourced = receiverResult.guardSourced ||
+            typeViewKind(state, returnType) == HirViewKind.Guard
+        if receiverResult.localOwnedSource {
+            result.localOwnedSource = true
+        }
+        if receiverResult.guardSourced {
+            result.guardSourced = true
+        }
+    }
+    if (!hasReceiver || metaFinal.hasExplicitFrom) && (typeContainsView(state, returnType) || metaFinal.returnMode != HirReturnMode.Owned) {
+        result.returnMode = metaFinal.returnMode
+        mergeValueSources(mut result, argSources)
+        result.returnMode = metaFinal.returnMode
+    }
+    return move result
+}
+
+fun lowerIndirectCall(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    calleeNode: NodeId,
+    argNodes: Vec<NodeId>,
+    span: Span,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    let calleeResult = state.lowerExprOnState(package, arena, mut ctx, calleeNode, noHirType)
+    var paramTypes = Vec::<HirTypeId>.withCapacity(0)
+    var paramAccess = Vec::<HirAccessMode>.withCapacity(0)
+    var returnType = unitHirTypeId(mut state, span)
+    var hasSignature = false
+    let concreteCallable = typeKindOf(state, calleeResult.typeId) == HirTypeKind.Function
+    if concreteCallable {
+        hasSignature = true
+        let fnTy = state.hir.typeAt(calleeResult.typeId)
+        for i in 0..fnTy.elements.len() {
+            paramTypes.push(fnTy.elements.at(i))
+        }
+        returnType = fnTy.innerType
+    } else if typeKindOf(state, calleeResult.typeId) == HirTypeKind.Inferred ||
+        typeKindOf(state, calleeResult.typeId) == HirTypeKind.Error {
+        var resolvedSig = noHirType
+        for g in 0..ctx.genericParams.len() {
+            let gp = ctx.genericParams.at(g)
+            if gp.typeId == calleeResult.typeId && gp.fnSignatureType != noHirType {
+                resolvedSig = gp.fnSignatureType
+                paramAccess = cloneHirAccessModes(gp.fnParamAccess)
+                break
+            }
+        }
+        if resolvedSig != noHirType && typeKindOf(state, resolvedSig) == HirTypeKind.Function {
+            hasSignature = true
+            let fnTy = state.hir.typeAt(resolvedSig)
+            for i in 0..fnTy.elements.len() {
+                paramTypes.push(fnTy.elements.at(i))
+            }
+            returnType = fnTy.innerType
+        } else if expectedType != noHirType {
+            returnType = expectedType
+        } else {
+            returnType = freshInferredType(mut state, span)
+        }
+    } else {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "callee is not a function value",
+            "type",
+            span,
+        )
+    }
+    if hasSignature && argNodes.len() != paramTypes.len() {
+        var message = String.from("indirect call argument count mismatch: expected ")
+        message.pushFormat(paramTypes.len())
+        message.push(", got ")
+        message.pushFormat(argNodes.len())
+        semaError(mut state, .TypeMismatch, message.view(), "type", span)
+    }
+    var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+    let callStart = ctx.callBorrows.len()
+    for i in 0..argNodes.len() {
+        var expectedArg = noHirType
+        if i < paramTypes.len() {
+            expectedArg = paramTypes.at(i)
+        }
+        let argResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            argNodes.at(i),
+            expectedArg,
+        )
+        if expectedArg != noHirType && !typesCompatible(mut state, argResult.typeId, expectedArg) {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "indirect call argument type mismatch",
+                "type",
+                argResult.span,
+            )
+        }
+        if concreteCallable &&
+            (argResult.access == HirAccessMode.ReadWrite || argResult.access == HirAccessMode.Move) {
+            semaError(mut state, .TypeMismatch,
+                "indirect calls cannot pass 'mut' or 'move' arguments with the current callable signature",
+                "type", argResult.span)
+        }
+        if i < paramAccess.len() {
+            let mode = paramAccess.at(i)
+            if mode == .Move && hasHiddenLoan(state, argResult) {
+                semaError(mut state, .LocalViewEscape, "consuming callback parameter cannot carry the argument's capture loans",
+                    "view", argResult.span)
+            }
+            let needsOwnership = !typeIsCopy(state, argResult.typeId) || typeIsInferred(state, argResult.typeId)
+            if mode == .ReadWrite || argResult.access == .ReadWrite ||
+                (mode != .Move && argResult.access == .Move && needsOwnership) {
+                semaError(mut state, .TypeMismatch,
+                    "indirect call argument access does not match the supported callable convention",
+                    "ownership", argResult.span)
+            } else if mode == .Move && needsOwnership && argResult.access != .Move &&
+                argResult.placeLocal != noHirLocal {
+                semaError(mut state, .MissingMove, "consuming callback argument must be moved explicitly",
+                    "ownership", argResult.span)
+            }
+            if mode == .Move && (argResult.exprId as USize) < state.hir.exprCount() &&
+                argResult.placeLocal == noHirLocal && argResult.returnMode == .Owned {
+                state.hir.exprMut(argResult.exprId).access = .Move
+            }
+        }
+        recordCallBorrow(state, mut ctx, argResult)
+        argIds.push(argResult.exprId)
+    }
+    ctx.callBorrows.truncate(callStart)
+    var hirExpr = state.hir.newExpr(span, returnType, .Call)
+    hirExpr.callKind = .Indirect
+    hirExpr.lhs = calleeResult.exprId
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(exprId, argIds)
+    return exprResultFromType(mut state, exprId, returnType, span)
+}
+
+fun lowerCorrespondingRecordOrEnumConstructor(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    symbolId: SymbolId,
+    argNodes: Vec<NodeId>,
+    explicitTypes: Vec<HirTypeId>,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    let symbol = package.symbols.at(symbolId as USize)
+    if symbol.kind == ResolvedSymbolKind.EnumVariant {
+        return state.lowerEnumVariantValueOnState(package,
+            arena,
+            mut ctx,
+            symbolId,
+            argNodes,
+            expectedType,
+            span,
+            true,
+        )
+    }
+    if symbol.kind == ResolvedSymbolKind.Record {
+        let declId = state.symbolDeclAt(symbolId)
+        if declId == noHirDecl {
+            return errorExprResult(mut state, span)
+        }
+        var args = Vec::<HirGenericArg>.withCapacity(explicitTypes.len())
+        for i in 0..explicitTypes.len() {
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: explicitTypes.at(i),
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        let structType = makeNamedType(mut state, declId, args, span)
+        let bindings = declInstantiationBindings(state, declId, structType)
+        let decl = state.hir.decl(declId)
+        if argNodes.len() != decl.fields.len() {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "constructor argument count mismatch",
+                "type",
+                span,
+            )
+        }
+        var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+        for i in 0..argNodes.len() {
+            var expectedField = noHirType
+            if i < decl.fields.len() {
+                expectedField = substituteType(
+                    mut state,
+                    decl.fields.at(i).typeId,
+                    bindings,
+                )
+            }
+            let argResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                argNodes.at(i),
+                expectedField,
+            )
+            checkOwnedAggregateInput(mut state, argResult, argResult.span)
+            argIds.push(argResult.exprId)
+        }
+        var hirExpr = state.hir.newExpr(span, structType, .StructInit)
+        hirExpr.declId = declId
+        hirExpr.callKind = .StructCtor
+        hirExpr.targetType = structType
+        let exprId = state.hir.addExpr(hirExpr)
+        state.hir.setExprArgs(exprId, argIds)
+        return exprResultFromType(mut state, exprId, structType, span)
+    }
+    semaError(mut state, .TypeMismatch, "symbol is not callable", "type", span)
+    return errorExprResult(mut state, span)
+}
+
+fun lowerCallWithCalleeAndGenerics(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    calleeNode: NodeId,
+    argNodes: Vec<NodeId>,
+    explicitTypesIn: Vec<HirTypeId>,
+    span: Span,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    var callee = calleeNode
+    var explicitTypes = cloneHirTypeIds(explicitTypesIn)
+    let calleeExpr = arena.exprs.at(callee)
+    match calleeExpr.kind {
+        .GenericArgs(generic) => {
+            let moreTypes = lowerGenericArgumentTypeList(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                generic.arguments,
+            )
+            for i in 0..moreTypes.len() {
+                explicitTypes.push(moreTypes.at(i))
+            }
+            callee = generic.base
+        }
+        _ => {}
+    }
+    let calleeActual = arena.exprs.at(callee)
+    match calleeActual.kind {
+        .Name(identifier) => {
+            let nameText = identifier.name.view()
+            if ctxFindLocal(ctx, nameText).isSome() {
+                return lowerIndirectCall(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    callee,
+                    argNodes,
+                    span,
+                    expectedType,
+                )
+            }
+            recordNameLookup(mut state, nameText)
+    match scopeLookupSymbol(package, state.currentModuleId, nameText) {
+                Some(symbolId) => {
+                    let symbol = package.symbols.at(symbolId as USize)
+                    if symbol.kind == ResolvedSymbolKind.Function {
+                        let builtin = lowerBuiltinFunctionCall(
+                            mut state,
+                            package,
+                            arena,
+                            mut ctx,
+                            symbol.name.view(),
+                            symbol.qualifiedName.view(),
+                            argNodes,
+                            explicitTypes,
+                            span,
+                        )
+                        if builtin.found {
+                            return move builtin.value
+                        }
+                        let fnId = state.symbolFnAt(symbolId)
+                        return lowerDirectFunctionCall(
+                            mut state,
+                            package,
+                            arena,
+                            mut ctx,
+                            fnId,
+                            symbolId,
+                            argNodes,
+                            explicitTypes,
+                            span,
+                            expectedType,
+                        )
+                    }
+                    if symbol.kind == ResolvedSymbolKind.EnumVariant ||
+                        symbol.kind == ResolvedSymbolKind.Record {
+                        return lowerCorrespondingRecordOrEnumConstructor(
+                            mut state,
+                            package,
+                            arena,
+                            mut ctx,
+                            symbolId,
+                            argNodes,
+                            explicitTypes,
+                            expectedType,
+                            span,
+                        )
+                    }
+                    semaError(
+                        mut state,
+                        .TypeMismatch,
+                        "name does not resolve to a callable function",
+                        "type",
+                        span,
+                    )
+                    return errorExprResult(mut state, span)
+                }
+                None => {
+                    semaError(mut state, .UndefinedName, "unresolved function call", "type", span)
+                    return errorExprResult(mut state, span)
+                }
+            }
+        }
+        .EnumShort(shortName) => {
+            var variantSymbol = noSymbol
+            if expectedType != noHirType && (expectedType as USize) < state.hir.typeCount() {
+                let expectedTy = state.hir.typeAt(expectedType)
+                if expectedTy.kind == HirTypeKind.Named && (expectedTy.declId as USize) < state.hir.declCount() {
+                    let expectedDecl = state.hir.decl(expectedTy.declId)
+                    if expectedDecl.symbolId != noSymbol {
+                        variantSymbol = findVariantInEnumSymbol(
+                            package,
+                            expectedDecl.symbolId,
+                            shortName.name.view(),
+                        )
+                    }
+                }
+            }
+            if variantSymbol == noSymbol {
+                variantSymbol = findVariantSymbolByName(package, shortName.name.view())
+            }
+            if variantSymbol == noSymbol {
+                var message = String.from("unknown enum variant '.")
+                message.push(shortName.name.view())
+                message.push("'")
+                semaError(mut state, .UndefinedName, message.view(), "type", shortName.span)
+                return errorExprResult(mut state, shortName.span)
+            }
+            return state.lowerEnumVariantValueOnState(package,
+                arena,
+                mut ctx,
+                variantSymbol,
+                argNodes,
+                expectedType,
+                span,
+                true,
+            )
+        }
+        .Field(field) => {
+            return lowerQualifiedCallWithCalleeAndGenerics(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                field,
+                argNodes,
+                explicitTypes,
+                span,
+                expectedType,
+            )
+        }
+        _ => {
+            return lowerIndirectCall(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                callee,
+                argNodes,
+                span,
+                expectedType,
+            )
+        }
+    }
+    return errorExprResult(mut state, span)
+}
+
+
+fun lowerQualifiedCallWithCalleeAndGenerics(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    field: FieldExpr,
+    argNodes: Vec<NodeId>,
+    explicitTypes: Vec<HirTypeId>,
+    span: Span,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    let baseNamespace = resolveNamespaceSymbol(
+        package,
+        arena,
+        state.currentModuleId,
+        field.object,
+    )
+    if baseNamespace != noSymbol &&
+        package.symbols.at(baseNamespace as USize).kind != ResolvedSymbolKind.EnumVariant {
+        let baseSymbol = package.symbols.at(baseNamespace as USize)
+        var memberSymbol = noSymbol
+        if baseSymbol.kind == ResolvedSymbolKind.Module {
+            memberSymbol = moduleTopLevelSymbolByName(
+                package,
+                baseSymbol.moduleId,
+                field.name.name.view(),
+            )
+            if memberSymbol != noSymbol {
+                let member = package.symbols.at(memberSymbol as USize)
+                if member.kind == ResolvedSymbolKind.Function {
+                    let builtin = lowerBuiltinFunctionCall(
+                        mut state,
+                        package,
+                        arena,
+                        mut ctx,
+                        member.name.view(),
+                        member.qualifiedName.view(),
+                        argNodes,
+                        explicitTypes,
+                        span,
+                    )
+                    if builtin.found {
+                        return move builtin.value
+                    }
+                    let fnId = state.symbolFnAt(memberSymbol)
+                    return lowerDirectFunctionCall(
+                        mut state,
+                        package,
+                        arena,
+                        mut ctx,
+                        fnId,
+                        memberSymbol,
+                        argNodes,
+                        explicitTypes,
+                        span,
+                        expectedType,
+                    )
+                }
+                if member.kind == ResolvedSymbolKind.EnumVariant ||
+                    member.kind == ResolvedSymbolKind.Record {
+                    return lowerCorrespondingRecordOrEnumConstructor(
+                        mut state,
+                        package,
+                        arena,
+                        mut ctx,
+                        memberSymbol,
+                        argNodes,
+                        explicitTypes,
+                        expectedType,
+                        span,
+                    )
+                }
+            }
+        } else if baseSymbol.kind == ResolvedSymbolKind.Enum {
+            let variant = findVariantInEnumSymbol(
+                package,
+                baseNamespace,
+                field.name.name.view(),
+            )
+            if variant != noSymbol {
+                return state.lowerEnumVariantValueOnState(package,
+                    arena,
+                    mut ctx,
+                    variant,
+                    argNodes,
+                    expectedType,
+                    span,
+                    true,
+                )
+            }
+        } else if baseSymbol.kind == ResolvedSymbolKind.Record ||
+            baseSymbol.kind == ResolvedSymbolKind.Interface ||
+            baseSymbol.kind == ResolvedSymbolKind.TypeAlias {
+            var ownerDecl = state.symbolDeclAt(baseNamespace)
+            var aliasExplicitTypes = Vec::<HirTypeId>.withCapacity(0)
+            if baseSymbol.kind == ResolvedSymbolKind.TypeAlias {
+                var aliasPath = Vec::<Identifier>.withCapacity(1)
+                aliasPath.push(Identifier {
+                    name: String.from(baseSymbol.name.view()),
+                    span: field.name.span,
+                })
+                let aliasType = lowerNamedTypeNode(
+                    mut state,
+                    package,
+                    arena,
+                    NamedType {
+                        path: move aliasPath,
+                        hasArguments: false,
+                        arguments: Vec::<GenericArgument>.withCapacity(0),
+                    },
+                    field.name.span,
+                    cloneTypeSubst(ctx.subst),
+                    ctx.selfType,
+                    0,
+                )
+                aliasExplicitTypes = typeGenericTypeArgs(state, aliasType)
+                ownerDecl = methodOwnerDeclForType(state, package, aliasType)
+            }
+            var callExplicitTypes = cloneTypeIds(explicitTypes)
+            if callExplicitTypes.len() == 0 && field.object < arena.exprs.len() {
+                match arena.exprs.at(field.object).kind {
+                    .GenericArgs(ga) => {
+                        callExplicitTypes = lowerGenericArgumentTypeList(
+                            mut state,
+                            package,
+                            arena,
+                            mut ctx,
+                            ga.arguments,
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            if callExplicitTypes.len() == 0 && aliasExplicitTypes.len() > 0 {
+                callExplicitTypes = move aliasExplicitTypes
+            }
+            recordMethodLookup(mut state, ownerDecl, noHirType, field.name.name.view())
+            match findMethodIndexByOwner(
+                state,
+                ownerDecl,
+                field.name.name.view(),
+                baseSymbol.kind == ResolvedSymbolKind.Interface,
+            ) {
+                Some(methodIndex) => {
+                    let noReceiver = makeEmptyExprResult()
+                    return lowerMethodCallWithInfo(
+                        mut state,
+                        package,
+                        arena,
+                        mut ctx,
+                        methodIndex,
+                        false,
+                        "",
+                        noReceiver,
+                        argNodes,
+                        callExplicitTypes,
+                        span,
+                        expectedType,
+                    )
+                }
+                None => {}
+            }
+            match primitiveKindForSourceName(baseSymbol.name.view()) {
+                Some(primKind) => {
+                    let mName = field.name.name.view()
+                    if mName == "truncate" || mName == "from" || mName == "saturatingFrom" ||
+                        mName == "tryFrom" || mName == "fromChecked" || mName == "min" || mName == "max" {
+                        var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+                        for a in 0..argNodes.len() {
+                            let loweredArg = state.lowerExprOnState(package,
+                                arena,
+                                mut ctx,
+                                argNodes.at(a),
+                                noHirType,
+                            )
+                            argIds.push(loweredArg.exprId)
+                        }
+                        let primType = primitiveHirTypeId(mut state, primKind, span)
+                        var retType = primType
+                        if mName == "tryFrom" || mName == "fromChecked" {
+                            var optDecl = noHirDecl
+                            for s in 0..package.symbols.len() {
+                                let sym = package.symbols.at(s)
+                                if sym.builtinRole == HirBuiltinTypeRole.Option && sym.kind == ResolvedSymbolKind.Enum {
+                                    optDecl = state.symbolDeclAt(sym.id)
+                                    break
+                                }
+                            }
+                            if optDecl != noHirDecl {
+                                var optArgs = Vec::<HirGenericArg>.withCapacity(1)
+                                optArgs.push(HirGenericArg {
+                                    kind: .Type,
+                                    typeId: primType,
+                                    intValue: 0,
+                                    boolValue: false,
+                                    stringValue: String.empty(),
+                                })
+                                retType = makeNamedType(mut state, optDecl, optArgs, span)
+                            }
+                        }
+                        var fullName = String.from(baseSymbol.name.view())
+                        fullName.pushChar('.')
+                        fullName.push(mName)
+                        var hirExpr = state.hir.newExpr(span, retType, .Call)
+                        hirExpr.callKind = .Builtin
+                        hirExpr.nameId = state.hir.internSymbol(fullName.view())
+                        let exprIdOut = state.hir.addExpr(hirExpr)
+                        state.hir.setExprArgs(exprIdOut, argIds)
+                        return exprResultFromType(mut state, exprIdOut, retType, span)
+                    }
+                }
+                None => {}
+            }
+        }
+        semaError(
+            mut state,
+            .UndefinedName,
+            "module or type has no callable member",
+            "type",
+            field.name.span,
+        )
+        return errorExprResult(mut state, span)
+    }
+    var receiverExpected = noHirType
+    if (field.name.name.view() == "view" || field.name.name.view() == "viewMut") &&
+        expectedType != noHirType && field.object < arena.exprs.len() {
+        match arena.exprs.at(field.object).kind {
+            .Array(_) => {
+                receiverExpected = expectedType
+            }
+            _ => {}
+        }
+    }
+    let receiverResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        field.object,
+        receiverExpected,
+    )
+    var methodFound = resolveMethodForType(
+        mut state,
+        package,
+        receiverResult.typeId,
+        field.name.name.view(),
+    )
+    if methodFound.isNone() && typeKindOf(state, receiverResult.typeId) == HirTypeKind.Inferred {
+        recordMethodLookup(mut state, noHirDecl, noHirType, field.name.name.view())
+        methodFound = findMethodInGenericBounds(
+            state,
+            package,
+            ctx.genericParams,
+            receiverResult.typeId,
+            field.name.name.view(),
+        )
+    }
+    if methodFound.isNone() {
+        let payload = projectedInnerType(state, receiverResult.typeId)
+        if payload != noHirType && typeIsInferred(state, payload) {
+            methodFound = findMethodInGenericBounds(
+                state, package, ctx.genericParams, payload, field.name.name.view(),
+            )
+        }
+    }
+    match methodFound {
+        Some(methodIndex) => {
+            var receiverTermText = contractTermText(arena, field.object)
+            return lowerMethodCallWithInfo(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                methodIndex,
+                true,
+                receiverTermText.view(),
+                receiverResult,
+                argNodes,
+                explicitTypes,
+                span,
+                expectedType,
+            )
+        }
+        None => {
+            var message = String.from("unknown method '")
+            message.push(field.name.name.view())
+            message.push("' on type '")
+            message.push(typeRecordName(state, receiverResult.typeId).view())
+            message.push("'")
+            semaError(mut state, .TypeMismatch, message.view(), "type", span)
+            return errorExprResult(mut state, span)
+        }
+    }
+}
+
+
+pub fun lowerCallExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    call: CallExpr,
+    callExprNodeId: NodeId,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    var span = zeroHirSpan()
+    if callExprNodeId < arena.exprs.len() {
+        span = arena.exprs.at(callExprNodeId).span
+    }
+    var explicitTypes = Vec::<HirTypeId>.withCapacity(0)
+    return lowerCallWithCalleeAndGenerics(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        call.callee,
+        call.arguments,
+        explicitTypes,
+        span,
+        expectedType,
+    )
+}
+
+fun lowerCallExprWithGenerics(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    call: CallExpr,
+    span: Span,
+    expectedType: HirTypeId,
+    explicitTypes: Vec<HirTypeId>,
+) -> ExprResult {
+    return lowerCallWithCalleeAndGenerics(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        call.callee,
+        call.arguments,
+        explicitTypes,
+        span,
+        expectedType,
+    )
+}
+// Keep every possible source of a value when control flow joins. The primary
+// slot also carries the projection path used for ordinary place accesses.
+
+impl SemaState {
+    pub fun lowerCallExprWithGenericsOnState(
+        mut self,
+        package: ResolvedPackage,
+        arena: AstArena,
+        mut ctx: BodyContext,
+        call: CallExpr,
+        span: Span,
+        expectedType: HirTypeId,
+        explicitTypes: Vec<HirTypeId>,
+    ) -> ExprResult {
+        return lowerCallExprWithGenerics(
+            mut self,
+            package,
+            arena,
+            mut ctx,
+            call,
+            span,
+            expectedType,
+            explicitTypes,
+        )
+    }
+
+    pub fun lowerMethodCallWithInfoOnState(
+        mut self,
+        package: ResolvedPackage,
+        arena: AstArena,
+        mut ctx: BodyContext,
+        methodIndex: USize,
+        hasReceiver: Bool,
+        receiverTerm: Text,
+        receiverResult: ExprResult,
+        argNodes: Vec<NodeId>,
+        explicitTypes: Vec<HirTypeId>,
+        span: Span,
+        expectedType: HirTypeId,
+    ) -> ExprResult {
+        return lowerMethodCallWithInfo(
+            mut self,
+            package,
+            arena,
+            mut ctx,
+            methodIndex,
+            hasReceiver,
+            receiverTerm,
+            receiverResult,
+            argNodes,
+            explicitTypes,
+            span,
+            expectedType,
+        )
+    }
+}

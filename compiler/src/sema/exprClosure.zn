@@ -1,0 +1,685 @@
+//! Closure expression lowering, implicit capture analysis, and synthetic closure function synthesis.
+
+use zeno.ast.{
+    AccessMode,
+    AstArena,
+    Block,
+    ClosureExpr,
+    noBlock,
+    noNode,
+    noType,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAccessMode,
+    HirAnnotation,
+    HirCapture,
+    HirDeclId,
+    HirEffectBits,
+    HirExprId,
+    HirExprKind,
+    HirFnId,
+    HirFunction,
+    HirGenericParam,
+    HirLocalId,
+    HirLocalInfo,
+    HirParam,
+    HirSourcePath,
+    HirStmt,
+    HirTypeId,
+    HirTypeKind,
+    HirViewKind,
+    ResolvedPackage,
+    effectAllocates,
+    effectMayPanic,
+    effectNone,
+    effectOom,
+    mergeHirViewKinds,
+    noHirBody,
+    noHirDecl,
+    noHirFn,
+    noHirLocal,
+    noHirPattern,
+    noHirType,
+    noModule,
+    noSymbol,
+}
+use zeno.index.allocIndexU32
+use zeno.manifest.OomStrategy
+use zeno.sema.astTypes.{
+    exprResultFromType,
+    lowerTypeNode,
+}
+use zeno.sema.locals.{
+    ctxAddDirectEffect,
+    ctxAddLocalBinding,
+    ctxAllocateLocal,
+    ctxFindLocal,
+    ctxGetLocal,
+    ctxPopScope,
+    ctxPushScope,
+}
+use zeno.sema.ownership.{
+    ctxFindLocalById,
+    ctxHasMovedField,
+    ctxMarkMoved,
+}
+use zeno.sema.state.{
+    BodyContext,
+    BorrowSource,
+    ClosureBodyRange,
+    ExprResult,
+    FnMeta,
+    LocalBinding,
+    MovedField,
+    SemaState,
+}
+use zeno.sema.support.{
+    addBorrowSource,
+    appendBorrowSources,
+    cloneHirGenericParams,
+    cloneStringArray,
+    makeEmptyExprResult,
+    makeLlvmSymbol,
+    semaError,
+}
+use zeno.sema.typeOps.cloneTypeSubst
+use zeno.stableId.{formatClosureDeclPath, formatDefId}
+use zeno.sema.types.{
+    freshInferredType,
+    functionHirTypeId,
+    pointerHirTypeId,
+    typeIsCopy,
+    typeKindOf,
+    typeViewKind,
+    unitHirTypeId,
+}
+use zeno.sema.exprHelpers.{
+    addImplicitClosureCapture,
+    checkMoveAgainstViews,
+    hasHiddenLoan,
+    mergeValueSources,
+}
+
+pub fun lowerClosureExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    closure: ClosureExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    var expectedParamTypes = Vec::<HirTypeId>.withCapacity(closure.parameters.len())
+    var expectedReturnType = noHirType
+    if expectedType != noHirType && typeKindOf(state, expectedType) == HirTypeKind.Function {
+        let expTy = state.hir.typeAt(expectedType)
+        for i in 0..expTy.elements.len() {
+            expectedParamTypes.push(expTy.elements.at(i))
+        }
+        expectedReturnType = expTy.innerType
+    }
+    let outerLocalLimit = ctx.nextLocal
+    let startExprId = state.hir.exprCount()
+    let startPatternId = state.hir.patternCount()
+    let nestedMark = ctx.nestedClosureBodies.len()
+    let effectExprMark = ctx.effectExprs.len()
+    var captures = Vec::<HirCapture>.withCapacity(closure.captures.len())
+    var movedCaptureBindings = Vec::<LocalBinding>.withCapacity(closure.captures.len())
+    for i in 0..closure.captures.len() {
+        let capture = closure.captures.at(i)
+        var duplicate = false
+        for c in 0..captures.len() {
+            if state.hir.resolveSymbol(captures.at(c).nameId) == capture.name.name.view() {
+                duplicate = true
+                break
+            }
+        }
+        if duplicate {
+            semaError(mut state, .DuplicateDeclaration, "duplicate closure capture", "name", capture.name.span)
+            continue
+        }
+        match ctxFindLocal(ctx, capture.name.name.view()) {
+            Some(ref) => {
+                let binding = ctxGetLocal(ctx, ref)
+                if binding.moved {
+                    semaError(mut state, .UseAfterMove, "cannot capture a moved value", "ownership", capture.name.span)
+                    continue
+                }
+                if ctx.movedFields.len() > 0 {
+                    let place = MovedField { local: binding.localId, path: Vec::<USize>.empty() }
+                    if ctxHasMovedField(ctx, place) {
+                        semaError(mut state, .UseAfterMove, "cannot capture a value with a moved field",
+                            "ownership", capture.name.span)
+                        continue
+                    }
+                }
+                if !binding.initialized {
+                    semaError(mut state, .Uninitialized, "cannot capture an uninitialized value", "ownership", capture.name.span)
+                    continue
+                }
+                var access = HirAccessMode.Read
+                if capture.moveCapture {
+                    access = .Move
+                    if !typeIsCopy(state, binding.typeId) {
+                        if binding.isParam && binding.access != HirAccessMode.Move {
+                            semaError(mut state, .AccessConflict, "cannot move a borrowed parameter into a closure", "ownership", capture.name.span)
+                            continue
+                        }
+                        checkMoveAgainstViews(
+                            mut state, arena, ctx, binding.localId, Vec::<String>.empty(),
+                            binding.typeId, capture.name.span,
+                        )
+                        ctxMarkMoved(mut ctx, binding.name.view(), capture.name.span)
+                    }
+                    movedCaptureBindings.push(LocalBinding {
+                        name: String.from(binding.name.view()),
+                        localId: binding.localId,
+                        typeId: binding.typeId,
+                        isMutable: binding.isMutable,
+                        isParam: false,
+                        isSelf: false,
+                        paramIndex: noModule,
+                        access: .Move,
+                        viewKind: binding.viewKind,
+                        guardSourced: false,
+                        localOwnedSource: true,
+                        borrowParamIndex: noModule,
+                        borrowLocal: noHirLocal,
+                        borrowFieldPath: Vec::<String>.withCapacity(0),
+                        otherBorrowSources: Vec::<BorrowSource>.withCapacity(0),
+                        moved: false,
+                        initialized: true,
+                        span: capture.name.span,
+                    })
+                }
+                captures.push(HirCapture {
+                    localId: binding.localId,
+                    access: access,
+                    typeId: binding.typeId,
+                    nameId: state.hir.internSymbol(binding.name.view()),
+                })
+            }
+            None => {
+                semaError(mut state, .UndefinedName, "closure capture must name a local binding", "name", capture.name.span)
+            }
+        }
+    }
+    ctxPushScope(mut ctx)
+    while movedCaptureBindings.len() > 0 {
+        match movedCaptureBindings.pop() {
+            Some(movedBinding) => {
+                ctxAddLocalBinding(mut ctx, move movedBinding)
+            }
+            None => {}
+        }
+    }
+    var paramTypes = Vec::<HirTypeId>.withCapacity(closure.parameters.len())
+    var paramOuterLocals = Vec::<HirLocalId>.withCapacity(closure.parameters.len())
+    for i in 0..closure.parameters.len() {
+        let parameter = closure.parameters.at(i)
+        if parameter.hasAccess && (parameter.access == AccessMode.Mut || parameter.access == AccessMode.Move) {
+            semaError(mut state, .TypeMismatch,
+                "closure parameters cannot use 'mut' or 'move' with the current callable signature",
+                "type", parameter.span)
+        }
+        var paramType = noHirType
+        if parameter.hasType && parameter.typeId != noType {
+            paramType = lowerTypeNode(
+                mut state,
+                package,
+                arena,
+                parameter.typeId,
+                cloneTypeSubst(ctx.subst),
+                ctx.selfType,
+            )
+        } else if i < expectedParamTypes.len() {
+            paramType = expectedParamTypes.at(i)
+        } else {
+            paramType = freshInferredType(mut state, parameter.span)
+        }
+        let localId = ctxAllocateLocal(
+            mut state,
+            mut ctx,
+            parameter.name.name.view(),
+            paramType,
+            parameter.hasAccess && parameter.access == AccessMode.Mut,
+            false,
+            false,
+            .Read,
+            typeViewKind(state, paramType),
+            parameter.span,
+        )
+        var binding = LocalBinding {
+            name: String.from(parameter.name.name.view()),
+            localId: localId,
+            typeId: paramType,
+            isMutable: parameter.hasAccess && parameter.access == AccessMode.Mut,
+            isParam: true,
+            isSelf: false,
+            paramIndex: i,
+            access: .Read,
+            viewKind: typeViewKind(state, paramType),
+            guardSourced: false,
+            localOwnedSource: false,
+            borrowParamIndex: noModule,
+            borrowLocal: noHirLocal,
+            borrowFieldPath: Vec::<String>.withCapacity(0),
+            otherBorrowSources: Vec::<BorrowSource>.withCapacity(0),
+            moved: false,
+            initialized: true,
+            span: parameter.span,
+        }
+        ctxAddLocalBinding(mut ctx, move binding)
+        paramTypes.push(paramType)
+        paramOuterLocals.push(localId)
+    }
+    // A closure is a value expression even without a contextual signature.
+    // Give its block an inference target so the final expression is retained.
+    if expectedReturnType == noHirType && closure.body != noNode {
+        match arena.exprs.at(closure.body).kind {
+            .Block(_) => {
+                expectedReturnType = freshInferredType(mut state, span)
+            }
+            _ => {}
+        }
+    }
+    let savedOuterLocalLimit = ctx.closureOuterLocalLimit
+    ctx.closureOuterLocalLimit = outerLocalLimit
+    let bodyResult = state.lowerExprOnState(package, arena, mut ctx, closure.body, expectedReturnType)
+    ctx.closureOuterLocalLimit = savedOuterLocalLimit
+    ctxPopScope(mut ctx)
+
+    // Detect implicit captures referenced inside the closure body.
+    let endExprId = state.hir.exprCount()
+    let endPatternId = state.hir.patternCount()
+    var eid = startExprId
+    var nested = nestedMark
+    while eid < endExprId {
+        if nested < ctx.nestedClosureBodies.len() &&
+            eid == ctx.nestedClosureBodies.at(nested).exprStart {
+            eid = ctx.nestedClosureBodies.at(nested).exprEnd
+            nested += 1
+        }
+        let eidU = U32.truncate(eid as U64)
+        if state.hir.expr(eidU).kind == HirExprKind.Local {
+            addImplicitClosureCapture(mut state, mut captures, ctx, state.hir.expr(eidU).localId, outerLocalLimit)
+        } else if state.hir.expr(eidU).kind == HirExprKind.Closure {
+            let capCount = state.hir.exprCaptureCount(eidU)
+            for c in 0..capCount {
+                addImplicitClosureCapture(mut state, mut captures, ctx, state.hir.exprCaptureAt(eidU, c).localId, outerLocalLimit)
+            }
+        }
+        eid += 1
+    }
+
+    // The signature is shared with owning callables. Keep capture loans on
+    // the value, so inference of that signature cannot erase their sources.
+    var captureSources = makeEmptyExprResult()
+    for c in 0..captures.len() {
+        let capture = captures.at(c)
+        match ctxFindLocalById(ctx, capture.localId) {
+            Some(ref) => {
+                let binding = ctxGetLocal(ctx, ref)
+                if capture.access != HirAccessMode.Move && !typeIsCopy(state, binding.typeId) {
+                    if !captureSources.hasBorrowSource {
+                        captureSources.borrowLocal = binding.localId
+                    } else {
+                        addBorrowSource(mut captureSources.otherBorrowSources, binding.localId,
+                            noModule, Vec::<String>.empty())
+                    }
+                    captureSources.hasBorrowSource = true
+                    captureSources.localOwnedSource = true
+                    captureSources.viewKind = mergeHirViewKinds(captureSources.viewKind, .Shared)
+                }
+                if binding.viewKind != HirViewKind.None {
+                    if !captureSources.hasBorrowSource {
+                        captureSources.borrowLocal = binding.borrowLocal
+                        captureSources.borrowParamIndex = binding.borrowParamIndex
+                        captureSources.borrowFieldPath = cloneStringArray(binding.borrowFieldPath)
+                    } else {
+                        addBorrowSource(mut captureSources.otherBorrowSources, binding.borrowLocal,
+                            binding.borrowParamIndex, binding.borrowFieldPath)
+                    }
+                    appendBorrowSources(mut captureSources.otherBorrowSources, binding.otherBorrowSources)
+                    captureSources.hasBorrowSource = true
+                    captureSources.localOwnedSource = captureSources.localOwnedSource || binding.localOwnedSource
+                    captureSources.guardSourced = captureSources.guardSourced || binding.guardSourced
+                    captureSources.viewKind = mergeHirViewKinds(captureSources.viewKind, binding.viewKind)
+                }
+            }
+            None => {}
+        }
+    }
+    if hasHiddenLoan(state, bodyResult) {
+        semaError(mut state, .LocalViewEscape, "closure result type cannot carry the returned capture loans",
+            "view", bodyResult.span)
+    }
+
+    // The backend uses a static environment for captureless closures.
+    if captures.len() > 0 {
+        ctxAddDirectEffect(mut ctx, effectAllocates, span)
+        ctxAddDirectEffect(mut ctx, effectOom, span)
+        if package.rootManifest.oom.strategy == OomStrategy.Panic {
+            ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+        }
+    }
+
+    // Hoist the closure body into a synthetic HirFunction taking (env: ptr, params...).
+    let totalCtxLocals = ctx.nextLocal as USize
+    var localRemap = Vec::<HirLocalId>.withCapacity(totalCtxLocals)
+    for idx in 0..totalCtxLocals {
+        localRemap.push(noHirLocal)
+    }
+    var closureLocals = Vec::<HirLocalInfo>.withCapacity(paramOuterLocals.len() + captures.len() + 1)
+    var closureParams = Vec::<HirParam>.withCapacity(paramOuterLocals.len() + 1)
+    var closureMetaParamTypes = Vec::<HirTypeId>.withCapacity(paramOuterLocals.len() + 1)
+    var closureMetaParamNames = Vec::<String>.withCapacity(paramOuterLocals.len() + 1)
+    var closureMetaParamAccess = Vec::<HirAccessMode>.withCapacity(paramOuterLocals.len() + 1)
+    let envPtrType = pointerHirTypeId(mut state, unitHirTypeId(mut state, span), span)
+    closureLocals.push(HirLocalInfo {
+        id: 0,
+        name: String.from("__env"),
+        typeId: envPtrType,
+        isMutable: false,
+        isParam: true,
+        isSelf: false,
+        access: .Read,
+        viewKind: .None,
+        span: span,
+    })
+    closureParams.push(HirParam {
+        span: span,
+        localId: 0,
+        name: String.from("__env"),
+        pattern: noHirPattern,
+        typeId: envPtrType,
+        access: .Read,
+        isSelf: false,
+    })
+    closureMetaParamTypes.push(envPtrType)
+    closureMetaParamNames.push(String.from("__env"))
+    closureMetaParamAccess.push(.Read)
+
+    for p in 0..paramOuterLocals.len() {
+        let oldId = paramOuterLocals.at(p)
+        let oldIdx = oldId as USize
+        let newId = allocIndexU32(closureLocals.len(), "HirFunction.locals")
+        if oldIdx < localRemap.len() {
+            localRemap.atMut(oldIdx) = newId
+        }
+        let info = ctx.locals.at(oldIdx)
+        closureLocals.push(HirLocalInfo {
+            id: newId,
+            name: String.from(info.name.view()),
+            typeId: info.typeId,
+            isMutable: info.isMutable,
+            isParam: true,
+            isSelf: false,
+            access: .Read,
+            viewKind: info.viewKind,
+            span: info.span,
+        })
+        closureParams.push(HirParam {
+            span: info.span,
+            localId: newId,
+            name: String.from(info.name.view()),
+            pattern: noHirPattern,
+            typeId: info.typeId,
+            access: .Read,
+            isSelf: false,
+        })
+        closureMetaParamTypes.push(info.typeId)
+        closureMetaParamNames.push(String.from(info.name.view()))
+        closureMetaParamAccess.push(.Read)
+    }
+
+    for c in 0..captures.len() {
+        let oldId = captures.at(c).localId
+        let oldIdx = oldId as USize
+        let newId = allocIndexU32(closureLocals.len(), "HirFunction.locals")
+        if oldIdx < localRemap.len() {
+            localRemap.atMut(oldIdx) = newId
+        }
+        let capType = captures.at(c).typeId
+        closureLocals.push(HirLocalInfo {
+            id: newId,
+            name: String.from(state.hir.resolveSymbol(captures.at(c).nameId)),
+            typeId: capType,
+            isMutable: false,
+            isParam: false,
+            isSelf: false,
+            access: .Read,
+            viewKind: typeViewKind(state, capType),
+            span: span,
+        })
+    }
+
+    let bodyLocalStart = (outerLocalLimit as USize) + paramOuterLocals.len()
+    var blId = bodyLocalStart
+    while blId < totalCtxLocals && blId < ctx.locals.len() {
+        let newId = allocIndexU32(closureLocals.len(), "HirFunction.locals")
+        if blId < localRemap.len() {
+            localRemap.atMut(blId) = newId
+        }
+        let info = ctx.locals.at(blId)
+        closureLocals.push(HirLocalInfo {
+            id: newId,
+            name: String.from(info.name.view()),
+            typeId: info.typeId,
+            isMutable: info.isMutable,
+            isParam: false,
+            isSelf: false,
+            access: info.access,
+            viewKind: info.viewKind,
+            span: info.span,
+        })
+        blId += 1
+    }
+    ctx.locals.truncate(outerLocalLimit as USize)
+    ctx.nextLocal = outerLocalLimit
+
+    eid = startExprId
+    nested = nestedMark
+    while eid < endExprId {
+        if nested < ctx.nestedClosureBodies.len() &&
+            eid == ctx.nestedClosureBodies.at(nested).exprStart {
+            eid = ctx.nestedClosureBodies.at(nested).exprEnd
+            nested += 1
+        }
+        let eidU = U32.truncate(eid as U64)
+        let oldLid = state.hir.expr(eidU).localId
+        if oldLid != noHirLocal && (oldLid as USize) < localRemap.len() {
+            let mapped = localRemap.at(oldLid as USize)
+            if mapped != noHirLocal {
+                state.hir.exprMut(eidU).localId = mapped
+            }
+        }
+        let capCount = state.hir.exprCaptureCount(eidU)
+        for c in 0..capCount {
+            let lid = state.hir.exprCaptureAt(eidU, c).localId
+            if lid != noHirLocal && (lid as USize) < localRemap.len() &&
+                localRemap.at(lid as USize) != noHirLocal {
+                state.hir.setExprCaptureLocalId(eidU, c, localRemap.at(lid as USize))
+            }
+        }
+        eid += 1
+    }
+    var pid = startPatternId
+    nested = nestedMark
+    while pid < endPatternId {
+        while nested < ctx.nestedClosureBodies.len() &&
+            pid >= ctx.nestedClosureBodies.at(nested).patternStart {
+            let range = ctx.nestedClosureBodies.at(nested)
+            if pid < range.patternEnd {
+                pid = range.patternEnd
+            }
+            nested += 1
+        }
+        if pid >= endPatternId {
+            break
+        }
+        let pidU = U32.truncate(pid as U64)
+        let oldLid = state.hir.pattern(pidU).localId
+        if oldLid != noHirLocal && (oldLid as USize) < localRemap.len() {
+            let mapped = localRemap.at(oldLid as USize)
+            if mapped != noHirLocal {
+                state.hir.patternMut(pidU).localId = mapped
+            }
+        }
+        pid += 1
+    }
+
+    let bodyId = state.hir.addBodyWithStmts(
+        span,
+        Vec::<HirStmt>.withCapacity(0),
+        true,
+        bodyResult.exprId,
+    )
+
+    let closureOrdinal = ctx.closureCounter
+    ctx.closureCounter += 1
+    var parentOwnerDecl = noHirDecl
+    var parentRecvType = noHirType
+    var parentGenerics = Vec::<HirGenericParam>.withCapacity(0)
+    var parentDefId = formatDefId(state.currentPackageName.view(), state.currentModulePath.view(), "top")
+    var parentQual = String.from(state.currentModulePath.view())
+    if ctx.fnId != noHirFn && (ctx.fnId as USize) < state.fnMetaCount() {
+        parentOwnerDecl = state.fnMetaAt(ctx.fnId).ownerDecl
+        parentRecvType = state.fnMetaAt(ctx.fnId).receiverType
+        parentGenerics = cloneHirGenericParams(state.fnMetaAt(ctx.fnId).genericParams)
+        if state.fnMetaAt(ctx.fnId).defId.len() > 0 {
+            parentDefId = String.from(state.fnMetaAt(ctx.fnId).defId.view())
+        }
+        parentQual = String.from(state.fnMetaAt(ctx.fnId).qualifiedName.view())
+    }
+    let closureDefId = formatClosureDeclPath(parentDefId.view(), closureOrdinal)
+    var closureName = String.from("__closure_")
+    closureName.pushFormat(closureOrdinal)
+    var closureQual = String.from(parentQual.view())
+    closureQual.push(".")
+    closureQual.push(closureName.view())
+    let closureSym = makeLlvmSymbol(mut state, closureQual.view())
+    let closureFnId = state.hir.addFunction(HirFunction {
+        id: noHirFn,
+        span: span,
+        moduleId: state.currentModuleId,
+        symbolId: noSymbol,
+        defId: String.from(closureDefId.view()),
+        instanceId: String.from(closureDefId.view()),
+        name: String.from(closureName.view()),
+        qualifiedName: String.from(closureQual.view()),
+        llvmSymbol: move closureSym,
+        visibility: .Private,
+        genericParams: cloneHirGenericParams(parentGenerics),
+        params: move closureParams,
+        locals: move closureLocals,
+        returnType: bodyResult.typeId,
+        hasBody: true,
+        bodyId: bodyId,
+        abi: .Zeno,
+        trustLevel: .Safe,
+        effects: effectNone,
+        isAsync: false,
+        isExtern: false,
+        isConst: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isExample: false,
+        isDestroy: false,
+        hasExportedSymbol: false,
+        exportedSymbol: String.empty(),
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        receiverDeclId: parentOwnerDecl,
+        closureCaptureCount: captures.len(),
+    })
+    let closureEffectCount = ctx.effectExprs.len() - effectExprMark
+    var closureEffectExprs = Vec::<HirExprId>.withCapacity(closureEffectCount)
+    for ei in effectExprMark..ctx.effectExprs.len() {
+        closureEffectExprs.push(ctx.effectExprs.at(ei))
+    }
+    ctx.effectExprs.truncate(effectExprMark)
+    state.fnMetas.push(FnMeta {
+        fnId: closureFnId,
+        symbolId: noSymbol,
+        moduleId: state.currentModuleId,
+        modulePath: String.from(state.currentModulePath.view()),
+        packageName: String.from(state.currentPackageName.view()),
+        defId: String.from(closureDefId.view()),
+        instanceId: String.from(closureDefId.view()),
+        baseDefId: move closureDefId,
+        name: move closureName,
+        qualifiedName: move closureQual,
+        isExtern: false,
+        isMethod: false,
+        isInterfaceMethod: false,
+        isDestroy: false,
+        isExample: false,
+        isConst: false,
+        isAsync: false,
+        abi: .Zeno,
+        genericParams: move parentGenerics,
+        paramTypes: move closureMetaParamTypes,
+        paramNames: move closureMetaParamNames,
+        paramAccess: move closureMetaParamAccess,
+        returnType: bodyResult.typeId,
+        returnMode: .Owned,
+        hasExplicitFrom: false,
+        returnSources: Vec::<HirSourcePath>.withCapacity(0),
+        directEffects: effectNone,
+        trustLevel: .Safe,
+        annotations: Vec::<HirAnnotation>.withCapacity(0),
+        span: span,
+        ownerDecl: parentOwnerDecl,
+        interfaceDecl: noHirDecl,
+        receiverType: parentRecvType,
+        receiverAccess: .Read,
+        hasBody: true,
+        bodyId: bodyId,
+        astBlockId: noBlock,
+        astItemIndex: 0,
+        astMemberIndex: 0,
+        bodyHash: String.empty(),
+        bodyStartByte: 0,
+        bodyEndByte: 0,
+        calls: Vec::<HirFnId>.withCapacity(0),
+        callSpans: Vec::<Span>.withCapacity(0),
+        effectExprs: move closureEffectExprs,
+        externalCalls: Vec::<String>.withCapacity(0),
+        directEffectSpans: Vec::<Span>.withCapacity(0),
+        directEffectBits: Vec::<HirEffectBits>.withCapacity(0),
+        depMethodLookups: Vec::<String>.withCapacity(0),
+        depTraitChecks: Vec::<String>.withCapacity(0),
+        depNameLookups: Vec::<String>.withCapacity(0),
+        depMonoIndices: Vec::<USize>.withCapacity(0),
+        depConsts: Vec::<HirDeclId>.withCapacity(0),
+        depLayouts: Vec::<HirDeclId>.withCapacity(0),
+        depFuncRefs: Vec::<HirFnId>.withCapacity(0),
+        hasClosures: false,
+        callsRequiresContract: false,
+        contractChecked: true,
+    })
+
+    let fnType = functionHirTypeId(mut state, paramTypes, bodyResult.typeId, span)
+    var hirExpr = state.hir.newExpr(span, fnType, .Closure)
+    hirExpr.fnId = closureFnId
+    hirExpr.bodyId = noHirBody
+    hirExpr.targetType = bodyResult.typeId
+    let id = state.hir.addExpr(hirExpr)
+    state.hir.setExprCaptures(id, captures)
+    ctx.nestedClosureBodies.truncate(nestedMark)
+    if savedOuterLocalLimit != noHirLocal {
+        ctx.nestedClosureBodies.push(ClosureBodyRange {
+            exprStart: startExprId,
+            exprEnd: endExprId,
+            patternStart: startPatternId,
+            patternEnd: endPatternId,
+        })
+    }
+    var result = exprResultFromType(mut state, id, fnType, span)
+    mergeValueSources(mut result, captureSources)
+    return move result
+}

@@ -1,0 +1,1235 @@
+//! Statement lowering: expression statements, assignments, bindings, constants, returns, jumps, `expect`, `while`, and `for`.
+
+use zeno.ast.{
+    AccessMode,
+    AssignOperator,
+    Assignment,
+    AstArena,
+    BinaryOperator,
+    BindingStatement,
+    BreakStatement,
+    ConstantStatement,
+    ContinueStatement,
+    Expr,
+    ExprOperand,
+    ExpectStatement,
+    ForStatement,
+    NodeId,
+    ReturnStatement,
+    StmtId,
+    WhileStatement,
+    noNode,
+    noPattern,
+    noStmt,
+    noType,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAccessMode,
+    HirAssignOp,
+    HirExprId,
+    HirPatternId,
+    HirReturnMode,
+    HirStmt,
+    HirTypeId,
+    HirViewKind,
+    ResolvedPackage,
+    effectMayPanic,
+    noHirExpr,
+    noHirFn,
+    noHirLocal,
+    noHirPattern,
+    noHirType,
+    noModule,
+}
+use zeno.sema.astTypes.{
+    errorExprResult,
+    lowerTypeNode,
+}
+use zeno.sema.borrow.{activeViewConflict, checkPackedBorrow}
+use zeno.sema.call.{
+    checkCallGenerics,
+    isExplicitMoveArg,
+    isLocalNameArg,
+    recordCallEffects,
+}
+use zeno.sema.contractFacts.contractTermText
+use zeno.sema.effectBounds.{
+    checkedMapFindReceiver,
+    refineSlotCondition,
+}
+use zeno.sema.facts.{
+    addConditionFacts,
+    addConditionTextFact,
+    ctxAddHasSlotFact,
+    invalidateSlotPlace,
+    queryFactsInvalidateLocal,
+    snapshotCondFacts,
+}
+use zeno.sema.locals.{
+    ctxAddDirectEffect,
+    ctxAddLocalBinding,
+    ctxAllocateLocal,
+    ctxFindLocal,
+    ctxGetLocal,
+    ctxInheritPatternSource,
+    ctxPopScope,
+    ctxPushScope,
+    ctxSetPatternBindingAccess,
+}
+use zeno.sema.method.{
+    resolveIterator,
+    resolveMethodForType,
+}
+use zeno.sema.ownership.{
+    beginLoopFieldMoves,
+    ctxClearMovedById,
+    ctxFindLocalById,
+    ctxRefillFields,
+    fieldPlace,
+}
+use zeno.sema.patterns.lowerPattern
+use zeno.sema.state.{
+    BodyContext,
+    InferBinding,
+    LocalBinding,
+    SemaState,
+}
+use zeno.sema.support.{
+    addBorrowSource,
+    appendBorrowSources,
+    cloneBorrowSources,
+    cloneStringArray,
+    enqueueMonoRequest,
+    makeEmptyExprResult,
+    semaError,
+}
+use zeno.sema.typeInfer.{typeContainsInferred, typesCompatible, unifyHirTypes}
+use zeno.sema.typeOps.{cloneTypeSubst, substituteType}
+use zeno.sema.types.{
+    boolHirTypeId,
+    declOfNamedType,
+    declRoleOf,
+    isBoolType,
+    isNeverType,
+    primitiveHirTypeId,
+    tupleHirTypeId,
+    typeContainsView,
+    typeGenericTypeArgs,
+    typeIsCopy,
+    typeKindOf,
+    typeViewKind,
+    unitHirTypeId,
+}
+use zeno.sema.exprHelpers.{
+    carriesLoan,
+    checkClosureCaptureWrite,
+    checkNumericOperatorType,
+    checkOwnedDestroyPattern,
+    checkReturnSource,
+    checkTemporaryBorrow,
+    finishLoopMoves,
+    hasHiddenLoan,
+    isExclusiveLoopPattern,
+    isFloatingArithmeticType,
+    isGenericTemplateContext,
+    isPositiveIntegerLiteral,
+    isSafeShiftCount,
+    mergeCallSource,
+    mergeValueSources,
+    recordAssignedSources,
+    reportReturnedCaptureLoan,
+    resolveLoopJump,
+}
+
+pub fun lowerStatementInto(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    statementId: StmtId,
+    mut statements: Vec<HirStmt>,
+    expectedStatement: HirTypeId,
+) {
+    if statementId == noStmt {
+        return
+    }
+    let statement = arena.statement(statementId)
+    let span = statement.span
+    match statement.kind {
+        .Invalid => {}
+        .Expression(operand) => {
+            lowerExpressionStatement(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                operand,
+                span,
+                mut statements,
+                expectedStatement,
+            )
+        }
+        .Assignment(assignment) => {
+            lowerAssignmentStatement(mut state, package, arena, mut ctx, assignment, span, mut statements)
+        }
+        .Binding(binding) => {
+            lowerBindingStatement(mut state, package, arena, mut ctx, binding, span, mut statements)
+        }
+        .Constant(constantStatement) => {
+            lowerConstantStatement(mut state, package, arena, mut ctx, constantStatement, span, mut statements)
+        }
+        .Return(returnStatement) => {
+            lowerReturnStatement(mut state, package, arena, mut ctx, returnStatement, span, mut statements)
+        }
+        .Break(breakStatement) => {
+            lowerBreakStatement(mut state, package, arena, mut ctx, breakStatement, span, mut statements)
+        }
+        .Continue(continueStatement) => {
+            lowerContinueStatement(mut state, package, arena, mut ctx, continueStatement, span, mut statements)
+        }
+        .Expect(expectStatement) => {
+            lowerExpectStatement(mut state, package, arena, mut ctx, expectStatement, span, mut statements)
+        }
+        .While(whileStatement) => {
+            lowerWhileStatement(mut state, package, arena, mut ctx, whileStatement, span, mut statements)
+        }
+        .For(forStatement) => {
+            lowerForStatement(mut state, package, arena, mut ctx, forStatement, span, mut statements)
+        }
+    }
+}
+
+
+fun lowerExpressionStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    operand: ExprOperand, span: Span, mut statements: Vec<HirStmt>, expectedStatement: HirTypeId,
+) {
+    var stmtExpected = expectedStatement
+    if stmtExpected == noHirType {
+        stmtExpected = unitHirTypeId(mut state, span)
+    }
+    let result = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        operand.operand,
+        stmtExpected,
+    )
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, result.typeId, result.exprId, false))
+}
+
+
+fun lowerAssignmentStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    assignment: Assignment, span: Span, mut statements: Vec<HirStmt>,
+) {
+    var isPlainLocalReinit = false
+    var reinitLocalId = noHirLocal
+    if assignment.op == AssignOperator.Assign {
+        match arena.exprs.at(assignment.target).kind {
+            .Name(ident) => {
+                match ctxFindLocal(ctx, ident.name.view()) {
+                    Some(ref) => {
+                        isPlainLocalReinit = true
+                        reinitLocalId = ctxGetLocal(ctx, ref).localId
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    var targetResult = makeEmptyExprResult()
+    var valueResult = makeEmptyExprResult()
+    if isPlainLocalReinit {
+        var expectedTargetType = noHirType
+        match ctxFindLocalById(ctx, reinitLocalId) {
+            Some(ref) => {
+                expectedTargetType = ctxGetLocal(ctx, ref).typeId
+            }
+            None => {}
+        }
+        valueResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            assignment.value,
+            expectedTargetType,
+        )
+        ctxClearMovedById(mut ctx, reinitLocalId)
+        ctx.uncheckedPlace = assignment.target
+        targetResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            assignment.target,
+            noHirType,
+        )
+        ctx.uncheckedPlace = noNode
+    } else {
+        let previousUnchecked = ctx.uncheckedPlace
+        if assignment.op == AssignOperator.Assign {
+            ctx.uncheckedPlace = assignment.target
+        }
+        targetResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            assignment.target,
+            noHirType,
+        )
+        ctx.uncheckedPlace = previousUnchecked
+    }
+    var rootLocal = targetResult.placeLocal
+    checkClosureCaptureWrite(mut state, ctx, rootLocal, span)
+    if rootLocal == noHirLocal {
+        semaError(
+            mut state,
+            .MissingMutableAccess,
+            "assignment target must be a mutable place",
+            "view",
+            span,
+        )
+    } else {
+        match ctxFindLocalById(ctx, rootLocal) {
+            Some(ref) => {
+                let binding = ctxGetLocal(ctx, ref)
+                if !binding.isMutable {
+                    var message = String.from("cannot assign to immutable binding '")
+                    message.push(binding.name.view())
+                    message.push("'")
+                    semaError(
+                        mut state,
+                        .MissingMutableAccess,
+                        message.view(),
+                        "view",
+                        span,
+                    )
+                }
+                if binding.moved && !isPlainLocalReinit {
+                    semaError(
+                        mut state,
+                        .UseAfterMove,
+                        "cannot assign to a moved place",
+                        "ownership",
+                        span,
+                    )
+                }
+                if binding.viewKind == HirViewKind.Shared && !binding.isMutable {
+                    semaError(
+                        mut state,
+                        .MissingMutableAccess,
+                        "shared view is read-only",
+                        "view",
+                        span,
+                    )
+                }
+                if !targetResult.mutablePlace && binding.isMutable {
+                    semaError(
+                        mut state,
+                        .MissingMutableAccess,
+                        "projection is read-only",
+                        "view",
+                        span,
+                    )
+                }
+                if activeViewConflict(
+                    arena,
+                    ctx,
+                    binding.localId,
+                    targetResult.borrowFieldPath,
+                    span,
+                    false,
+                ) {
+                    var message = String.from("cannot mutate '")
+                    message.push(binding.name.view())
+                    message.push("' while a view is active")
+                    semaError(mut state, .AccessConflict, message.view(), "view", span)
+                }
+            }
+            None => {}
+        }
+    }
+    if !isPlainLocalReinit {
+        valueResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            assignment.value,
+            targetResult.typeId,
+        )
+    }
+    if !typesCompatible(mut state, valueResult.typeId, targetResult.typeId) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "assignment value type does not match target type",
+            "type",
+            span,
+        )
+    }
+    if !typeIsCopy(state, targetResult.typeId) &&
+        isLocalNameArg(arena, ctx, assignment.value) &&
+        !isExplicitMoveArg(arena, assignment.value) {
+        semaError(
+            mut state,
+            .MissingMove,
+            "non-copy assignment requires explicit 'move'",
+            "ownership",
+            span,
+        )
+    }
+    var assignOp = HirAssignOp.Assign
+    match assignment.op {
+        .Add => {
+            assignOp = .Add
+        }
+        .Subtract => {
+            assignOp = .Subtract
+        }
+        .Multiply => {
+            assignOp = .Multiply
+        }
+        .Divide => {
+            assignOp = .Divide
+        }
+        .Remainder => {
+            assignOp = .Remainder
+        }
+        .AddWrapping => {
+            assignOp = .AddWrapping
+        }
+        .SubtractWrapping => {
+            assignOp = .SubtractWrapping
+        }
+        .MultiplyWrapping => {
+            assignOp = .MultiplyWrapping
+        }
+        .BitAnd => {
+            assignOp = .BitAnd
+        }
+        .BitOr => {
+            assignOp = .BitOr
+        }
+        .BitXor => {
+            assignOp = .BitXor
+        }
+        .ShiftLeft => {
+            assignOp = .ShiftLeft
+        }
+        .ShiftRight => {
+            assignOp = .ShiftRight
+        }
+        .Assign => {
+            assignOp = .Assign
+        }
+    }
+    let checkedArithmetic = assignOp == HirAssignOp.Add || assignOp == HirAssignOp.Subtract ||
+        assignOp == HirAssignOp.Multiply ||
+        ((assignOp == HirAssignOp.Divide || assignOp == HirAssignOp.Remainder) &&
+            !isPositiveIntegerLiteral(state, valueResult.exprId))
+    let shift = assignOp == HirAssignOp.ShiftLeft || assignOp == HirAssignOp.ShiftRight
+    let checkedShift = shift &&
+        !isSafeShiftCount(state, targetResult.typeId, valueResult.exprId)
+    if assignOp != .Assign {
+        let integerOnly = shift || assignOp == .AddWrapping || assignOp == .SubtractWrapping ||
+            assignOp == .MultiplyWrapping || assignOp == .BitAnd || assignOp == .BitXor || assignOp == .BitOr
+        checkNumericOperatorType(mut state, targetResult.typeId, integerOnly, span)
+    }
+    if (checkedArithmetic && !isFloatingArithmeticType(state, targetResult.typeId)) || checkedShift {
+        ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+    }
+    if assignOp == HirAssignOp.Assign {
+        if ctx.movedFields.len() > 0 {
+            ctxRefillFields(mut ctx, fieldPlace(state.hir, targetResult.exprId))
+        }
+        var storesInLocal = false
+        if isPlainLocalReinit {
+            match ctxFindLocalById(ctx, rootLocal) {
+                Some(ref) => {
+                    let binding = ctxGetLocal(ctx, ref)
+                    storesInLocal = (!binding.isParam || binding.access == HirAccessMode.Move) &&
+                        binding.viewKind != HirViewKind.Exclusive &&
+                        binding.access != HirAccessMode.BorrowShared && binding.access != HirAccessMode.BorrowMutable
+                }
+                None => {}
+            }
+        }
+        if hasHiddenLoan(state, valueResult) && !storesInLocal {
+            semaError(mut state, .LocalViewEscape, "assignment target cannot carry the closure's capture loans",
+                "view", valueResult.span)
+        } else {
+            recordAssignedSources(mut state, mut ctx, rootLocal, valueResult)
+        }
+    }
+    invalidateSlotPlace(mut ctx, targetResult, span, 2)
+    queryFactsInvalidateLocal(mut ctx, rootLocal, span, "assignment")
+    if isPlainLocalReinit && targetResult.returnMode != .MutableBorrow {
+        let receiver = checkedMapFindReceiver(state, package, valueResult.exprId)
+        ctxAddHasSlotFact(mut ctx, receiver, rootLocal, span, 2)
+    }
+    let unitType = unitHirTypeId(mut state, span)
+    var hirExpr = state.hir.newExpr(span, unitType, .Assign)
+    hirExpr.assignOp = assignOp
+    hirExpr.lhs = targetResult.exprId
+    hirExpr.rhs = valueResult.exprId
+    let exprId = state.hir.addExpr(hirExpr)
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, unitType, exprId, false))
+}
+
+
+fun lowerBindingStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    binding: BindingStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    var declaredType = noHirType
+    if binding.hasType && binding.typeId != noType {
+        declaredType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            binding.typeId,
+            cloneTypeSubst(ctx.subst),
+            ctx.selfType,
+        )
+    }
+    var initResult = errorExprResult(mut state, span)
+    if binding.hasInitializer && binding.initializer != noNode {
+        initResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            binding.initializer,
+            declaredType,
+        )
+    }
+    var localType = declaredType
+    if localType == noHirType {
+        localType = initResult.typeId
+    } else if binding.hasInitializer && !typesCompatible(mut state, initResult.typeId, declaredType) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "binding initializer type does not match annotation",
+            "type",
+            span,
+        )
+    }
+    if initResult.returnMode == HirReturnMode.MutableBorrow && !binding.mutableBinding {
+        semaError(
+            mut state,
+            .MissingMutableAccess,
+            "let cannot bind a mutable borrow return; use 'var'",
+            "view",
+            span,
+        )
+    }
+    if initResult.returnMode == HirReturnMode.SharedBorrow && binding.mutableBinding &&
+        !typeIsCopy(state, localType) {
+        semaError(
+            mut state,
+            .MissingMutableAccess,
+            "var cannot bind a non-copy shared borrow return",
+            "view",
+            span,
+        )
+    }
+    if binding.pattern != noPattern {
+        if initResult.access != HirAccessMode.Move && !typeIsCopy(state, localType) {
+            checkPackedBorrow(mut state, initResult.exprId, initResult.span)
+        }
+        checkTemporaryBorrow(mut state, initResult)
+        let patternAst = arena.pattern(binding.pattern)
+        match patternAst.kind {
+            .Binding(identifier) => {
+                let nameText = String.from(identifier.name.view())
+                var viewKind = typeViewKind(state, localType)
+                if hasHiddenLoan(state, initResult) {
+                    viewKind = initResult.viewKind
+                }
+                if viewKind == HirViewKind.None &&
+                    initResult.returnMode == HirReturnMode.MutableBorrow {
+                    viewKind = .Exclusive
+                }
+                let localId = ctxAllocateLocal(
+                    mut state,
+                    mut ctx,
+                    nameText.view(),
+                    localType,
+                    binding.mutableBinding,
+                    false,
+                    false,
+                    .Read,
+                    viewKind,
+                    span,
+                )
+                let borrowed = carriesLoan(state, initResult)
+                var source = makeEmptyExprResult()
+                if borrowed {
+                    mergeValueSources(mut source, initResult)
+                    if !source.hasBorrowSource && initResult.placeLocal != noHirLocal {
+                        source.borrowLocal = initResult.placeLocal
+                    }
+                }
+                let guardSourced = source.guardSourced || viewKind == HirViewKind.Guard
+                let bindingAccess = if initResult.returnMode == HirReturnMode.MutableBorrow {
+                    HirAccessMode.BorrowMutable
+                } else if initResult.returnMode == HirReturnMode.SharedBorrow && !typeIsCopy(state, localType) {
+                    HirAccessMode.BorrowShared
+                } else {
+                    HirAccessMode.Read
+                }
+                var localBinding = LocalBinding {
+                    name: String.from(nameText.view()),
+                    localId: localId,
+                    typeId: localType,
+                    isMutable: binding.mutableBinding,
+                    isParam: false,
+                    isSelf: false,
+                    paramIndex: noModule,
+                    access: bindingAccess,
+                    viewKind: viewKind,
+                    guardSourced: guardSourced,
+                    localOwnedSource: source.localOwnedSource,
+                    borrowParamIndex: source.borrowParamIndex,
+                    borrowLocal: source.borrowLocal,
+                    borrowFieldPath: move source.borrowFieldPath,
+                    otherBorrowSources: move source.otherBorrowSources,
+                    moved: false,
+                    initialized: binding.hasInitializer,
+                    span: span,
+                }
+                ctxAddLocalBinding(mut ctx, move localBinding)
+                var pattern = state.hir.newPattern(span, localType, .Binding)
+                pattern.nameId = state.hir.internSymbol(nameText.view())
+                pattern.isMutable = binding.mutableBinding
+                pattern.localId = localId
+                let patternId = state.hir.addPattern(pattern)
+                let findReceiver = checkedMapFindReceiver(state, package, initResult.exprId)
+                ctxAddHasSlotFact(mut ctx, findReceiver, localId, span, 2)
+                statements.push(state.hir.makeStmt(
+                    span, .Let, patternId, binding.hasType, localType, initResult.exprId, binding.mutableBinding,
+                ))
+            }
+            _ => {
+                let firstLocal = ctx.nextLocal
+                let patternId = lowerPattern(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    binding.pattern,
+                    localType,
+                    binding.mutableBinding,
+                )
+                ctxInheritPatternSource(mut ctx, firstLocal, initResult)
+                if initResult.returnMode == HirReturnMode.Owned &&
+                    (initResult.access == HirAccessMode.Move || initResult.placeLocal == noHirLocal) {
+                    checkOwnedDestroyPattern(mut state, ctx, patternId)
+                }
+                statements.push(state.hir.makeStmt(
+                    span, .Let, patternId, binding.hasType, localType, initResult.exprId, binding.mutableBinding,
+                ))
+            }
+        }
+    }
+}
+
+
+fun lowerConstantStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    constantStatement: ConstantStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    var declaredType = noHirType
+    if constantStatement.hasType && constantStatement.typeId != noType {
+        declaredType = lowerTypeNode(
+            mut state,
+            package,
+            arena,
+            constantStatement.typeId,
+            cloneTypeSubst(ctx.subst),
+            ctx.selfType,
+        )
+    }
+    let valueResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        constantStatement.value,
+        declaredType,
+    )
+    var localType = declaredType
+    if localType == noHirType {
+        localType = valueResult.typeId
+    } else if !typesCompatible(mut state, valueResult.typeId, declaredType) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "constant initializer type does not match annotation",
+            "type",
+            span,
+        )
+    }
+    let nameText = String.from(constantStatement.name.name.view())
+    checkTemporaryBorrow(mut state, valueResult)
+    let localId = ctxAllocateLocal(
+        mut state,
+        mut ctx,
+        nameText.view(),
+        localType,
+        false,
+        false,
+        false,
+        .Read,
+        typeViewKind(state, localType),
+        span,
+    )
+    var localBinding = LocalBinding {
+        name: String.from(nameText.view()),
+        localId: localId,
+        typeId: localType,
+        isMutable: false,
+        isParam: false,
+        isSelf: false,
+        paramIndex: noModule,
+        access: .Read,
+        viewKind: typeViewKind(state, localType),
+        guardSourced: false,
+        localOwnedSource: valueResult.localOwnedSource,
+        borrowParamIndex: valueResult.borrowParamIndex,
+        borrowLocal: valueResult.borrowLocal,
+        borrowFieldPath: cloneStringArray(valueResult.borrowFieldPath),
+        otherBorrowSources: cloneBorrowSources(valueResult.otherBorrowSources),
+        moved: false,
+        initialized: true,
+        span: span,
+    }
+    ctxAddLocalBinding(mut ctx, move localBinding)
+    var pattern = state.hir.newPattern(span, localType, .Binding)
+    pattern.nameId = state.hir.internSymbol(nameText.view())
+    pattern.localId = localId
+    let patternId = state.hir.addPattern(pattern)
+    statements.push(state.hir.makeStmt(
+        span, .Const, patternId, constantStatement.hasType, localType, valueResult.exprId, false,
+    ))
+}
+
+
+fun lowerReturnStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    returnStatement: ReturnStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    var valueExpr = noHirExpr
+    var valueResult = makeEmptyExprResult()
+    if returnStatement.hasValue && returnStatement.value != noNode {
+        valueResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            returnStatement.value,
+            ctx.returnType,
+        )
+        valueExpr = valueResult.exprId
+        if !typesCompatible(mut state, valueResult.typeId, ctx.returnType) {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "returned value type does not match function return type",
+                "type",
+                span,
+            )
+        }
+    }
+    if ctx.returnMode == HirReturnMode.MutableBorrow {
+        if !ctx.hasExplicitFrom {
+            semaError(
+                mut state,
+                .InvalidFrom,
+                "mutable borrow return requires explicit 'from' sources",
+                "borrow",
+                span,
+            )
+        }
+        if returnStatement.hasValue {
+            let valueAst = arena.exprs.at(returnStatement.value)
+            var isMutAccess = false
+            match valueAst.kind {
+                .Access(access) => {
+                    if access.access == AccessMode.Mut {
+                        isMutAccess = true
+                    }
+                }
+                _ => {}
+            }
+            if !isMutAccess {
+                semaError(
+                    mut state,
+                    .InvalidFrom,
+                    "mutable borrow return requires `return mut place`",
+                    "borrow",
+                    span,
+                )
+            }
+        }
+    }
+    if ctx.returnMode == HirReturnMode.Owned && !typeContainsView(state, ctx.returnType) &&
+        !typeIsCopy(state, ctx.returnType) &&
+        returnStatement.hasValue && returnStatement.value != noNode {
+        let valueAst = arena.exprs.at(returnStatement.value)
+        match valueAst.kind {
+            .Name(ident) => {
+                if ctxFindLocal(ctx, ident.name.view()).isSome() &&
+                    !isExplicitMoveArg(arena, returnStatement.value) {
+                    semaError(
+                        mut state,
+                        .MissingMove,
+                        "named non-Copy value requires explicit move in return",
+                        "type",
+                        span,
+                    )
+                }
+            }
+            .Access(access) => {
+                if access.access != AccessMode.Move {
+                    semaError(
+                        mut state,
+                        .MissingMove,
+                        "named non-Copy value requires explicit move in return",
+                        "type",
+                        span,
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    if hasHiddenLoan(state, valueResult) {
+        reportReturnedCaptureLoan(mut state, arena, ctx, valueExpr, span)
+    } else if typeContainsView(state, ctx.returnType) || ctx.returnMode != HirReturnMode.Owned {
+        if ctx.returnMode == HirReturnMode.SharedBorrow && !typeIsCopy(state, ctx.returnType) {
+            checkPackedBorrow(mut state, valueResult.exprId, span)
+        }
+        if valueResult.guardSourced {
+            semaError(
+                mut state,
+                .LocalViewEscape,
+                "view derived from a guard cannot escape its lexical cleanup scope",
+                "type",
+                span,
+            )
+        } else if valueResult.localOwnedSource || valueResult.temporaryBorrow && carriesLoan(state, valueResult) {
+            semaError(
+                mut state,
+                .LocalViewEscape,
+                "view of a local or temporary cannot escape the function",
+                "type",
+                span,
+            )
+        }
+        checkReturnSource(mut state, ctx, valueResult.borrowParamIndex, valueResult.borrowFieldPath, span)
+        for i in 0..valueResult.otherBorrowSources.len() {
+            let source = valueResult.otherBorrowSources.at(i)
+            checkReturnSource(mut state, ctx, source.paramIndex, source.fields, span)
+        }
+    }
+    let neverType = primitiveHirTypeId(mut state, .Never, span)
+    var hirExpr = state.hir.newExpr(span, neverType, .Return)
+    hirExpr.lhs = valueExpr
+    hirExpr.targetType = ctx.returnType
+    let exprId = state.hir.addExpr(hirExpr)
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, neverType, exprId, false))
+}
+
+
+fun lowerBreakStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    breakStatement: BreakStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    let target = resolveLoopJump(mut state, ctx, breakStatement.hasLabel, breakStatement.label, span)
+    let breakType = primitiveHirTypeId(mut state, .Never, span)
+    var valueExpr = noHirExpr
+    var valueType = unitHirTypeId(mut state, span)
+    if breakStatement.hasValue && breakStatement.value != noNode {
+        var expectedBreak = noHirType
+        if target != noModule {
+            expectedBreak = ctx.loopBreakTypes.at(target)
+        }
+        let valueResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            breakStatement.value,
+            expectedBreak,
+        )
+        valueExpr = valueResult.exprId
+        valueType = valueResult.typeId
+    }
+    if target != noModule && !isNeverType(state, valueType) {
+        var slot = ctx.loopBreakTypes.atMut(target)
+        if slot == noHirType {
+            slot = valueType
+        } else if !typesCompatible(mut state, valueType, slot) {
+            semaError(mut state, .TypeMismatch, "break value type does not match loop type", "type", span)
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, breakType, .Break)
+    hirExpr.lhs = valueExpr
+    if target != noModule {
+        hirExpr.indexValue = U32.truncate((ctx.loopLabels.len() - 1 - target) as U64)
+    }
+    let exprId = state.hir.addExpr(hirExpr)
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, breakType, exprId, false))
+}
+
+
+fun lowerContinueStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    continueStatement: ContinueStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    let target = resolveLoopJump(mut state, ctx, continueStatement.hasLabel, continueStatement.label, span)
+    let neverType = primitiveHirTypeId(mut state, .Never, span)
+    var hirExpr = state.hir.newExpr(span, neverType, .Continue)
+    if target != noModule {
+        hirExpr.indexValue = U32.truncate((ctx.loopLabels.len() - 1 - target) as U64)
+    }
+    let exprId = state.hir.addExpr(hirExpr)
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, neverType, exprId, false))
+}
+
+
+fun lowerExpectStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    expectStatement: ExpectStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    let boolType = boolHirTypeId(mut state, span)
+    let conditionResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        expectStatement.expression,
+        boolType,
+    )
+    if !isBoolType(state, conditionResult.typeId) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "expect condition must have type Bool",
+            "type",
+            span,
+        )
+    }
+    let unitType = unitHirTypeId(mut state, span)
+    ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+    var argIds = Vec::<HirExprId>.withCapacity(1)
+    argIds.push(conditionResult.exprId)
+    var hirExpr = state.hir.newExpr(span, unitType, .Call)
+    hirExpr.callKind = .Builtin
+    hirExpr.builtinOp = .Expect
+    hirExpr.nameId = state.hir.internSymbol("expect")
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(exprId, argIds)
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, unitType, exprId, false))
+}
+
+
+fun lowerWhileStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    whileStatement: WhileStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    ctx.loopSpans.push(span)
+    beginLoopFieldMoves(mut ctx)
+    // Incoming proofs may have been invalidated by a previous iteration.
+    ctx.hasSlotFacts.clear()
+    let boolType = boolHirTypeId(mut state, span)
+    let conditionResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        whileStatement.condition,
+        boolType,
+    )
+    if !isBoolType(state, conditionResult.typeId) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "while condition must have type Bool",
+            "type",
+            span,
+        )
+    }
+    ctx.loopBreakTypes.push(unitHirTypeId(mut state, span))
+    ctx.loopLabels.push(if whileStatement.hasLabel { String.from(whileStatement.label.name.view()) } else { String.empty() })
+    refineSlotCondition(state, package, mut ctx, conditionResult.exprId, true)
+    let afterConditionQueryFacts = snapshotCondFacts(ctx)
+    addConditionFacts(mut ctx, arena, whileStatement.condition, true, "loop-condition")
+    ctxPushScope(mut ctx)
+    let bodyResult = state.lowerBlockToResultOnState(package,
+        arena,
+        mut ctx,
+        whileStatement.body,
+        noHirType,
+    )
+    ctxPopScope(mut ctx)
+    ctx.condFacts = move afterConditionQueryFacts
+    finishLoopMoves(mut state, mut ctx, .While, conditionResult.exprId, bodyResult.bodyId)
+    let popped = ctx.loopBreakTypes.pop()
+    let _ = ctx.loopLabels.pop()
+    let _ = ctx.loopSpans.pop()
+    let unitType = unitHirTypeId(mut state, span)
+    var hirExpr = state.hir.newExpr(span, unitType, .While)
+    hirExpr.lhs = conditionResult.exprId
+    hirExpr.bodyId = bodyResult.bodyId
+    let exprId = state.hir.addExpr(hirExpr)
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, unitType, exprId, false))
+}
+
+
+fun lowerForStatement(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    forStatement: ForStatement, span: Span, mut statements: Vec<HirStmt>,
+) {
+    var iterableResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        forStatement.iterable,
+        noHirType,
+    )
+    // A consuming vector loop uses the same owning iterator as an explicit
+    // intoIter call, including cleanup on a break, return or unwind.
+    if forStatement.hasAccess && forStatement.access == AccessMode.Move &&
+        iterableResult.access == HirAccessMode.Move &&
+        declRoleOf(state, declOfNamedType(state, iterableResult.typeId)) == .Vec {
+        match resolveMethodForType(mut state, package, iterableResult.typeId, "intoIter") {
+            Some(method) => {
+                iterableResult = state.lowerMethodCallWithInfoOnState(package, arena, mut ctx, method, true,
+                    "", iterableResult, Vec::<NodeId>.empty(), Vec::<HirTypeId>.empty(), span, noHirType)
+            }
+            None => {}
+        }
+    }
+    let iterator = resolveIterator(
+        mut state,
+        package,
+        iterableResult.typeId,
+        span,
+    )
+    var elementType = iterator.itemType
+    let mutableLoop = forStatement.hasAccess && forStatement.access == AccessMode.Mut
+    let iterableKind = typeKindOf(state, iterableResult.typeId)
+    let iterableDecl = declOfNamedType(state, iterableResult.typeId)
+    let iterableRole = declRoleOf(state, iterableDecl)
+    var mapLoop = false
+    if (iterableDecl as USize) < state.hir.declCount() {
+        let decl = state.hir.decl(iterableDecl)
+        mapLoop = decl.qualifiedName.view() == "alloc.map.Map" &&
+            decl.moduleId < package.modules.len() && package.modules.at(decl.moduleId).builtin
+    }
+    if mapLoop {
+        let args = typeGenericTypeArgs(state, iterableResult.typeId)
+        if args.len() >= 2 {
+            var entry = Vec::<HirTypeId>.withCapacity(2)
+            entry.push(args.at(0))
+            entry.push(args.at(1))
+            elementType = tupleHirTypeId(mut state, move entry, span)
+        }
+        if iterableResult.access == .Move {
+            semaError(mut state, .TypeMismatch, "Map position iteration borrows entries", "type", span)
+        }
+    }
+    if forStatement.mutablePairValue && !mapLoop {
+        semaError(mut state, .TypeMismatch, "a mutable value pattern is supported for Map iteration", "type", span)
+    }
+    let writableSequence = iterableKind == .Array || iterableKind == .MutSlice ||
+        iterableRole == .MutSlice || iterableRole == .Vec || iterableRole == .Buffer
+    let positionLoop = mapLoop || writableSequence || iterableKind == .Slice || iterableRole == .Slice
+    if positionLoop && !mapLoop && (iterableResult.access == .Move ||
+        (forStatement.hasAccess && forStatement.access == AccessMode.Move)) {
+        semaError(mut state, .TypeMismatch,
+            "direct position iteration does not transfer elements; use an owning iterator such as Vec.intoIter()", "type", span)
+    }
+    let iterableExpr = state.hir.expr(iterableResult.exprId)
+    let rangeLoop = iterableExpr.kind == .Binary &&
+        (iterableExpr.binaryOp == .RangeExclusive || iterableExpr.binaryOp == .RangeInclusive)
+    if !rangeLoop && !positionLoop && iterator.nextFn == noHirFn && iterableKind != .Error {
+        semaError(mut state, .TypeMismatch, "for requires a range, a supported collection or an Iterator", "type", span)
+    }
+    let mutableSequence = (writableSequence || mapLoop) && iterableResult.access == HirAccessMode.ReadWrite &&
+        iterableResult.mutablePlace
+    let borrowedIterator = iterator.nextFn != noHirFn && iterableResult.access == HirAccessMode.ReadWrite
+    if (mutableLoop || forStatement.mutablePairValue) && !mutableSequence && iterator.nextFn == noHirFn {
+        semaError(mut state, .MissingMutableAccess,
+            "mutable sequence iteration requires 'in mut' and a writable sequence", "view", span)
+    }
+    var nextInstance = noModule
+    if iterator.nextFn != noHirFn {
+        if !borrowedIterator && iterableResult.access != HirAccessMode.Move &&
+            !typeIsCopy(state, iterableResult.typeId) &&
+            (iterableResult.placeLocal != noHirLocal || iterableResult.returnMode != .Owned ||
+                state.hir.expr(iterableResult.exprId).kind == .StaticRef ||
+                state.hir.expr(iterableResult.exprId).kind == .GlobalConst) {
+            semaError(mut state, .MissingMove,
+                "iteration over a named non-Copy iterator requires 'in move' or 'in mut'", "ownership", span)
+        }
+        let meta = state.fnMetaAt(iterator.nextFn)
+        let receiverType = meta.receiverType
+        let owner = meta.ownerDecl
+        let ownerArgs = typeGenericTypeArgs(state, iterableResult.typeId)
+        var bindings = Vec::<InferBinding>.withCapacity(4)
+        unifyHirTypes(mut state, receiverType, iterableResult.typeId, mut bindings)
+        elementType = substituteType(mut state, elementType, bindings)
+        if meta.genericParams.len() > 0 || ownerArgs.len() > 0 || typeContainsInferred(state, receiverType) {
+            let genericArgs = checkCallGenerics(
+                mut state, package, ctx, meta, bindings, Vec::<HirTypeId>.empty(), span,
+            )
+            nextInstance = enqueueMonoRequest(
+                mut state, iterator.nextFn, genericArgs.types, owner, ownerArgs, iterableResult.typeId,
+            )
+        }
+        recordCallEffects(mut state, package, mut ctx, iterator.nextFn, span)
+    }
+    ctx.loopBreakTypes.push(unitHirTypeId(mut state, span))
+    ctx.loopLabels.push(if forStatement.hasLabel { String.from(forStatement.label.name.view()) } else { String.empty() })
+    ctx.loopSpans.push(arena.block(forStatement.body).span)
+    beginLoopFieldMoves(mut ctx)
+    ctx.hasSlotFacts.clear()
+    ctxPushScope(mut ctx)
+    let firstLocal = ctx.nextLocal
+    var patternId = noHirPattern
+    if mapLoop {
+        let astPattern = arena.pattern(forStatement.pattern)
+        match astPattern.kind {
+            .Tuple(pair) => {
+                if pair.items.len() == 2 {
+                    let keyType = state.hir.typeAt(elementType).elements.at(0)
+                    let valueType = state.hir.typeAt(elementType).elements.at(1)
+                    let key = lowerPattern(mut state, package, arena, mut ctx, pair.items.at(0), keyType, false)
+                    ctxSetPatternBindingAccess(mut ctx, firstLocal, ctx.nextLocal, .BorrowShared)
+                    let valueStart = ctx.nextLocal
+                    let mutableValue = mutableSequence && (mutableLoop || forStatement.mutablePairValue)
+                    let value = lowerPattern(mut state, package, arena, mut ctx, pair.items.at(1), valueType, mutableValue)
+                    ctxSetPatternBindingAccess(mut ctx, valueStart, ctx.nextLocal,
+                        if mutableValue { HirAccessMode.BorrowMutable } else { HirAccessMode.BorrowShared })
+                    var tupleElems = Vec::<HirPatternId>.withCapacity(2)
+                    tupleElems.push(key)
+                    tupleElems.push(value)
+                    let (elemStart, elemLen) = state.hir.addPatternElems(tupleElems)
+                    var tuple = state.hir.newPattern(astPattern.span, elementType, .Tuple)
+                    tuple.elemStart = elemStart
+                    tuple.elemLen = elemLen
+                    patternId = state.hir.addPattern(tuple)
+                }
+            }
+            _ => {}
+        }
+        if patternId == noHirPattern {
+            semaError(mut state, .TypeMismatch, "Map position iteration requires a (key, value) pattern", "type", span)
+        }
+    } else {
+        patternId = lowerPattern(mut state, package, arena, mut ctx,
+            forStatement.pattern, elementType, mutableLoop)
+    }
+    let exclusiveStart = ctx.exclusiveLoopSources.len()
+    let sharedStart = ctx.callBorrows.len()
+    if positionLoop && iterableResult.access != .Move {
+        if mutableSequence || mapLoop {
+            checkPackedBorrow(mut state, iterableResult.exprId, iterableResult.span)
+        }
+        if (mutableSequence || mapLoop) && patternId != noHirPattern && !isExclusiveLoopPattern(state, patternId) {
+            semaError(mut state, .AccessConflict,
+                "position iteration requires a non-overlapping, irrefutable pattern with aligned fields", "view", span)
+        }
+        let root = iterableResult.placeLocal
+        if mutableSequence && root != noHirLocal &&
+            activeViewConflict(arena, ctx, root, iterableResult.borrowFieldPath, span, true) {
+            semaError(mut state, .AccessConflict, "cannot iterate mutably while another view is active", "view", span)
+        }
+        if !mapLoop {
+            ctxSetPatternBindingAccess(mut ctx, firstLocal, ctx.nextLocal,
+                if mutableSequence { HirAccessMode.BorrowMutable } else { HirAccessMode.BorrowShared })
+        }
+        var elementSource = makeEmptyExprResult()
+        mergeCallSource(mut elementSource, state, ctx, iterableResult)
+        // An element reference cannot escape temporary sequence storage.
+        elementSource.localOwnedSource = elementSource.localOwnedSource || elementSource.temporaryBorrow ||
+            (root == noHirLocal && !elementSource.hasBorrowSource)
+        ctxInheritPatternSource(mut ctx, firstLocal, elementSource)
+        if !mutableSequence {
+            addBorrowSource(mut ctx.callBorrows, root, noModule, iterableResult.borrowFieldPath)
+            addBorrowSource(mut ctx.callBorrows, iterableResult.borrowLocal,
+                iterableResult.borrowParamIndex, iterableResult.borrowFieldPath)
+            appendBorrowSources(mut ctx.callBorrows, iterableResult.otherBorrowSources)
+        }
+    }
+    if mutableSequence || borrowedIterator {
+        let root = iterableResult.placeLocal
+        if borrowedIterator && root != noHirLocal &&
+            activeViewConflict(arena, ctx, root, iterableResult.borrowFieldPath, span, true) {
+            semaError(mut state, .AccessConflict, "cannot advance an iterator while another view is active", "view", span)
+        }
+        addBorrowSource(mut ctx.exclusiveLoopSources, root, noModule, iterableResult.borrowFieldPath)
+        addBorrowSource(mut ctx.exclusiveLoopSources, iterableResult.borrowLocal,
+            iterableResult.borrowParamIndex, iterableResult.borrowFieldPath)
+        appendBorrowSources(mut ctx.exclusiveLoopSources, iterableResult.otherBorrowSources)
+    }
+    let savedCondFacts = snapshotCondFacts(ctx)
+    if rangeLoop {
+        let loopPattern = arena.pattern(forStatement.pattern)
+        match loopPattern.kind {
+            .Binding(ident) => {
+                let varName = ident.name.view()
+                let rangeExpr = arena.expr(forStatement.iterable)
+                match rangeExpr.kind {
+                    .Binary(rangeBinary) => {
+                        let startText = contractTermText(arena, rangeBinary.left)
+                        let endText = contractTermText(arena, rangeBinary.right)
+                        if startText.len() > 0 && endText.len() > 0 {
+                            var lowerText = String.withCapacity(varName.len() + startText.len() + 5)
+                            lowerText.push(varName)
+                            lowerText.push(" >= ")
+                            lowerText.push(startText.view())
+                            addConditionTextFact(mut ctx, lowerText.view(), varName, "loop-range", span)
+                            var upperText = String.withCapacity(varName.len() + endText.len() + 5)
+                            upperText.push(varName)
+                            if rangeBinary.op == BinaryOperator.RangeInclusive {
+                                upperText.push(" <= ")
+                            } else {
+                                upperText.push(" < ")
+                            }
+                            upperText.push(endText.view())
+                            addConditionTextFact(mut ctx, upperText.view(), varName, "loop-range", span)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let bodyResult = state.lowerBlockToResultOnState(package,
+        arena,
+        mut ctx,
+        forStatement.body,
+        noHirType,
+    )
+    ctx.condFacts = move savedCondFacts
+    ctx.exclusiveLoopSources.truncate(exclusiveStart)
+    ctx.callBorrows.truncate(sharedStart)
+    ctxPopScope(mut ctx)
+    finishLoopMoves(mut state, mut ctx, .For, iterableResult.exprId, bodyResult.bodyId)
+    let popped = ctx.loopBreakTypes.pop()
+    let _ = ctx.loopLabels.pop()
+    let _ = ctx.loopSpans.pop()
+    let unitType = unitHirTypeId(mut state, span)
+    var hirExpr = state.hir.newExpr(span, unitType, .For)
+    hirExpr.lhs = iterableResult.exprId
+    hirExpr.fnId = iterator.nextFn
+    if mutableSequence {
+        hirExpr.access = .BorrowMutable
+    }
+    if mapLoop {
+        hirExpr.declId = iterableDecl
+    }
+    hirExpr.patternId = patternId
+    hirExpr.bodyId = bodyResult.bodyId
+    let exprId = state.hir.addExpr(hirExpr)
+    if iterator.nextFn != noHirFn {
+        ctx.effectExprs.push(exprId)
+    }
+    if nextInstance != noModule && !isGenericTemplateContext(state, ctx) {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(nextInstance)
+    }
+    statements.push(state.hir.makeStmt(span, .Expr, noHirPattern, false, unitType, exprId, false))
+}
+
+

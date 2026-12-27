@@ -1,0 +1,391 @@
+//! Daemon endpoint discovery, lockfile metadata, JSON helpers, and mailbox response codec.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use std.env
+use std.fs.{createDirAll, metadata, readToString, removeDirAll, removeFile, writeAtomic}
+use std.path.PathBuf
+use std.process.processId
+use std.time.SystemTime
+use zeno.cache.store.{cachedToolContentDigest, canonicalPathOrRaw}
+use zeno.cli.options.CliOptions
+use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.stableId.Digest256
+
+// ============================================================================
+// Endpoint discovery & daemon.lock metadata
+// ============================================================================
+
+pub fun daemonBaseDir() -> String {
+    match env.var("ZENO_DAEMON_DIR") {
+        Some(dir) => {
+            if dir.len() > 0 {
+                return canonicalPathOrRaw(dir.view())
+            }
+        }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(home) => {
+            if home.len() > 0 {
+                return pathJoin(home.view(), ".zeno/daemon")
+            }
+        }
+        None => {}
+    }
+    return canonicalPathOrRaw("out/.zeno-daemon")
+}
+
+pub fun envVarOrEmpty(name: Text) -> String {
+    match env.var(name) {
+        Some(v) => return move v
+        None => return String.empty()
+    }
+}
+
+pub fun envFlagOne(name: Text) -> Text {
+    let v = envVarOrEmpty(name)
+    return if v.view() == "1" { "1" } else { "0" }
+}
+
+pub fun absolutizePreservingSymlinks(path: Text) -> String {
+    if path.len() == 0 {
+        return String.empty()
+    }
+    let cwd = match env.currentDir() {
+        Ok(dir) => String.from(dir.asText())
+        Err(_) => String.empty()
+    }
+    if cwd.len() == 0 {
+        return String.from(PathBuf.fromNormalized(path).asText())
+    }
+    return String.from(PathBuf.fromNormalized(absolutizeAgainstCwd(path, cwd.view()).view()).asText())
+}
+
+/// Computes the global single-instance daemon endpoint directory keyed on
+/// `(compilerDigest, absCompilerBin, toolchainEnv)` so ONE `zeno-daemon`
+/// serves all workspaces for a given installed compiler / SDK while relocated
+/// SDK copies or workspace-symlinked compilers never collide on stdlib lookup.
+pub fun globalDaemonEndpointDir(compilerDigest: Text, compilerBin: Text) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_DAEMON_GLOBAL_V5")
+    d.updateField(compilerDigest)
+    d.updateField(absolutizePreservingSymlinks(compilerBin).view())
+    d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
+    d.updateField(envFlagOne("ZENO_STDLIB_FROM_SOURCE"))
+    d.updateField(envFlagOne("ZENO_EXPORT_TEMPLATES"))
+    d.updateField(envVarOrEmpty("ZENO_HOST_TRIPLE").view())
+    d.updateField(envVarOrEmpty("ZENO_EXTRA_LINK_FLAGS").view())
+    d.updateField(envVarOrEmpty("ZENO_CACHE_MAX_MB").view())
+    d.updateField(envVarOrEmpty("ZENO_DAEMON_BIN").view())
+    d.updateField(envVarOrEmpty("ZENO_BACKEND_WORKER").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_BACKEND").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_STATIC").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_MONO").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_TEST_BIN").view())
+    let key = d.finishHex()
+    let base = daemonBaseDir()
+    var name = String.from("daemon_")
+    name.push(key.view().slice(0, 16))
+    return pathJoin(base.view(), name.view())
+}
+
+/// Computes a deterministic per-workspace endpoint directory (used by unit tests
+/// and isolated workspace identity checks).
+pub fun daemonEndpointDir(
+    workspaceRoot: Text,
+    compilerDigest: Text,
+    cacheDirOverride: Text,
+) -> String {
+    let canonWs = canonicalPathOrRaw(workspaceRoot)
+    let canonCache = if cacheDirOverride.len() > 0 {
+        canonicalPathOrRaw(cacheDirOverride)
+    } else {
+        String.empty()
+    }
+    var d = Digest256.new()
+    d.updateField("ZENOD_ENDPOINT_V2")
+    d.updateField(canonWs.view())
+    d.updateField(compilerDigest)
+    d.updateField(canonCache.view())
+    d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
+    d.updateField(envVarOrEmpty("ZENO_STDLIB_FROM_SOURCE").view())
+    d.updateField(envVarOrEmpty("ZENO_DAEMON_BIN").view())
+    d.updateField(envVarOrEmpty("ZENO_BACKEND_WORKER").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
+    d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_BACKEND").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_STATIC").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_DEV_MONO").view())
+    d.updateField(envVarOrEmpty("ZENO_DEBUG_TEST_BIN").view())
+    let key = d.finishHex()
+    let base = daemonBaseDir()
+    return pathJoin(base.view(), key.view().slice(0, 16))
+}
+
+pub fun readDaemonLockPid(endpointDir: Text) -> U64 {
+    return readDaemonLock(endpointDir).pid
+}
+
+pub fun clearStaleDaemonLeader(endpointDir: Text) {
+    let _ = removeFile(daemonLockPath(endpointDir).view())
+    let _ = removeDirAll(daemonLeaderDir(endpointDir).view())
+}
+
+pub fun daemonLeaderDir(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "leader.d")
+}
+
+pub fun isPathAbsoluteText(path: Text) -> Bool {
+    if path.len() == 0 {
+        return false
+    }
+    if path.byteAt(0) == 47 || path.byteAt(0) == 92 {
+        return true
+    }
+    if path.len() >= 2 && path.byteAt(1) == 58 {
+        return true
+    }
+    return false
+}
+
+pub fun absolutizeAgainstCwd(path: Text, cwd: Text) -> String {
+    if path.len() == 0 || isPathAbsoluteText(path) || cwd.len() == 0 {
+        return String.from(path)
+    }
+    return pathJoin(cwd, path)
+}
+
+pub fun daemonLockPath(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "daemon.lock")
+}
+
+pub fun daemonInboxDir(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "inbox")
+}
+
+pub fun daemonOutboxDir(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "outbox")
+}
+
+pub fun resolveCompilerDigestForDaemon(options: CliOptions) -> String {
+    if options.programPath.len() == 0 {
+        return String.from("dev")
+    }
+    let layout = resolveCacheLayoutForOptions(options)
+    let cacheDir: Text = if layout.queryRoot.len() > 0 {
+        layout.queryRoot.view()
+    } else {
+        layout.buildRoot.view()
+    }
+    if cacheDir.len() > 0 {
+        let dig = cachedToolContentDigest(cacheDir, options.programPath.view())
+        if dig.len() > 0 {
+            return move dig
+        }
+    }
+    var d = Digest256.new()
+    d.updateField("ZENOD_PROG_FALLBACK")
+    d.updateField(canonicalPathOrRaw(options.programPath.view()).view())
+    return d.finishHex()
+}
+
+pub struct DaemonLockInfo {
+    pub valid: Bool
+    pub pid: U64
+    pub workspace: String
+    pub compilerDigest: String
+    pub heartbeatUnixSecs: U64
+    pub revision: U64
+    pub requestsServed: U64
+}
+
+pub fun emptyLockInfo() -> DaemonLockInfo {
+    return DaemonLockInfo {
+        valid: false,
+        pid: 0,
+        workspace: String.empty(),
+        compilerDigest: String.empty(),
+        heartbeatUnixSecs: 0,
+        revision: 0,
+        requestsServed: 0,
+    }
+}
+
+pub fun jsonTextField(value: JsonValue, key: Text) -> Option<String> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    match obj.at(idx).asString() {
+        Some(s) => return Some(String.from(s))
+        None => return None
+    }
+}
+
+pub fun jsonU64Field(value: JsonValue, key: Text) -> Option<U64> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    return obj.at(idx).asU64()
+}
+
+pub fun jsonI64Field(value: JsonValue, key: Text) -> Option<I64> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    return obj.at(idx).asI64()
+}
+
+pub fun jsonBoolField(value: JsonValue, key: Text) -> Option<Bool> {
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return None
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return None
+    }
+    return obj.at(idx).asBool()
+}
+
+pub fun jsonStringArrayField(value: JsonValue, key: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(0)
+    let obj = match value.asObject() {
+        Some(o) => o
+        None => return move out
+    }
+    let idx = match obj.indexOf(key) {
+        Some(i) => i
+        None => return move out
+    }
+    match obj.at(idx).asArray() {
+        Some(arr) => {
+            for i in 0..arr.len() {
+                match arr.at(i).asString() {
+                    Some(s) => out.push(String.from(s))
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return move out
+}
+
+pub fun readDaemonLock(endpointDir: Text) -> DaemonLockInfo {
+    let lockFile = daemonLockPath(endpointDir)
+    let text = match readToString(lockFile.view()) {
+        Ok(s) => move s
+        Err(_) => return emptyLockInfo()
+    }
+    let val = match parseJson(text.view()) {
+        Ok(v) => move v
+        Err(_) => return emptyLockInfo()
+    }
+    let pid = jsonU64Field(val, "pid").unwrapOr(0)
+    let ws = jsonTextField(val, "workspace").unwrapOr(String.empty())
+    let dig = jsonTextField(val, "compilerDigest").unwrapOr(String.empty())
+    let hb = jsonU64Field(val, "heartbeatUnixSecs").unwrapOr(0)
+    let rev = jsonU64Field(val, "revision").unwrapOr(0)
+    let reqs = jsonU64Field(val, "requestsServed").unwrapOr(0)
+    return DaemonLockInfo {
+        valid: pid > 0 && hb > 0,
+        pid: pid,
+        workspace: move ws,
+        compilerDigest: move dig,
+        heartbeatUnixSecs: hb,
+        revision: rev,
+        requestsServed: reqs,
+    }
+}
+
+pub fun isLockAlive(info: DaemonLockInfo, expectedDigest: Text) -> Bool {
+    if !info.valid {
+        return false
+    }
+    if expectedDigest.len() > 0 && info.compilerDigest.view() != expectedDigest {
+        return false
+    }
+    let now = SystemTime.now().unixSecs()
+    if now >= info.heartbeatUnixSecs && (now - info.heartbeatUnixSecs) > 8 {
+        return false
+    }
+    return true
+}
+
+pub fun writeDaemonLock(
+    endpointDir: Text,
+    workspace: Text,
+    compilerDigest: Text,
+    revision: U64,
+    requestsServed: U64,
+    watchedCount: USize,
+    residentFiles: USize,
+    residentMods: USize,
+    prewarmRuns: U64,
+    memBudgetMb: U64,
+) {
+    let _ = createDirAll(endpointDir)
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putU64("pid", processId())
+    w.putString("workspace", workspace)
+    w.putString("compilerDigest", compilerDigest)
+    w.putU64("heartbeatUnixSecs", SystemTime.now().unixSecs())
+    w.putU64("revision", revision)
+    w.putU64("requestsServed", requestsServed)
+    w.putU64("watchedFiles", watchedCount as U64)
+    w.putU64("residentFileSummaries", residentFiles as U64)
+    w.putU64("residentModuleSummaries", residentMods as U64)
+    w.putU64("prewarmRuns", prewarmRuns)
+    w.putU64("memBudgetMb", memBudgetMb)
+    w.endObject()
+    let lockText = w.finish()
+    let lockFile = daemonLockPath(endpointDir)
+    let _ = writeAtomic(lockFile.view(), lockText.asBytes())
+}
+
+
+// ============================================================================
+// Transport 2: Cross-Platform Atomic Mailbox Server & Client
+// ============================================================================
+
+pub fun encodeMailboxResponse(
+    reqId: Text,
+    exitCode: I32,
+    revision: U64,
+    stdoutText: Text,
+    stderrText: Text,
+    reason: Text,
+) -> String {
+    var w = JsonTextWriter.compact(256 + stdoutText.len() + stderrText.len())
+    w.beginObject()
+    w.putString("id", reqId)
+    w.putI64("status", exitCode as I64)
+    w.putU64("revision", revision)
+    w.putString("stdout", stdoutText)
+    w.putString("stderr", stderrText)
+    if reason.len() > 0 {
+        w.putString("reason", reason)
+    }
+    w.endObject()
+    return w.finish()
+}
+

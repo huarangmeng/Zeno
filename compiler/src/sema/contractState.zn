@@ -1,0 +1,1153 @@
+//! Contract call-site collection, alias tracking, and mutation-driven fact invalidation.
+
+use zeno.ast.{
+    AccessMode,
+    AstArena,
+    BlockId,
+    NodeId,
+    StmtId,
+    noBlock,
+    noNode,
+    noStmt,
+}
+use zeno.hir.{
+    HirAccessMode,
+    HirAnnotationKind,
+    HirBodyId,
+    HirExprId,
+    HirExprKind,
+    HirFnId,
+    ModuleId,
+    noHirBody,
+    noHirExpr,
+    noHirFn,
+}
+use zeno.sema.contractFacts.{
+    ContractConsts,
+    ContractFact,
+    ContractRule,
+    appendFacts,
+    contractTermText,
+    factEntailed,
+    substituteConstantsFact,
+    substituteNamesSimultaneous,
+}
+use zeno.sema.state.{FnMeta, SemaState}
+use zeno.sema.contractParse.{
+    applyContractRules,
+    constsForMeta,
+    containsContractFact,
+    findCalleeFnMeta,
+    parseRuleText,
+}
+
+
+pub struct ContractCallSite {
+    pub beginByte: USize
+    pub endByte: USize
+    pub fnId: HirFnId
+    pub mutatedNames: Vec<String>
+}
+
+pub fun hirAccessMutates(access: HirAccessMode) -> Bool {
+    return access == HirAccessMode.Write || access == HirAccessMode.ReadWrite ||
+        access == HirAccessMode.Move
+}
+
+pub fun hirPlaceText(
+    state: SemaState, fnId: HirFnId, exprId: HirExprId, depth: USize,
+) -> String {
+    if depth > 64 || exprId == noHirExpr || (exprId as USize) >= state.hir.exprCount() {
+        return String.empty()
+    }
+    let expr = state.hir.expr(exprId)
+    match expr.kind {
+        .Local => {
+            if (fnId as USize) < state.hir.functionCount() &&
+                (expr.localId as USize) < state.hir.function(fnId).locals.len() {
+                return String.from(state.hir.function(fnId).locals.at(expr.localId as USize).name.view())
+            }
+            return String.empty()
+        }
+        .Field => {
+            let base = hirPlaceText(state, fnId, expr.lhs, depth + 1)
+            if base.len() == 0 {
+                return String.empty()
+            }
+            let fName = state.hir.resolveSymbol(expr.nameId)
+            var out = String.withCapacity(base.len() + 1 + fName.len())
+            out.push(base.view())
+            out.pushChar('.')
+            out.push(fName)
+            return move out
+        }
+        .Index => return hirPlaceText(state, fnId, expr.lhs, depth + 1)
+        .Borrow | .Cast | .Unary => return hirPlaceText(state, fnId, expr.lhs, depth + 1)
+        _ => return String.empty()
+    }
+    return String.empty()
+}
+
+pub fun collectHirMutatedPlace(
+    state: SemaState, fnId: HirFnId, exprId: HirExprId, depth: USize, mut names: Vec<String>,
+) {
+    if depth > 64 || exprId == noHirExpr || (exprId as USize) >= state.hir.exprCount() {
+        return
+    }
+    let expr = state.hir.expr(exprId)
+    var isPlace = false
+    match expr.kind {
+        .Local | .Field | .Index | .Borrow | .Cast | .Unary => {
+            isPlace = true
+        }
+        _ => {}
+    }
+    if !isPlace {
+        return
+    }
+    let text = hirPlaceText(state, fnId, exprId, 0)
+    if text.len() > 0 {
+        appendUniqueMutation(mut names, text.view())
+    }
+}
+
+pub fun appendHirCallSite(
+    state: SemaState, ownerFnId: HirFnId, fnId: HirFnId, exprId: HirExprId,
+    mut sites: Vec<ContractCallSite>,
+) {
+    if fnId == noHirFn || (fnId as USize) >= state.fnMetaCount() {
+        return
+    }
+    let expr = state.hir.expr(exprId)
+    let meta = state.fnMetaAt(fnId)
+    var names = Vec::<String>.withCapacity(4)
+    let hasSelf = meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self"
+    if hasSelf && expr.lhs != noHirExpr && hirAccessMutates(meta.receiverAccess) {
+        collectHirMutatedPlace(state, ownerFnId, expr.lhs, 0, mut names)
+    }
+    var paramOffset: USize = 0
+    if hasSelf {
+        paramOffset = 1
+    }
+    let argCount = state.hir.exprArgCount(exprId)
+    for ai in 0..argCount {
+        let pi = ai + paramOffset
+        if pi < meta.paramAccess.len() && hirAccessMutates(meta.paramAccess.at(pi)) {
+            collectHirMutatedPlace(state, ownerFnId, state.hir.exprArgAt(exprId, ai), 0, mut names)
+        }
+    }
+    let exprSpan = state.hir.spanOf(expr.spanId)
+    sites.push(ContractCallSite {
+        beginByte: exprSpan.begin.byte,
+        endByte: exprSpan.end.byte,
+        fnId: fnId,
+        mutatedNames: move names,
+    })
+}
+
+pub fun collectHirBodyCallSites(
+    state: SemaState, fnId: HirFnId, bodyId: HirBodyId, depth: USize,
+    mut sites: Vec<ContractCallSite>,
+) {
+    if depth > 128 || bodyId == noHirBody || (bodyId as USize) >= state.hir.bodyCount() {
+        return
+    }
+    let body = state.hir.body(bodyId)
+    let stmtCount = body.stmtCount()
+    for si in 0..stmtCount {
+        let statement = state.hir.bodyStmtAt(bodyId, si)
+        if statement.expr != noHirExpr {
+            collectHirExprCallSites(state, fnId, statement.expr, depth + 1, mut sites)
+        }
+    }
+    if body.hasTail && body.tailExpr != noHirExpr {
+        collectHirExprCallSites(state, fnId, body.tailExpr, depth + 1, mut sites)
+    }
+}
+
+pub fun collectHirExprCallSites(
+    state: SemaState, fnId: HirFnId, exprId: HirExprId, depth: USize,
+    mut sites: Vec<ContractCallSite>,
+) {
+    if depth > 128 || exprId == noHirExpr || (exprId as USize) >= state.hir.exprCount() {
+        return
+    }
+    let expr = state.hir.expr(exprId)
+    if expr.kind == HirExprKind.Call && expr.fnId != noHirFn {
+        appendHirCallSite(state, fnId, expr.fnId, exprId, mut sites)
+    }
+    if expr.lhs != noHirExpr {
+        collectHirExprCallSites(state, fnId, expr.lhs, depth + 1, mut sites)
+    }
+    if expr.rhs != noHirExpr {
+        collectHirExprCallSites(state, fnId, expr.rhs, depth + 1, mut sites)
+    }
+    let argCount = state.hir.exprArgCount(exprId)
+    for ai in 0..argCount {
+        collectHirExprCallSites(state, fnId, state.hir.exprArgAt(exprId, ai), depth + 1, mut sites)
+    }
+    let armCount = state.hir.exprArmCount(exprId)
+    for ai in 0..armCount {
+        let arm = state.hir.exprArmAt(exprId, ai)
+        if arm.hasGuard && arm.guardExpr != noHirExpr {
+            collectHirExprCallSites(state, fnId, arm.guardExpr, depth + 1, mut sites)
+        }
+        if arm.body != noHirBody {
+            collectHirBodyCallSites(state, fnId, arm.body, depth + 1, mut sites)
+        }
+    }
+    if expr.bodyId != noHirBody {
+        collectHirBodyCallSites(state, fnId, expr.bodyId, depth + 1, mut sites)
+    }
+    if expr.elseBodyId != noHirBody {
+        collectHirBodyCallSites(state, fnId, expr.elseBodyId, depth + 1, mut sites)
+    }
+}
+
+pub fun collectFunctionCallSites(state: SemaState, meta: FnMeta) -> Vec<ContractCallSite> {
+    var sites = Vec::<ContractCallSite>.withCapacity(4)
+    if meta.bodyId != noHirBody && (meta.bodyId as USize) < state.hir.bodyCount() {
+        collectHirBodyCallSites(state, meta.fnId, meta.bodyId, 0, mut sites)
+    }
+    return move sites
+}
+
+pub fun findCallSiteFnId(calls: Vec<ContractCallSite>, arena: AstArena, nodeId: NodeId) -> Option<HirFnId> {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return None
+    }
+    let span = arena.exprs.at(nodeId).span
+    for i in 0..calls.len() {
+        let site = calls.at(i)
+        if site.beginByte == span.begin.byte && site.endByte == span.end.byte {
+            return Some(site.fnId)
+        }
+    }
+    return None
+}
+
+pub fun appendCallSiteMutationNames(
+    calls: Vec<ContractCallSite>, arena: AstArena, nodeId: NodeId, mut names: Vec<String>,
+) {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return
+    }
+    let span = arena.exprs.at(nodeId).span
+    for i in 0..calls.len() {
+        let site = calls.at(i)
+        if site.beginByte == span.begin.byte && site.endByte == span.end.byte {
+            for ni in 0..site.mutatedNames.len() {
+                appendUniqueMutation(mut names, site.mutatedNames.at(ni).view())
+            }
+        }
+    }
+}
+
+pub fun contractCallArgumentText(arena: AstArena, nodeId: NodeId) -> String {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return String.empty()
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Paren(operand) => return contractCallArgumentText(arena, operand.operand)
+        .Access(accessExpr) => return contractCallArgumentText(arena, accessExpr.place)
+        _ => return contractTermText(arena, nodeId)
+    }
+    return String.empty()
+}
+
+pub fun collectCallRules(
+    state: SemaState,
+    consts: ContractConsts,
+    arena: AstArena,
+    moduleId: ModuleId,
+    calls: Vec<ContractCallSite>,
+    exprNode: NodeId,
+    resultTerm: Text,
+    mut rules: Vec<ContractRule>,
+) {
+    if exprNode == noNode || exprNode >= arena.exprs.len() {
+        return
+    }
+    let expression = arena.expr(exprNode)
+    match expression.kind {
+        .Paren(operand) => {
+            collectCallRules(
+                state, consts, arena, moduleId, calls, operand.operand, resultTerm, mut rules,
+            )
+            return
+        }
+        .Call(call) => {
+            var fnId: HirFnId = noHirFn
+            match findCallSiteFnId(calls, arena, exprNode) {
+                Some(found) => {
+                    fnId = found
+                }
+                None => {}
+            }
+            if fnId == noHirFn {
+                let calleeExpr = arena.expr(call.callee)
+                match calleeExpr.kind {
+                    .Name(name) => {
+                        fnId = findCalleeFnMeta(state, moduleId, name.name.view())
+                    }
+                    _ => {
+                        return
+                    }
+                }
+            }
+            if fnId == noHirFn || (fnId as USize) >= state.fnMetaCount() {
+                return
+            }
+            let meta = state.fnMetaAt(U32.truncate(fnId as U64))
+            var paramOffset: USize = 0
+            let hasSelf = meta.paramNames.len() > 0 && meta.paramNames.at(0).view() == "self"
+            var receiverTerm = String.empty()
+            let calleeExpr = arena.expr(call.callee)
+            if hasSelf {
+                paramOffset = 1
+                match calleeExpr.kind {
+                    .Field(field) => {
+                        receiverTerm = contractCallArgumentText(arena, field.object)
+                    }
+                    _ => {}
+                }
+                if receiverTerm.len() == 0 {
+                    return
+                }
+            }
+            let argCount = call.arguments.len()
+            let paramCount = if meta.paramNames.len() > paramOffset {
+                meta.paramNames.len() - paramOffset
+            } else {
+                0
+            }
+            if argCount != paramCount {
+                return
+            }
+            var argTexts = Vec::<String>.withCapacity(argCount)
+            for i in 0..argCount {
+                var text = contractCallArgumentText(arena, call.arguments.at(i))
+                if text.len() == 0 {
+                    return
+                }
+                argTexts.push(move text)
+            }
+            let calleeConsts = constsForMeta(state, meta)
+            var subNames = Vec::<String>.withCapacity(argCount + 2)
+            var subValues = Vec::<String>.withCapacity(argCount + 2)
+            if hasSelf {
+                subNames.push(String.from("self"))
+                subValues.push(String.from(receiverTerm.view()))
+            }
+            for pi in paramOffset..meta.paramNames.len() {
+                let argIndex = pi - paramOffset
+                if argIndex < argTexts.len() {
+                    subNames.push(String.from(meta.paramNames.at(pi).view()))
+                    subValues.push(String.from(argTexts.at(argIndex).view()))
+                }
+            }
+            if resultTerm.len() > 0 {
+                subNames.push(String.from("result"))
+                subValues.push(String.from(resultTerm))
+            }
+            for ai in 0..meta.annotations.len() {
+                let annItem = meta.annotations.at(ai)
+                if annItem.kind != HirAnnotationKind.Ensures {
+                    continue
+                }
+                for a in 0..annItem.arguments.len() {
+                    var antecedent = Vec::<ContractFact>.withCapacity(2)
+                    var consequent = Vec::<ContractFact>.withCapacity(2)
+                    parseRuleText(annItem.arguments.at(a).view(), mut antecedent, mut consequent)
+                    if consequent.len() == 0 {
+                        continue
+                    }
+                    var subAntecedent = Vec::<ContractFact>.withCapacity(antecedent.len())
+                    for fi in 0..antecedent.len() {
+                        var fact = ContractFact {
+                            lhs: String.from(antecedent.at(fi).lhs.view()),
+                            op: antecedent.at(fi).op,
+                            rhs: String.from(antecedent.at(fi).rhs.view()),
+                        }
+                        fact = substituteConstantsFact(fact, calleeConsts)
+                        fact = substituteNamesSimultaneous(fact, subNames, subValues)
+                        fact = substituteConstantsFact(fact, consts)
+                        subAntecedent.push(move fact)
+                    }
+                    var subConsequent = Vec::<ContractFact>.withCapacity(consequent.len())
+                    for ci in 0..consequent.len() {
+                        var fact = ContractFact {
+                            lhs: String.from(consequent.at(ci).lhs.view()),
+                            op: consequent.at(ci).op,
+                            rhs: String.from(consequent.at(ci).rhs.view()),
+                        }
+                        fact = substituteConstantsFact(fact, calleeConsts)
+                        fact = substituteNamesSimultaneous(fact, subNames, subValues)
+                        fact = substituteConstantsFact(fact, consts)
+                        subConsequent.push(move fact)
+                    }
+                    rules.push(ContractRule {
+                        antecedent: move subAntecedent,
+                        consequent: move subConsequent,
+                    })
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fun appendRuleCopy(mut target: Vec<ContractRule>, rule: ContractRule) {
+    var antecedent = Vec::<ContractFact>.withCapacity(rule.antecedent.len())
+    appendFacts(mut antecedent, rule.antecedent)
+    var consequent = Vec::<ContractFact>.withCapacity(rule.consequent.len())
+    appendFacts(mut consequent, rule.consequent)
+    target.push(ContractRule { antecedent: move antecedent, consequent: move consequent })
+}
+
+pub fun buildPreCallAssumptions(
+    conditions: Vec<ContractFact>, postFacts: Vec<ContractFact>, rules: Vec<ContractRule>,
+) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(conditions.len() + postFacts.len())
+    appendFacts(mut out, conditions)
+    appendFacts(mut out, postFacts)
+    applyContractRules(mut out, rules)
+    return move out
+}
+
+pub fun applyCallEnsuresRules(
+    state: SemaState,
+    consts: ContractConsts,
+    arena: AstArena,
+    moduleId: ModuleId,
+    calls: Vec<ContractCallSite>,
+    exprNode: NodeId,
+    resultTerm: Text,
+    preAssumptions: Vec<ContractFact>,
+    mut rules: Vec<ContractRule>,
+) {
+    var callRules = Vec::<ContractRule>.withCapacity(2)
+    collectCallRules(
+        state, consts, arena, moduleId, calls, exprNode, resultTerm, mut callRules,
+    )
+    for ri in 0..callRules.len() {
+        let rule = callRules.at(ri)
+        var antecedentsHold = true
+        for ai in 0..rule.antecedent.len() {
+            if !factEntailed(preAssumptions, rule.antecedent.at(ai)) {
+                antecedentsHold = false
+                break
+            }
+        }
+        if antecedentsHold {
+            var derived = Vec::<ContractFact>.withCapacity(rule.consequent.len())
+            for ci in 0..rule.consequent.len() {
+                let fact = rule.consequent.at(ci)
+                if resultTerm.len() == 0 &&
+                    (fact.lhs.view().contains("result") || fact.rhs.view().contains("result")) {
+                    continue
+                }
+                derived.push(ContractFact {
+                    lhs: String.from(fact.lhs.view()),
+                    op: fact.op,
+                    rhs: String.from(fact.rhs.view()),
+                })
+            }
+            if derived.len() > 0 {
+                rules.push(ContractRule {
+                    antecedent: Vec::<ContractFact>.withCapacity(0),
+                    consequent: move derived,
+                })
+            }
+        }
+        appendRuleCopy(mut rules, rule)
+    }
+}
+
+pub struct ContractAlias {
+    pub name: String
+    pub expr: String
+}
+
+pub fun copyAliasList(source: Vec<ContractAlias>) -> Vec<ContractAlias> {
+    var out = Vec::<ContractAlias>.withCapacity(source.len())
+    for i in 0..source.len() {
+        out.push(ContractAlias {
+            name: String.from(source.at(i).name.view()),
+            expr: String.from(source.at(i).expr.view()),
+        })
+    }
+    return move out
+}
+
+pub fun isSimpleIdentifierTerm(text: Text) -> Bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        let byte = text.byteAt(i)
+        let valid = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+            byte == 95 || (i > 0 && byte >= 48 && byte <= 57)
+        if !valid {
+            return false
+        }
+    }
+    return true
+}
+
+pub fun isContractIdentByte(byte: U8) -> Bool {
+    return (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) || byte == 95
+}
+
+pub fun lookupAlias(name: Text, aliases: Vec<ContractAlias>) -> Option<String> {
+    var i = aliases.len()
+    while i > 0 {
+        i -= 1
+        if aliases.at(i).name.view() == name {
+            return Some(String.from(aliases.at(i).expr.view()))
+        }
+    }
+    return None
+}
+
+pub fun substituteAliasTokens(text: Text, aliases: Vec<ContractAlias>) -> String {
+    if text.len() == 0 || aliases.len() == 0 {
+        return String.from(text)
+    }
+    var out = String.withCapacity(text.len() + 8)
+    var i: USize = 0
+    while i < text.len() {
+        let byte = text.byteAt(i)
+        let prevIdent = i > 0 && isContractIdentByte(text.byteAt(i - 1))
+        if byte == 111 && !prevIdent && i + 4 <= text.len() &&
+            text.byteAt(i + 1) == 108 && text.byteAt(i + 2) == 100 &&
+            text.byteAt(i + 3) == 40 {
+            var depth: I32 = 0
+            var j = i + 3
+            var endPos = text.len()
+            while j < text.len() {
+                let b = text.byteAt(j)
+                if b == 40 {
+                    depth += 1
+                } else if b == 41 {
+                    depth -= 1
+                    if depth == 0 {
+                        endPos = j + 1
+                        break
+                    }
+                }
+                j += 1
+            }
+            out.push(text.slice(i, endPos))
+            i = endPos
+            continue
+        }
+        let isStart = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+        if !isStart {
+            out.push(text.slice(i, i + 1))
+            i += 1
+            continue
+        }
+        var end = i + 1
+        while end < text.len() && isContractIdentByte(text.byteAt(end)) {
+            end += 1
+        }
+        let prevDot = i > 0 && text.byteAt(i - 1) == 46
+        let nextParen = end < text.len() && text.byteAt(end) == 40
+        let token = text.slice(i, end)
+        if !prevDot && !nextParen {
+            match lookupAlias(token, aliases) {
+                Some(_) => out.push(resolveAliasTerm(token, aliases).view()),
+                None => out.push(token),
+            }
+        } else {
+            out.push(token)
+        }
+        i = end
+    }
+    return move out
+}
+
+pub fun resolveAliasTerm(term: Text, aliases: Vec<ContractAlias>) -> String {
+    var current = String.from(term)
+    if current.len() == 0 || aliases.len() == 0 {
+        return move current
+    }
+    for _ in 0..8 {
+        match lookupAlias(current.view(), aliases) {
+            Some(value) => {
+                current = move value
+                continue
+            }
+            None => {}
+        }
+        if isSimpleIdentifierTerm(current.view()) {
+            break
+        }
+        let expanded = substituteAliasTokens(current.view(), aliases)
+        if expanded.view() == current.view() {
+            break
+        }
+        current = move expanded
+    }
+    return move current
+}
+
+pub fun setAlias(aliases: Vec<ContractAlias>, name: Text, expr: Text) -> Vec<ContractAlias> {
+    var out = Vec::<ContractAlias>.withCapacity(aliases.len() + 1)
+    for i in 0..aliases.len() {
+        if aliases.at(i).name.view() != name {
+            out.push(ContractAlias {
+                name: String.from(aliases.at(i).name.view()),
+                expr: String.from(aliases.at(i).expr.view()),
+            })
+        }
+    }
+    out.push(ContractAlias {
+        name: String.from(name),
+        expr: String.from(expr),
+    })
+    return move out
+}
+
+pub fun textMentionsContractToken(text: Text, token: Text) -> Bool {
+    if token.len() == 0 || text.len() < token.len() {
+        return false
+    }
+    var i: USize = 0
+    while i + token.len() <= text.len() {
+        var matched = true
+        for j in 0..token.len() {
+            if text.byteAt(i + j) != token.byteAt(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let beforeOk = i == 0 || !isContractIdentByte(text.byteAt(i - 1))
+            let afterPos = i + token.len()
+            let afterOk = afterPos >= text.len() || !isContractIdentByte(text.byteAt(afterPos))
+            if beforeOk && afterOk {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fun copyFactList(source: Vec<ContractFact>) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(source.len())
+    appendFacts(mut out, source)
+    return move out
+}
+
+pub fun invalidateFactsMentioning(
+    facts: Vec<ContractFact>, target: Text,
+) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(facts.len())
+    for i in 0..facts.len() {
+        let fact = facts.at(i)
+        if textMentionsContractToken(fact.lhs.view(), target) ||
+            textMentionsContractToken(fact.rhs.view(), target) {
+            continue
+        }
+        out.push(ContractFact {
+            lhs: String.from(fact.lhs.view()),
+            op: fact.op,
+            rhs: String.from(fact.rhs.view()),
+        })
+    }
+    return move out
+}
+
+pub fun sameContractFact(a: ContractFact, b: ContractFact) -> Bool {
+    return a.lhs.view() == b.lhs.view() && a.op == b.op && a.rhs.view() == b.rhs.view()
+}
+
+pub fun intersectFactLists(
+    left: Vec<ContractFact>, right: Vec<ContractFact>,
+) -> Vec<ContractFact> {
+    var out = Vec::<ContractFact>.withCapacity(left.len())
+    for i in 0..left.len() {
+        var found = false
+        for j in 0..right.len() {
+            if sameContractFact(left.at(i), right.at(j)) {
+                found = true
+                break
+            }
+        }
+        if found && !containsContractFact(out, left.at(i)) {
+            out.push(ContractFact {
+                lhs: String.from(left.at(i).lhs.view()),
+                op: left.at(i).op,
+                rhs: String.from(left.at(i).rhs.view()),
+            })
+        }
+    }
+    return move out
+}
+
+pub fun sameContractRule(left: ContractRule, right: ContractRule) -> Bool {
+    if left.antecedent.len() != right.antecedent.len() ||
+        left.consequent.len() != right.consequent.len() {
+        return false
+    }
+    for i in 0..left.antecedent.len() {
+        if !sameContractFact(left.antecedent.at(i), right.antecedent.at(i)) {
+            return false
+        }
+    }
+    for i in 0..left.consequent.len() {
+        if !sameContractFact(left.consequent.at(i), right.consequent.at(i)) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fun intersectRuleLists(
+    left: Vec<ContractRule>, right: Vec<ContractRule>,
+) -> Vec<ContractRule> {
+    var out = Vec::<ContractRule>.withCapacity(left.len())
+    for i in 0..left.len() {
+        var found = false
+        for j in 0..right.len() {
+            if sameContractRule(left.at(i), right.at(j)) {
+                found = true
+                break
+            }
+        }
+        if found {
+            let rule = left.at(i)
+            var antecedent = Vec::<ContractFact>.withCapacity(rule.antecedent.len())
+            appendFacts(mut antecedent, rule.antecedent)
+            var consequent = Vec::<ContractFact>.withCapacity(rule.consequent.len())
+            appendFacts(mut consequent, rule.consequent)
+            out.push(ContractRule { antecedent: move antecedent, consequent: move consequent })
+        }
+    }
+    return move out
+}
+
+pub fun mergeAliasLists(
+    left: Vec<ContractAlias>, right: Vec<ContractAlias>,
+) -> Vec<ContractAlias> {
+    var out = Vec::<ContractAlias>.withCapacity(left.len())
+    for i in 0..left.len() {
+        let alias = left.at(i)
+        var same = false
+        for j in 0..right.len() {
+            if right.at(j).name.view() == alias.name.view() &&
+                right.at(j).expr.view() == alias.expr.view() {
+                same = true
+                break
+            }
+        }
+        if same {
+            out.push(ContractAlias {
+                name: String.from(alias.name.view()),
+                expr: String.from(alias.expr.view()),
+            })
+        }
+    }
+    return move out
+}
+
+pub fun appendUniqueMutation(mut names: Vec<String>, name: Text) {
+    if name.len() == 0 {
+        return
+    }
+    for i in 0..names.len() {
+        if names.at(i).view() == name {
+            return
+        }
+    }
+    names.push(String.from(name))
+}
+
+pub fun mutationNamesContain(names: Vec<String>, name: Text) -> Bool {
+    for i in 0..names.len() {
+        if names.at(i).view() == name {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun collectMutationTargetNames(arena: AstArena, nodeId: NodeId, mut names: Vec<String>) {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Paren(operand) => {
+            collectMutationTargetNames(arena, operand.operand, mut names)
+        }
+        .Name(name) => {
+            appendUniqueMutation(mut names, name.name.view())
+        }
+        .Field(field) => {
+            let full = contractTermText(arena, nodeId)
+            if full.len() > 0 {
+                appendUniqueMutation(mut names, full.view())
+            }
+            collectMutationTargetNames(arena, field.object, mut names)
+        }
+        .Index(indexExpr) => {
+            let base = contractTermText(arena, indexExpr.object)
+            if base.len() > 0 {
+                appendUniqueMutation(mut names, base.view())
+            }
+            collectMutationTargetNames(arena, indexExpr.object, mut names)
+        }
+        .Unary(unary) => {
+            collectMutationTargetNames(arena, unary.operand, mut names)
+        }
+        _ => {}
+    }
+}
+
+pub fun collectMutationsInExpr(
+    calls: Vec<ContractCallSite>, arena: AstArena, nodeId: NodeId, includeAccess: Bool,
+    mut names: Vec<String>,
+) {
+    if nodeId == noNode || nodeId >= arena.exprs.len() {
+        return
+    }
+    let expression = arena.exprs.at(nodeId)
+    match expression.kind {
+        .Paren(operand) => collectMutationsInExpr(
+            calls, arena, operand.operand, includeAccess, mut names,
+        )
+        .Tuple(list) => {
+            for i in 0..list.items.len() {
+                collectMutationsInExpr(calls, arena, list.items.at(i), includeAccess, mut names)
+            }
+        }
+        .Array(list) => {
+            for i in 0..list.items.len() {
+                collectMutationsInExpr(calls, arena, list.items.at(i), includeAccess, mut names)
+            }
+        }
+        .Call(call) => {
+            appendCallSiteMutationNames(calls, arena, nodeId, mut names)
+            collectMutationsInExpr(calls, arena, call.callee, includeAccess, mut names)
+            for i in 0..call.arguments.len() {
+                collectMutationsInExpr(
+                    calls, arena, call.arguments.at(i), includeAccess, mut names,
+                )
+            }
+        }
+        .Field(field) => collectMutationsInExpr(
+            calls, arena, field.object, includeAccess, mut names,
+        )
+        .Index(indexExpr) => {
+            collectMutationsInExpr(calls, arena, indexExpr.object, includeAccess, mut names)
+            collectMutationsInExpr(calls, arena, indexExpr.index, includeAccess, mut names)
+        }
+        .Try(operand) => collectMutationsInExpr(
+            calls, arena, operand.operand, includeAccess, mut names,
+        )
+        .Cast(cast) => collectMutationsInExpr(
+            calls, arena, cast.operand, includeAccess, mut names,
+        )
+        .Unary(unary) => collectMutationsInExpr(
+            calls, arena, unary.operand, includeAccess, mut names,
+        )
+        .Binary(binary) => {
+            collectMutationsInExpr(calls, arena, binary.left, includeAccess, mut names)
+            collectMutationsInExpr(calls, arena, binary.right, includeAccess, mut names)
+        }
+        .Is(isExpr) => collectMutationsInExpr(
+            calls, arena, isExpr.expression, includeAccess, mut names,
+        )
+        .Await(operand) => collectMutationsInExpr(
+            calls, arena, operand.operand, includeAccess, mut names,
+        )
+        .Access(accessExpr) => {
+            if includeAccess &&
+                (accessExpr.access == AccessMode.Mut || accessExpr.access == AccessMode.Move) {
+                collectMutationTargetNames(arena, accessExpr.place, mut names)
+            }
+            collectMutationsInExpr(calls, arena, accessExpr.place, includeAccess, mut names)
+        }
+        .GenericArgs(generic) => collectMutationsInExpr(
+            calls, arena, generic.base, includeAccess, mut names,
+        )
+        .Closure(closure) => collectMutationsInExpr(
+            calls, arena, closure.body, includeAccess, mut names,
+        )
+        .StructLiteral(literal) => {
+            if literal.hasBase {
+                collectMutationsInExpr(
+                    calls, arena, literal.base.expression, includeAccess, mut names,
+                )
+            }
+            for i in 0..literal.entries.len() {
+                let entry = literal.entries.at(i)
+                if entry.hasValue {
+                    collectMutationsInExpr(
+                        calls, arena, entry.value, includeAccess, mut names,
+                    )
+                }
+            }
+        }
+        .If(ifExpr) => {
+            collectMutationsInExpr(calls, arena, ifExpr.condition, includeAccess, mut names)
+            collectMutationsInBlock(calls, arena, ifExpr.thenBlock, includeAccess, mut names)
+            if ifExpr.hasElseBlock {
+                collectMutationsInBlock(calls, arena, ifExpr.elseBlock, includeAccess, mut names)
+            }
+            if ifExpr.hasElseIf {
+                collectMutationsInExpr(calls, arena, ifExpr.elseIf, includeAccess, mut names)
+            }
+        }
+        .Match(matchExpr) => {
+            collectMutationsInExpr(calls, arena, matchExpr.scrutinee, includeAccess, mut names)
+            for i in 0..matchExpr.arms.len() {
+                let arm = matchExpr.arms.at(i)
+                if arm.hasGuard {
+                    collectMutationsInExpr(calls, arena, arm.guard, includeAccess, mut names)
+                }
+                if arm.hasStatementBody {
+                    collectMutationsInStatement(
+                        calls, arena, arm.statementBody, includeAccess, mut names,
+                    )
+                } else {
+                    collectMutationsInExpr(calls, arena, arm.body, includeAccess, mut names)
+                }
+            }
+        }
+        .Loop(loopExpr) => collectMutationsInBlock(
+            calls, arena, loopExpr.body, includeAccess, mut names,
+        )
+        .TrustBlock(blockRef) => collectMutationsInBlock(
+            calls, arena, blockRef.block, includeAccess, mut names,
+        )
+        .Block(blockRef) => collectMutationsInBlock(
+            calls, arena, blockRef.block, includeAccess, mut names,
+        )
+        _ => {}
+    }
+}
+
+pub fun collectMutationsInStatement(
+    calls: Vec<ContractCallSite>, arena: AstArena, statementId: StmtId, includeAccess: Bool,
+    mut names: Vec<String>,
+) {
+    if statementId == noStmt || statementId >= arena.statements.len() {
+        return
+    }
+    let statement = arena.statements.at(statementId)
+    match statement.kind {
+        .Assignment(assignment) => {
+            collectMutationTargetNames(arena, assignment.target, mut names)
+            collectMutationsInExpr(
+                calls, arena, assignment.value, includeAccess, mut names,
+            )
+        }
+        .Expression(operand) => collectMutationsInExpr(
+            calls, arena, operand.operand, includeAccess, mut names,
+        )
+        .Binding(binding) => {
+            if binding.hasInitializer {
+                collectMutationsInExpr(
+                    calls, arena, binding.initializer, includeAccess, mut names,
+                )
+            }
+        }
+        .Constant(constant) => collectMutationsInExpr(
+            calls, arena, constant.value, includeAccess, mut names,
+        )
+        .Return(returnStatement) => {
+            if returnStatement.hasValue {
+                collectMutationsInExpr(
+                    calls, arena, returnStatement.value, includeAccess, mut names,
+                )
+            }
+        }
+        .Expect(expectStatement) => {
+            collectMutationsInExpr(
+                calls, arena, expectStatement.expression, includeAccess, mut names,
+            )
+        }
+        .While(whileStatement) => {
+            collectMutationsInExpr(
+                calls, arena, whileStatement.condition, includeAccess, mut names,
+            )
+            collectMutationsInBlock(
+                calls, arena, whileStatement.body, includeAccess, mut names,
+            )
+        }
+        .For(forStatement) => {
+            collectMutationsInExpr(
+                calls, arena, forStatement.iterable, includeAccess, mut names,
+            )
+            collectMutationsInBlock(
+                calls, arena, forStatement.body, includeAccess, mut names,
+            )
+        }
+        _ => {}
+    }
+}
+
+pub fun collectMutationsInBlock(
+    calls: Vec<ContractCallSite>, arena: AstArena, blockId: BlockId, includeAccess: Bool,
+    mut names: Vec<String>,
+) {
+    if blockId == noBlock || blockId >= arena.blocks.len() {
+        return
+    }
+    let block = arena.blocks.at(blockId)
+    for i in 0..block.statements.len() {
+        collectMutationsInStatement(
+            calls, arena, block.statements.at(i), includeAccess, mut names,
+        )
+    }
+}
+
+pub fun expandMutatedAliasNames(mut names: Vec<String>, aliases: Vec<ContractAlias>) {
+    var changed = true
+    while changed {
+        changed = false
+        for ai in 0..aliases.len() {
+            let alias = aliases.at(ai)
+            if mutationNamesContain(names, alias.name.view()) {
+                continue
+            }
+            var depends = false
+            for ni in 0..names.len() {
+                let token = String.from(names.at(ni).view())
+                if textMentionsContractToken(alias.expr.view(), token.view()) {
+                    depends = true
+                    break
+                }
+            }
+            if depends {
+                appendUniqueMutation(mut names, alias.name.view())
+                changed = true
+            }
+        }
+    }
+}
+
+pub fun contractFactMentionsAny(fact: ContractFact, names: Vec<String>) -> Bool {
+    for ni in 0..names.len() {
+        let token = names.at(ni).view()
+        if textMentionsContractToken(fact.lhs.view(), token) ||
+            textMentionsContractToken(fact.rhs.view(), token) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun invalidateRulesMentioning(
+    rules: Vec<ContractRule>, names: Vec<String>,
+) -> Vec<ContractRule> {
+    var out = Vec::<ContractRule>.withCapacity(rules.len())
+    for ri in 0..rules.len() {
+        let rule = rules.at(ri)
+        var affected = false
+        for ai in 0..rule.antecedent.len() {
+            if contractFactMentionsAny(rule.antecedent.at(ai), names) {
+                affected = true
+                break
+            }
+        }
+        if !affected {
+            for ci in 0..rule.consequent.len() {
+                if contractFactMentionsAny(rule.consequent.at(ci), names) {
+                    affected = true
+                    break
+                }
+            }
+        }
+        if affected {
+            continue
+        }
+        var antecedent = Vec::<ContractFact>.withCapacity(rule.antecedent.len())
+        appendFacts(mut antecedent, rule.antecedent)
+        var consequent = Vec::<ContractFact>.withCapacity(rule.consequent.len())
+        appendFacts(mut consequent, rule.consequent)
+        out.push(ContractRule { antecedent: move antecedent, consequent: move consequent })
+    }
+    return move out
+}
+
+pub fun invalidateAliasesMentioning(
+    aliases: Vec<ContractAlias>, names: Vec<String>,
+) -> Vec<ContractAlias> {
+    var out = Vec::<ContractAlias>.withCapacity(aliases.len())
+    for ai in 0..aliases.len() {
+        let alias = aliases.at(ai)
+        if mutationNamesContain(names, alias.name.view()) {
+            continue
+        }
+        var affected = false
+        for ni in 0..names.len() {
+            if textMentionsContractToken(alias.expr.view(), names.at(ni).view()) {
+                affected = true
+                break
+            }
+        }
+        if affected {
+            continue
+        }
+        out.push(ContractAlias {
+            name: String.from(alias.name.view()),
+            expr: String.from(alias.expr.view()),
+        })
+    }
+    return move out
+}
+
+pub fun applyLoopMutationInvalidation(
+    calls: Vec<ContractCallSite>,
+    arena: AstArena,
+    bodyBlock: BlockId,
+    extraExpr: NodeId,
+    aliasesForExpansion: Vec<ContractAlias>,
+    mut conditions: Vec<ContractFact>,
+    mut postFacts: Vec<ContractFact>,
+    mut rules: Vec<ContractRule>,
+    mut aliasesOut: Vec<ContractAlias>,
+) {
+    var mutated = Vec::<String>.withCapacity(4)
+    collectMutationsInBlock(calls, arena, bodyBlock, true, mut mutated)
+    collectMutationsInExpr(calls, arena, extraExpr, true, mut mutated)
+    expandMutatedAliasNames(mut mutated, aliasesForExpansion)
+    for ni in 0..mutated.len() {
+        conditions = invalidateFactsMentioning(conditions, mutated.at(ni).view())
+        postFacts = invalidateFactsMentioning(postFacts, mutated.at(ni).view())
+    }
+    rules = invalidateRulesMentioning(rules, mutated)
+    aliasesOut = invalidateAliasesMentioning(aliasesOut, mutated)
+}
+
+pub fun applyExpressionMutationInvalidation(
+    calls: Vec<ContractCallSite>,
+    arena: AstArena,
+    nodeId: NodeId,
+    mut conditions: Vec<ContractFact>,
+    mut postFacts: Vec<ContractFact>,
+    mut rules: Vec<ContractRule>,
+    mut aliases: Vec<ContractAlias>,
+) {
+    var mutated = Vec::<String>.withCapacity(4)
+    collectMutationsInExpr(calls, arena, nodeId, false, mut mutated)
+    if mutated.len() == 0 {
+        return
+    }
+    let aliasSnapshot = copyAliasList(aliases)
+    expandMutatedAliasNames(mut mutated, aliasSnapshot)
+    for ni in 0..mutated.len() {
+        conditions = invalidateFactsMentioning(conditions, mutated.at(ni).view())
+        postFacts = invalidateFactsMentioning(postFacts, mutated.at(ni).view())
+    }
+    rules = invalidateRulesMentioning(rules, mutated)
+    aliases = invalidateAliasesMentioning(aliases, mutated)
+}

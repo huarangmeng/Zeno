@@ -1,0 +1,873 @@
+//! Backend toolchain resolution, target/PGO/ThinLTO linker flags, and unit cache probing.
+
+use std.env
+use std.fs.{FileKind, createDirAll, exists, metadata}
+use std.path.PathBuf
+use zeno.backend.workerClient.{resolveBackendWorkerPath, shouldUseBackendWorker}
+use zeno.cache.store.{
+    VerifiedObject,
+    cachedToolContentDigest,
+    cachedToolContentDigestOr,
+    canonicalPathOrRaw,
+    objectsDir,
+    readVerifiedObject,
+    verifyObjectBlob,
+}
+use zeno.cli.options.{CliOptions, isDevMonoEnabled}
+use zeno.diag.{Diagnostic, makeError}
+use zeno.driver.compileConfig.{
+    CompileConfig,
+    compileCacheTag,
+    optimizationFlag,
+    usesBitcodeRuntime,
+    usesThinLto,
+}
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.manifest.{TargetProfile, zeroSpan}
+use zeno.stableId.Digest256
+use zeno.toolchain.{executablePathOf, installedRoot, installedTarget}
+
+pub copy struct ToolchainResult {
+    pub ok: Bool
+    pub objectsCompiled: USize
+    pub objectsReused: USize
+    pub compileNs: U64
+    pub linkNs: U64
+    pub cacheBytesRead: USize
+    pub cacheBytesWritten: USize
+}
+
+pub fun failedToolchainResult() -> ToolchainResult {
+    return ToolchainResult {
+        ok: false,
+        objectsCompiled: 0,
+        objectsReused: 0,
+        compileNs: 0,
+        linkNs: 0,
+        cacheBytesRead: 0,
+        cacheBytesWritten: 0,
+    }
+}
+
+pub fun resolveClangPath(options: CliOptions) -> String {
+    if options.hasClang && options.clangPath.len() > 0 {
+        return String.from(options.clangPath.view())
+    }
+    match env.var("ZENO_LLVM_CLANG") {
+        Some(value) => {
+            if value.len() > 0 {
+                return move value
+            }
+        }
+        None => {}
+    }
+    // On macOS, prefer Homebrew LLVM (21+) over Xcode Apple Clang (LLVM 19),
+    // which rejects LLVM 21+ `void @llvm.coro.end` signatures.
+    let macCandidates = [
+        "/opt/homebrew/opt/llvm@23/bin/clang",
+        "/opt/homebrew/opt/llvm/bin/clang",
+        "/usr/local/opt/llvm@23/bin/clang",
+    ]
+    for i in 0..macCandidates.len() {
+        let p = macCandidates[i]
+        if exists(p) {
+            return String.from(p)
+        }
+    }
+    return String.from("clang")
+}
+pub fun runtimeArtifactFilename(compile: CompileConfig, triple: Text) -> Text {
+    if usesBitcodeRuntime(compile, triple) {
+        return "libzeno-runtime.bc"
+    }
+    return "libzeno-runtime.a"
+}
+
+pub fun resolveRuntimeArtifact(
+    profile: TargetProfile,
+    programPath: Text,
+    compile: CompileConfig,
+    triple: Text,
+) -> String {
+    let _ = profile
+    let filename = runtimeArtifactFilename(compile, triple)
+    let sdk = installedRoot(programPath)
+    if sdk.len() > 0 {
+        let target = installedTarget(sdk.view(), triple)
+        if target.len() > 0 {
+            let path = PathBuf.from(target.view()).join("runtime").join(filename)
+            if exists(path.asText()) {
+                return String.from(path.asText())
+            }
+        }
+        return String.empty()
+    }
+    match env.var("ZENO_RUNTIME_DIR") {
+        Some(dir) => {
+            if dir.len() > 0 {
+                let candidate = PathBuf.from(dir.view()).join(filename).normalize()
+                if exists(candidate.asText()) {
+                    return String.from(candidate.asText())
+                }
+                return String.empty()
+            }
+        }
+        None => {}
+    }
+    if programPath.len() > 0 {
+        let exePath = executablePathOf(programPath)
+        match exePath.parent() {
+            Some(exeDir) => {
+                let c1 = exeDir.join(filename)
+                if exists(c1.asText()) {
+                    return String.from(c1.asText())
+                }
+                let c2 = exeDir.join("../lib").join(filename).normalize()
+                if exists(c2.asText()) {
+                    return String.from(c2.asText())
+                }
+                let c3 = exeDir.join("..").join(filename).normalize()
+                if exists(c3.asText()) {
+                    return String.from(c3.asText())
+                }
+            }
+            None => {}
+        }
+    }
+    let b1 = PathBuf.from("out/bootstrap").join(filename)
+    if exists(b1.asText()) {
+        return String.from(b1.asText())
+    }
+    let b2 = PathBuf.from("out/release").join(filename)
+    if exists(b2.asText()) {
+        return String.from(b2.asText())
+    }
+    let b3 = PathBuf.from("out/dev").join(filename)
+    if exists(b3.asText()) {
+        return String.from(b3.asText())
+    }
+    return String.empty()
+}
+
+pub fun requireRuntimeArtifactForLink(
+    profile: TargetProfile,
+    compile: CompileConfig,
+    triple: Text,
+    runtimePath: Text,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Bool {
+    if profile != TargetProfile.Hosted || runtimePath.len() > 0 {
+        return true
+    }
+    if usesBitcodeRuntime(compile, triple) {
+        diagnostics.push(makeToolchainDiagnostic(
+            "missing release runtime bitcode 'libzeno-runtime.bc' for ThinLTO build (generate via 'zeno build lib/zeno/runtime --release --emit bc -o <dir>/libzeno-runtime.bc' or set ZENO_RUNTIME_DIR)",
+        ))
+    } else {
+        diagnostics.push(makeToolchainDiagnostic(
+            "missing runtime static library 'libzeno-runtime.a' (set ZENO_RUNTIME_DIR or place next to zeno)",
+        ))
+    }
+    return false
+}
+
+pub fun appendPgoCompileFlags(mut flags: Vec<String>) {
+    match env.var("ZENO_PGO_GENERATE") {
+        Some(dir) => {
+            if dir.len() > 0 {
+                var arg = String.from("-fprofile-instr-generate=")
+                arg.push(dir.view())
+                arg.push("/zeno-%p-%m.profraw")
+                flags.push(move arg)
+                return
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_PGO_USE") {
+        Some(profPath) => {
+            if profPath.len() > 0 {
+                var arg = String.from("-fprofile-instr-use=")
+                arg.push(profPath.view())
+                flags.push(move arg)
+                flags.push(String.from("-Wno-profile-instr-out-of-date"))
+            }
+        }
+        None => {}
+    }
+}
+
+pub fun appendExtraLinkFlags(mut args: Vec<String>, extra: Vec<String>) {
+    for i in 0..extra.len() {
+        let a = extra.at(i).view()
+        if a.len() > 0 {
+            args.push(String.from(a))
+        }
+    }
+    match env.var("ZENO_EXTRA_LINK_FLAGS") {
+        Some(raw) => {
+            let text = raw.view()
+            var start: USize = 0
+            var pos: USize = 0
+            while pos <= text.len() {
+                if pos == text.len() || text.byteAt(pos) == 32 || text.byteAt(pos) == 9 {
+                    if pos > start {
+                        args.push(String.from(text.slice(start, pos)))
+                    }
+                    start = pos + 1
+                }
+                pos += 1
+            }
+        }
+        None => {}
+    }
+}
+
+pub fun appendPgoLinkFlags(mut args: Vec<String>) {
+    match env.var("ZENO_PGO_GENERATE") {
+        Some(dir) => {
+            if dir.len() > 0 {
+                var arg = String.from("-fprofile-instr-generate=")
+                arg.push(dir.view())
+                arg.push("/zeno-%p-%m.profraw")
+                args.push(move arg)
+            }
+        }
+        None => {}
+    }
+}
+
+pub fun shouldUseDevDylib(options: CliOptions, profile: TargetProfile, triple: Text) -> Bool {
+    if options.releaseProfile || profile != TargetProfile.Hosted ||
+        isWindowsTriple(triple) || options.emitKind.view() != "bin" {
+        return false
+    }
+    match env.var("ZENO_DEBUG_DEV_STATIC") {
+        Some(v) => { if v.view() == "1" { return false } }
+        None => {}
+    }
+    return true
+}
+
+fun findExecutableInPath(name: Text) -> Option<String> {
+    if name.len() == 0 {
+        return None
+    }
+    match env.var("PATH") {
+        Some(pathVar) => {
+            let text = pathVar.view()
+            let sep: U8 = if text.contains(";") && !text.contains(":") { 59 } else { 58 }
+            var start: USize = 0
+            var pos: USize = 0
+            while pos <= text.len() {
+                if pos == text.len() || text.byteAt(pos) == sep {
+                    if pos > start {
+                        let dir = text.slice(start, pos)
+                        let candidate = pathJoin(dir, name)
+                        match metadata(candidate.view()) {
+                            Ok(info) => {
+                                if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                                    return Some(move candidate)
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    start = pos + 1
+                }
+                pos += 1
+            }
+        }
+        None => {}
+    }
+    return None
+}
+
+fun findDarwinLldFlag() -> String {
+    if findExecutableInPath("ld64.lld").isSome() {
+        return String.from("-fuse-ld=lld")
+    }
+    let hb = "/opt/homebrew/opt/lld/bin/ld64.lld"
+    match metadata(hb) {
+        Ok(info) => {
+            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                var arg = String.from("-fuse-ld=")
+                arg.push(hb)
+                return move arg
+            }
+        }
+        Err(_) => {}
+    }
+    let ul = "/usr/local/opt/lld/bin/ld64.lld"
+    match metadata(ul) {
+        Ok(info) => {
+            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                var arg = String.from("-fuse-ld=")
+                arg.push(ul)
+                return move arg
+            }
+        }
+        Err(_) => {}
+    }
+    return String.empty()
+}
+
+pub fun isLldLinkerFlag(linkerFlag: Text) -> Bool {
+    if linkerFlag == "-fuse-ld=lld" {
+        return true
+    }
+    return linkerFlag.startsWith("-fuse-ld=") && (
+        linkerFlag.endsWith("/ld64.lld") ||
+        linkerFlag.endsWith("/ld.lld") ||
+        linkerFlag.endsWith("/lld-link") ||
+        linkerFlag.endsWith("\\ld.lld.exe") ||
+        linkerFlag.endsWith("\\lld-link.exe")
+    )
+}
+
+fun thinLtoJobsValue(jobs: USize) -> String {
+    if jobs == 0 {
+        return String.from("all")
+    }
+    var out = String.withCapacity(8)
+    out.pushFormat(jobs)
+    return move out
+}
+
+/// Resolves the fast linker `-fuse-ld=...` flag for `triple`.
+/// Precedence: explicit `--linker` > `ZENO_LINKER` env > platform auto-detection
+/// (Linux: `ld.lld` for ThinLTO, `mold` -> `wild` -> `ld.lld` for Dev;
+///  Windows: `lld` for ThinLTO; macOS: `ld64.lld` when available for ThinLTO,
+///  falling back seamlessly to Apple `ld`).
+pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool) -> String {
+    var pref = String.from(explicitLinker.trim())
+    if pref.len() == 0 {
+        match env.var("ZENO_LINKER") {
+            Some(v) => {
+                pref = String.from(v.view().trim())
+            }
+            None => {}
+        }
+    }
+    let p = pref.view()
+    if p == "default" || p == "system" || p == "ld" {
+        if isThinLto && (triple.contains("linux") || triple.contains("windows")) {
+            return String.from("-fuse-ld=lld")
+        }
+        return String.empty()
+    }
+    if p.len() > 0 && p != "auto" {
+        if p == "lld" && (triple.contains("darwin") || triple.contains("apple")) {
+            let detected = findDarwinLldFlag()
+            if detected.len() > 0 {
+                return move detected
+            }
+        }
+        var arg = String.from("-fuse-ld=")
+        arg.push(p)
+        return move arg
+    }
+    if triple.contains("windows") {
+        if isThinLto {
+            return String.from("-fuse-ld=lld")
+        }
+        return String.empty()
+    }
+    if triple.contains("linux") {
+        if isThinLto {
+            return String.from("-fuse-ld=lld")
+        }
+        if findExecutableInPath("mold").isSome() {
+            return String.from("-fuse-ld=mold")
+        }
+        if findExecutableInPath("wild").isSome() {
+            return String.from("-fuse-ld=wild")
+        }
+        if findExecutableInPath("ld.lld").isSome() {
+            return String.from("-fuse-ld=lld")
+        }
+    }
+    if isThinLto && (triple.contains("darwin") || triple.contains("apple")) {
+        return findDarwinLldFlag()
+    }
+    return String.empty()
+}
+
+pub fun buildUnitCompileFlags(compile: CompileConfig, triple: Text) -> Vec<String> {
+    var flags = Vec::<String>.withCapacity(8)
+    flags.push(optimizationFlag(compile.optimization))
+    if usesThinLto(compile, triple) {
+        flags.push(String.from("-flto=thin"))
+    }
+    flags.push(String.from("-Wno-override-module"))
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        flags.push(move targetArg)
+    }
+    appendPgoCompileFlags(mut flags)
+    return move flags
+}
+
+pub fun buildUnitCompileFlagsForOptions(
+    options: CliOptions,
+    compile: CompileConfig,
+    triple: Text,
+) -> Vec<String> {
+    var flags = buildUnitCompileFlags(compile, triple)
+    if triple.contains("linux") && shouldUseDevDylib(options, .Hosted, triple) {
+        flags.push(String.from("-fPIC"))
+    }
+    return move flags
+}
+
+pub fun makeToolchainDiagnostic(message: Text) -> Diagnostic {
+    return makeError(.CodegenVerificationFailed, message, "codegen", "toolchain", zeroSpan(0))
+}
+pub fun isWindowsTriple(triple: Text) -> Bool {
+    return triple.contains("windows")
+}
+pub fun clangTargetTriple(triple: Text) -> String {
+    if triple == "x86_64-pc-windows-gnu" {
+        return String.from("x86_64-w64-windows-gnu")
+    }
+    return String.from(triple)
+}
+pub fun executableOutputPath(path: Text, triple: Text, objectOnly: Bool) -> String {
+    if objectOnly || !isWindowsTriple(triple) {
+        return String.from(path)
+    }
+    if path.endsWith(".exe") {
+        return String.from(path)
+    }
+    var out = String.from(path)
+    out.push(".exe")
+    return move out
+}
+pub fun processSummary(bytes: Bytes) -> String {
+    var textBuf = Buffer.withCapacity(bytes.len())
+    for i in 0..bytes.len() {
+        let byte = bytes.at(i)
+        if byte == 10 || (byte >= 32 && byte < 127) {
+            textBuf.push(byte)
+        } else if byte == 13 {
+            // ignore CR
+        }
+    }
+    let fullText = match String.fromUtf8(move textBuf) {
+        Ok(s) => move s
+        Err(_) => return String.empty()
+    }
+    // Prefer the first actual error line so leading warnings never obscure real linker/clang errors.
+    for line in fullText.view().lines() {
+        let trimmed = line.trim()
+        if trimmed.contains("error:") || trimmed.contains("Error:") || trimmed.contains("fatal:") {
+            if trimmed.len() > 512 {
+                return String.from(trimmed.slice(0, 512))
+            }
+            return String.from(trimmed)
+        }
+    }
+    var out = String.withCapacity(128)
+    for line in fullText.view().lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        if out.len() > 0 {
+            if out.len() + 3 >= 512 {
+                break
+            }
+            out.push(" | ")
+        }
+        let rem = 512 - out.len()
+        if trimmed.len() > rem {
+            out.push(trimmed.slice(0, rem))
+            break
+        }
+        out.push(trimmed)
+    }
+    return move out
+}
+
+
+pub struct UnitCacheProbeResult {
+    pub hits: Vec<Bool>
+    pub objectKeys: Vec<String>
+    pub verified: Vec<Option<VerifiedObject>>
+    pub verifiedBytes: USize
+}
+
+/// Resolves `path` to an absolute path by canonicalizing its parent directory
+/// (works identically whether the target file already exists or not), so
+/// `Command.currentDir(tempDir)` links resolve `-o` and runtime artifacts stably.
+pub fun stableAbsoluteLinkPath(path: Text) -> String {
+    if path.len() == 0 {
+        return String.empty()
+    }
+    let pb = PathBuf.from(path)
+    match pb.fileName() {
+        Some(name) => {
+            match pb.parent() {
+                Some(parent) => {
+                    if parent.asText().len() > 0 {
+                        let canonParent = canonicalPathOrRaw(parent.asText())
+                        return pathJoin(canonParent.view(), name)
+                    }
+                }
+                None => {}
+            }
+            let canonCwd = canonicalPathOrRaw(".")
+            return pathJoin(canonCwd.view(), name)
+        }
+        None => return canonicalPathOrRaw(path)
+    }
+}
+
+pub fun resolveLinkCommandBinary(clangPath: Text) -> String {
+    if clangPath.contains("/") || clangPath.contains("\\") {
+        return canonicalPathOrRaw(clangPath)
+    }
+    return String.from(clangPath)
+}
+
+/// Returns the ThinLTO incremental linker cache directory `<canonBuildRoot>/thinlto-cache`
+/// (or empty when `buildRoot` is empty).
+pub fun thinLtoCacheDir(buildRoot: Text) -> String {
+    if buildRoot.len() == 0 {
+        return String.empty()
+    }
+    let canon = canonicalPathOrRaw(buildRoot)
+    return pathJoin(canon.view(), "thinlto-cache")
+}
+
+pub fun appendThinLtoLinkFlags(
+    mut args: Vec<String>,
+    triple: Text,
+    buildRoot: Text,
+    linkerFlag: Text,
+    jobs: USize,
+) {
+    let hasLinkerFlag = linkerFlag.len() > 0
+    let jobsVal = thinLtoJobsValue(jobs)
+    if triple.contains("darwin") || triple.contains("apple") {
+        args.push(String.from("-Wl,-reproducible"))
+        let useLld = isLldLinkerFlag(linkerFlag)
+        if useLld {
+            var tj = String.from("-Wl,--thinlto-jobs=")
+            tj.push(jobsVal.view())
+            args.push(move tj)
+            if jobs > 0 {
+                var th = String.from("-Wl,--threads=")
+                th.push(jobsVal.view())
+                args.push(move th)
+            }
+        }
+        if buildRoot.len() > 0 {
+            let cacheDir = thinLtoCacheDir(buildRoot)
+            let _ = createDirAll(cacheDir.view())
+            var flag = String.from("-Wl,-cache_path_lto,")
+            flag.push(cacheDir.view())
+            args.push(move flag)
+            if useLld {
+                args.push(String.from(
+                    "-Wl,--thinlto-cache-policy=cache_size_bytes=2g:prune_after=336h:prune_interval=1h",
+                ))
+            }
+        }
+    } else if triple.contains("linux") {
+        if !hasLinkerFlag {
+            args.push(String.from("-fuse-ld=lld"))
+        }
+        args.push(String.from("-Wl,--build-id=none"))
+        if !hasLinkerFlag || isLldLinkerFlag(linkerFlag) {
+            var tj = String.from("-Wl,--thinlto-jobs=")
+            tj.push(jobsVal.view())
+            args.push(move tj)
+            if jobs > 0 {
+                var th = String.from("-Wl,--threads=")
+                th.push(jobsVal.view())
+                args.push(move th)
+            }
+        }
+        if buildRoot.len() > 0 {
+            let cacheDir = thinLtoCacheDir(buildRoot)
+            let _ = createDirAll(cacheDir.view())
+            var flag = String.from("-Wl,--thinlto-cache-dir=")
+            flag.push(cacheDir.view())
+            args.push(move flag)
+            args.push(String.from(
+                "-Wl,--thinlto-cache-policy=cache_size_bytes=2g:prune_after=336h:prune_interval=1h",
+            ))
+        }
+    } else if triple.contains("windows") {
+        if !hasLinkerFlag {
+            args.push(String.from("-fuse-ld=lld"))
+        }
+        if triple.contains("msvc") {
+            args.push(String.from("-Wl,/Brepro"))
+            var tj = String.from("-Wl,/opt:lldltojobs=")
+            tj.push(jobsVal.view())
+            args.push(move tj)
+            if jobs > 0 {
+                var th = String.from("-Wl,/threads:")
+                th.push(jobsVal.view())
+                args.push(move th)
+            }
+            if buildRoot.len() > 0 {
+                let cacheDir = thinLtoCacheDir(buildRoot)
+                let _ = createDirAll(cacheDir.view())
+                var flag = String.from("-Wl,/lldltocache:")
+                flag.push(cacheDir.view())
+                args.push(move flag)
+                args.push(String.from(
+                    "-Wl,/lldltocachepolicy:cache_size_bytes=2g:prune_after=336h:prune_interval=1h",
+                ))
+            }
+        } else {
+            args.push(String.from("-Wl,--no-insert-timestamp"))
+            var tj = String.from("-Wl,--thinlto-jobs=")
+            tj.push(jobsVal.view())
+            args.push(move tj)
+            if jobs > 0 {
+                var th = String.from("-Wl,--threads=")
+                th.push(jobsVal.view())
+                args.push(move th)
+            }
+            if buildRoot.len() > 0 {
+                let cacheDir = thinLtoCacheDir(buildRoot)
+                let _ = createDirAll(cacheDir.view())
+                var flag = String.from("-Wl,--thinlto-cache-dir=")
+                flag.push(cacheDir.view())
+                args.push(move flag)
+                args.push(String.from(
+                    "-Wl,--thinlto-cache-policy=cache_size_bytes=2g:prune_after=336h:prune_interval=1h",
+                ))
+            }
+        }
+    }
+}
+
+/// Builds the exact link flag list shared between `runToolchainUnits`,
+/// `emitPipeline`, and pure-Zeno `relinkFromLinkPlan` so their link-plan digests
+/// match bit-for-bit and Release ThinLTO builds reuse the linker LTO cache.
+pub fun buildDevLinkArgs(
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    actualOutput: Text,
+    compile: CompileConfig,
+    buildRoot: Text,
+) -> Vec<String> {
+    return buildDevLinkArgsWithLinkerJobs(triple, profile, runtimePath, actualOutput, compile, buildRoot, "", 0)
+}
+
+pub fun buildDevLinkArgsWithLinker(
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    actualOutput: Text,
+    compile: CompileConfig,
+    buildRoot: Text,
+    explicitLinker: Text,
+) -> Vec<String> {
+    return buildDevLinkArgsWithLinkerJobs(
+        triple,
+        profile,
+        runtimePath,
+        actualOutput,
+        compile,
+        buildRoot,
+        explicitLinker,
+        0,
+    )
+}
+
+pub fun buildDevLinkArgsWithLinkerJobs(
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    actualOutput: Text,
+    compile: CompileConfig,
+    buildRoot: Text,
+    explicitLinker: Text,
+    jobs: USize,
+) -> Vec<String> {
+    let thinLto = usesThinLto(compile, triple)
+    var args = Vec::<String>.withCapacity(22)
+    args.push(optimizationFlag(compile.optimization))
+    if thinLto {
+        args.push(String.from("-flto=thin"))
+    }
+    args.push(String.from("-Wno-override-module"))
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        args.push(move targetArg)
+    }
+    let linkerFlag = resolveFastLinkerArg(explicitLinker, triple, thinLto)
+    let hasLinkerFlag = linkerFlag.len() > 0
+    if hasLinkerFlag {
+        args.push(String.from(linkerFlag.view()))
+    }
+    args.push(String.from("-o"))
+    args.push(stableAbsoluteLinkPath(actualOutput))
+    if runtimePath.len() > 0 {
+        args.push(stableAbsoluteLinkPath(runtimePath))
+    }
+    if thinLto {
+        appendThinLtoLinkFlags(mut args, triple, buildRoot, linkerFlag.view(), jobs)
+    }
+    appendPgoLinkFlags(mut args)
+    if profile == TargetProfile.Hosted {
+        if isWindowsTriple(triple) {
+            args.push(String.from("-lshell32"))
+            args.push(String.from("-lbcrypt"))
+            args.push(String.from("-lws2_32"))
+        } else {
+            args.push(String.from("-pthread"))
+            if triple.contains("linux") {
+                args.push(String.from("-ldl"))
+            }
+        }
+    }
+    if triple.contains("linux") {
+        args.push(String.from("-lm"))
+    }
+    appendExtraLinkFlags(mut args, Vec::<String>.withCapacity(0))
+    return move args
+}
+
+pub fun appendCliExtraLinkArgs(mut args: Vec<String>, options: CliOptions) {
+    for i in 0..options.extraLinkArgs.len() {
+        let a = options.extraLinkArgs.at(i).view()
+        if a.len() > 0 {
+            args.push(String.from(a))
+        }
+    }
+}
+
+
+fun appendEnvVarToDigest(mut d: Digest256, name: Text) {
+    d.updateField(name)
+    match env.var(name) {
+        Some(v) => {
+            d.updateBool(true)
+            d.updateField(v.view())
+        }
+        None => {
+            d.updateBool(false)
+        }
+    }
+}
+
+/// Pure-Zeno object probe (0 Python startup, 0 repeated 150MB tool binary reads):
+/// computes stable 64-hex object keys using cached tool digests (`snapshots/tools.zbin`)
+/// and authenticates `<cache>/objects/<h0h1>/<key64>.zobj` (`ZOB2`) directly.
+/// On a cold build where `<cache>/objects/` does not yet exist, skips all per-unit stat/open
+/// syscalls while still producing exact deterministic object keys.
+pub fun probeUnitCacheKeysWithDigests(
+    options: CliOptions,
+    cache: Text,
+    clangPath: Text,
+    triple: Text,
+    contentHashes: Vec<String>,
+    precomputedCompilerDigest: Text,
+    precomputedClangDigest: Text,
+    retainBudget: USize,
+) -> UnitCacheProbeResult {
+    var remaining = retainBudget
+    var verifiedBytes: USize = 0
+    var verified = Vec::<Option<VerifiedObject>>.withCapacity(if remaining > 0 { contentHashes.len() } else { 0 })
+    var hits = Vec::<Bool>.withCapacity(contentHashes.len())
+    var keys = Vec::<String>.withCapacity(contentHashes.len())
+    for _ in 0..contentHashes.len() {
+        hits.push(false)
+        keys.push(String.empty())
+    }
+    if cache.len() == 0 || contentHashes.len() == 0 {
+        return UnitCacheProbeResult { hits: move hits, objectKeys: move keys, verified: move verified, verifiedBytes: 0 }
+    }
+    let compilerDig = cachedToolContentDigestOr(
+        cache,
+        options.programPath.view(),
+        precomputedCompilerDigest,
+    )
+    let clangDig = cachedToolContentDigestOr(cache, clangPath, precomputedClangDigest)
+    var idD = Digest256.new()
+    idD.updateField("ZENO_DEV_UNIT_OBJ_V3")
+    idD.updateU64(contentHashes.len() as U64)
+    idD.updateField(compilerDig.view())
+    idD.updateField(clangDig.view())
+    idD.updateField(compileCacheTag(options.compile, triple).view())
+    idD.updateField("-Wno-override-module")
+    if shouldUseBackendWorker(options, triple) {
+        let wp = resolveBackendWorkerPath(options)
+        idD.updateField("worker-libllvm")
+        idD.updateField(cachedToolContentDigest(cache, wp.view()).view())
+    }
+    if shouldUseDevDylib(options, .Hosted, triple) {
+        idD.updateField("-dylib-vis")
+        if triple.contains("linux") {
+            idD.updateField("-fPIC")
+        }
+    }
+    if isDevMonoEnabled(options) && !options.releaseProfile {
+        idD.updateField("-dev-mono")
+    }
+    if triple.len() > 0 {
+        idD.updateField(clangTargetTriple(triple).view())
+    }
+    appendEnvVarToDigest(mut idD, "SDKROOT")
+    appendEnvVarToDigest(mut idD, "MACOSX_DEPLOYMENT_TARGET")
+    appendEnvVarToDigest(mut idD, "DEVELOPER_DIR")
+    let unitIdentity = idD.finishHex()
+    let hasObjectsDir = exists(objectsDir(cache).view())
+
+    for i in 0..contentHashes.len() {
+        var kd = Digest256.new()
+        kd.updateField(unitIdentity.view())
+        kd.updateU64(i as U64)
+        kd.updateField(contentHashes.at(i).view())
+        let objKey = kd.finishHex()
+        var hit = false
+        var held: Option<VerifiedObject> = None
+        if hasObjectsDir {
+            match readVerifiedObject(cache, objKey.view()) {
+                Some(obj) => {
+                    hit = true
+                    let size = obj.byteCount()
+                    verifiedBytes += size
+                    if size <= remaining {
+                        remaining -= size
+                        held = Some(move obj)
+                    }
+                }
+                None => {}
+            }
+        }
+        if retainBudget > 0 { verified.push(move held) }
+        let _ = hits.replaceAt(i, hit)
+        let _ = keys.replaceAt(i, move objKey)
+    }
+    return UnitCacheProbeResult { hits: move hits, objectKeys: move keys, verified: move verified, verifiedBytes: verifiedBytes }
+}
+
+pub fun probeUnitCacheKeys(
+    options: CliOptions,
+    cache: Text,
+    clangPath: Text,
+    triple: Text,
+    contentHashes: Vec<String>,
+) -> UnitCacheProbeResult {
+    return probeUnitCacheKeysWithDigests(options, cache, clangPath, triple, contentHashes, "", "", 0)
+}
+
+pub fun probeObjectCacheKeys(cache: Text, keys: Vec<String>) -> Vec<Bool> {
+    var hits = Vec::<Bool>.withCapacity(keys.len())
+    for i in 0..keys.len() {
+        hits.push(verifyObjectBlob(cache, keys.at(i).view()))
+    }
+    return move hits
+}
+

@@ -1,0 +1,417 @@
+//! Daemon workspace file watcher, speculative prewarm, and bounded LRU WorkspaceCachePool.
+
+use core.mem.replace
+use core.traits.Ordering
+use std.fs.{FileKind, metadata, readToString}
+use std.time.SystemTime
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.hir.LoadedModule
+use zeno.parse.parseSource
+use zeno.resolve.fileSummary.{
+    FileSummaryCache,
+    emptyFileSummaryCache,
+    extractFileSummary,
+}
+use zeno.resolve.loader.{collectSourceFiles, computeModulePath, sortStrings}
+use zeno.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
+use zeno.resolve.types.pathIsDirectory
+use zeno.stableId.fingerprintText
+use zeno.summaryTypes.{FileSummary, emptyFileSummary, emptyModuleSummary}
+
+// ============================================================================
+// File Watching, Revision Tracking, and Low-Priority Speculative Prewarm
+// ============================================================================
+
+pub struct WatchedFileMeta {
+    pub path: String
+    pub size: U64
+    pub modifiedUnixSecs: U64
+}
+
+pub fun sortWatchedFiles(mut items: Vec<WatchedFileMeta>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j - 1).path.view().cmp(items.at(j).path.view()) == Ordering.Greater {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fun collectWorkspaceWatchSnapshot(workspaceRoot: Text) -> Vec<WatchedFileMeta> {
+    var out = Vec::<WatchedFileMeta>.withCapacity(32)
+    if workspaceRoot.len() == 0 || !pathIsDirectory(workspaceRoot) {
+        return move out
+    }
+    var candidates = Vec::<String>.withCapacity(32)
+    candidates.push(pathJoin(workspaceRoot, "Zeno.toml"))
+    candidates.push(pathJoin(workspaceRoot, "Zeno.lock"))
+    let srcDir = pathJoin(workspaceRoot, "src")
+    if pathIsDirectory(srcDir.view()) {
+        var rels = Vec::<String>.withCapacity(32)
+        collectSourceFiles(srcDir.view(), "", mut rels)
+        sortStrings(mut rels)
+        for i in 0..rels.len() {
+            candidates.push(pathJoin(srcDir.view(), rels.at(i).view()))
+        }
+    }
+    let testsDir = pathJoin(workspaceRoot, "tests")
+    if pathIsDirectory(testsDir.view()) {
+        var rels = Vec::<String>.withCapacity(16)
+        collectSourceFiles(testsDir.view(), "", mut rels)
+        sortStrings(mut rels)
+        for i in 0..rels.len() {
+            candidates.push(pathJoin(testsDir.view(), rels.at(i).view()))
+        }
+    }
+    for i in 0..candidates.len() {
+        let p = candidates.at(i).view()
+        match metadata(p) {
+            Ok(info) => {
+                if info.kind == FileKind.File {
+                    out.push(WatchedFileMeta {
+                        path: String.from(p),
+                        size: info.size,
+                        modifiedUnixSecs: info.modifiedUnixSecs,
+                    })
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    sortWatchedFiles(mut out)
+    return move out
+}
+
+/// Scans `workspaceRoot` and compares against `prev`, updating `prev` in place
+/// and returning every added, modified, or removed path.
+pub fun scanWorkspaceChanges(workspaceRoot: Text, mut prev: Vec<WatchedFileMeta>) -> Vec<String> {
+    let curr = collectWorkspaceWatchSnapshot(workspaceRoot)
+    var changed = Vec::<String>.withCapacity(8)
+    var pi: USize = 0
+    var ci: USize = 0
+    while pi < prev.len() && ci < curr.len() {
+        let pItem = prev.at(pi)
+        let cItem = curr.at(ci)
+        let ord = pItem.path.view().cmp(cItem.path.view())
+        if ord == Ordering.Equal {
+            if pItem.size != cItem.size || pItem.modifiedUnixSecs != cItem.modifiedUnixSecs {
+                changed.push(String.from(cItem.path.view()))
+            }
+            pi += 1
+            ci += 1
+        } else if ord == Ordering.Less {
+            changed.push(String.from(pItem.path.view()))
+            pi += 1
+        } else {
+            changed.push(String.from(cItem.path.view()))
+            ci += 1
+        }
+    }
+    while pi < prev.len() {
+        changed.push(String.from(prev.at(pi).path.view()))
+        pi += 1
+    }
+    while ci < curr.len() {
+        changed.push(String.from(curr.at(ci).path.view()))
+        ci += 1
+    }
+    prev = move curr
+    return move changed
+}
+
+/// Extracts a standalone `FileSummary` (including `ItemTree` hash) for a single
+/// changed `.zn` file during low-priority speculative background prewarm.
+pub fun prewarmFileSummaryForPath(workspaceRoot: Text, fullPath: Text, targetOs: U8) -> Option<FileSummary> {
+    if !fullPath.endsWith(".zn") {
+        return None
+    }
+    let srcPrefix = pathJoin(workspaceRoot, "src")
+    var relPath = String.empty()
+    if fullPath.startsWith(srcPrefix.view()) && fullPath.len() > srcPrefix.len() + 1 {
+        relPath = String.from(fullPath.dropFirst(srcPrefix.len() + 1))
+    } else {
+        return None
+    }
+    let source = match readToString(fullPath) {
+        Ok(text) => move text
+        Err(_) => return None
+    }
+    let hash = fingerprintText(source.view())
+    let parsed = parseSource(0, source.view())
+    let modPath = computeModulePath("prewarm", relPath.view())
+    let loaded = LoadedModule {
+        id: 0,
+        fileId: 0,
+        packageName: String.empty(),
+        modulePath: move modPath,
+        filePath: String.from(fullPath),
+        displayPath: String.from(fullPath),
+        sourceText: move source,
+        sourceHash: move hash,
+        builtin: false,
+        hosted: true,
+        isTest: false,
+        parsed: true,
+        osExcluded: false,
+        fileSummaryReused: false,
+        moduleSummaryReused: false,
+        fromPreloadedArtifact: false,
+        installedPackage: false,
+        templateUnavailable: false,
+        ast: move parsed.file,
+        arena: move parsed.arena,
+        importedModules: Vec::<USize>.withCapacity(0),
+        fileSummary: emptyFileSummary(),
+        hasModuleSummary: false,
+        moduleSummary: emptyModuleSummary(),
+    }
+    let summary = extractFileSummary(loaded, targetOs)
+    if !summary.valid {
+        return None
+    }
+    return Some(move summary)
+}
+
+// ============================================================================
+// Resident Workspace Cache & Memory Budget Enforcement
+// ============================================================================
+
+pub struct ResidentWorkspaceCache {
+    pub workspaceRoot: String
+    pub fileSummaries: FileSummaryCache
+    pub moduleSummaries: ModuleSummaryCache
+    pub memBudgetBytes: USize
+    pub estimatedBytes: USize
+}
+
+pub fun newResidentWorkspaceCache(workspaceRoot: Text, memBudgetMb: U64) -> ResidentWorkspaceCache {
+    let clampedMb: U64 = if memBudgetMb < 64 { 64 } else if memBudgetMb > 16384 { 16384 } else { memBudgetMb }
+    return ResidentWorkspaceCache {
+        workspaceRoot: String.from(workspaceRoot),
+        fileSummaries: emptyFileSummaryCache(),
+        moduleSummaries: emptyModuleSummaryCache(),
+        memBudgetBytes: (clampedMb as USize) * 1024 * 1024,
+        estimatedBytes: 0,
+    }
+}
+
+pub fun estimateResidentCacheBytes(cache: ResidentWorkspaceCache) -> USize {
+    var total: USize = 0
+    for i in 0..cache.fileSummaries.summaries.len() {
+        let fs = cache.fileSummaries.summaries.at(i)
+        total += fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
+    }
+    for i in 0..cache.moduleSummaries.summaries.len() {
+        let ms = cache.moduleSummaries.summaries.at(i)
+        total += ms.modulePath.len() + ms.typeDecls.len() * 256 +
+            (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
+    }
+    return total
+}
+
+pub fun enforceMemoryBudget(mut cache: ResidentWorkspaceCache) {
+    let est = estimateResidentCacheBytes(cache)
+    cache.estimatedBytes = est
+    if est <= cache.memBudgetBytes {
+        return
+    }
+    // Trim module summaries first (cheapest to rehydrate from sharded .zms),
+    // then trim file summaries if still over budget.
+    if cache.moduleSummaries.summaries.len() > 0 {
+        cache.moduleSummaries = emptyModuleSummaryCache()
+    }
+    let afterMod = estimateResidentCacheBytes(cache)
+    if afterMod > cache.memBudgetBytes {
+        cache.fileSummaries = emptyFileSummaryCache()
+        cache.estimatedBytes = 0
+    } else {
+        cache.estimatedBytes = afterMod
+    }
+}
+
+// ============================================================================
+// Multi-Workspace LRU Cache Pool (Single-Instance `zeno-daemon`)
+// ============================================================================
+
+pub struct WorkspaceCacheSlot {
+    pub key: String
+    pub workspaceRoot: String
+    pub fileSummaries: FileSummaryCache
+    pub moduleSummaries: ModuleSummaryCache
+    pub lastUsedSecs: U64
+    pub estimatedBytes: USize
+}
+
+pub struct WorkspaceCachePool {
+    pub slots: Vec<WorkspaceCacheSlot>
+    pub maxSlots: USize
+    pub memBudgetBytes: USize
+}
+
+pub fun newWorkspaceCachePool(memBudgetMb: U64) -> WorkspaceCachePool {
+    let clampedMb: U64 = if memBudgetMb < 64 { 64 } else if memBudgetMb > 16384 { 16384 } else { memBudgetMb }
+    return WorkspaceCachePool {
+        slots: Vec::<WorkspaceCacheSlot>.withCapacity(8),
+        maxSlots: 6,
+        memBudgetBytes: (clampedMb as USize) * 1024 * 1024,
+    }
+}
+
+fun estimatePairBytes(fsCache: FileSummaryCache, msCache: ModuleSummaryCache) -> USize {
+    var total: USize = 0
+    for i in 0..fsCache.summaries.len() {
+        let fs = fsCache.summaries.at(i)
+        total += fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
+    }
+    for i in 0..msCache.summaries.len() {
+        let ms = msCache.summaries.at(i)
+        total += ms.modulePath.len() + ms.typeDecls.len() * 256 +
+            (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
+    }
+    return total
+}
+
+pub fun poolTotalEstimatedBytes(pool: WorkspaceCachePool) -> USize {
+    var total: USize = 0
+    for i in 0..pool.slots.len() {
+        total += pool.slots.at(i).estimatedBytes
+    }
+    return total
+}
+
+pub fun poolTotalFileSummaries(pool: WorkspaceCachePool) -> USize {
+    var total: USize = 0
+    for i in 0..pool.slots.len() {
+        total += pool.slots.at(i).fileSummaries.summaries.len()
+    }
+    return total
+}
+
+pub fun poolTotalModuleSummaries(pool: WorkspaceCachePool) -> USize {
+    var total: USize = 0
+    for i in 0..pool.slots.len() {
+        total += pool.slots.at(i).moduleSummaries.summaries.len()
+    }
+    return total
+}
+
+pub fun takeSlotCaches(
+    mut pool: WorkspaceCachePool,
+    key: Text,
+    wsRoot: Text,
+) -> (FileSummaryCache, ModuleSummaryCache) {
+    let now = SystemTime.now().unixSecs()
+    for i in 0..pool.slots.len() {
+        if pool.slots.at(i).key.view() == key {
+            var slot = pool.slots.atMut(i)
+            slot.lastUsedSecs = now
+            let fs = replace(mut slot.fileSummaries, emptyFileSummaryCache())
+            let ms = replace(mut slot.moduleSummaries, emptyModuleSummaryCache())
+            slot.estimatedBytes = 0
+            return (move fs, move ms)
+        }
+    }
+    pool.slots.push(WorkspaceCacheSlot {
+        key: String.from(key),
+        workspaceRoot: String.from(wsRoot),
+        fileSummaries: emptyFileSummaryCache(),
+        moduleSummaries: emptyModuleSummaryCache(),
+        lastUsedSecs: now,
+        estimatedBytes: 0,
+    })
+    return (emptyFileSummaryCache(), emptyModuleSummaryCache())
+}
+
+pub fun returnSlotCaches(
+    mut pool: WorkspaceCachePool,
+    key: Text,
+    wsRoot: Text,
+    move fs: FileSummaryCache,
+    move ms: ModuleSummaryCache,
+) {
+    let now = SystemTime.now().unixSecs()
+    let est = estimatePairBytes(fs, ms)
+    var foundIdx: Option<USize> = None
+    for i in 0..pool.slots.len() {
+        if pool.slots.at(i).key.view() == key {
+            foundIdx = Some(i)
+            break
+        }
+    }
+    match foundIdx {
+        Some(idx) => {
+            var slot = pool.slots.atMut(idx)
+            slot.workspaceRoot = String.from(wsRoot)
+            slot.fileSummaries = move fs
+            slot.moduleSummaries = move ms
+            slot.lastUsedSecs = now
+            slot.estimatedBytes = est
+            // Bubble to MRU end
+            var pos = idx
+            while pos + 1 < pool.slots.len() {
+                pool.slots.swap(pos, pos + 1)
+                pos += 1
+            }
+        }
+        None => {
+            pool.slots.push(WorkspaceCacheSlot {
+                key: String.from(key),
+                workspaceRoot: String.from(wsRoot),
+                fileSummaries: move fs,
+                moduleSummaries: move ms,
+                lastUsedSecs: now,
+                estimatedBytes: est,
+            })
+        }
+    }
+    enforcePoolBudget(mut pool, now)
+}
+
+pub fun enforcePoolBudget(mut pool: WorkspaceCachePool, nowSecs: U64) {
+    // 1. Evict cold idle slots (> 60s) or deleted workspace caches in place.
+    for i in 0..pool.slots.len() {
+        let wsGone = pool.slots.at(i).workspaceRoot.len() > 0 &&
+            !pathIsDirectory(pool.slots.at(i).workspaceRoot.view())
+        let isCold = nowSecs >= pool.slots.at(i).lastUsedSecs &&
+            (nowSecs - pool.slots.at(i).lastUsedSecs) > 60
+        if (wsGone || isCold) && pool.slots.at(i).estimatedBytes > 0 {
+            var s = pool.slots.atMut(i)
+            s.fileSummaries = emptyFileSummaryCache()
+            s.moduleSummaries = emptyModuleSummaryCache()
+            s.estimatedBytes = 0
+        }
+    }
+    // 2. Cap total tracked slots to `maxSlots` by shifting out oldest LRU (index 0).
+    while pool.slots.len() > pool.maxSlots {
+        var idx: USize = 0
+        while idx + 1 < pool.slots.len() {
+            pool.slots.swap(idx, idx + 1)
+            idx += 1
+        }
+        let _ = pool.slots.pop()
+    }
+    // Enforce global memory budget from oldest LRU forward.
+    var total = poolTotalEstimatedBytes(pool)
+    var ei: USize = 0
+    while total > pool.memBudgetBytes && ei < pool.slots.len() {
+        if pool.slots.at(ei).estimatedBytes > 0 {
+            var s = pool.slots.atMut(ei)
+            if s.moduleSummaries.summaries.len() > 0 {
+                s.moduleSummaries = emptyModuleSummaryCache()
+                let nextEst = estimatePairBytes(s.fileSummaries, s.moduleSummaries)
+                total = total - s.estimatedBytes + nextEst
+                s.estimatedBytes = nextEst
+            }
+            if total > pool.memBudgetBytes && s.fileSummaries.summaries.len() > 0 {
+                s.fileSummaries = emptyFileSummaryCache()
+                total -= s.estimatedBytes
+                s.estimatedBytes = 0
+            }
+        }
+        ei += 1
+    }
+}
+

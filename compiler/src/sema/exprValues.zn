@@ -1,0 +1,1500 @@
+//! Expression lowering for values, names, fields, namespaces, literals, aggregates, and access/borrow.
+
+use zeno.ast.{
+    AccessExpr,
+    AccessMode,
+    AstArena,
+    BaseInitializer,
+    BlockRef,
+    EnumVariant,
+    ExprList,
+    FieldExpr,
+    GenericArgsExpr,
+    HoleExpr,
+    Identifier,
+    Literal,
+    NodeId,
+    StringLiteralExpr,
+    StructLiteralExpr,
+    noNode,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAccessMode,
+    HirBuiltinTypeRole,
+    HirDeclId,
+    HirDeclKind,
+    HirExprId,
+    HirExprKind,
+    HirGenericArg,
+    HirGenericArgKind,
+    HirTypeId,
+    HirTypeKind,
+    HirViewKind,
+    ResolvedPackage,
+    ResolvedSymbolKind,
+    SymbolId,
+    mergeHirViewKinds,
+    noHirDecl,
+    noHirExpr,
+    noHirFn,
+    noHirLocal,
+    noHirType,
+    noModule,
+    noSymbol,
+}
+use zeno.sema.astTypes.{
+    addHirExpr,
+    errorExprResult,
+    exprResultFromType,
+    lowerGenericArgumentTypeList,
+    lowerTypeNode,
+    makeFunctionRefExpr,
+    makeStringConstValue,
+}
+use zeno.sema.borrow.checkPackedBorrow
+use zeno.sema.facts.{
+    invalidateSlotPlace,
+    queryFactsInvalidateLocal,
+}
+use zeno.sema.instances.{declInstantiationBindings, enumVariantType}
+use zeno.sema.locals.{
+    ctxFindLocal,
+    ctxGetLocal,
+}
+use zeno.sema.method.findMethodIndexByOwner
+use zeno.sema.ownership.{
+    ctxFindLocalById,
+    ctxHasMovedField,
+    ctxMarkMoved,
+    ctxRecordMovedField,
+    fieldPlace,
+}
+use zeno.sema.state.{
+    BodyContext,
+    ExprResult,
+    InferBinding,
+    SemaState,
+}
+use zeno.sema.support.{
+    addBorrowSource,
+    cloneBorrowSources,
+    cloneHirGenericArgValue,
+    cloneStringArray,
+    cloneTypeIds,
+    enqueueMonoRequest,
+    makeEmptyExprResult,
+    recordMethodLookup,
+    recordNameLookup,
+    recordQualifiedNameLookup,
+    semaError,
+}
+use zeno.sema.symbols.{
+    fieldIsVisible,
+    findVariantInEnumSymbol,
+    findVariantSymbolByName,
+    lookupMethodMemberConstant,
+    moduleTopLevelSymbolByName,
+    resolveFieldOnType,
+    resolveNamespaceSymbol,
+    scopeLookupSymbol,
+}
+use zeno.sema.typeBounds.checkOwnerCopyBounds
+use zeno.sema.interpolation.{joinTemplate, slotArg, slotSyntax, templateDecl, templateNode}
+use zeno.sema.typeBounds.{checkGenericBoundRequirements, parameterProvides, implementsInterface}
+use zeno.sema.typeInfer.{setInferBinding, typesCompatible, unifyHirTypes}
+use zeno.sema.typeOps.{cloneTypeSubst, substituteType}
+use zeno.sema.types.{
+    arrayHirTypeId,
+    declOfNamedType,
+    declRoleOf,
+    declViewKindOf,
+    errorHirTypeId,
+    freshInferredType,
+    functionHirTypeId,
+    makeNamedType,
+    primitiveHirTypeId,
+    projectedInnerType,
+    tupleHirTypeId,
+    typeContainsView,
+    typeGenericTypeArgs,
+    typeIsCopy,
+    typeIsInferred,
+    typeKindOf,
+    typeRecordName,
+    typeViewKind,
+}
+use zeno.sema.exprHelpers.{
+    asyncFutureTypeOf,
+    carriesLoan,
+    checkClosureCaptureWrite,
+    checkCustomDestroyFieldMove,
+    checkMoveAgainstViews,
+    checkOwnedAggregateInput,
+    isGenericTemplateContext,
+    mergeCallSource,
+    mergeValueSources,
+    recordCallBorrow,
+}
+
+fun lowerAggregateBase(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    base: BaseInitializer, typeId: HirTypeId,
+) -> ExprResult {
+    if base.hasAccess && base.access == AccessMode.Move {
+        let access = AccessExpr { access: .Move, place: base.expression }
+        return lowerAccessExpr(mut state, package, arena, mut ctx, access, typeId, base.span)
+    }
+    if base.hasAccess && base.access == AccessMode.Mut {
+        semaError(mut state, .AccessConflict, "an aggregate base cannot be passed by mutable borrow",
+            "ownership", base.span)
+    }
+    return state.lowerExprOnState(package, arena, mut ctx, base.expression, typeId)
+}
+
+
+fun lowerEnumVariantValue(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    variantSymbol: SymbolId,
+    argNodes: Vec<NodeId>,
+    expectedType: HirTypeId,
+    span: Span,
+    isCall: Bool,
+) -> ExprResult {
+    let declId = state.symbolVariantParentAt(variantSymbol)
+    let variantIndex = state.symbolVariantIndexAt(variantSymbol)
+    if declId == noHirDecl || (declId as USize) >= state.hir.declCount() {
+        semaError(mut state, .TypeMismatch, "invalid enum variant", "type", span)
+        return errorExprResult(mut state, span)
+    }
+    var enumType = enumVariantType(mut state, declId, expectedType, span)
+    var bindings = declInstantiationBindings(state, declId, enumType)
+    let decl = state.hir.decl(declId)
+    var argIds = Vec::<HirExprId>.withCapacity(argNodes.len())
+    var fieldTypes = Vec::<HirTypeId>.withCapacity(0)
+    if variantIndex < decl.variants.len() {
+        let variantDecl = decl.variants.at(variantIndex)
+        for f in 0..variantDecl.fields.len() {
+            fieldTypes.push(variantDecl.fields.at(f).typeId)
+        }
+    }
+    if isCall && argNodes.len() != fieldTypes.len() {
+        var message = String.from("enum variant constructor expects ")
+        message.pushFormat(fieldTypes.len())
+        message.push(" argument(s), got ")
+        message.pushFormat(argNodes.len())
+        semaError(mut state, .TypeMismatch, message.view(), "type", span)
+    }
+    var sources = makeEmptyExprResult()
+    var argIndex: USize = 0
+    while argIndex < argNodes.len() {
+        var rawFieldType = noHirType
+        var expectedFieldType = noHirType
+        if argIndex < fieldTypes.len() {
+            rawFieldType = fieldTypes.at(argIndex)
+            expectedFieldType = substituteType(mut state, rawFieldType, bindings)
+        }
+        let argResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            argNodes.at(argIndex),
+            expectedFieldType,
+        )
+        if rawFieldType != noHirType {
+            if !unifyHirTypes(mut state, rawFieldType, argResult.typeId, mut bindings) {
+                semaError(
+                    mut state,
+                    .TypeMismatch,
+                    "enum variant payload type does not match field type",
+                    "type",
+                    argResult.span,
+                )
+            }
+        }
+        checkOwnedAggregateInput(mut state, argResult, argResult.span)
+        mergeValueSources(mut sources, argResult)
+        argIds.push(argResult.exprId)
+        argIndex += 1
+    }
+    enumType = substituteType(mut state, enumType, bindings)
+    var expression = state.hir.newExpr(span, enumType, .EnumInit)
+    expression.declId = declId
+    expression.indexValue = U32.truncate(variantIndex as U64)
+    expression.callKind = .EnumVariantCtor
+    expression.nameId = state.hir.internSymbol(package.symbols.at(variantSymbol as USize).name.view())
+    let exprId = state.hir.addExpr(expression)
+    state.hir.setExprArgs(exprId, argIds)
+    var result = exprResultFromType(mut state, exprId, enumType, span)
+    mergeValueSources(mut result, sources)
+    return move result
+}
+
+pub fun lowerTemplate(mut state: SemaState, pkgInfo: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    literal: StringLiteralExpr, span: Span) -> ExprResult {
+    let textTy = primitiveHirTypeId(mut state, .Text, span)
+    if !literal.hasInterpolation {
+        var text = String.empty()
+        for i in 0..literal.parts.len() { text.push(literal.parts.at(i).text.view()) }
+        let node = state.hir.newExpr(span, textTy, .Literal)
+        let id = state.hir.addExpr(node)
+        state.hir.setExprConst(id, makeStringConstValue(text.view(), textTy))
+        return exprResultFromType(mut state, id, textTy, span)
+    }
+    let start = ctx.callBorrows.len()
+    var parts = Vec::<HirExprId>.empty()
+    var sources = makeEmptyExprResult()
+    for i in 0..literal.parts.len() {
+        let p = literal.parts.at(i)
+        if !p.interpolation {
+            let text = state.hir.newExpr(p.span, textTy, .Literal)
+            let litId = state.hir.addExpr(text)
+            state.hir.setExprConst(litId, makeStringConstValue(p.text.view(), textTy))
+            parts.push(litId)
+            continue
+        }
+        let debug = p.format.view() == "debug"
+        if (!p.format.isEmpty() && !debug) || !slotSyntax(arena, p.expression) {
+            semaError(mut state, .SyntaxNotAllowed, "expected a path, field or zero-argument method with optional :debug", "format", p.span)
+            continue
+        }
+        let v = state.lowerExprOnState(pkgInfo, arena, mut ctx, p.expression, noHirType)
+        let iface = templateDecl(state, pkgInfo, if debug { "core.format.Debug" } else { "core.format.Format" })
+        let inferred = typeIsInferred(state, v.typeId)
+        if !implementsInterface(mut state, pkgInfo, ctx, v.typeId, iface) {
+            semaError(mut state, .ConstraintUnsatisfied, if debug { "interpolation requires Debug" } else { "interpolation requires Format" }, "format", p.span)
+        }
+        let borrow = if inferred {
+            !parameterProvides(state, pkgInfo, ctx, v.typeId, templateDecl(state, pkgInfo, "core.traits.Copy"))
+        } else { !typeIsCopy(state, v.typeId) }
+        var x = v.exprId
+        if borrow {
+            checkPackedBorrow(mut state, x, p.span)
+            var args = Vec::<HirGenericArg>.empty()
+            args.push(slotArg(v.typeId))
+            let sl = makeNamedType(mut state, templateDecl(state, pkgInfo, "core.slice.Slice"), args, p.span)
+            var node = state.hir.newExpr(p.span, sl, .SingletonView)
+            node.lhs = x
+            x = state.hir.addExpr(node)
+            mergeCallSource(mut sources, state, ctx, v)
+            if v.placeLocal != noHirLocal {
+                addBorrowSource(mut sources.otherBorrowSources, v.placeLocal, v.borrowParamIndex, v.borrowFieldPath)
+                addBorrowSource(mut ctx.callBorrows, v.placeLocal, v.borrowParamIndex, v.borrowFieldPath)
+                sources.hasBorrowSource = true
+            } else if v.returnMode == .Owned { sources.temporaryBorrow = true }
+        } else if inferred || typeContainsView(state, v.typeId) {
+            mergeValueSources(mut sources, v)
+        }
+        recordCallBorrow(state, mut ctx, v)
+        let wrapper = if borrow {
+            if debug { "core.format.DebugRef" } else { "core.format.DisplayRef" }
+        } else {
+            if debug { "core.format.DebugSlot" } else { "core.format.DisplaySlot" }
+        }
+        parts.push(templateNode(mut state, pkgInfo, wrapper, v.typeId, noHirType, x, noHirExpr, p.span))
+    }
+    ctx.callBorrows.truncate(start)
+    if parts.isEmpty() { return errorExprResult(mut state, span) }
+    let id = joinTemplate(mut state, pkgInfo, parts, 0, parts.len(), span)
+    let t = state.hir.expr(id).typeId
+    var result = exprResultFromType(mut state, id, t, span)
+    mergeValueSources(mut result, sources)
+    result.returnMode = .Owned
+    return move result
+}
+
+
+pub fun lowerEnumShortExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    name: Identifier, expectedType: HirTypeId, span: Span,
+) -> ExprResult {
+    var variantSymbol = noSymbol
+    if expectedType != noHirType && (expectedType as USize) < state.hir.typeCount() {
+        let expectedTy = state.hir.typeAt(expectedType)
+        if expectedTy.kind == HirTypeKind.Named && (expectedTy.declId as USize) < state.hir.declCount() {
+            let expectedDecl = state.hir.decl(expectedTy.declId)
+            if expectedDecl.symbolId != noSymbol {
+                variantSymbol = findVariantInEnumSymbol(
+                    package,
+                    expectedDecl.symbolId,
+                    name.name.view(),
+                )
+            }
+        }
+    }
+    if variantSymbol == noSymbol {
+        variantSymbol = findVariantSymbolByName(package, name.name.view())
+    }
+    if variantSymbol == noSymbol {
+        var message = String.from("unknown enum variant '.")
+        message.push(name.name.view())
+        message.push("'")
+        semaError(mut state, .UndefinedName, message.view(), "type", name.span)
+        return errorExprResult(mut state, name.span)
+    }
+    var noArgs = Vec::<NodeId>.withCapacity(0)
+    return lowerEnumVariantValue(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        variantSymbol,
+        noArgs,
+        expectedType,
+        span,
+        false,
+    )
+}
+
+
+pub fun lowerHoleExpr(
+    mut state: SemaState, holeExpr: HoleExpr, span: Span,
+) -> ExprResult {
+    var message = String.from("hole expression is not allowed in checked code")
+    if holeExpr.hasName {
+        message.push(" (")
+        message.push(holeExpr.name.name.view())
+        message.pushChar(')')
+    }
+    semaError(mut state, .IncompleteExpression, message.view(), "lowering", span)
+    return errorExprResult(mut state, span)
+}
+
+
+pub fun lowerTupleExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    list: ExprList, expectedType: HirTypeId, span: Span,
+) -> ExprResult {
+    var elementExprs = Vec::<HirExprId>.withCapacity(list.items.len())
+    var elementTypes = Vec::<HirTypeId>.withCapacity(list.items.len())
+    var sources = makeEmptyExprResult()
+    var expectedElements = Vec::<HirTypeId>.withCapacity(0)
+    if expectedType != noHirType && typeKindOf(state, expectedType) == HirTypeKind.Tuple {
+        let expectedTy = state.hir.typeAt(expectedType)
+        for i in 0..expectedTy.elements.len() {
+            expectedElements.push(expectedTy.elements.at(i))
+        }
+    }
+    for i in 0..list.items.len() {
+        var expectedElement = noHirType
+        if i < expectedElements.len() {
+            expectedElement = expectedElements.at(i)
+        }
+        let elementResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            list.items.at(i),
+            expectedElement,
+        )
+        checkOwnedAggregateInput(mut state, elementResult, elementResult.span)
+        if carriesLoan(state, elementResult) {
+            mergeValueSources(mut sources, elementResult)
+        }
+        elementExprs.push(elementResult.exprId)
+        elementTypes.push(elementResult.typeId)
+    }
+    let tupleType = tupleHirTypeId(mut state, elementTypes, span)
+    let hirExpr = state.hir.newExpr(span, tupleType, .Tuple)
+    let id = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(id, elementExprs)
+    var result = exprResultFromType(mut state, id, tupleType, span)
+    mergeValueSources(mut result, sources)
+    result.returnMode = .Owned
+    return move result
+}
+
+
+pub fun lowerArrayExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    list: ExprList, expectedType: HirTypeId, span: Span,
+) -> ExprResult {
+    var elementExprs = Vec::<HirExprId>.withCapacity(list.items.len())
+    var sources = makeEmptyExprResult()
+    var elementType = noHirType
+    if expectedType != noHirType {
+        let expectedKind = typeKindOf(state, expectedType)
+        if expectedKind == HirTypeKind.Array {
+            elementType = state.hir.typeAt(expectedType).innerType
+        } else if expectedKind == HirTypeKind.Named {
+            let expectedArgs = typeGenericTypeArgs(state, expectedType)
+            if expectedArgs.len() > 0 {
+                elementType = expectedArgs.at(0)
+            }
+        }
+    }
+    for i in 0..list.items.len() {
+        let elementResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            list.items.at(i),
+            elementType,
+        )
+        if elementType == noHirType {
+            elementType = elementResult.typeId
+        } else if !typesCompatible(mut state, elementResult.typeId, elementType) {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "array elements must have the same type",
+                "type",
+                elementResult.span,
+            )
+        }
+        checkOwnedAggregateInput(mut state, elementResult, elementResult.span)
+        if carriesLoan(state, elementResult) {
+            mergeValueSources(mut sources, elementResult)
+        }
+        elementExprs.push(elementResult.exprId)
+    }
+    if elementType == noHirType {
+        elementType = freshInferredType(mut state, span)
+    }
+    let arrayType = arrayHirTypeId(mut state, elementType, list.items.len() as U64, span)
+    let hirExpr = state.hir.newExpr(span, arrayType, .Array)
+    let id = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(id, elementExprs)
+    var result = exprResultFromType(mut state, id, arrayType, span)
+    mergeValueSources(mut result, sources)
+    result.returnMode = .Owned
+    return move result
+}
+
+
+pub fun lowerGenericArgsExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    generic: GenericArgsExpr, expectedType: HirTypeId,
+) -> ExprResult {
+    var explicitTypes = lowerGenericArgumentTypeList(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        generic.arguments,
+    )
+    let baseExpr = arena.exprs.at(generic.base)
+    match baseExpr.kind {
+        .Call(call) => {
+            return state.lowerCallExprWithGenericsOnState(package,
+                arena,
+                mut ctx,
+                call,
+                baseExpr.span,
+                expectedType,
+                explicitTypes,
+            )
+        }
+        _ => {
+            let baseResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                generic.base,
+                expectedType,
+            )
+            return specializeGenericFuncRef(
+                mut state,
+                package,
+                ctx,
+                move baseResult,
+                move explicitTypes,
+                baseExpr.span,
+            )
+        }
+    }
+}
+
+
+fun specializeGenericFuncRef(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    ctx: BodyContext,
+    move baseResult: ExprResult,
+    genericArgs: Vec<HirTypeId>,
+    span: Span,
+) -> ExprResult {
+    var result = move baseResult
+    let exprId = result.exprId
+    if exprId == noHirExpr || (exprId as USize) >= state.hir.exprCount() {
+        return move result
+    }
+    if state.hir.expr(exprId).kind != HirExprKind.FuncRef {
+        return move result
+    }
+    let fnId = state.hir.expr(exprId).fnId
+    if fnId == noHirFn || (fnId as USize) >= state.fnMetaCount() {
+        return move result
+    }
+    let meta = state.fnMetaAt(fnId)
+    let genCount = meta.genericParams.len()
+    if genCount == 0 {
+        return move result
+    }
+    if genericArgs.len() != genCount {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "generic function argument count mismatch",
+            "type",
+            span,
+        )
+        return move result
+    }
+    checkGenericBoundRequirements(
+        mut state,
+        package,
+        ctx,
+        meta.genericParams,
+        genericArgs,
+        span,
+    )
+    var bindings = Vec::<InferBinding>.withCapacity(genCount)
+    for i in 0..genCount {
+        let placeholderType = meta.genericParams.at(i).typeId
+        if typeIsInferred(state, placeholderType) {
+            let placeholder = state.hir.typeAt(placeholderType)
+            setInferBinding(mut bindings, placeholder.inferVar, genericArgs.at(i))
+        }
+    }
+    let paramCount = meta.paramTypes.len()
+    var paramTypes = Vec::<HirTypeId>.withCapacity(paramCount)
+    for i in 0..paramCount {
+        paramTypes.push(substituteType(mut state, meta.paramTypes.at(i), bindings))
+    }
+    var returnType = substituteType(mut state, meta.returnType, bindings)
+    if meta.isAsync {
+        returnType = asyncFutureTypeOf(mut state, returnType, span)
+    }
+    let fnType = functionHirTypeId(mut state, move paramTypes, returnType, span)
+    state.hir.exprMut(exprId).typeId = fnType
+    result.typeId = fnType
+    var hirGenericArgs = Vec::<HirGenericArg>.withCapacity(genCount)
+    for i in 0..genCount {
+        hirGenericArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: genericArgs.at(i),
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+    }
+    state.hir.setExprGenericArgs(exprId, move hirGenericArgs)
+    let monoIdx = enqueueMonoRequest(
+        mut state,
+        fnId,
+        cloneTypeIds(genericArgs),
+        noHirDecl,
+        Vec::<HirTypeId>.withCapacity(0),
+        noHirType,
+    )
+    if !isGenericTemplateContext(state, ctx) {
+        state.monoCallExprs.push(exprId)
+        state.monoCallTargets.push(monoIdx)
+    }
+    return move result
+}
+
+
+pub fun lowerTrustBlockExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    blockRef: BlockRef, expectedType: HirTypeId, span: Span,
+) -> ExprResult {
+    ctx.trustDepth += 1
+    let blockResult = state.lowerBlockExprOnState(package,
+        arena,
+        mut ctx,
+        blockRef.block,
+        expectedType,
+        span,
+    )
+    if ctx.trustDepth > 0 {
+        ctx.trustDepth -= 1
+    }
+    return move blockResult
+}
+
+
+pub fun lowerNameExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    identifier: Identifier,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    let nameText = identifier.name.view()
+    let span = identifier.span
+    match ctxFindLocal(ctx, nameText) {
+        Some(ref) => {
+            let binding = ctxGetLocal(ctx, ref)
+            for i in 0..ctx.exclusiveLoopSources.len() {
+                let source = ctx.exclusiveLoopSources.at(i).localId
+                if source != noHirLocal && binding.localId == source {
+                    semaError(mut state, .AccessConflict, "cannot access a sequence during mutable iteration", "view", span)
+                    break
+                }
+            }
+            if binding.moved {
+                var message = String.from("value '")
+                message.push(nameText)
+                message.push("' may be used after it was moved")
+                semaError(mut state, .UseAfterMove, message.view(), "ownership", span)
+            }
+            if !binding.initialized {
+                var message = String.from("value '")
+                message.push(nameText)
+                message.push("' may be used before initialization")
+                semaError(mut state, .Uninitialized, message.view(), "ownership", span)
+            }
+            var hirExpr = state.hir.newExpr(span, binding.typeId, .Local)
+            hirExpr.localId = binding.localId
+            let exprId = state.hir.addExpr(hirExpr)
+            var result = exprResultFromType(mut state, exprId, binding.typeId, span)
+            result.access = .Read
+            result.placeLocal = binding.localId
+            result.mutablePlace = binding.isMutable
+            if !binding.isParam && binding.access == HirAccessMode.BorrowMutable {
+                result.returnMode = .MutableBorrow
+            } else if !binding.isParam && binding.access == HirAccessMode.BorrowShared &&
+                !typeIsCopy(state, binding.typeId) {
+                result.returnMode = .SharedBorrow
+            }
+            result.viewKind = binding.viewKind
+            result.guardSourced = binding.guardSourced
+            result.localOwnedSource = binding.localOwnedSource
+            result.borrowLocal = binding.borrowLocal
+            result.borrowParamIndex = binding.borrowParamIndex
+            result.borrowFieldPath = cloneStringArray(binding.borrowFieldPath)
+            result.otherBorrowSources = cloneBorrowSources(binding.otherBorrowSources)
+            result.hasBorrowSource = binding.borrowParamIndex != noModule ||
+                binding.borrowLocal != noHirLocal || binding.viewKind != HirViewKind.None ||
+                binding.localOwnedSource || binding.guardSourced
+            return move result
+        }
+        None => {}
+    }
+    if nameText == "Self" {
+        let errorType = errorHirTypeId(mut state, span)
+        let exprId = addHirExpr(mut state, span, errorType, .Error)
+        var typeRef = exprResultFromType(mut state, exprId, errorType, span)
+        typeRef.isTypeValue = true
+        return move typeRef
+    }
+    recordNameLookup(mut state, nameText)
+    match scopeLookupSymbol(package, state.currentModuleId, nameText) {
+        Some(symbolId) => {
+            let symbol = package.symbols.at(symbolId as USize)
+            let symbolKind = symbol.kind
+            if symbolKind == ResolvedSymbolKind.Function {
+                let fnId = state.symbolFnAt(symbolId)
+                if fnId == noHirFn {
+                    semaError(
+                        mut state,
+                        .UndefinedName,
+                        "function declaration was not lowered",
+                        "type",
+                        span,
+                    )
+                    return errorExprResult(mut state, span)
+                }
+                return makeFunctionRefExpr(mut state, fnId, span)
+            }
+            if symbolKind == ResolvedSymbolKind.Constant {
+                let declId = state.symbolDeclAt(symbolId)
+                if declId != noHirDecl {
+                    let declType = state.hir.decl(declId).targetType
+                    var hirExpr = state.hir.newExpr(span, declType, .GlobalConst)
+                    hirExpr.declId = declId
+                    let exprId = state.hir.addExpr(hirExpr)
+                    return exprResultFromType(mut state, exprId, declType, span)
+                }
+            }
+            if symbolKind == ResolvedSymbolKind.Static {
+                let declId = state.symbolDeclAt(symbolId)
+                if declId != noHirDecl {
+                    let declType = state.hir.decl(declId).targetType
+                    var hirExpr = state.hir.newExpr(span, declType, .StaticRef)
+                    hirExpr.declId = declId
+                    let exprId = state.hir.addExpr(hirExpr)
+                    return exprResultFromType(mut state, exprId, declType, span)
+                }
+            }
+            if symbolKind == ResolvedSymbolKind.EnumVariant {
+                var noArgs = Vec::<NodeId>.withCapacity(0)
+                return lowerEnumVariantValue(
+                    mut state,
+                    package,
+                    arena,
+                    mut ctx,
+                    symbolId,
+                    noArgs,
+                    expectedType,
+                    span,
+                    false,
+                )
+            }
+            if symbolKind == ResolvedSymbolKind.Record || symbolKind == ResolvedSymbolKind.Enum ||
+                symbolKind == ResolvedSymbolKind.Interface ||
+                symbolKind == ResolvedSymbolKind.TypeAlias || symbolKind == ResolvedSymbolKind.Module {
+                var message = String.from("'")
+                message.push(nameText)
+                message.push("' is not a value")
+                semaError(mut state, .TypeMismatch, message.view(), "type", span)
+                let errorType = errorHirTypeId(mut state, span)
+                let exprId = addHirExpr(mut state, span, errorType, .Error)
+                var typeRef = exprResultFromType(mut state, exprId, errorType, span)
+                typeRef.isTypeValue = true
+                typeRef.symbolId = symbolId
+                return move typeRef
+            }
+        }
+        None => {}
+    }
+    var message = String.from("unresolved name '")
+    message.push(nameText)
+    message.push("'")
+    semaError(mut state, .UndefinedName, message.view(), "type", span)
+    return errorExprResult(mut state, span)
+}
+
+pub fun lowerFieldValueExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    field: FieldExpr,
+    expectedType: HirTypeId,
+) -> ExprResult {
+    let span = field.name.span
+    let baseNamespace = resolveNamespaceSymbol(package, arena, state.currentModuleId, field.object)
+    if baseNamespace != noSymbol {
+        return lowerNamespaceFieldValue(
+            mut state,
+            package,
+            arena,
+            mut ctx,
+            field,
+            baseNamespace,
+            expectedType,
+            span,
+        )
+    }
+    let previousUnchecked = ctx.uncheckedPlace
+    ctx.uncheckedPlace = field.object
+    let objectResult = state.lowerExprOnState(package, arena, mut ctx, field.object, noHirType)
+    ctx.uncheckedPlace = previousUnchecked
+    return finishFieldValueExpr(mut state, package, mut ctx, field, span, objectResult)
+}
+
+
+fun lowerNamespaceFieldValue(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    field: FieldExpr,
+    baseNamespace: SymbolId,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    let baseSymbol = package.symbols.at(baseNamespace as USize)
+    var memberSymbol = noSymbol
+    if baseSymbol.kind == ResolvedSymbolKind.Module {
+        if baseSymbol.moduleId < package.modules.len() {
+            recordQualifiedNameLookup(mut state, package.modules.at(baseSymbol.moduleId).modulePath.view(), field.name.name.view())
+        }
+        memberSymbol = moduleTopLevelSymbolByName(
+            package,
+            baseSymbol.moduleId,
+            field.name.name.view(),
+        )
+    } else if baseSymbol.kind == ResolvedSymbolKind.Enum {
+        memberSymbol = findVariantInEnumSymbol(package, baseNamespace, field.name.name.view())
+    } else if baseSymbol.kind == ResolvedSymbolKind.Record ||
+        baseSymbol.kind == ResolvedSymbolKind.Interface {
+        let ownerDecl = state.symbolDeclAt(baseNamespace)
+        recordMethodLookup(mut state, ownerDecl, noHirType, field.name.name.view())
+        let constDecl = lookupMethodMemberConstant(state, ownerDecl, field.name.name.view())
+        if constDecl != noHirDecl {
+            let declType = state.hir.decl(constDecl).targetType
+            var hirExpr = state.hir.newExpr(span, declType, .GlobalConst)
+            hirExpr.declId = constDecl
+            let exprId = state.hir.addExpr(hirExpr)
+            return exprResultFromType(mut state, exprId, declType, span)
+        }
+        match findMethodIndexByOwner(state, ownerDecl, field.name.name.view(), false) {
+            Some(methodIndex) => {
+                let fnId = state.methodAt(methodIndex).fnId
+                return makeFunctionRefExpr(mut state, fnId, span)
+            }
+            None => {}
+        }
+    }
+    if memberSymbol != noSymbol {
+        let member = package.symbols.at(memberSymbol as USize)
+        if member.kind == ResolvedSymbolKind.EnumVariant {
+            var noArgs = Vec::<NodeId>.withCapacity(0)
+            return lowerEnumVariantValue(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                memberSymbol,
+                noArgs,
+                expectedType,
+                span,
+                false,
+            )
+        }
+        if member.kind == ResolvedSymbolKind.Function {
+            let fnId = state.symbolFnAt(memberSymbol)
+            if fnId != noHirFn {
+                return makeFunctionRefExpr(mut state, fnId, span)
+            }
+        }
+        if member.kind == ResolvedSymbolKind.Constant || member.kind == ResolvedSymbolKind.Static {
+            let declId = state.symbolDeclAt(memberSymbol)
+            if declId != noHirDecl {
+                let declType = state.hir.decl(declId).targetType
+                var kind = HirExprKind.GlobalConst
+                if member.kind == ResolvedSymbolKind.Static {
+                    kind = .StaticRef
+                }
+                var hirExpr = state.hir.newExpr(span, declType, kind)
+                hirExpr.declId = declId
+                let exprId = state.hir.addExpr(hirExpr)
+                return exprResultFromType(mut state, exprId, declType, span)
+            }
+        }
+    }
+    semaError(mut state, .UnknownField, "module or type has no such member", "type", span)
+    return errorExprResult(mut state, span)
+}
+
+
+fun finishFieldValueExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    mut ctx: BodyContext,
+    field: FieldExpr,
+    span: Span,
+    objectResult: ExprResult,
+) -> ExprResult {
+    let objectType = objectResult.typeId
+    if field.tupleIndex {
+        if typeKindOf(state, objectType) == HirTypeKind.Tuple {
+            let tupleTy = state.hir.typeAt(objectType)
+            if field.tupleIndexValue < tupleTy.elements.len() as U64 {
+                let index = field.tupleIndexValue as USize
+                let elemType = tupleTy.elements.at(index)
+                var hirExpr = state.hir.newExpr(span, elemType, .Field)
+                hirExpr.lhs = objectResult.exprId
+                hirExpr.indexValue = U32.truncate(index as U64)
+                let id = state.hir.addExpr(hirExpr)
+                var result = exprResultFromType(mut state, id, elemType, span)
+                result.placeLocal = objectResult.placeLocal
+                result.mutablePlace = objectResult.mutablePlace
+                result.viewKind = mergeHirViewKinds(objectResult.viewKind, typeViewKind(state, elemType))
+                result.guardSourced = objectResult.guardSourced
+                result.localOwnedSource = objectResult.localOwnedSource
+                result.temporaryBorrow = objectResult.temporaryBorrow
+                result.borrowLocal = objectResult.borrowLocal
+                result.borrowParamIndex = objectResult.borrowParamIndex
+                result.borrowFieldPath = cloneStringArray(objectResult.borrowFieldPath)
+                result.otherBorrowSources = cloneBorrowSources(objectResult.otherBorrowSources)
+                result.hasBorrowSource = objectResult.hasBorrowSource
+                return move result
+            }
+        }
+        semaError(mut state, .UnknownField, "invalid tuple field index", "type", span)
+        return errorExprResult(mut state, span)
+    }
+    let lookup = resolveFieldOnType(mut state, package, objectType, field.name.name.view())
+    if !lookup.found {
+        var message = String.from("type '")
+        message.push(typeRecordName(state, objectType).view())
+        message.push("' has no field '")
+        message.push(field.name.name.view())
+        message.push("'")
+        semaError(mut state, .UnknownField, message.view(), "type", span)
+        return errorExprResult(mut state, span)
+    }
+    if (lookup.ownerDecl as USize) < state.hir.declCount() &&
+        !fieldIsVisible(state, package, lookup.ownerDecl, lookup.index) {
+        semaError(mut state, .InvisibleName, "field is not visible in this module", "type", span)
+    }
+    var hirExpr = state.hir.newExpr(span, lookup.typeId, .Field)
+    hirExpr.lhs = objectResult.exprId
+    hirExpr.declId = lookup.ownerDecl
+    hirExpr.indexValue = U32.truncate(lookup.index as U64)
+    hirExpr.nameId = state.hir.internSymbol(field.name.name.view())
+    if lookup.projected {
+        hirExpr.targetType = projectedInnerType(state, objectType)
+        if ctx.movedFields.len() > 0 {
+            let base = fieldPlace(state.hir, objectResult.exprId)
+            if ctxHasMovedField(ctx, base) {
+                semaError(mut state, .UseAfterMove, "projection base may contain a moved field", "ownership", span)
+            }
+        }
+    }
+    let exprId = state.hir.addExpr(hirExpr)
+    var result = exprResultFromType(mut state, exprId, lookup.typeId, span)
+    result.placeLocal = objectResult.placeLocal
+    var projectedReadOnly = lookup.projected && declRoleOf(state, declOfNamedType(state, objectType)) == HirBuiltinTypeRole.Shared
+    result.mutablePlace = objectResult.mutablePlace && !projectedReadOnly
+    result.viewKind = mergeHirViewKinds(objectResult.viewKind, typeViewKind(state, lookup.typeId))
+    result.guardSourced = objectResult.guardSourced ||
+        declViewKindOf(state, lookup.ownerDecl) == HirViewKind.Guard ||
+        (lookup.projected && declViewKindOf(state, declOfNamedType(state, objectType)) == HirViewKind.Guard)
+    result.localOwnedSource = objectResult.localOwnedSource
+    result.temporaryBorrow = objectResult.temporaryBorrow
+    result.borrowLocal = objectResult.borrowLocal
+    result.borrowParamIndex = objectResult.borrowParamIndex
+    var path = cloneStringArray(objectResult.borrowFieldPath)
+    path.push(String.from(field.name.name.view()))
+    result.borrowFieldPath = move path
+    result.hasBorrowSource = objectResult.hasBorrowSource ||
+        typeViewKind(state, lookup.typeId) != HirViewKind.None
+    return move result
+}
+
+
+pub fun lowerAccessExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    access: AccessExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    let placeResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        access.place,
+        noHirType,
+    )
+    if access.access == AccessMode.Move {
+        checkCustomDestroyFieldMove(mut state, ctx, placeResult.exprId, placeResult.typeId, span)
+        checkMoveAgainstViews(
+            mut state, arena, ctx, placeResult.placeLocal, placeResult.borrowFieldPath,
+            placeResult.typeId, span,
+        )
+        var isWholeLocalName = false
+        match arena.exprs.at(access.place).kind {
+            .Name(_) => {
+                isWholeLocalName = true
+            }
+            _ => {}
+        }
+        if isWholeLocalName && placeResult.placeLocal != noHirLocal {
+            match ctxFindLocalById(ctx, placeResult.placeLocal) {
+                Some(ref) => {
+                    let binding = ctxGetLocal(ctx, ref)
+                    if !typeIsCopy(state, binding.typeId) && !binding.moved {
+                        ctxMarkMoved(mut ctx, binding.name.view(), span)
+                    }
+                }
+                None => {}
+            }
+        }
+        if !isWholeLocalName && !typeIsCopy(state, placeResult.typeId) {
+            let moved = fieldPlace(state.hir, placeResult.exprId)
+            if moved.local != noHirLocal && moved.path.len() > 0 {
+                ctxRecordMovedField(mut ctx, move moved, span)
+            }
+        }
+        if placeResult.exprId != noHirExpr {
+            var stored = state.hir.exprMut(placeResult.exprId)
+            stored.access = .Move
+        }
+        var moved = move placeResult
+        moved.access = .Move
+        moved.mutablePlace = false
+        return move moved
+    }
+    if access.access == AccessMode.Mut {
+        invalidateSlotPlace(mut ctx, placeResult, span, 1)
+        queryFactsInvalidateLocal(mut ctx, placeResult.placeLocal, span, "mutable access")
+        checkClosureCaptureWrite(mut state, ctx, placeResult.placeLocal, span)
+        checkPackedBorrow(mut state, placeResult.exprId, span)
+        var mutablePlace = placeResult.mutablePlace
+        if placeResult.placeLocal != noHirLocal {
+            match ctxFindLocalById(ctx, placeResult.placeLocal) {
+                Some(ref) => {
+                    let binding = ctxGetLocal(ctx, ref)
+                    if !binding.isMutable {
+                        var message = String.from("mutable access requires a mutable binding '")
+                        message.push(binding.name.view())
+                        message.push("'")
+                        semaError(mut state, .MissingMutableAccess, message.view(), "view", span)
+                    }
+                    if binding.moved {
+                        semaError(
+                            mut state,
+                            .UseAfterMove,
+                            "cannot mutably access a moved value",
+                            "ownership",
+                            span,
+                        )
+                    }
+                    mutablePlace = binding.isMutable
+                }
+                None => {}
+            }
+        }
+        if !mutablePlace && placeResult.placeLocal != noHirLocal {
+            // Mutability errors are reported by the binding check above.
+        }
+        if placeResult.exprId != noHirExpr {
+            var stored = state.hir.exprMut(placeResult.exprId)
+            stored.access = .ReadWrite
+        }
+        var result = move placeResult
+        result.access = .ReadWrite
+        result.mutablePlace = true
+        return move result
+    }
+    return move placeResult
+}
+
+pub fun lowerStructLiteralExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    literal: StructLiteralExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    var structTypeId = lowerTypeNode(
+        mut state,
+        package,
+        arena,
+        literal.typeId,
+        cloneTypeSubst(ctx.subst),
+        ctx.selfType,
+    )
+    let declId = declOfNamedType(state, structTypeId)
+    if declId == noHirDecl || (declId as USize) >= state.hir.declCount() {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "struct literal must name a struct or table type",
+            "type",
+            span,
+        )
+        return errorExprResult(mut state, span)
+    }
+    if expectedType != noHirType && (expectedType as USize) < state.hir.typeCount() &&
+        declOfNamedType(state, expectedType) == declId {
+        let literalTypeNode = arena.typeNode(literal.typeId)
+        match literalTypeNode.kind {
+            .Named(named) => {
+                if named.arguments.len() == 0 {
+                    structTypeId = expectedType
+                }
+            }
+            _ => {}
+        }
+    }
+    let role = declRoleOf(state, declId)
+    if role == HirBuiltinTypeRole.Table {
+        var resolvedTableType = structTypeId
+        let tableArgs = typeGenericTypeArgs(state, resolvedTableType)
+        let missingKeyType = tableArgs.len() < 2 ||
+            declOfNamedType(state, tableArgs.at(0)) == noHirDecl
+        if missingKeyType && expectedType != noHirType &&
+            (declOfNamedType(state, expectedType) == declId ||
+                declRoleOf(state, declOfNamedType(state, expectedType)) == HirBuiltinTypeRole.Table) {
+            resolvedTableType = expectedType
+        }
+        return lowerTableLiteralExpr(
+            mut state,
+            package,
+            arena,
+            mut ctx,
+            literal,
+            resolvedTableType,
+            declId,
+            span,
+        )
+    }
+    // Missing non-defaulted type arguments are represented as error types by
+    // type syntax lowering. For a record literal, infer them from its inputs.
+    let count = state.hir.typeAt(structTypeId).genericArgs.len()
+    var inferredSlots = Vec::<USize>.empty()
+    for i in 0..count {
+        let arg = state.hir.typeAt(structTypeId).genericArgs.at(i)
+        if i < state.hir.decl(declId).genericParams.len() &&
+            !state.hir.decl(declId).genericParams.at(i).hasDefault &&
+            arg.kind == HirGenericArgKind.Type && typeKindOf(state, arg.typeId) == HirTypeKind.Error {
+            inferredSlots.push(i)
+        }
+    }
+    var typeArgs = Vec::<HirGenericArg>.empty()
+    if inferredSlots.len() != 0 {
+        for i in 0..count {
+            typeArgs.push(cloneHirGenericArgValue(state.hir.typeAt(structTypeId).genericArgs.at(i)))
+        }
+        for i in 0..inferredSlots.len() {
+            let placeholder = freshInferredType(mut state, span)
+            typeArgs.atMut(inferredSlots.at(i)).typeId = placeholder
+        }
+        structTypeId = makeNamedType(mut state, declId, typeArgs, span)
+    }
+    var inferred = Vec::<InferBinding>.empty()
+    let bindings = declInstantiationBindings(state, declId, structTypeId)
+    let decl = state.hir.decl(declId)
+    var fieldCount = decl.fields.len()
+    var fieldTypes = Vec::<HirTypeId>.withCapacity(fieldCount)
+    var fieldNames = Vec::<String>.withCapacity(fieldCount)
+    for i in 0..fieldCount {
+        fieldNames.push(String.from(decl.fields.at(i).name.view()))
+        fieldTypes.push(substituteType(mut state, decl.fields.at(i).typeId, bindings))
+    }
+    var slotExprs = Vec::<HirExprId>.withCapacity(fieldCount)
+    var slotFilled = Vec::<Bool>.withCapacity(fieldCount)
+    for i in 0..fieldCount {
+        slotExprs.push(noHirExpr)
+        slotFilled.push(false)
+    }
+    var baseExprId = noHirExpr
+    if literal.hasBase && literal.base.expression != noNode {
+        let baseResult = lowerAggregateBase(
+            mut state,
+            package,
+            arena,
+            mut ctx,
+            literal.base,
+            structTypeId,
+        )
+        baseExprId = baseResult.exprId
+        checkOwnedAggregateInput(mut state, baseResult, literal.base.span)
+        let compatible = if inferredSlots.len() == 0 {
+            typesCompatible(mut state, baseResult.typeId, structTypeId)
+        } else {
+            unifyHirTypes(mut state, structTypeId, baseResult.typeId, mut inferred)
+        }
+        if !compatible {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "struct literal base expression type mismatch",
+                "type",
+                literal.base.span,
+            )
+        }
+    }
+    var sources = makeEmptyExprResult()
+    for e in 0..literal.entries.len() {
+        let entry = literal.entries.at(e)
+        if entry.key.relative {
+            semaError(
+                mut state,
+                .UnknownField,
+                "relative field keys are only valid in Table literals",
+                "type",
+                entry.span,
+            )
+            continue
+        }
+        var fieldIndex = noModule
+        for i in 0..fieldCount {
+            if fieldNames.at(i).view() == entry.key.name.name.view() {
+                fieldIndex = i
+                break
+            }
+        }
+        if fieldIndex == noModule {
+            var message = String.from("unknown field '")
+            message.push(entry.key.name.name.view())
+            message.push("' in struct literal")
+            semaError(mut state, .UnknownField, message.view(), "type", entry.span)
+            continue
+        }
+        if !fieldIsVisible(state, package, declId, fieldIndex) {
+            semaError(mut state, .InvisibleName, "field is not visible in this module", "type", entry.span)
+        }
+        if slotFilled.at(fieldIndex) {
+            var message = String.from("duplicate initialization of field '")
+            message.push(fieldNames.at(fieldIndex).view())
+            message.push("'")
+            semaError(mut state, .DuplicateInitialization, message.view(), "type", entry.span)
+            continue
+        }
+        var valueResult = errorExprResult(mut state, entry.span)
+        let fieldType = fieldTypes.at(fieldIndex)
+        let expectedField = if inferredSlots.len() == 0 { fieldType } else {
+            substituteType(mut state, fieldType, inferred)
+        }
+        if entry.shorthand {
+            valueResult = lowerNameExpr(
+                mut state,
+                package,
+                arena,
+                mut ctx,
+                entry.key.name,
+                expectedField,
+            )
+        } else if entry.hasValue && entry.value != noNode {
+            valueResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                entry.value,
+                expectedField,
+            )
+        }
+        checkOwnedAggregateInput(mut state, valueResult, entry.span)
+        let compatible = if inferredSlots.len() == 0 {
+            typesCompatible(mut state, valueResult.typeId, fieldType)
+        } else {
+            unifyHirTypes(mut state, fieldType, valueResult.typeId, mut inferred)
+        }
+        if !compatible {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "struct field initializer type mismatch",
+                "type",
+                entry.span,
+            )
+        }
+        slotExprs.atMut(fieldIndex) = valueResult.exprId
+        slotFilled.atMut(fieldIndex) = true
+        mergeValueSources(mut sources, valueResult)
+    }
+    if inferredSlots.len() != 0 {
+        for i in 0..inferredSlots.len() {
+            let index = inferredSlots.at(i)
+            let placeholder = typeArgs.at(index).typeId
+            let resolved = substituteType(mut state, placeholder, inferred)
+            if resolved == placeholder {
+                semaError(mut state, .TypeMismatch, "cannot infer a struct type argument; specify it explicitly", "type", span)
+            }
+            typeArgs.atMut(index).typeId = resolved
+        }
+        structTypeId = makeNamedType(mut state, declId, typeArgs, span)
+        checkOwnerCopyBounds(mut state, structTypeId, span)
+        for i in 0..fieldCount {
+            fieldTypes.atMut(i) = substituteType(mut state, fieldTypes.at(i), inferred)
+        }
+    }
+    var missingType = errorHirTypeId(mut state, span)
+    var missingExpr = addHirExpr(mut state, span, missingType, .Error)
+    for i in 0..fieldCount {
+        if slotFilled.at(i) {
+            continue
+        }
+        if baseExprId != noHirExpr {
+            if !fieldIsVisible(state, package, declId, i) {
+                semaError(mut state, .InvisibleName, "struct update includes a field not visible in this module", "type", span)
+            }
+            if state.hir.decl(declId).hasDestroyFn && !typeIsCopy(state, fieldTypes.at(i)) {
+                semaError(mut state, .InvalidDestroy, "cannot inherit an owning field from a type with custom destroy", "ownership", span)
+            }
+            var fieldExpr = state.hir.newExpr(span, fieldTypes.at(i), .Field)
+            fieldExpr.lhs = baseExprId
+            fieldExpr.declId = declId
+            fieldExpr.indexValue = U32.truncate(i as U64)
+            fieldExpr.nameId = state.hir.internSymbol(fieldNames.at(i).view())
+            slotExprs.atMut(i) = state.hir.addExpr(fieldExpr)
+            slotFilled.atMut(i) = true
+        } else {
+            var message = String.from("missing field '")
+            message.push(fieldNames.at(i).view())
+            message.push("' in struct literal")
+            semaError(mut state, .IncompleteAggregate, message.view(), "type", span)
+            slotExprs.atMut(i) = missingExpr
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, structTypeId, .StructInit)
+    hirExpr.lhs = baseExprId
+    hirExpr.declId = declId
+    hirExpr.callKind = .StructCtor
+    hirExpr.targetType = structTypeId
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(exprId, slotExprs)
+    var result = exprResultFromType(mut state, exprId, structTypeId, span)
+    mergeValueSources(mut result, sources)
+    return move result
+}
+
+fun lowerTableLiteralExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    literal: StructLiteralExpr,
+    tableType: HirTypeId,
+    tableDecl: HirDeclId,
+    span: Span,
+) -> ExprResult {
+    let args = typeGenericTypeArgs(state, tableType)
+    var valueType = errorHirTypeId(mut state, span)
+    if args.len() >= 2 {
+        valueType = args.at(1)
+    }
+    var keyDecl = noHirDecl
+    if args.len() >= 1 {
+        keyDecl = declOfNamedType(state, args.at(0))
+    }
+    var keyNames = Vec::<String>.withCapacity(8)
+    var present = Vec::<Bool>.withCapacity(8)
+    var covered = Vec::<Bool>.withCapacity(8)
+    var slotExprs = Vec::<HirExprId>.withCapacity(8)
+    var validKey = false
+    if keyDecl != noHirDecl && (keyDecl as USize) < state.hir.declCount() {
+        let keyEnum = state.hir.decl(keyDecl)
+        if keyEnum.kind == HirDeclKind.Enum && keyEnum.variants.len() > 0 {
+            validKey = true
+            for v in 0..keyEnum.variants.len() {
+                if keyEnum.variants.at(v).fields.len() > 0 {
+                    validKey = false
+                }
+                keyNames.push(String.from(keyEnum.variants.at(v).name.view()))
+                present.push(false)
+                covered.push(false)
+                slotExprs.push(noHirExpr)
+            }
+        }
+    }
+    if !validKey {
+        semaError(mut state, .TypeMismatch, "Table keys must be a nonempty enum without payloads", "type", span)
+    }
+    var baseExprId = noHirExpr
+    if literal.hasBase && literal.base.expression != noNode {
+        let spreadResult = lowerAggregateBase(
+            mut state,
+            package,
+            arena,
+            mut ctx,
+            literal.base,
+            tableType,
+        )
+        baseExprId = spreadResult.exprId
+        checkOwnedAggregateInput(mut state, spreadResult, literal.base.span)
+        if !typesCompatible(mut state, spreadResult.typeId, tableType) {
+            semaError(mut state, .TypeMismatch, "Table literal base expression type mismatch", "type", literal.base.span)
+        }
+        for v in 0..covered.len() {
+            covered.atMut(v) = true
+        }
+    }
+    for e in 0..literal.entries.len() {
+        let entry = literal.entries.at(e)
+        if !entry.key.relative {
+            semaError(
+                mut state,
+                .UnknownField,
+                "Table literal keys must be enum shorthand '.Variant'",
+                "type",
+                entry.span,
+            )
+            continue
+        }
+        var variantIndex = noModule
+        for v in 0..keyNames.len() {
+            if keyNames.at(v).view() == entry.key.name.name.view() {
+                variantIndex = v
+                break
+            }
+        }
+        if keyDecl == noHirDecl || variantIndex == noModule {
+            var message = String.from("unknown Table key '.")
+            message.push(entry.key.name.name.view())
+            message.push("'")
+            semaError(mut state, .UndefinedName, message.view(), "type", entry.span)
+            continue
+        }
+        if present.at(variantIndex) {
+            var message = String.from("duplicate Table key '.")
+            message.push(entry.key.name.name.view())
+            message.push("'")
+            semaError(mut state, .DuplicateInitialization, message.view(), "type", entry.span)
+            continue
+        }
+        present.atMut(variantIndex) = true
+        covered.atMut(variantIndex) = true
+        var valueResult = errorExprResult(mut state, entry.span)
+        if entry.hasValue && entry.value != noNode {
+            valueResult = state.lowerExprOnState(package,
+                arena,
+                mut ctx,
+                entry.value,
+                valueType,
+            )
+            if !typesCompatible(mut state, valueResult.typeId, valueType) {
+                semaError(
+                    mut state,
+                    .TypeMismatch,
+                    "Table value type mismatch",
+                    "type",
+                    entry.span,
+                )
+            }
+            checkOwnedAggregateInput(mut state, valueResult, entry.span)
+        } else {
+            semaError(
+                mut state,
+                .IncompleteAggregate,
+                "Table literal entry requires a value",
+                "type",
+                entry.span,
+            )
+        }
+        slotExprs.atMut(variantIndex) = valueResult.exprId
+    }
+    let keyTypeForFill = if args.len() >= 1 { args.at(0) } else { errorHirTypeId(mut state, span) }
+    for v in 0..keyNames.len() {
+        if !covered.at(v) {
+            var message = String.from("table literal is missing key .")
+            message.push(keyNames.at(v).view())
+            semaError(mut state, .IncompleteAggregate, message.view(), "lowering", span)
+        } else if slotExprs.at(v) == noHirExpr && baseExprId != noHirExpr {
+            var keyExpr = state.hir.newExpr(span, keyTypeForFill, .EnumInit)
+            keyExpr.declId = keyDecl
+            keyExpr.indexValue = U32.truncate(v as U64)
+            keyExpr.callKind = .EnumVariantCtor
+            keyExpr.nameId = state.hir.internSymbol(keyNames.at(v).view())
+            let keyExprId = state.hir.addExpr(keyExpr)
+            var idxExpr = state.hir.newExpr(span, valueType, .Index)
+            idxExpr.lhs = baseExprId
+            idxExpr.rhs = keyExprId
+            slotExprs.atMut(v) = state.hir.addExpr(idxExpr)
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, tableType, .TableInit)
+    hirExpr.declId = tableDecl
+    hirExpr.targetType = tableType
+    hirExpr.lhs = baseExprId
+    let exprId = state.hir.addExpr(hirExpr)
+    state.hir.setExprArgs(exprId, slotExprs)
+    return exprResultFromType(mut state, exprId, tableType, span)
+}
+
+impl SemaState {
+    pub fun lowerEnumVariantValueOnState(
+        mut self,
+        package: ResolvedPackage,
+        arena: AstArena,
+        mut ctx: BodyContext,
+        variantSymbol: SymbolId,
+        argNodes: Vec<NodeId>,
+        expectedType: HirTypeId,
+        span: Span,
+        isCall: Bool,
+    ) -> ExprResult {
+        return lowerEnumVariantValue(
+            mut self,
+            package,
+            arena,
+            mut ctx,
+            variantSymbol,
+            argNodes,
+            expectedType,
+            span,
+            isCall,
+        )
+    }
+}

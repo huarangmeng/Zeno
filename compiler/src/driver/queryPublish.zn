@@ -1,0 +1,1215 @@
+//! QuerySession sharded cache staging, background encoding, and atomic root index publication.
+
+use alloc.shared.Shared
+use core.mem.replace
+use std.sync.{Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
+use zeno.cache.store.{
+    computeShardCount,
+    shardBucketForKey,
+    writeBytesAtomicSafe,
+}
+use zeno.driver.depIndex.modulePathFromDefId
+use zeno.driver.depStore.{
+    DepEdge,
+    FullDepIndexBuilder,
+    diffSortedDepEdges,
+    emptyShardedDepIndex,
+}
+use zeno.driver.queryStore.{
+    ColdBodyRow,
+    ColdInstanceRow,
+    HotBodyRow,
+    HotInstanceRow,
+    QueryShardDirEntry,
+    RootDeclSnapshot,
+    RootModSnapshot,
+    RootQueryIndex,
+    RootTypeEdge,
+    RootUnitRow,
+    appendShardDepEdgesToBuilder,
+    cloneColdBodyRow,
+    cloneColdInstanceRow,
+    cloneHotBodyRow,
+    cloneHotInstanceRow,
+    encodeRootQueryIndex,
+    extractShardDepEdges,
+    loadColdShardFromDisk,
+    loadHotShardFromDisk,
+    storeColdShard,
+    storeHotShard,
+}
+use zeno.resolve.moduleSummary.{
+    ExecutedModuleSummaryPublish,
+    StagedModuleSummaryJob,
+    commitPendingModuleSummaryIndex,
+    emptyPendingModuleSummaryCommit,
+    executeStagedModuleSummaryPublish,
+}
+use zeno.hir.{
+    HirDeclId,
+    HirFnId,
+    ResolvedPackage,
+    noHirDecl,
+    noHirType,
+}
+use zeno.sema.state.SemaState
+use zeno.sema.typeInfer.typeContainsInferred
+use zeno.stableId.fastHash128Hex
+use zeno.sema.imageBindings.StringIndexTable
+use zeno.driver.queryTypes.{
+    CachedUnitRow,
+    ExecutedQueryPublish,
+    FunctionSummary,
+    InstanceSummary,
+    PendingQueryCommit,
+    QuerySession,
+    StagedQueryPublishJob,
+    StagedQueryShard,
+    cloneStringVec,
+    collectDirectTypeDeclRefs,
+    computeModuleImplSnapshot,
+    declListContains,
+    emptyStagedQueryPublishJob,
+    instanceUnitFingerprintFromHotCold,
+    noIdx,
+    sortAndDedupeRootTypeEdgesInPlace,
+    sortShardBodiesInPlace,
+    sortShardInstsInPlace,
+    visibilityCode,
+}
+
+/// Executes a staged query-cache build job (safe to run asynchronously on a background thread
+/// overlapping with `MIR -> LLVM -> Clang`):
+/// 1. Priority 1 (Essential query shards): sorts, encodes, and writes dirty Hot/Cold chunks
+///    while streaming edges directly into the in-memory `FullDepIndexBuilder` (0 disk re-reads!).
+/// 2. Priority 2 (Auxiliary reverse dependency index): encodes & writes `dependency-index/`.
+/// 3. Encodes root `.qidx` payload in memory WITHOUT publishing it to disk until build success.
+pub fun executeStagedQueryPublish(move rawJob: StagedQueryPublishJob) -> ExecutedQueryPublish {
+    var job = move rawJob
+    if !job.active || job.cachePath.len() == 0 || job.cacheDir.len() == 0 {
+        return ExecutedQueryPublish {
+            commit: PendingQueryCommit {
+                indexPath: String.empty(),
+                indexBytes: Buffer.withCapacity(0),
+                chunkBytesWritten: 0,
+            },
+            bytesRead: 0,
+            bytesWritten: 0,
+            shardsRead: 0,
+            shardsWritten: 0,
+            chunksReused: 0,
+            publishedBodyCount: job.publishedBodyCount,
+            publishedInstCount: job.publishedInstCount,
+        }
+    }
+
+    let shardCount = job.shardCount
+    var newShardDirs = Vec::<QueryShardDirEntry>.withCapacity(shardCount)
+    var needFullDepRebuild = job.needFullDepRebuild
+    var builtFullInMemory = needFullDepRebuild
+    var depBuilder = if needFullDepRebuild {
+        FullDepIndexBuilder.new(job.depBucketCount)
+    } else {
+        FullDepIndexBuilder.new(1)
+    }
+    var allRemovedEdges = Vec::<DepEdge>.withCapacity(64)
+    var allAddedEdges = Vec::<DepEdge>.withCapacity(64)
+    var bytesRead: USize = 0
+    var chunkBytesWritten: USize = 0
+    var shardsRead: USize = 0
+    var shardsWritten: USize = 0
+    var chunksReused: USize = 0
+
+    for s in 0..shardCount {
+        let emptyShard = StagedQueryShard {
+            shardId: s,
+            dirty: false,
+            prevDir: QueryShardDirEntry {
+                hotHash: String.empty(),
+                coldHash: String.empty(),
+                bodyCount: 0,
+                instCount: 0,
+            },
+            hotBodies: Vec::<HotBodyRow>.withCapacity(0),
+            coldBodies: Vec::<ColdBodyRow>.withCapacity(0),
+            hotInsts: Vec::<HotInstanceRow>.withCapacity(0),
+            coldInsts: Vec::<ColdInstanceRow>.withCapacity(0),
+            hasOldSnapshot: false,
+            oldHotBodies: Vec::<HotBodyRow>.withCapacity(0),
+            oldColdBodies: Vec::<ColdBodyRow>.withCapacity(0),
+            oldHotInsts: Vec::<HotInstanceRow>.withCapacity(0),
+            oldColdInsts: Vec::<ColdInstanceRow>.withCapacity(0),
+        }
+        var sh = job.shards.replaceAt(s, move emptyShard)
+        if !sh.dirty {
+            if sh.prevDir.hotHash.len() > 0 {
+                chunksReused += 2
+            }
+            if builtFullInMemory && (sh.prevDir.bodyCount > 0 || sh.prevDir.instCount > 0) {
+                match loadHotShardFromDisk(job.cacheDir.view(), sh.prevDir.hotHash.view(), s) {
+                    Some((dh, _)) => {
+                        match loadColdShardFromDisk(job.cacheDir.view(), sh.prevDir.coldHash.view()) {
+                            Some((dc, _)) => {
+                                appendShardDepEdgesToBuilder(
+                                    s,
+                                    dh.bodies,
+                                    dc.bodies,
+                                    dh.instances,
+                                    dc.instances,
+                                    mut depBuilder,
+                                )
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            newShardDirs.push(move sh.prevDir)
+            continue
+        }
+
+        // Priority 1: sort & persist essential immutable Hot & Cold chunks for dirty shard `s`.
+        sortShardBodiesInPlace(mut sh.hotBodies, mut sh.coldBodies)
+        for slot in 0..sh.hotBodies.len() {
+            sh.hotBodies.atMut(slot).localSlot = U32.truncate(slot as U64)
+        }
+        sortShardInstsInPlace(mut sh.hotInsts, mut sh.coldInsts)
+        for slot in 0..sh.hotInsts.len() {
+            sh.hotInsts.atMut(slot).localSlot = U32.truncate(slot as U64)
+        }
+
+        var hotHash = String.empty()
+        var coldHash = String.empty()
+        if sh.hotBodies.len() > 0 || sh.hotInsts.len() > 0 {
+            match storeHotShard(job.cacheDir.view(), sh.hotBodies, sh.hotInsts) {
+                Some((hh, bw, reused)) => {
+                    hotHash = move hh
+                    chunkBytesWritten += bw
+                    if reused {
+                        chunksReused += 1
+                    } else {
+                        shardsWritten += 1
+                    }
+                }
+                None => {
+                    return ExecutedQueryPublish {
+                        commit: PendingQueryCommit {
+                            indexPath: String.empty(),
+                            indexBytes: Buffer.withCapacity(0),
+                            chunkBytesWritten: chunkBytesWritten,
+                        },
+                        bytesRead: bytesRead,
+                        bytesWritten: chunkBytesWritten,
+                        shardsRead: shardsRead,
+                        shardsWritten: shardsWritten,
+                        chunksReused: chunksReused,
+                        publishedBodyCount: job.publishedBodyCount,
+                        publishedInstCount: job.publishedInstCount,
+                    }
+                }
+            }
+            match storeColdShard(job.cacheDir.view(), sh.coldBodies, sh.coldInsts) {
+                Some((ch, bw, reused)) => {
+                    coldHash = move ch
+                    chunkBytesWritten += bw
+                    if reused {
+                        chunksReused += 1
+                    } else {
+                        shardsWritten += 1
+                    }
+                }
+                None => {
+                    return ExecutedQueryPublish {
+                        commit: PendingQueryCommit {
+                            indexPath: String.empty(),
+                            indexBytes: Buffer.withCapacity(0),
+                            chunkBytesWritten: chunkBytesWritten,
+                        },
+                        bytesRead: bytesRead,
+                        bytesWritten: chunkBytesWritten,
+                        shardsRead: shardsRead,
+                        shardsWritten: shardsWritten,
+                        chunksReused: chunksReused,
+                        publishedBodyCount: job.publishedBodyCount,
+                        publishedInstCount: job.publishedInstCount,
+                    }
+                }
+            }
+        }
+        newShardDirs.push(QueryShardDirEntry {
+            hotHash: move hotHash,
+            coldHash: move coldHash,
+            bodyCount: sh.hotBodies.len(),
+            instCount: sh.hotInsts.len(),
+        })
+
+        // Stream edges directly from in-memory shard rows into the auxiliary dependency index
+        // (ZERO disk re-reads on cold builds!).
+        if builtFullInMemory {
+            appendShardDepEdgesToBuilder(
+                s,
+                sh.hotBodies,
+                sh.coldBodies,
+                sh.hotInsts,
+                sh.coldInsts,
+                mut depBuilder,
+            )
+        } else if !needFullDepRebuild {
+            if !sh.hasOldSnapshot {
+                needFullDepRebuild = true
+            } else {
+                let oldEdges = if sh.oldHotBodies.len() > 0 || sh.oldHotInsts.len() > 0 {
+                    extractShardDepEdges(
+                        s,
+                        sh.oldHotBodies,
+                        sh.oldColdBodies,
+                        sh.oldHotInsts,
+                        sh.oldColdInsts,
+                    )
+                } else {
+                    Vec::<DepEdge>.withCapacity(0)
+                }
+                let newEdges = extractShardDepEdges(
+                    s,
+                    sh.hotBodies,
+                    sh.coldBodies,
+                    sh.hotInsts,
+                    sh.coldInsts,
+                )
+                diffSortedDepEdges(oldEdges, newEdges, mut allRemovedEdges, mut allAddedEdges)
+            }
+        }
+    }
+
+    // Priority 2: publish regenerable auxiliary reverse dependency index (`dependency-index/`).
+    var newDepDirHash = String.from(job.prevDepDirHash.view())
+    if !needFullDepRebuild && job.sameTopology && job.depStore.valid {
+        if job.anyShardDirty {
+            let preDepRead = job.depStore.bytesRead
+            let preDepWrite = job.depStore.bytesWritten
+            let preDepBWrite = job.depStore.bucketsWritten
+            let preDepBRead = job.depStore.bucketsRead
+            match job.depStore.applyDeltaAndPublish(move allRemovedEdges, move allAddedEdges) {
+                Some(dh) => {
+                    newDepDirHash = move dh
+                    bytesRead += job.depStore.bytesRead - preDepRead
+                    shardsRead += job.depStore.bucketsRead - preDepBRead
+                    chunkBytesWritten += job.depStore.bytesWritten - preDepWrite
+                    shardsWritten += job.depStore.bucketsWritten - preDepBWrite
+                }
+                None => {
+                    needFullDepRebuild = true
+                }
+            }
+        }
+    } else {
+        needFullDepRebuild = true
+    }
+    if needFullDepRebuild {
+        if builtFullInMemory {
+            match depBuilder.publish(job.cacheDir.view()) {
+                Some(res) => {
+                    newDepDirHash = move res.dirHash
+                    chunkBytesWritten += res.bytesWritten
+                    shardsWritten += res.bucketsWritten
+                }
+                None => {
+                    newDepDirHash = String.empty()
+                }
+            }
+        } else {
+            // Rare fallback: incremental delta failed mid-way -> rebuild from persisted shards.
+            var fallbackBuilder = FullDepIndexBuilder.new(job.depBucketCount)
+            for s in 0..shardCount {
+                let dir = newShardDirs.at(s)
+                if dir.bodyCount == 0 && dir.instCount == 0 {
+                    continue
+                }
+                match loadHotShardFromDisk(job.cacheDir.view(), dir.hotHash.view(), s) {
+                    Some((dh, _)) => {
+                        match loadColdShardFromDisk(job.cacheDir.view(), dir.coldHash.view()) {
+                            Some((dc, _)) => {
+                                appendShardDepEdgesToBuilder(
+                                    s,
+                                    dh.bodies,
+                                    dc.bodies,
+                                    dh.instances,
+                                    dc.instances,
+                                    mut fallbackBuilder,
+                                )
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            match fallbackBuilder.publish(job.cacheDir.view()) {
+                Some(res) => {
+                    newDepDirHash = move res.dirHash
+                    chunkBytesWritten += res.bytesWritten
+                    shardsWritten += res.bucketsWritten
+                }
+                None => {
+                    newDepDirHash = String.empty()
+                }
+            }
+        }
+    }
+
+    // Encode root `.qidx` payload in memory (committed atomically ONLY after build succeeds!).
+    sortAndDedupeRootTypeEdgesInPlace(mut job.rootEdges)
+    let root = RootQueryIndex {
+        envFingerprint: move job.envFingerprint,
+        shardCount: shardCount,
+        shards: move newShardDirs,
+        depDirHash: move newDepDirHash,
+        prevModules: move job.rootMods,
+        prevDecls: move job.rootDecls,
+        typeEdges: move job.rootEdges,
+        unitRows: move job.rootUnits,
+    }
+    let encoded = encodeRootQueryIndex(root)
+    let newDigest = fastHash128Hex(encoded.view())
+    if job.prevIndexLoaded && !job.anyShardDirty &&
+        newDigest.view() == job.prevRootIndexDigest.view() {
+        return ExecutedQueryPublish {
+            commit: PendingQueryCommit {
+                indexPath: String.empty(),
+                indexBytes: Buffer.withCapacity(0),
+                chunkBytesWritten: chunkBytesWritten,
+            },
+            bytesRead: bytesRead,
+            bytesWritten: chunkBytesWritten,
+            shardsRead: shardsRead,
+            shardsWritten: shardsWritten,
+            chunksReused: chunksReused,
+            publishedBodyCount: job.publishedBodyCount,
+            publishedInstCount: job.publishedInstCount,
+        }
+    }
+    return ExecutedQueryPublish {
+        commit: PendingQueryCommit {
+            indexPath: move job.cachePath,
+            indexBytes: move encoded,
+            chunkBytesWritten: chunkBytesWritten,
+        },
+        bytesRead: bytesRead,
+        bytesWritten: chunkBytesWritten,
+        shardsRead: shardsRead,
+        shardsWritten: shardsWritten,
+        chunksReused: chunksReused,
+        publishedBodyCount: job.publishedBodyCount,
+        publishedInstCount: job.publishedInstCount,
+    }
+}
+
+pub fun commitPendingQueryIndex(move commit: PendingQueryCommit) -> USize {
+    if commit.indexPath.len() == 0 || commit.indexBytes.len() == 0 {
+        return 0
+    }
+    return writeBytesAtomicSafe(commit.indexPath.view(), commit.indexBytes.view())
+}
+
+// ============================================================================
+// In-process asynchronous cache build worker (overlaps with MIR -> LLVM -> Clang)
+// ============================================================================
+
+pub struct AsyncCacheBuildJob {
+    pub queryJob: StagedQueryPublishJob
+    pub modSummaryJob: StagedModuleSummaryJob
+}
+
+pub struct AsyncCacheBuildOutcome {
+    pub query: ExecutedQueryPublish
+    pub modSummary: ExecutedModuleSummaryPublish
+}
+
+pub struct AsyncCacheCommitStats {
+    pub bytesRead: USize
+    pub bytesWritten: USize
+    pub shardsRead: USize
+    pub shardsWritten: USize
+    pub chunksReused: USize
+    pub publishedBodyCount: USize
+    pub publishedInstCount: USize
+}
+
+struct AsyncCacheJobSlot {
+    job: Option<AsyncCacheBuildJob>
+}
+
+fun emptyExecutedQueryPublish() -> ExecutedQueryPublish {
+    return ExecutedQueryPublish {
+        commit: PendingQueryCommit {
+            indexPath: String.empty(),
+            indexBytes: Buffer.withCapacity(0),
+            chunkBytesWritten: 0,
+        },
+        bytesRead: 0,
+        bytesWritten: 0,
+        shardsRead: 0,
+        shardsWritten: 0,
+        chunksReused: 0,
+        publishedBodyCount: 0,
+        publishedInstCount: 0,
+    }
+}
+
+fun emptyAsyncCacheOutcome() -> AsyncCacheBuildOutcome {
+    return AsyncCacheBuildOutcome {
+        query: emptyExecutedQueryPublish(),
+        modSummary: ExecutedModuleSummaryPublish {
+            commit: emptyPendingModuleSummaryCommit(),
+            chunkBytesWritten: 0,
+        },
+    }
+}
+
+fun executeAsyncCacheBuildJob(move job: AsyncCacheBuildJob) -> AsyncCacheBuildOutcome {
+    // Priority 1: Essential query shards (Hot/Cold) + auxiliary reverse dep index + .qidx payload.
+    let qOut = executeStagedQueryPublish(move job.queryJob)
+    // Priority 2: Regenerable auxiliary ModuleSummary shards + .zmi payload.
+    let mOut = executeStagedModuleSummaryPublish(move job.modSummaryJob)
+    return AsyncCacheBuildOutcome {
+        query: move qOut,
+        modSummary: move mOut,
+    }
+}
+
+fun runSpawnedAsyncCacheSlot(slot: Shared<Mutex<AsyncCacheJobSlot>>) -> AsyncCacheBuildOutcome {
+    var guard = slot.lock()
+    let taken = replace(mut guard.job, None)
+    MutexGuard.unlock(move guard)
+    match move taken {
+        Some(job) => return executeAsyncCacheBuildJob(move job)
+        None => return emptyAsyncCacheOutcome()
+    }
+}
+
+/// Owning RAII handle for an in-process background cache build task.
+/// - Encodes & writes immutable temp/content-addressed shards in the background while
+///   the main pipeline executes `MIR -> LLVM -> Clang -> Link`.
+/// - Atomically commits `.qidx` and `.zmi` ONLY when `finishAndCommit()` is called after
+///   the build succeeds.
+/// - Automatically joins any un-waited thread on `discard()` or drop (`destroy`) without
+///   committing root indexes, ensuring failed builds never publish stale cache roots.
+pub struct PendingAsyncCacheBuild {
+    handle: Option<ThreadHandle<AsyncCacheBuildOutcome>>
+    inlineResult: Option<AsyncCacheBuildOutcome>
+}
+
+impl PendingAsyncCacheBuild {
+    pub fun empty() -> PendingAsyncCacheBuild {
+        return PendingAsyncCacheBuild {
+            handle: None,
+            inlineResult: None,
+        }
+    }
+
+    pub fun isActive(self) -> Bool {
+        return self.handle.isSome() || self.inlineResult.isSome()
+    }
+
+    fun takeOutcome(mut self) -> Option<AsyncCacheBuildOutcome> {
+        let hOpt = replace(mut self.handle, None)
+        match move hOpt {
+            Some(handle) => {
+                match handle.join() {
+                    Ok(out) => return Some(move out)
+                    Err(_) => return None
+                }
+            }
+            None => {}
+        }
+        return replace(mut self.inlineResult, None)
+    }
+
+    /// Waits for background shard encoding to finish and atomically publishes `.qidx` (essential)
+    /// and `.zmi` (auxiliary) before process exit.
+    pub fun finishAndCommit(mut self) -> AsyncCacheCommitStats {
+        match self.takeOutcome() {
+            Some(out) => {
+                let qIdxBytes = commitPendingQueryIndex(move out.query.commit)
+                let mIdxBytes = commitPendingModuleSummaryIndex(move out.modSummary.commit)
+                return AsyncCacheCommitStats {
+                    bytesRead: out.query.bytesRead,
+                    bytesWritten: out.query.bytesWritten + out.modSummary.chunkBytesWritten +
+                        qIdxBytes + mIdxBytes,
+                    shardsRead: out.query.shardsRead,
+                    shardsWritten: out.query.shardsWritten,
+                    chunksReused: out.query.chunksReused,
+                    publishedBodyCount: out.query.publishedBodyCount,
+                    publishedInstCount: out.query.publishedInstCount,
+                }
+            }
+            None => {
+                return AsyncCacheCommitStats {
+                    bytesRead: 0,
+                    bytesWritten: 0,
+                    shardsRead: 0,
+                    shardsWritten: 0,
+                    chunksReused: 0,
+                    publishedBodyCount: 0,
+                    publishedInstCount: 0,
+                }
+            }
+        }
+    }
+
+    /// Joins the background worker cleanly on build failure WITHOUT publishing `.qidx` or `.zmi`.
+    pub fun discard(mut self) {
+        let _ = self.takeOutcome()
+    }
+
+    destroy {
+        let hOpt = replace(mut self.handle, None)
+        match move hOpt {
+            Some(handle) => {
+                let _ = (move handle).join()
+            }
+            None => {}
+        }
+    }
+}
+
+pub fun spawnAsyncCacheBuild(
+    move queryJob: StagedQueryPublishJob,
+    move modSummaryJob: StagedModuleSummaryJob,
+    runInBackground: Bool,
+) -> PendingAsyncCacheBuild {
+    if !queryJob.active && !modSummaryJob.active {
+        return PendingAsyncCacheBuild.empty()
+    }
+    let job = AsyncCacheBuildJob {
+        queryJob: move queryJob,
+        modSummaryJob: move modSummaryJob,
+    }
+    if runInBackground {
+        let slot = Shared.new(Mutex.new(AsyncCacheJobSlot { job: Some(move job) }))
+        let bgSlot = slot.clone()
+        match Thread.spawn(|| [move bgSlot] {
+            runSpawnedAsyncCacheSlot(bgSlot)
+        }) {
+            Ok(handle) => {
+                return PendingAsyncCacheBuild {
+                    handle: Some(move handle),
+                    inlineResult: None,
+                }
+            }
+            Err(_) => {
+                // Spawn failed (rare OS thread limit): run inline on the current thread.
+                let fallbackOut = runSpawnedAsyncCacheSlot(slot)
+                return PendingAsyncCacheBuild {
+                    handle: None,
+                    inlineResult: Some(move fallbackOut),
+                }
+            }
+        }
+    } else {
+        let inlineOut = executeAsyncCacheBuildJob(move job)
+        return PendingAsyncCacheBuild {
+            handle: None,
+            inlineResult: Some(move inlineOut),
+        }
+    }
+}
+
+
+impl QuerySession {
+    pub fun stageQueryPublish(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        unitRows: Vec<CachedUnitRow>,
+    ) -> StagedQueryPublishJob {
+        if !self.active || self.cachePath.len() == 0 || self.cacheDir.len() == 0 ||
+            state.diagnostics.len() > 0 {
+            return emptyStagedQueryPublishJob()
+        }
+        let stableCount = state.bodyReuse.len()
+        let modCount = package.modules.len()
+        let shardCount = computeShardCount(modCount, 20, 256)
+        let depBucketCount: USize = if modCount >= 32 {
+            computeShardCount(modCount, 12, 64)
+        } else {
+            4
+        }
+        let sameTopology = self.prevIndexLoaded &&
+            self.prevShardCount == shardCount &&
+            self.prevShardDirs.len() == shardCount &&
+            self.prevShardHotOk.len() == shardCount
+
+        // 1. Partition cacheable bodies and live/reused instances into shards and determine
+        //    which shards are clean vs dirty (clean shards require 0 Cold reads & 0 writes!).
+        var shardBodyFns = Vec::<Vec<HirFnId>>.withCapacity(shardCount)
+        var shardLiveMonoQs = Vec::<Vec<USize>>.withCapacity(shardCount)
+        var shardKeptInsts = Vec::<Vec<USize>>.withCapacity(shardCount)
+        var unchangedBodyCount = Vec::<USize>.withCapacity(shardCount)
+        var dirtyBodyCount = Vec::<USize>.withCapacity(shardCount)
+        var keptValidInstCount = Vec::<USize>.withCapacity(shardCount)
+        var newOrChangedInstCount = Vec::<USize>.withCapacity(shardCount)
+        for _ in 0..shardCount {
+            shardBodyFns.push(Vec::<HirFnId>.withCapacity(32))
+            shardLiveMonoQs.push(Vec::<USize>.withCapacity(16))
+            shardKeptInsts.push(Vec::<USize>.withCapacity(16))
+            unchangedBodyCount.push(0)
+            dirtyBodyCount.push(0)
+            keptValidInstCount.push(0)
+            newOrChangedInstCount.push(0)
+        }
+
+        var earlyCutoffs: USize = 0
+        for id in 0..stableCount {
+            if state.bodyReuse.at(id) == .Full {
+                continue
+            }
+            if id >= state.fnMetas.len() || id >= state.hir.functions.len() {
+                continue
+            }
+            let meta = state.fnMetas.at(id)
+            if meta.defId.len() == 0 {
+                continue
+            }
+            if meta.moduleId < package.modules.len() &&
+                package.modules.at(meta.moduleId).fromPreloadedArtifact {
+                continue
+            }
+            let inferredEff = state.hir.functions.at(id).effects
+            if state.bodyReuse.at(id) == .Record {
+                if id < self.hasPrevEffects.len() && self.hasPrevEffects.at(id) &&
+                    self.prevInferredEffects.at(id) == inferredEff {
+                    earlyCutoffs += 1
+                }
+                if meta.hasClosures {
+                    let isTemplate = meta.genericParams.len() > 0 ||
+                        (meta.receiverType != noHirType && typeContainsInferred(state, meta.receiverType))
+                    if !isTemplate {
+                        continue
+                    }
+                }
+                let s = shardBucketForKey(modulePathFromDefId(meta.defId.view()), shardCount)
+                shardBodyFns.atMut(s).push(U32.truncate(id as U64))
+                let _ = dirtyBodyCount.replaceAt(s, dirtyBodyCount.at(s) + 1)
+                continue
+            }
+            // Restored function: verify it came from the same shard with unchanged inferredEffects & unitFp.
+            let rowIdx = if id < self.restoredBodyRowOfFn.len() {
+                self.restoredBodyRowOfFn.at(id)
+            } else {
+                noIdx
+            }
+            if rowIdx == noIdx || rowIdx >= self.hotBodies.len() {
+                continue
+            }
+            let hb = self.hotBodies.at(rowIdx)
+            let s = shardBucketForKey(modulePathFromDefId(hb.defId.view()), shardCount)
+            shardBodyFns.atMut(s).push(U32.truncate(id as U64))
+            if sameTopology && (hb.shardId as USize) == s &&
+                hb.inferredEffects == inferredEff && hb.unitFp.len() > 0 {
+                let _ = unchangedBodyCount.replaceAt(s, unchangedBodyCount.at(s) + 1)
+            } else {
+                let _ = dirtyBodyCount.replaceAt(s, dirtyBodyCount.at(s) + 1)
+            }
+        }
+        self.earlyCutoffCount = earlyCutoffs
+
+        // Partition live monomorphizations (reusing cached InstanceSummary -> 0 recomputation!)
+        // and preserved valid cached instances.
+        let monoLen = state.monoQueue.len()
+        var seenLiveInsts = StringIndexTable.new(monoLen + 16)
+        for q in 0..monoLen {
+            if !self.ensureInstanceSummaryForMono(state, package, stableCount, q) {
+                continue
+            }
+            match self.monoSummaries.at(q) {
+                Some(summary) => {
+                    let row = summary.hot
+                    if seenLiveInsts.insert(row.instanceId.view(), 1) {
+                        let s = shardBucketForKey(modulePathFromDefId(row.baseDefId.view()), shardCount)
+                        var identicalToPrev = false
+                        var prevIdx = noIdx
+                        if sameTopology && self.hotInsts.len() > 0 {
+                            prevIdx = self.cachedInstIndex.get(row.instanceId.view())
+                            if prevIdx != noIdx && prevIdx < self.cachedInstValid.len() &&
+                                self.cachedInstValid.at(prevIdx) {
+                                let prev = self.hotInsts.at(prevIdx)
+                                if (prev.shardId as USize) == s &&
+                                    prev.outputHash.view() == row.outputHash.view() &&
+                                    prev.unitFp.view() == row.unitFp.view() &&
+                                    prev.templateBodyHash.view() == row.templateBodyHash.view() &&
+                                    prev.directEffects == row.directEffects &&
+                                    prev.inferredEffects == row.inferredEffects &&
+                                    prev.isConcrete == row.isConcrete {
+                                    identicalToPrev = true
+                                }
+                            }
+                        }
+                        if identicalToPrev {
+                            shardKeptInsts.atMut(s).push(prevIdx)
+                            let _ = keptValidInstCount.replaceAt(s, keptValidInstCount.at(s) + 1)
+                        } else {
+                            shardLiveMonoQs.atMut(s).push(q)
+                            let _ = newOrChangedInstCount.replaceAt(s, newOrChangedInstCount.at(s) + 1)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        for i in 0..self.hotInsts.len() {
+            if !self.cachedInstValid.at(i) {
+                continue
+            }
+            let hi = self.hotInsts.at(i)
+            if seenLiveInsts.get(hi.instanceId.view()) != noIdx {
+                continue
+            }
+            let s = shardBucketForKey(modulePathFromDefId(hi.baseDefId.view()), shardCount)
+            shardKeptInsts.atMut(s).push(i)
+            if sameTopology && (hi.shardId as USize) == s && hi.unitFp.len() > 0 {
+                let _ = keptValidInstCount.replaceAt(s, keptValidInstCount.at(s) + 1)
+            } else {
+                let _ = newOrChangedInstCount.replaceAt(s, newOrChangedInstCount.at(s) + 1)
+            }
+        }
+
+        // Determine per-shard dirty flags.
+        var shardDirty = Vec::<Bool>.withCapacity(shardCount)
+        var anyShardDirty = false
+        for s in 0..shardCount {
+            var clean = false
+            if sameTopology && self.prevShardHotOk.at(s) {
+                let prevDir = self.prevShardDirs.at(s)
+                let hashesReady = (prevDir.bodyCount == 0 && prevDir.instCount == 0) ||
+                    (prevDir.hotHash.len() > 0 && prevDir.coldHash.len() > 0)
+                if hashesReady &&
+                    dirtyBodyCount.at(s) == 0 &&
+                    unchangedBodyCount.at(s) == prevDir.bodyCount &&
+                    newOrChangedInstCount.at(s) == 0 &&
+                    keptValidInstCount.at(s) == prevDir.instCount {
+                    clean = true
+                }
+            }
+            shardDirty.push(!clean)
+            if !clean {
+                anyShardDirty = true
+            }
+        }
+
+        var needFullDepRebuild = !sameTopology || !self.depStore.valid
+
+        // Fast-path no-op check: if zero shards changed, depStore valid, all modules
+        // match prevModules via reused ModuleSummary, and unitRows unchanged, skip all
+        // staging, rootDecls/rootEdges building, and background work completely (0 ms, 0 bytes!).
+        if self.prevIndexLoaded && !anyShardDirty && !needFullDepRebuild &&
+            modCount == self.prevModules.len() {
+            var allModsSame = true
+            for m in 0..modCount {
+                let modEntry = package.modules.at(m)
+                let effHash = self.effectiveModuleSourceHash(modEntry)
+                let prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
+                if prevIdx == noIdx || prevIdx >= self.prevModules.len() ||
+                    self.prevModules.at(prevIdx).sourceHash.view() != effHash.view() ||
+                    !modEntry.moduleSummaryReused {
+                    allModsSame = false
+                    break
+                }
+            }
+            var unitsSame = unitRows.len() == 0
+            if !unitsSame && unitRows.len() == self.cachedUnitRows.len() {
+                unitsSame = true
+                for ui in 0..unitRows.len() {
+                    let a = unitRows.at(ui)
+                    let b = self.cachedUnitRows.at(ui)
+                    if a.unitId != b.unitId ||
+                        a.unitInputHash.view() != b.unitInputHash.view() ||
+                        a.objectKey.view() != b.objectKey.view() {
+                        unitsSame = false
+                        break
+                    }
+                }
+            }
+            if allModsSame && unitsSame {
+                var totalB: USize = 0
+                var totalI: USize = 0
+                for s in 0..self.prevShardDirs.len() {
+                    totalB += self.prevShardDirs.at(s).bodyCount
+                    totalI += self.prevShardDirs.at(s).instCount
+                    if self.prevShardDirs.at(s).hotHash.len() > 0 {
+                        self.chunksReused += 2
+                    }
+                }
+                self.publishedBodyCount = totalB
+                self.publishedInstCount = totalI
+                return emptyStagedQueryPublishJob()
+            }
+        }
+
+        // 2. Stage ONLY dirty shards in memory by moving precomputed FunctionSummary &
+        //    InstanceSummary rows (zero recomputation, zero encoding, zero disk I/O).
+        var stagedShards = Vec::<StagedQueryShard>.withCapacity(shardCount)
+        var totalPublishedBodies: USize = 0
+        var totalPublishedInsts: USize = 0
+
+        for s in 0..shardCount {
+            if !shardDirty.at(s) {
+                let prevDir = self.prevShardDirs.at(s)
+                totalPublishedBodies += prevDir.bodyCount
+                totalPublishedInsts += prevDir.instCount
+                stagedShards.push(StagedQueryShard {
+                    shardId: s,
+                    dirty: false,
+                    prevDir: QueryShardDirEntry {
+                        hotHash: String.from(prevDir.hotHash.view()),
+                        coldHash: String.from(prevDir.coldHash.view()),
+                        bodyCount: prevDir.bodyCount,
+                        instCount: prevDir.instCount,
+                    },
+                    hotBodies: Vec::<HotBodyRow>.withCapacity(0),
+                    coldBodies: Vec::<ColdBodyRow>.withCapacity(0),
+                    hotInsts: Vec::<HotInstanceRow>.withCapacity(0),
+                    coldInsts: Vec::<ColdInstanceRow>.withCapacity(0),
+                    hasOldSnapshot: false,
+                    oldHotBodies: Vec::<HotBodyRow>.withCapacity(0),
+                    oldColdBodies: Vec::<ColdBodyRow>.withCapacity(0),
+                    oldHotInsts: Vec::<HotInstanceRow>.withCapacity(0),
+                    oldColdInsts: Vec::<ColdInstanceRow>.withCapacity(0),
+                })
+                continue
+            }
+
+            let fnIds = shardBodyFns.at(s)
+            var hotBodiesS = Vec::<HotBodyRow>.withCapacity(fnIds.len())
+            var coldBodiesS = Vec::<ColdBodyRow>.withCapacity(fnIds.len())
+            for fi in 0..fnIds.len() {
+                let id = fnIds.at(fi)
+                if !self.ensureFunctionSummary(state, package, stableCount, id, false) {
+                    continue
+                }
+                match self.fnSummaries.replaceAt(id as USize, None) {
+                    Some(summary) => {
+                        if summary.cacheable {
+                            var hot = move summary.hot
+                            hot.shardId = U16.truncate(s as U64)
+                            hot.localSlot = 0
+                            hotBodiesS.push(move hot)
+                            coldBodiesS.push(move summary.cold)
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            let liveQs = shardLiveMonoQs.at(s)
+            let keptList = shardKeptInsts.at(s)
+            var hotInstsS = Vec::<HotInstanceRow>.withCapacity(liveQs.len() + keptList.len())
+            var coldInstsS = Vec::<ColdInstanceRow>.withCapacity(liveQs.len() + keptList.len())
+            for li in 0..liveQs.len() {
+                let q = liveQs.at(li)
+                match self.monoSummaries.replaceAt(q, None) {
+                    Some(summary) => {
+                        var hot = move summary.hot
+                        hot.shardId = U16.truncate(s as U64)
+                        hot.localSlot = 0
+                        hotInstsS.push(move hot)
+                        coldInstsS.push(move summary.cold)
+                    }
+                    None => {}
+                }
+            }
+            for ki in 0..keptList.len() {
+                let cachedIdx = keptList.at(ki)
+                if cachedIdx >= self.hotInsts.len() {
+                    continue
+                }
+                match self.loadCachedInstanceColdSpec(cachedIdx) {
+                    Some(coldSpec) => {
+                        var hCopy = cloneHotInstanceRow(self.hotInsts.at(cachedIdx))
+                        hCopy.shardId = U16.truncate(s as U64)
+                        if hCopy.unitFp.len() == 0 {
+                            let baseSig = self.signatureFingerprint(state, hCopy.baseDefId.view())
+                            let baseFn = self.defIdToFn.get(hCopy.baseDefId.view())
+                            var baseBodyFp = String.empty()
+                            if baseFn != noIdx && baseFn < state.hir.functions.len() &&
+                                state.hir.functions.at(baseFn).hasBody && !state.hir.functions.at(baseFn).isExtern {
+                                match self.baseTemplateUnitFpMemo.get(hCopy.baseDefId.view()) {
+                                    Some(cached) => {
+                                        baseBodyFp = move cached
+                                    }
+                                    None => {
+                                        if self.ensureFunctionSummary(state, package, stableCount, U32.truncate(baseFn as U64), true) {
+                                            match self.fnSummaries.at(baseFn) {
+                                                Some(bSum) => {
+                                                    baseBodyFp = String.from(bSum.hot.unitFp.view())
+                                                }
+                                                None => {
+                                                    baseBodyFp = String.from(hCopy.templateBodyHash.view())
+                                                }
+                                            }
+                                        } else {
+                                            baseBodyFp = String.from(hCopy.templateBodyHash.view())
+                                        }
+                                        self.baseTemplateUnitFpMemo.set(hCopy.baseDefId.view(), baseBodyFp.view())
+                                    }
+                                }
+                            }
+                            hCopy.unitFp = instanceUnitFingerprintFromHotCold(
+                                hCopy,
+                                coldSpec,
+                                baseSig.view(),
+                                baseBodyFp.view(),
+                            )
+                        }
+                        hotInstsS.push(move hCopy)
+                        coldInstsS.push(move coldSpec)
+                    }
+                    None => {}
+                }
+            }
+
+            // Capture old shard snapshot ONLY on incremental warm builds (never on cold builds).
+            var hasOldSnap = false
+            var oldHotB = Vec::<HotBodyRow>.withCapacity(0)
+            var oldColdB = Vec::<ColdBodyRow>.withCapacity(0)
+            var oldHotI = Vec::<HotInstanceRow>.withCapacity(0)
+            var oldColdI = Vec::<ColdInstanceRow>.withCapacity(0)
+            if !needFullDepRebuild {
+                let prevDir = self.prevShardDirs.at(s)
+                if !self.prevShardHotOk.at(s) {
+                    needFullDepRebuild = true
+                } else if prevDir.bodyCount == 0 && prevDir.instCount == 0 {
+                    hasOldSnap = true
+                } else if self.ensureColdShardLoaded(s) {
+                    let oldBodyRows = self.shardBodyRowMap.at(s)
+                    oldHotB = Vec::<HotBodyRow>.withCapacity(oldBodyRows.len())
+                    for bi in 0..oldBodyRows.len() {
+                        let gIdx = oldBodyRows.at(bi)
+                        if gIdx < self.hotBodies.len() {
+                            oldHotB.push(cloneHotBodyRow(self.hotBodies.at(gIdx)))
+                        }
+                    }
+                    let oldInstRows = self.shardInstRowMap.at(s)
+                    oldHotI = Vec::<HotInstanceRow>.withCapacity(oldInstRows.len())
+                    for ii in 0..oldInstRows.len() {
+                        let gIdx = oldInstRows.at(ii)
+                        if gIdx < self.hotInsts.len() {
+                            oldHotI.push(cloneHotInstanceRow(self.hotInsts.at(gIdx)))
+                        }
+                    }
+                    oldColdB = Vec::<ColdBodyRow>.withCapacity(oldBodyRows.len())
+                    for bi in 0..oldBodyRows.len() {
+                        let idx = self.coldRowIndex(s, bi, false)
+                        if idx == noIdx { needFullDepRebuild = true
+                            break
+                        }
+                        oldColdB.push(cloneColdBodyRow(self.coldShards.at(s).bodies.at(idx)))
+                    }
+                    oldColdI = Vec::<ColdInstanceRow>.withCapacity(oldInstRows.len())
+                    for ii in 0..oldInstRows.len() {
+                        let idx = self.coldRowIndex(s, ii, true)
+                        if idx == noIdx { needFullDepRebuild = true
+                            break
+                        }
+                        oldColdI.push(cloneColdInstanceRow(self.coldShards.at(s).instances.at(idx)))
+                    }
+                    hasOldSnap = !needFullDepRebuild
+                } else {
+                    needFullDepRebuild = true
+                }
+            }
+
+            totalPublishedBodies += hotBodiesS.len()
+            totalPublishedInsts += hotInstsS.len()
+            stagedShards.push(StagedQueryShard {
+                shardId: s,
+                dirty: true,
+                prevDir: QueryShardDirEntry {
+                    hotHash: String.empty(),
+                    coldHash: String.empty(),
+                    bodyCount: 0,
+                    instCount: 0,
+                },
+                hotBodies: move hotBodiesS,
+                coldBodies: move coldBodiesS,
+                hotInsts: move hotInstsS,
+                coldInsts: move coldInstsS,
+                hasOldSnapshot: hasOldSnap,
+                oldHotBodies: move oldHotB,
+                oldColdBodies: move oldColdB,
+                oldHotInsts: move oldHotI,
+                oldColdInsts: move oldColdI,
+            })
+        }
+
+        self.publishedBodyCount = totalPublishedBodies
+        self.publishedInstCount = totalPublishedInsts
+
+        // 3. Snapshot lightweight RootQueryIndex metadata (MS / DL / DT / CU); sorting and
+        //    binary encoding happen asynchronously in `executeStagedQueryPublish`.
+        var rootMods = Vec::<RootModSnapshot>.withCapacity(modCount)
+        for m in 0..modCount {
+            let modEntry = package.modules.at(m)
+            let effHash = self.effectiveModuleSourceHash(modEntry)
+            var reusePrevSnap = false
+            var prevIdx = noIdx
+            if self.prevIndexLoaded {
+                prevIdx = self.prevModuleIndex.get(modEntry.modulePath.view())
+                reusePrevSnap = prevIdx != noIdx && prevIdx < self.prevModules.len() &&
+                    self.prevModules.at(prevIdx).sourceHash.view() == effHash.view() &&
+                    modEntry.moduleSummaryReused
+            }
+            if reusePrevSnap {
+                let prev = self.prevModules.at(prevIdx)
+                rootMods.push(RootModSnapshot {
+                    modulePath: String.from(prev.modulePath.view()),
+                    sourceHash: String.from(prev.sourceHash.view()),
+                    useHash: String.from(prev.useHash.view()),
+                    implSetHash: String.from(prev.implSetHash.view()),
+                    implTargets: cloneStringVec(prev.implTargets),
+                    implTraits: cloneStringVec(prev.implTraits),
+                    implMethods: cloneStringVec(prev.implMethods),
+                })
+            } else {
+                var snap = computeModuleImplSnapshot(state, modEntry, self.implsByModule.at(m))
+                snap.sourceHash = move effHash
+                rootMods.push(RootModSnapshot {
+                    modulePath: move snap.modulePath,
+                    sourceHash: move snap.sourceHash,
+                    useHash: move snap.useHash,
+                    implSetHash: move snap.implSetHash,
+                    implTargets: move snap.implTargets,
+                    implTraits: move snap.implTraits,
+                    implMethods: move snap.implMethods,
+                })
+            }
+        }
+
+        var rootDecls = Vec::<RootDeclSnapshot>.withCapacity(state.hir.decls.len())
+        var rootEdges = Vec::<RootTypeEdge>.withCapacity(state.hir.decls.len() * 2)
+        for di in 0..state.hir.decls.len() {
+            let decl = state.hir.decls.at(di)
+            if decl.defId.len() == 0 {
+                continue
+            }
+            if decl.kind != .Struct && decl.kind != .Enum && decl.kind != .Interface &&
+                decl.kind != .TypeAlias {
+                continue
+            }
+            let modPath = modulePathFromDefId(decl.defId.view())
+            let lHash = self.layoutFingerprintByDecl(state, U32.truncate(di as U64))
+            rootDecls.push(RootDeclSnapshot {
+                defId: String.from(decl.defId.view()),
+                modulePath: String.from(modPath),
+                layoutHash: move lHash,
+                visCode: visibilityCode(decl.visibility),
+            })
+
+            var refs = Vec::<HirDeclId>.withCapacity(8)
+            if decl.targetType != noHirType {
+                collectDirectTypeDeclRefs(state, decl.targetType, 0, mut refs)
+            }
+            for fi in 0..decl.fields.len() {
+                collectDirectTypeDeclRefs(state, decl.fields.at(fi).typeId, 0, mut refs)
+            }
+            for vi in 0..decl.variants.len() {
+                let v = decl.variants.at(vi)
+                for vfi in 0..v.fields.len() {
+                    collectDirectTypeDeclRefs(state, v.fields.at(vfi).typeId, 0, mut refs)
+                }
+            }
+            for si in 0..decl.supertraits.len() {
+                let sd = decl.supertraits.at(si)
+                if sd != noHirDecl && (sd as USize) < state.hir.decls.len() && !declListContains(refs, sd) {
+                    refs.push(sd)
+                }
+            }
+            for ri in 0..refs.len() {
+                let innerId = refs.at(ri)
+                if (innerId as USize) == di || (innerId as USize) >= state.hir.decls.len() {
+                    continue
+                }
+                let innerDef = state.hir.decls.at(innerId as USize).defId.view()
+                if innerDef.len() > 0 {
+                    rootEdges.push(RootTypeEdge {
+                        innerDef: String.from(innerDef),
+                        outerDef: String.from(decl.defId.view()),
+                    })
+                }
+            }
+        }
+
+        let activeUnits = if unitRows.len() > 0 { unitRows } else { self.cachedUnitRows }
+        var rootUnits = Vec::<RootUnitRow>.withCapacity(activeUnits.len())
+        for i in 0..activeUnits.len() {
+            let ur = activeUnits.at(i)
+            rootUnits.push(RootUnitRow {
+                unitId: ur.unitId,
+                unitInputHash: String.from(ur.unitInputHash.view()),
+                objectKey: String.from(ur.objectKey.view()),
+            })
+        }
+
+        // Transfer `depStore` ownership into the background job (`materializeDirtyDevUnits` never reads it).
+        let movedDepStore = replace(mut self.depStore, emptyShardedDepIndex(""))
+
+        return StagedQueryPublishJob {
+            active: true,
+            cacheDir: String.from(self.cacheDir.view()),
+            cachePath: String.from(self.cachePath.view()),
+            envFingerprint: String.from(self.envFingerprint.view()),
+            shardCount: shardCount,
+            depBucketCount: depBucketCount,
+            sameTopology: sameTopology,
+            prevIndexLoaded: self.prevIndexLoaded,
+            anyShardDirty: anyShardDirty,
+            needFullDepRebuild: needFullDepRebuild,
+            prevRootIndexDigest: String.from(self.prevRootIndexDigest.view()),
+            prevDepDirHash: String.from(self.prevDepDirHash.view()),
+            publishedBodyCount: totalPublishedBodies,
+            publishedInstCount: totalPublishedInsts,
+            depStore: move movedDepStore,
+            shards: move stagedShards,
+            rootMods: move rootMods,
+            rootDecls: move rootDecls,
+            rootEdges: move rootEdges,
+            rootUnits: move rootUnits,
+        }
+    }
+
+    /// Prepares sharded binary Hot/Cold query chunks + incremental dependency-index delta,
+    /// skipping clean shards completely (0 Cold reads, 0 encoding, 0 writes) and returning
+    /// the atomic root `.qidx` commit payload (empty if completely unchanged -> 0 bytes written!).
+    pub fun prepareQueryPublish(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        unitRows: Vec<CachedUnitRow>,
+    ) -> PendingQueryCommit {
+        let job = self.stageQueryPublish(state, package, unitRows)
+        let executed = executeStagedQueryPublish(move job)
+        self.cacheBytesRead += executed.bytesRead
+        self.cacheBytesWritten += executed.bytesWritten
+        self.shardsRead += executed.shardsRead
+        self.shardsWritten += executed.shardsWritten
+        self.chunksReused += executed.chunksReused
+        if executed.publishedBodyCount > 0 || executed.publishedInstCount > 0 {
+            self.publishedBodyCount = executed.publishedBodyCount
+            self.publishedInstCount = executed.publishedInstCount
+        }
+        return move executed.commit
+    }
+
+    pub fun publishQueries(
+        mut self,
+        state: SemaState,
+        package: ResolvedPackage,
+        unitRows: Vec<CachedUnitRow>,
+    ) {
+        let pending = self.prepareQueryPublish(state, package, unitRows)
+        self.cacheBytesWritten += commitPendingQueryIndex(move pending)
+    }
+}
+

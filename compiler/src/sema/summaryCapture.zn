@@ -1,0 +1,907 @@
+//! Capturing Arena-index-free ModuleSummary and type-surface hashes from lowered SemaState.
+
+use zeno.ast.Visibility
+use zeno.hir.{
+    HirAnnotation,
+    HirConstKind,
+    HirDeclId,
+    HirDeclKind,
+    HirFnId,
+    HirGenericParam,
+    HirGenericParamKind,
+    HirModule,
+    HirTypeId,
+    HirTypeKind,
+    ModuleId,
+    ResolvedPackage,
+    ResolvedSymbolKind,
+    hirCanonicalTypeText,
+    noHirDecl,
+    noHirExpr,
+    noHirFn,
+    noHirType,
+    noSymbol,
+}
+use zeno.resolve.fileSummary.lookupFileBodyHash
+use zeno.sema.state.SemaState
+use zeno.sema.support.{
+    cloneStringArray,
+    cloneTypeIds,
+}
+use zeno.stableId.Digest256
+use zeno.summaryTypes.{
+    ModAnnotationSummary,
+    ModAssocTypeSummary,
+    ModConstSummary,
+    ModFieldSummary,
+    ModFnSummary,
+    ModGenericParamSummary,
+    ModImplSummary,
+    ModParamSummary,
+    ModSourcePathSummary,
+    ModTypeDeclSummary,
+    ModVariantSummary,
+    ModuleSummary,
+}
+use zeno.sema.summaryCodec.{
+    abiToU8,
+    accessToU8,
+    annKindToU8,
+    constKindToU8,
+    encodeTypeWithParams,
+    encodeTypeWithParamsMemo,
+    findParamInferSlot,
+    layoutToU8,
+    noIdx,
+    retModeToU8,
+    trustToU8,
+    tryEvalConstHirExpr,
+    viewToU8,
+}
+
+fun captureAnnotations(anns: Vec<HirAnnotation>) -> Vec<ModAnnotationSummary> {
+    var out = Vec::<ModAnnotationSummary>.withCapacity(anns.len())
+    for i in 0..anns.len() {
+        let a = anns.at(i)
+        out.push(ModAnnotationSummary {
+            kindCode: annKindToU8(a.kind),
+            span: a.span,
+            name: String.from(a.name.view()),
+            arguments: cloneStringArray(a.arguments),
+        })
+    }
+    return move out
+}
+
+fun captureGenericParams(
+    hir: HirModule,
+    params: Vec<HirGenericParam>,
+    outerParamTypeIds: Vec<HirTypeId>,
+    mut outCombinedParamTypeIds: Vec<HirTypeId>,
+) -> Vec<ModGenericParamSummary> {
+    // First register all slots so bounds/defaults can reference earlier or sibling params.
+    var slotOfParam = Vec::<USize>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let gp = params.at(i)
+        if gp.kind == HirGenericParamKind.Type && gp.typeId != noHirType && (gp.typeId as USize) < hir.types.len() {
+            let ty = hir.types.at(gp.typeId as USize)
+            if ty.kind == HirTypeKind.Inferred {
+                match findParamInferSlot(hir, ty.inferVar, outCombinedParamTypeIds) {
+                    Some(existingSlot) => {
+                        slotOfParam.push(existingSlot)
+                        continue
+                    }
+                    None => {}
+                }
+            }
+            slotOfParam.push(outCombinedParamTypeIds.len())
+            outCombinedParamTypeIds.push(gp.typeId)
+        } else {
+            slotOfParam.push(noIdx)
+        }
+    }
+    var out = Vec::<ModGenericParamSummary>.withCapacity(params.len())
+    for i in 0..params.len() {
+        let gp = params.at(i)
+        var typeSpec = String.empty()
+        if gp.kind == HirGenericParamKind.Const {
+            if gp.hasType && gp.typeId != noHirType {
+                typeSpec = encodeTypeWithParams(hir, gp.typeId, outCombinedParamTypeIds)
+            }
+        } else {
+            // If this generic param reuses an outer impl param slot, record "$P<slot>"!
+            let slot = slotOfParam.at(i)
+            if slot < outerParamTypeIds.len() {
+                typeSpec.push("$P")
+                typeSpec.pushFormat(slot)
+            }
+        }
+        var defSpec = String.empty()
+        if gp.hasDefault && gp.defaultType != noHirType {
+            defSpec = encodeTypeWithParams(hir, gp.defaultType, outCombinedParamTypeIds)
+        }
+        var boundTypeSpecs = Vec::<String>.withCapacity(gp.boundTypes.len())
+        for bi in 0..gp.boundTypes.len() {
+            let enc = encodeTypeWithParams(hir, gp.boundTypes.at(bi), outCombinedParamTypeIds)
+            if enc.len() == 0 {
+                boundTypeSpecs.push(String.from("~"))
+            } else {
+                boundTypeSpecs.push(move enc)
+            }
+        }
+        var fnSigSpec = String.empty()
+        if gp.fnSignatureType != noHirType {
+            fnSigSpec = encodeTypeWithParams(hir, gp.fnSignatureType, outCombinedParamTypeIds)
+        }
+        var fnAcc = Vec::<U8>.withCapacity(gp.fnParamAccess.len())
+        for ai in 0..gp.fnParamAccess.len() {
+            fnAcc.push(accessToU8(gp.fnParamAccess.at(ai)))
+        }
+        out.push(ModGenericParamSummary {
+            span: gp.span,
+            name: String.from(gp.name.view()),
+            kindCode: if gp.kind == HirGenericParamKind.Const { 1 } else { 0 },
+            hasType: gp.hasType,
+            typeSpec: move typeSpec,
+            hasDefault: gp.hasDefault,
+            defaultTypeSpec: move defSpec,
+            bounds: cloneStringArray(gp.bounds),
+            boundTypeSpecs: move boundTypeSpecs,
+            fnSignatureTypeSpec: move fnSigSpec,
+            fnParamAccess: move fnAcc,
+        })
+    }
+    return move out
+}
+
+pub fun captureFnSummaryMemo(
+    state: SemaState,
+    package: ResolvedPackage,
+    fnId: HirFnId,
+    outerParamTypeIds: Vec<HirTypeId>,
+    mut typeSpecMemo: Vec<String>,
+) -> ModFnSummary {
+    let f = state.hir.function(fnId)
+    let meta = state.fnMetas.at(fnId as USize)
+    var combinedParams = cloneTypeIds(outerParamTypeIds)
+    let genParams = captureGenericParams(state.hir, f.genericParams, outerParamTypeIds, mut combinedParams)
+    var params = Vec::<ModParamSummary>.withCapacity(f.params.len())
+    for pi in 0..f.params.len() {
+        let p = f.params.at(pi)
+        params.push(ModParamSummary {
+            span: p.span,
+            name: String.from(p.name.view()),
+            typeSpec: encodeTypeWithParamsMemo(state.hir, p.typeId, combinedParams, mut typeSpecMemo),
+            accessCode: accessToU8(p.access),
+            isSelf: p.isSelf,
+        })
+    }
+    var srcs = Vec::<ModSourcePathSummary>.withCapacity(f.returnSources.len())
+    for si in 0..f.returnSources.len() {
+        let sp = f.returnSources.at(si)
+        var fNames = Vec::<String>.withCapacity(sp.fields.len())
+        var fIndices = Vec::<USize>.withCapacity(sp.fields.len())
+        for fi in 0..sp.fields.len() {
+            fNames.push(String.from(sp.fields.at(fi).name.view()))
+            fIndices.push(sp.fields.at(fi).fieldIndex)
+        }
+        srcs.push(ModSourcePathSummary {
+            hasParameter: sp.hasParameter,
+            parameterIndex: sp.parameterIndex,
+            isSelf: sp.isSelf,
+            fieldNames: move fNames,
+            fieldIndices: move fIndices,
+            span: sp.span,
+        })
+    }
+    var bodyHash = String.from(meta.bodyHash.view())
+    if bodyHash.len() == 0 && f.hasBody && f.moduleId < package.modules.len() {
+        bodyHash = lookupFileBodyHash(
+            package.modules.at(f.moduleId).fileSummary,
+            meta.astItemIndex,
+            meta.astMemberIndex,
+            f.isMethod,
+            f.isInterfaceMethod,
+            f.isDestroy,
+            f.isExample,
+        )
+    }
+    return ModFnSummary {
+        itemIndex: meta.astItemIndex,
+        memberIndex: meta.astMemberIndex,
+        defId: String.from(f.defId.view()),
+        name: String.from(f.name.view()),
+        qualifiedName: String.from(f.qualifiedName.view()),
+        llvmSymbol: String.from(f.llvmSymbol.view()),
+        visibility: f.visibility,
+        span: f.span,
+        abiCode: abiToU8(f.abi),
+        trustCode: trustToU8(f.trustLevel),
+        isExtern: f.isExtern,
+        isMethod: f.isMethod,
+        isInterfaceMethod: f.isInterfaceMethod,
+        isDestroy: f.isDestroy,
+        isExample: f.isExample,
+        isConst: f.isConst,
+        isAsync: f.isAsync,
+        hasBody: f.hasBody,
+        bodyStartByte: meta.bodyStartByte,
+        bodyEndByte: meta.bodyEndByte,
+        bodyHash: move bodyHash,
+        hasExportedSymbol: f.hasExportedSymbol,
+        exportedSymbol: String.from(f.exportedSymbol.view()),
+        genericParams: move genParams,
+        params: move params,
+        returnTypeSpec: encodeTypeWithParamsMemo(state.hir, f.returnType, combinedParams, mut typeSpecMemo),
+        returnModeCode: retModeToU8(f.returnMode),
+        hasExplicitFrom: f.hasExplicitFrom,
+        returnSources: move srcs,
+        annotations: captureAnnotations(f.annotations),
+        receiverAccessCode: accessToU8(meta.receiverAccess),
+    }
+}
+
+fun captureConstSummaryMemo(
+    state: SemaState,
+    declId: HirDeclId,
+    itemIndex: USize,
+    memberIndex: USize,
+    isImplConst: Bool,
+    exprHash: Text,
+    outerParamTypeIds: Vec<HirTypeId>,
+    mut typeSpecMemo: Vec<String>,
+) -> ModConstSummary {
+    let d = state.hir.decl(declId)
+    var hasLit = false
+    var litKind: U8 = 0
+    var litBool = false
+    var litInt: I64 = 0
+    var litUint: U64 = 0
+    var litFloat = String.empty()
+    var litChar: U32 = 0
+    var litStr = String.empty()
+    var litTy = String.empty()
+    if (d.kind == HirDeclKind.Const || d.kind == HirDeclKind.Static) && d.initExpr != noHirExpr {
+        match tryEvalConstHirExpr(state.hir, d.initExpr, 0) {
+            Some(cv) => {
+                hasLit = true
+                litKind = constKindToU8(cv.kind)
+                litBool = cv.boolValue
+                litInt = cv.intValue
+                litUint = cv.uintValue
+                if cv.kind == HirConstKind.Float {
+                    litFloat.pushFormat(cv.floatValue)
+                }
+                litChar = cv.charValue
+                litStr = String.from(cv.stringValue.view())
+                litTy = encodeTypeWithParamsMemo(state.hir, cv.typeId, outerParamTypeIds, mut typeSpecMemo)
+            }
+            None => {}
+        }
+    }
+    return ModConstSummary {
+        itemIndex: itemIndex,
+        memberIndex: memberIndex,
+        isImplConst: isImplConst,
+        isStatic: d.kind == HirDeclKind.Static,
+        defId: String.from(d.defId.view()),
+        name: String.from(d.name.view()),
+        qualifiedName: String.from(d.qualifiedName.view()),
+        visibility: d.visibility,
+        span: d.span,
+        typeSpec: encodeTypeWithParamsMemo(state.hir, d.targetType, outerParamTypeIds, mut typeSpecMemo),
+        annotations: captureAnnotations(d.annotations),
+        exprHash: String.from(exprHash),
+        hasLiteralValue: hasLit,
+        litKindCode: litKind,
+        litBool: litBool,
+        litInt: litInt,
+        litUint: litUint,
+        litFloatText: move litFloat,
+        litChar: litChar,
+        litString: move litStr,
+        litTypeSpec: move litTy,
+    }
+}
+
+/// Pre-indexed per-module lookup tables + shared non-generic type-spec memo built ONCE
+/// per compilation so capturing ModuleSummaries across all modules runs in O(N) total
+/// instead of O(N_modules * N_items * N_total_decls).
+pub struct ModuleSummaryCaptureIndex {
+    pub declsByMod: Vec<Vec<HirDeclId>>
+    pub topFnsByMod: Vec<Vec<HirFnId>>
+    pub resolvedImplsByMod: Vec<Vec<USize>>
+    pub hirImplsByMod: Vec<Vec<USize>>
+    pub implConstSymsByMod: Vec<Vec<USize>>
+    pub pendingConstByDecl: Vec<USize>
+    pub typeSpecMemo: Vec<String>
+}
+
+pub fun buildModuleSummaryCaptureIndex(
+    state: SemaState,
+    package: ResolvedPackage,
+) -> ModuleSummaryCaptureIndex {
+    let modCount = package.modules.len()
+    let declCount = state.hir.decls.len()
+    var declsByMod = Vec::<Vec<HirDeclId>>.withCapacity(modCount)
+    var topFnsByMod = Vec::<Vec<HirFnId>>.withCapacity(modCount)
+    var resolvedImplsByMod = Vec::<Vec<USize>>.withCapacity(modCount)
+    var hirImplsByMod = Vec::<Vec<USize>>.withCapacity(modCount)
+    var implConstSymsByMod = Vec::<Vec<USize>>.withCapacity(modCount)
+    for _ in 0..modCount {
+        declsByMod.push(Vec::<HirDeclId>.withCapacity(8))
+        topFnsByMod.push(Vec::<HirFnId>.withCapacity(16))
+        resolvedImplsByMod.push(Vec::<USize>.withCapacity(4))
+        hirImplsByMod.push(Vec::<USize>.withCapacity(4))
+        implConstSymsByMod.push(Vec::<USize>.withCapacity(0))
+    }
+    for di in 0..declCount {
+        let d = state.hir.decls.at(di)
+        if d.moduleId < modCount {
+            declsByMod.atMut(d.moduleId).push(U32.truncate(di as U64))
+        }
+    }
+    for fi in 0..state.fnMetas.len() {
+        let meta = state.fnMetas.at(fi)
+        if meta.moduleId < modCount && !meta.isMethod && !meta.isInterfaceMethod && !meta.isDestroy &&
+            (meta.symbolId != noSymbol || meta.isExample) &&
+            !meta.name.view().startsWith("__closure_") {
+            topFnsByMod.atMut(meta.moduleId).push(U32.truncate(fi as U64))
+        }
+    }
+    for ri in 0..package.impls.len() {
+        let m = package.impls.at(ri).moduleId
+        if m < modCount {
+            resolvedImplsByMod.atMut(m).push(ri)
+        }
+    }
+    for hi in 0..state.hir.impls.len() {
+        let m = state.hir.impls.at(hi).moduleId
+        if m < modCount {
+            hirImplsByMod.atMut(m).push(hi)
+        }
+    }
+    for si in 0..package.symbols.len() {
+        let sym = package.symbols.at(si)
+        if sym.hasMemberIndex && sym.kind == ResolvedSymbolKind.Constant && sym.moduleId < modCount {
+            implConstSymsByMod.atMut(sym.moduleId).push(si)
+        }
+    }
+    var pendingConstByDecl = Vec::<USize>.withCapacity(declCount)
+    for _ in 0..declCount {
+        pendingConstByDecl.push(noIdx)
+    }
+    for pi in 0..state.pendingConsts.len() {
+        let did = state.pendingConsts.at(pi).declId
+        if (did as USize) < declCount {
+            let _ = pendingConstByDecl.replaceAt(did as USize, pi)
+        }
+    }
+    let typeCount = state.hir.types.len()
+    var typeSpecMemo = Vec::<String>.withCapacity(typeCount)
+    for _ in 0..typeCount {
+        typeSpecMemo.push(String.empty())
+    }
+    return ModuleSummaryCaptureIndex {
+        declsByMod: move declsByMod,
+        topFnsByMod: move topFnsByMod,
+        resolvedImplsByMod: move resolvedImplsByMod,
+        hirImplsByMod: move hirImplsByMod,
+        implConstSymsByMod: move implConstSymsByMod,
+        pendingConstByDecl: move pendingConstByDecl,
+        typeSpecMemo: move typeSpecMemo,
+    }
+}
+
+pub fun computeTypeSurfaceHashWithIndex(
+    state: SemaState,
+    capIndex: ModuleSummaryCaptureIndex,
+    moduleId: ModuleId,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("tsurf-v1")
+    if moduleId >= capIndex.declsByMod.len() {
+        return String.from(d.finishHex().view().slice(0, 32))
+    }
+    let modDecls = capIndex.declsByMod.at(moduleId)
+    for idx in 0..modDecls.len() {
+        let di = modDecls.at(idx) as USize
+        let decl = state.hir.decls.at(di)
+        if decl.kind == .Struct || decl.kind == .Enum || decl.kind == .Interface || decl.kind == .TypeAlias {
+            d.updateField(decl.defId.view())
+            d.updateU64(decl.genericParams.len() as U64)
+            for gi in 0..decl.genericParams.len() {
+                let gp = decl.genericParams.at(gi)
+                d.updateField(gp.name.view())
+                d.updateBool(gp.hasDefault)
+                if gp.hasDefault && gp.defaultType != noHirType {
+                    d.updateField(hirCanonicalTypeText(state.hir, gp.defaultType).view())
+                }
+            }
+            if decl.kind == .TypeAlias && decl.targetType != noHirType {
+                d.updateField(hirCanonicalTypeText(state.hir, decl.targetType).view())
+            }
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun computeTypeSurfaceHashFromState(state: SemaState, moduleId: ModuleId) -> String {
+    var d = Digest256.new()
+    d.updateField("tsurf-v1")
+    for di in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(di)
+        if decl.moduleId != moduleId {
+            continue
+        }
+        if decl.kind == .Struct || decl.kind == .Enum || decl.kind == .Interface || decl.kind == .TypeAlias {
+            d.updateField(decl.defId.view())
+            d.updateU64(decl.genericParams.len() as U64)
+            for gi in 0..decl.genericParams.len() {
+                let gp = decl.genericParams.at(gi)
+                d.updateField(gp.name.view())
+                d.updateBool(gp.hasDefault)
+                if gp.hasDefault && gp.defaultType != noHirType {
+                    d.updateField(hirCanonicalTypeText(state.hir, gp.defaultType).view())
+                }
+            }
+            if decl.kind == .TypeAlias && decl.targetType != noHirType {
+                d.updateField(hirCanonicalTypeText(state.hir, decl.targetType).view())
+            }
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+fun hashForwardModuleTypeDeclSurface(mut d: Digest256, package: ResolvedPackage, impId: ModuleId) {
+    let m = package.modules.at(impId)
+    if m.fileSummary.valid {
+        for di in 0..m.fileSummary.decls.len() {
+            let decl = m.fileSummary.decls.at(di)
+            if decl.kind == 1 || decl.kind == 2 || decl.kind == 3 || decl.kind == 5 {
+                d.updateU64(decl.kind as U64)
+                d.updateField(decl.name.view())
+                d.updateField(decl.declHash.view())
+            }
+        }
+    } else {
+        d.updateField(m.sourceHash.view())
+    }
+}
+
+pub fun computeDepsTypeSurfaceHash(
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    typeSurfaceHashes: Vec<String>,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("deptsurf-v2")
+    if moduleId < package.modules.len() {
+        let imps = package.modules.at(moduleId).importedModules
+        d.updateU64(imps.len() as U64)
+        for i in 0..imps.len() {
+            let impId = imps.at(i)
+            if impId < package.modules.len() {
+                d.updateField(package.modules.at(impId).modulePath.view())
+                if impId < moduleId && impId < typeSurfaceHashes.len() {
+                    d.updateField(typeSurfaceHashes.at(impId).view())
+                } else {
+                    hashForwardModuleTypeDeclSurface(mut d, package, impId)
+                }
+            }
+        }
+    }
+    // Also include earlier builtin prelude modules (mi < moduleId) so Pass 2 and
+    // post-Pass-2 persistence compute the exact same dependency hash.
+    for mi in 0..moduleId {
+        if mi < package.modules.len() && package.modules.at(mi).builtin && mi < typeSurfaceHashes.len() {
+            d.updateField(package.modules.at(mi).modulePath.view())
+            d.updateField(typeSurfaceHashes.at(mi).view())
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun captureModuleSummaryWithIndex(
+    state: SemaState,
+    package: ResolvedPackage,
+    mut capIndex: ModuleSummaryCaptureIndex,
+    moduleId: ModuleId,
+    typeSurfaceHash: Text,
+    depsTypeSurfaceHash: Text,
+) -> ModuleSummary {
+    let modRef = package.modules.at(moduleId)
+    var imports = Vec::<String>.withCapacity(modRef.importedModules.len())
+    for i in 0..modRef.importedModules.len() {
+        let impId = modRef.importedModules.at(i)
+        if impId < package.modules.len() {
+            imports.push(String.from(package.modules.at(impId).modulePath.view()))
+        }
+    }
+    var expSyms = Vec::<String>.withCapacity(8)
+    var pkgSyms = Vec::<String>.withCapacity(4)
+    var prvSyms = Vec::<String>.withCapacity(8)
+    var expD = Digest256.new()
+    var pkgD = Digest256.new()
+
+    var typeDecls = Vec::<ModTypeDeclSummary>.withCapacity(8)
+    var topFunctions = Vec::<ModFnSummary>.withCapacity(16)
+    var impls = Vec::<ModImplSummary>.withCapacity(8)
+    var topConsts = Vec::<ModConstSummary>.withCapacity(4)
+    var orderKind = Vec::<U8>.withCapacity(32)
+    var orderIdx = Vec::<USize>.withCapacity(32)
+
+    let itemCount = if modRef.fileSummary.valid {
+        modRef.fileSummary.decls.len()
+    } else if modRef.parsed {
+        modRef.ast.items.len()
+    } else {
+        0
+    }
+
+    // Build O(1) per-itemIndex lookup slots for this single module (size = itemCount).
+    var itemDecl = Vec::<HirDeclId>.withCapacity(itemCount)
+    var itemFn = Vec::<HirFnId>.withCapacity(itemCount)
+    var itemResolvedImpl = Vec::<USize>.withCapacity(itemCount)
+    var itemHirImpl = Vec::<USize>.withCapacity(itemCount)
+    for _ in 0..itemCount {
+        itemDecl.push(noHirDecl)
+        itemFn.push(noHirFn)
+        itemResolvedImpl.push(noIdx)
+        itemHirImpl.push(noIdx)
+    }
+    if moduleId < capIndex.declsByMod.len() {
+        let modDecls = capIndex.declsByMod.at(moduleId)
+        for k in 0..modDecls.len() {
+            let declId = modDecls.at(k)
+            let di = declId as USize
+            if di < state.declModule.len() && state.declModule.at(di) == moduleId {
+                let itIdx = state.declItem.at(di)
+                if itIdx < itemCount && itemDecl.at(itIdx) == noHirDecl {
+                    let d = state.hir.decls.at(di)
+                    if d.qualifiedName.view().startsWith("builtin.") {
+                        continue
+                    }
+                    if d.kind == .Struct || d.kind == .Enum || d.kind == .Interface ||
+                        d.kind == .TypeAlias || d.kind == .Const || d.kind == .Static {
+                        if (d.symbolId as USize) < package.symbols.len() &&
+                            package.symbols.at(d.symbolId as USize).hasMemberIndex {
+                            continue
+                        }
+                        let _ = itemDecl.replaceAt(itIdx, declId)
+                    }
+                }
+            }
+        }
+    }
+    if moduleId < capIndex.topFnsByMod.len() {
+        let modFns = capIndex.topFnsByMod.at(moduleId)
+        for k in 0..modFns.len() {
+            let fnId = modFns.at(k)
+            let itIdx = state.fnMetas.at(fnId as USize).astItemIndex
+            if itIdx < itemCount && itemFn.at(itIdx) == noHirFn {
+                let _ = itemFn.replaceAt(itIdx, fnId)
+            }
+        }
+    }
+    if moduleId < capIndex.resolvedImplsByMod.len() && moduleId < capIndex.hirImplsByMod.len() {
+        let rImps = capIndex.resolvedImplsByMod.at(moduleId)
+        let hImps = capIndex.hirImplsByMod.at(moduleId)
+        for occ in 0..rImps.len() {
+            let ri = rImps.at(occ)
+            let itIdx = package.impls.at(ri).itemIndex
+            if itIdx < itemCount && itemResolvedImpl.at(itIdx) == noIdx {
+                let _ = itemResolvedImpl.replaceAt(itIdx, ri)
+                if occ < hImps.len() {
+                    let _ = itemHirImpl.replaceAt(itIdx, hImps.at(occ))
+                }
+            }
+        }
+    }
+    let hasImplConsts = moduleId < capIndex.implConstSymsByMod.len() &&
+        capIndex.implConstSymsByMod.at(moduleId).len() > 0
+
+    for itemIndex in 0..itemCount {
+        // 1. Struct/Enum/Interface/TypeAlias/Const/Static at this itemIndex (O(1)!).
+        let matchedDecl = itemDecl.at(itemIndex)
+        if matchedDecl != noHirDecl {
+            let d = state.hir.decls.at(matchedDecl as USize)
+            if d.visibility == Visibility.Public {
+                expSyms.push(String.from(d.defId.view()))
+                expD.updateField(d.defId.view())
+            } else if d.visibility == Visibility.Package {
+                pkgSyms.push(String.from(d.defId.view()))
+                pkgD.updateField(d.defId.view())
+            } else {
+                prvSyms.push(String.from(d.defId.view()))
+            }
+            if d.kind == .Struct || d.kind == .Enum || d.kind == .Interface || d.kind == .TypeAlias {
+                let kindCode: U8 = match d.kind {
+                    .Struct => 1
+                    .Enum => 2
+                    .Interface => 3
+                    .TypeAlias => 4
+                    _ => 1
+                }
+                var paramTypeIds = Vec::<HirTypeId>.withCapacity(d.genericParams.len())
+                let genParams = captureGenericParams(
+                    state.hir,
+                    d.genericParams,
+                    Vec::<HirTypeId>.withCapacity(0),
+                    mut paramTypeIds,
+                )
+                var fields = Vec::<ModFieldSummary>.withCapacity(d.fields.len())
+                for fi in 0..d.fields.len() {
+                    let f = d.fields.at(fi)
+                    fields.push(ModFieldSummary {
+                        span: f.span,
+                        name: String.from(f.name.view()),
+                        typeSpec: encodeTypeWithParamsMemo(state.hir, f.typeId, paramTypeIds, mut capIndex.typeSpecMemo),
+                        index: f.index,
+                        visibility: f.visibility,
+                    })
+                }
+                var variants = Vec::<ModVariantSummary>.withCapacity(d.variants.len())
+                for vi in 0..d.variants.len() {
+                    let v = d.variants.at(vi)
+                    var vFields = Vec::<ModFieldSummary>.withCapacity(v.fields.len())
+                    for vfi in 0..v.fields.len() {
+                        let vf = v.fields.at(vfi)
+                        vFields.push(ModFieldSummary {
+                            span: vf.span,
+                            name: String.from(vf.name.view()),
+                            typeSpec: encodeTypeWithParamsMemo(state.hir, vf.typeId, paramTypeIds, mut capIndex.typeSpecMemo),
+                            index: vf.index,
+                            visibility: vf.visibility,
+                        })
+                    }
+                    variants.push(ModVariantSummary {
+                        span: v.span,
+                        name: String.from(v.name.view()),
+                        index: vi,
+                        fields: move vFields,
+                    })
+                }
+                var ifaceMethods = Vec::<ModFnSummary>.withCapacity(d.interfaceMethods.len())
+                for imi in 0..d.interfaceMethods.len() {
+                    ifaceMethods.push(captureFnSummaryMemo(
+                        state,
+                        package,
+                        d.interfaceMethods.at(imi),
+                        paramTypeIds,
+                        mut capIndex.typeSpecMemo,
+                    ))
+                }
+                var supers = Vec::<String>.withCapacity(d.supertraits.len())
+                for si in 0..d.supertraits.len() {
+                    let sd = d.supertraits.at(si)
+                    if (sd as USize) < state.hir.decls.len() {
+                        supers.push(String.from(state.hir.decls.at(sd as USize).defId.view()))
+                    }
+                }
+                let tgtSpec = if d.kind == .TypeAlias && d.targetType != noHirType {
+                    encodeTypeWithParamsMemo(state.hir, d.targetType, paramTypeIds, mut capIndex.typeSpecMemo)
+                } else {
+                    String.empty()
+                }
+                let tdIdx = typeDecls.len()
+                typeDecls.push(ModTypeDeclSummary {
+                    itemIndex: itemIndex,
+                    kindCode: kindCode,
+                    defId: String.from(d.defId.view()),
+                    name: String.from(d.name.view()),
+                    qualifiedName: String.from(d.qualifiedName.view()),
+                    visibility: d.visibility,
+                    span: d.span,
+                    viewKindCode: viewToU8(d.viewKind),
+                    isCopy: d.isCopy,
+                    layoutKindCode: layoutToU8(d.layoutKind),
+                    alignBytes: d.alignBytes,
+                    genericParams: move genParams,
+                    fields: move fields,
+                    variants: move variants,
+                    interfaceMethods: move ifaceMethods,
+                    supertraitDefIds: move supers,
+                    targetTypeSpec: move tgtSpec,
+                    annotations: captureAnnotations(d.annotations),
+                })
+                orderKind.push(1)
+                orderIdx.push(tdIdx)
+            } else {
+                let pcIdx = capIndex.pendingConstByDecl.at(matchedDecl as USize)
+                let exprHash = if pcIdx != noIdx {
+                    String.from(state.pendingConsts.at(pcIdx).exprHash.view())
+                } else {
+                    String.empty()
+                }
+                let cIdx = topConsts.len()
+                topConsts.push(captureConstSummaryMemo(
+                    state,
+                    matchedDecl,
+                    itemIndex,
+                    0,
+                    false,
+                    exprHash.view(),
+                    Vec::<HirTypeId>.withCapacity(0),
+                    mut capIndex.typeSpecMemo,
+                ))
+                orderKind.push(4)
+                orderIdx.push(cIdx)
+            }
+            continue
+        }
+
+        // 2. Top-level Function / Foreign / Example at this itemIndex (O(1)!).
+        let matchedFn = itemFn.at(itemIndex)
+        if matchedFn != noHirFn {
+            let fnSum = captureFnSummaryMemo(
+                state,
+                package,
+                matchedFn,
+                Vec::<HirTypeId>.withCapacity(0),
+                mut capIndex.typeSpecMemo,
+            )
+            if fnSum.visibility == Visibility.Public {
+                expSyms.push(String.from(fnSum.defId.view()))
+                expD.updateField(fnSum.defId.view())
+            } else if fnSum.visibility == Visibility.Package {
+                pkgSyms.push(String.from(fnSum.defId.view()))
+                pkgD.updateField(fnSum.defId.view())
+            } else {
+                prvSyms.push(String.from(fnSum.defId.view()))
+            }
+            let fIdx = topFunctions.len()
+            topFunctions.push(move fnSum)
+            orderKind.push(2)
+            orderIdx.push(fIdx)
+            continue
+        }
+
+        // 3. Impl at this itemIndex (O(1)!).
+        let matchedImpl = itemHirImpl.at(itemIndex)
+        let resolvedImplIdx = itemResolvedImpl.at(itemIndex)
+        if matchedImpl != noIdx && resolvedImplIdx != noIdx {
+            let rec = state.hir.impls.at(matchedImpl)
+            let rImp = package.impls.at(resolvedImplIdx)
+            var implParamTypeIds = Vec::<HirTypeId>.withCapacity(rec.genericParams.len())
+            let genParams = captureGenericParams(
+                state.hir,
+                rec.genericParams,
+                Vec::<HirTypeId>.withCapacity(0),
+                mut implParamTypeIds,
+            )
+            let ifaceDefId = if rec.hasInterface && (rec.interfaceDecl as USize) < state.hir.decls.len() {
+                String.from(state.hir.decls.at(rec.interfaceDecl as USize).defId.view())
+            } else {
+                String.empty()
+            }
+            let targetDefId = if rec.targetDecl != noHirDecl && (rec.targetDecl as USize) < state.hir.decls.len() {
+                String.from(state.hir.decls.at(rec.targetDecl as USize).defId.view())
+            } else {
+                String.empty()
+            }
+            var methods = Vec::<ModFnSummary>.withCapacity(rec.methods.len())
+            for mi in 0..rec.methods.len() {
+                methods.push(captureFnSummaryMemo(
+                    state,
+                    package,
+                    rec.methods.at(mi),
+                    implParamTypeIds,
+                    mut capIndex.typeSpecMemo,
+                ))
+            }
+            var implConsts = Vec::<ModConstSummary>.withCapacity(2)
+            if hasImplConsts {
+                let constSyms = capIndex.implConstSymsByMod.at(moduleId)
+                for ci in 0..constSyms.len() {
+                    let si = constSyms.at(ci)
+                    let sym = package.symbols.at(si)
+                    if sym.itemIndex == itemIndex {
+                        let cdId = state.symbolDecls.at(si)
+                        if cdId != noHirDecl && (cdId as USize) < state.hir.decls.len() {
+                            let pcIdx = capIndex.pendingConstByDecl.at(cdId as USize)
+                            let eHash = if pcIdx != noIdx {
+                                String.from(state.pendingConsts.at(pcIdx).exprHash.view())
+                            } else {
+                                String.empty()
+                            }
+                            implConsts.push(captureConstSummaryMemo(
+                                state,
+                                cdId,
+                                itemIndex,
+                                sym.memberIndex,
+                                true,
+                                eHash.view(),
+                                implParamTypeIds,
+                                mut capIndex.typeSpecMemo,
+                            ))
+                        }
+                    }
+                }
+            }
+            var assocs = Vec::<ModAssocTypeSummary>.withCapacity(rImp.associatedTypes.len())
+            for ai in 0..rImp.associatedTypes.len() {
+                let aSymId = rImp.associatedTypes.at(ai)
+                if (aSymId as USize) < package.symbols.len() && (aSymId as USize) < state.symbolTypes.len() {
+                    let aSym = package.symbols.at(aSymId as USize)
+                    let aTy = state.symbolTypes.at(aSymId as USize)
+                    assocs.push(ModAssocTypeSummary {
+                        memberIndex: aSym.memberIndex,
+                        name: String.from(aSym.name.view()),
+                        typeSpec: encodeTypeWithParamsMemo(state.hir, aTy, implParamTypeIds, mut capIndex.typeSpecMemo),
+                    })
+                }
+            }
+            var destroyFn = Vec::<ModFnSummary>.withCapacity(1)
+            if rec.hasDestroy && rec.destroyFn != noHirFn {
+                destroyFn.push(captureFnSummaryMemo(
+                    state,
+                    package,
+                    rec.destroyFn,
+                    implParamTypeIds,
+                    mut capIndex.typeSpecMemo,
+                ))
+            }
+            let iIdx = impls.len()
+            impls.push(ModImplSummary {
+                itemIndex: itemIndex,
+                trusted: rImp.trusted,
+                hasInterface: rec.hasInterface,
+                interfaceDefId: move ifaceDefId,
+                targetDefId: move targetDefId,
+                targetName: String.from(rec.targetName.view()),
+                genericParams: move genParams,
+                targetTypeSpec: encodeTypeWithParamsMemo(state.hir, rec.targetType, implParamTypeIds, mut capIndex.typeSpecMemo),
+                interfaceTypeSpec: encodeTypeWithParamsMemo(state.hir, rec.interfaceType, implParamTypeIds, mut capIndex.typeSpecMemo),
+                methods: move methods,
+                consts: move implConsts,
+                assocTypes: move assocs,
+                hasDestroy: rec.hasDestroy,
+                destroyFn: move destroyFn,
+            })
+            orderKind.push(3)
+            orderIdx.push(iIdx)
+        }
+    }
+
+    return ModuleSummary {
+        valid: true,
+        modulePath: String.from(modRef.modulePath.view()),
+        packageName: String.from(modRef.packageName.view()),
+        contentHash: String.from(modRef.sourceHash.view()),
+        itemTreeHash: String.from(modRef.fileSummary.itemTreeHash.view()),
+        targetTriple: String.from(package.rootManifest.target.triple.view()),
+        exportedHash: String.from(expD.finishHex().view().slice(0, 32)),
+        packageVisibleHash: String.from(pkgD.finishHex().view().slice(0, 32)),
+        typeSurfaceHash: String.from(typeSurfaceHash),
+        depsTypeSurfaceHash: String.from(depsTypeSurfaceHash),
+        imports: move imports,
+        exportedSymbols: move expSyms,
+        packageVisibleSymbols: move pkgSyms,
+        privateSymbols: move prvSyms,
+        typeDecls: move typeDecls,
+        topFunctions: move topFunctions,
+        impls: move impls,
+        topConsts: move topConsts,
+        itemOrderKind: move orderKind,
+        itemOrderIdx: move orderIdx,
+    }
+}
+
+pub fun captureModuleSummary(
+    state: SemaState,
+    package: ResolvedPackage,
+    moduleId: ModuleId,
+    typeSurfaceHash: Text,
+    depsTypeSurfaceHash: Text,
+) -> ModuleSummary {
+    var capIndex = buildModuleSummaryCaptureIndex(state, package)
+    return captureModuleSummaryWithIndex(
+        state,
+        package,
+        mut capIndex,
+        moduleId,
+        typeSurfaceHash,
+        depsTypeSurfaceHash,
+    )
+}

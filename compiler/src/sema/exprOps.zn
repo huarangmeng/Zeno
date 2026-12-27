@@ -1,0 +1,956 @@
+//! Expression lowering for operators, indexing, casts, `is`, `try`, and `await`.
+
+use zeno.ast.{
+    AstArena,
+    BinaryExpr,
+    BinaryOperator,
+    CastExpr,
+    IndexExpr,
+    IsExpr,
+    Literal,
+    NodeId,
+    UnaryExpr,
+    UnaryOperator,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAbi,
+    HirBinaryOp,
+    HirBuiltinTypeRole,
+    HirExprId,
+    HirExprKind,
+    HirGenericArg,
+    HirPrimitiveKind,
+    HirTypeId,
+    HirTypeKind,
+    HirUnaryOp,
+    HirViewKind,
+    ResolvedPackage,
+    effectAsync,
+    effectMayPanic,
+    mergeHirViewKinds,
+    noHirDecl,
+    noHirExpr,
+    noHirFn,
+    noHirLocal,
+    noHirType,
+    noModule,
+}
+use zeno.sema.astTypes.{
+    errorExprResult,
+    exprResultFromType,
+    lowerTypeNode,
+}
+use zeno.sema.effectBounds.refineSlotCondition
+use zeno.sema.facts.{
+    addConditionFacts,
+    copyCondFacts,
+    copySlotFacts,
+    intersectSlotFacts,
+    snapshotCondFacts,
+    snapshotSlotFacts,
+}
+use zeno.sema.foreignAbi.isCValue
+use zeno.sema.literals.{isUntypedIntLiteralNode, lowerSignedIntegerLiteral}
+use zeno.sema.locals.{
+    ctxAddDirectEffect,
+    ctxGetLocal,
+    ctxInheritPatternSource,
+}
+use zeno.sema.method.{
+    findErrorFromFnId,
+    hasErrorFromImpl,
+}
+use zeno.sema.ownership.{
+    ctxFindLocalById,
+    ctxMarkMoved,
+    ctxMergeMovedOr,
+    ctxRestoreMoved,
+    ctxSnapshotMoved,
+}
+use zeno.sema.patterns.lowerPattern
+use zeno.sema.state.{
+    BodyContext,
+    ExprResult,
+    SemaState,
+    SlotConditionEdges,
+}
+use zeno.sema.support.{
+    cloneBorrowSources,
+    cloneStringArray,
+    enqueueMonoRequest,
+    makeEmptyExprResult,
+    semaError,
+    typeMayHaveComparison,
+}
+use zeno.sema.typeInfer.typesCompatible
+use zeno.sema.typeOps.cloneTypeSubst
+use zeno.sema.types.{
+    boolHirTypeId,
+    declOfNamedType,
+    declRoleOf,
+    errorHirTypeId,
+    isBoolType,
+    isNarrowingPrimitiveCast,
+    isNeverType,
+    primitiveHirTypeId,
+    primitiveOfType,
+    typeGenericTypeArgs,
+    typeIsCopy,
+    typeKindOf,
+    typeViewKind,
+}
+use zeno.sema.exprHelpers.{
+    ValueBinaryFrame,
+    awaitedTypeOf,
+    checkNumericOperatorType,
+    indexBoundsProven,
+    isFloatingArithmeticType,
+    isForeignFunctionPointer,
+    isGenericTemplateContext,
+    isInBoundsArrayLiteralIndex,
+    isIntegerType,
+    isPositiveIntegerLiteral,
+    isSafeShiftCount,
+}
+
+pub fun lowerIndexExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    index: IndexExpr, span: Span,
+) -> ExprResult {
+    let objectResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        index.object,
+        noHirType,
+    )
+    var tableKeyType = noHirType
+    let objectDecl = declOfNamedType(state, objectResult.typeId)
+    if declRoleOf(state, objectDecl) == HirBuiltinTypeRole.Table {
+        let args = typeGenericTypeArgs(state, objectResult.typeId)
+        if args.len() >= 1 {
+            tableKeyType = args.at(0)
+        }
+    }
+    let indexResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        index.index,
+        tableKeyType,
+    )
+    if tableKeyType != noHirType && !typesCompatible(mut state, indexResult.typeId, tableKeyType) {
+        semaError(mut state, .TypeMismatch, "Table index must have the table's key type", "type", span)
+    }
+    var elementType = noHirType
+    let objectType = objectResult.typeId
+    if objectType != noHirType && (objectType as USize) < state.hir.typeCount() {
+        let objectTy = state.hir.typeAt(objectType)
+        if objectTy.kind == HirTypeKind.Array || objectTy.kind == HirTypeKind.Slice ||
+            objectTy.kind == HirTypeKind.MutSlice {
+            elementType = objectTy.innerType
+        } else if objectTy.kind == .Primitive && objectTy.primitive == .Text {
+            elementType = primitiveHirTypeId(mut state, .U8, span)
+        } else if objectTy.kind == HirTypeKind.Named {
+            let args = typeGenericTypeArgs(state, objectType)
+            let role = declRoleOf(state, objectTy.declId)
+            if role == HirBuiltinTypeRole.Table && args.len() >= 2 {
+                elementType = args.at(1)
+            } else if role == HirBuiltinTypeRole.Text || role == HirBuiltinTypeRole.Buffer {
+                elementType = primitiveHirTypeId(mut state, .U8, span)
+            } else if role == HirBuiltinTypeRole.Vec || role == HirBuiltinTypeRole.Slice ||
+                role == HirBuiltinTypeRole.MutSlice {
+                if args.len() > 0 {
+                    elementType = args.at(0)
+                }
+            }
+        }
+    }
+    if elementType == noHirType {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "indexing requires an array, slice, Text, Vec or Table",
+            "type",
+            span,
+        )
+        elementType = errorHirTypeId(mut state, span)
+    } else if tableKeyType == noHirType && !isIntegerType(state, indexResult.typeId) &&
+        typeKindOf(state, indexResult.typeId) != .Error {
+        semaError(mut state, .TypeMismatch, "index must have an integer type", "type", span)
+    } else if tableKeyType == noHirType &&
+        !isInBoundsArrayLiteralIndex(state, objectType, indexResult.exprId) &&
+        !indexBoundsProven(state, ctx, arena, index, indexResult, objectType) {
+        ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+    }
+    var hirExpr = state.hir.newExpr(span, elementType, .Index)
+    hirExpr.lhs = objectResult.exprId
+    hirExpr.rhs = indexResult.exprId
+    let id = state.hir.addExpr(hirExpr)
+    var result = exprResultFromType(mut state, id, elementType, span)
+    result.placeLocal = objectResult.placeLocal
+    result.mutablePlace = objectResult.mutablePlace
+    result.viewKind = mergeHirViewKinds(objectResult.viewKind, typeViewKind(state, elementType))
+    result.guardSourced = objectResult.guardSourced
+    result.localOwnedSource = objectResult.localOwnedSource
+    result.temporaryBorrow = objectResult.temporaryBorrow
+    result.borrowLocal = objectResult.borrowLocal
+    result.borrowParamIndex = objectResult.borrowParamIndex
+    result.borrowFieldPath = cloneStringArray(objectResult.borrowFieldPath)
+    result.otherBorrowSources = cloneBorrowSources(objectResult.otherBorrowSources)
+    result.hasBorrowSource = objectResult.hasBorrowSource
+    return move result
+}
+
+
+pub fun lowerCastExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    cast: CastExpr, span: Span,
+) -> ExprResult {
+    let operandResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        cast.operand,
+        noHirType,
+    )
+    let targetType = lowerTypeNode(
+        mut state,
+        package,
+        arena,
+        cast.typeId,
+        cloneTypeSubst(ctx.subst),
+        ctx.selfType,
+    )
+    let sourcePrimitive = primitiveOfType(state, operandResult.typeId)
+    let targetPrimitive = primitiveOfType(state, targetType)
+    let sourceCallable = typeKindOf(state, operandResult.typeId) == HirTypeKind.Function
+    let targetCallable = typeKindOf(state, targetType) == HirTypeKind.Function
+    let targetDecl = declOfNamedType(state, targetType)
+    var directForeignSymbol = false
+    if sourceCallable && (operandResult.exprId as USize) < state.hir.exprCount() {
+        let expr = state.hir.expr(operandResult.exprId)
+        let fnId = expr.fnId
+        directForeignSymbol = expr.kind == HirExprKind.FuncRef &&
+            (fnId as USize) < state.hir.functionCount() && state.hir.function(fnId).abi == HirAbi.C
+    }
+    var rawForeignAddress = false
+    if directForeignSymbol && (targetDecl as USize) < state.hir.declCount() {
+        let name = state.hir.decl(targetDecl).qualifiedName.view()
+        rawForeignAddress = name == "core.ffi.CPointer" || name == "core.ffi.CConstPointer"
+    }
+    if targetCallable || (sourceCallable && !isForeignFunctionPointer(state, targetType) && !rawForeignAddress) {
+        semaError(mut state, .TypeMismatch,
+            "cast cannot create or reinterpret a Zeno callable; use a typed binding or a wrapper",
+            "type", span)
+    }
+    if isForeignFunctionPointer(state, targetType) &&
+        sourceCallable {
+        if operandResult.exprId == noHirExpr ||
+            state.hir.expr(operandResult.exprId).kind != HirExprKind.FuncRef {
+            semaError(mut state, .TypeMismatch,
+                "CFunction conversion requires a direct function name; a Zeno callable has an environment",
+                "type", span)
+        } else {
+            let signature = state.hir.typeAt(targetType).genericArgs
+            if signature.len() != 1 ||
+                !typesCompatible(mut state, operandResult.typeId, signature.at(0).typeId) {
+                semaError(mut state, .TypeMismatch,
+                    "function signature does not match the CFunction target", "type", span)
+            } else if !isCValue(state, targetType, false, 0) {
+                semaError(mut state, .InvalidForeignAbi,
+                    "CFunction parameters and result must use C-compatible types", "ffi", span)
+            }
+        }
+    }
+    if sourcePrimitive.isSome() && targetPrimitive.isSome() {
+        let sourceKind = sourcePrimitive.unwrapOr(HirPrimitiveKind.I32)
+        let targetKind = targetPrimitive.unwrapOr(HirPrimitiveKind.I32)
+        if isNarrowingPrimitiveCast(state, operandResult.typeId, sourceKind, targetKind) {
+            semaError(
+                mut state,
+                .LossyConversion,
+                "lossy numeric cast requires an explicit truncating operation",
+                "type",
+                span,
+            )
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, targetType, .Cast)
+    hirExpr.lhs = operandResult.exprId
+    hirExpr.targetType = targetType
+    let id = state.hir.addExpr(hirExpr)
+    return exprResultFromType(mut state, id, targetType, span)
+}
+
+
+pub fun lowerUnaryExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    unary: UnaryExpr, expectedType: HirTypeId, span: Span,
+) -> ExprResult {
+    if unary.op == UnaryOperator.Negate && isUntypedIntLiteralNode(arena, unary.operand) {
+        match arena.exprs.at(unary.operand).kind {
+            .Literal(literal) => {
+                match lowerSignedIntegerLiteral(mut state, literal, expectedType, span) {
+                    Some(result) => return move result
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let operandResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        unary.operand,
+        expectedType,
+    )
+    var unaryOp = HirUnaryOp.LogicalNot
+    if unary.op == UnaryOperator.Negate {
+        unaryOp = .Negate
+        if isIntegerType(state, operandResult.typeId) {
+            ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+        }
+    } else if unary.op == UnaryOperator.BitwiseNot {
+        unaryOp = .BitwiseNot
+    }
+    if unaryOp == HirUnaryOp.LogicalNot {
+        if !isBoolType(state, operandResult.typeId) {
+            semaError(
+                mut state,
+                .LossyConversion,
+                "logical not requires a Bool operand",
+                "type",
+                span,
+            )
+        }
+    } else {
+        checkNumericOperatorType(mut state, operandResult.typeId, unaryOp == .BitwiseNot, span)
+    }
+    var hirExpr = state.hir.newExpr(span, operandResult.typeId, .Unary)
+    hirExpr.unaryOp = unaryOp
+    hirExpr.lhs = operandResult.exprId
+    let id = state.hir.addExpr(hirExpr)
+    return exprResultFromType(mut state, id, operandResult.typeId, span)
+}
+
+
+pub fun lowerIsExpr(
+    mut state: SemaState, package: ResolvedPackage, arena: AstArena, mut ctx: BodyContext,
+    isExpr: IsExpr, span: Span,
+) -> ExprResult {
+    let valueResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        isExpr.expression,
+        noHirType,
+    )
+    let firstLocal = ctx.nextLocal
+    let patternId = lowerPattern(
+        mut state,
+        package,
+        arena,
+        mut ctx,
+        isExpr.pattern,
+        valueResult.typeId,
+        false,
+    )
+    ctxInheritPatternSource(mut ctx, firstLocal, valueResult)
+    let boolType = boolHirTypeId(mut state, span)
+    var hirExpr = state.hir.newExpr(span, boolType, .IsPattern)
+    hirExpr.lhs = valueResult.exprId
+    hirExpr.patternId = patternId
+    let id = state.hir.addExpr(hirExpr)
+    return exprResultFromType(mut state, id, boolType, span)
+}
+
+
+pub fun lowerBinaryExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    binary: BinaryExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    let op = binary.op
+    if op == BinaryOperator.RangeExclusive || op == BinaryOperator.RangeInclusive {
+        return lowerRangeBinaryExpr(mut state, package, arena, mut ctx, binary, span)
+    }
+    if op == BinaryOperator.LogicalAnd || op == BinaryOperator.LogicalOr ||
+        op == BinaryOperator.Implication {
+        return lowerLogicalBinaryExpr(mut state, package, arena, mut ctx, binary, span)
+    }
+    return lowerValueBinaryExpr(mut state, package, arena, mut ctx, binary, expectedType, span)
+}
+
+
+fun lowerRangeBinaryExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    binary: BinaryExpr,
+    span: Span,
+) -> ExprResult {
+    let op = binary.op
+    var leftResult = makeEmptyExprResult()
+    var rightResult = makeEmptyExprResult()
+    if isUntypedIntLiteralNode(arena, binary.left) && !isUntypedIntLiteralNode(arena, binary.right) {
+        rightResult = state.lowerExprOnState(package, arena, mut ctx, binary.right, noHirType)
+        leftResult = state.lowerExprOnState(package, arena, mut ctx, binary.left, rightResult.typeId)
+    } else {
+        leftResult = state.lowerExprOnState(package, arena, mut ctx, binary.left, noHirType)
+        rightResult = state.lowerExprOnState(package,
+            arena,
+            mut ctx,
+            binary.right,
+            leftResult.typeId,
+        )
+    }
+    if !typesCompatible(mut state, rightResult.typeId, leftResult.typeId) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "range bounds must have the same type",
+            "type",
+            span,
+        )
+    }
+    var hirOp = HirBinaryOp.RangeExclusive
+    if op == BinaryOperator.RangeInclusive {
+        hirOp = .RangeInclusive
+    }
+    var hirExpr = state.hir.newExpr(span, leftResult.typeId, .Binary)
+    hirExpr.binaryOp = hirOp
+    hirExpr.lhs = leftResult.exprId
+    hirExpr.rhs = rightResult.exprId
+    let id = state.hir.addExpr(hirExpr)
+    return exprResultFromType(mut state, id, leftResult.typeId, span)
+}
+
+
+fun lowerLogicalBinaryExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    binary: BinaryExpr,
+    span: Span,
+) -> ExprResult {
+    let op = binary.op
+    let leftResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        binary.left,
+        boolHirTypeId(mut state, span),
+    )
+    let skippedRight = ctxSnapshotMoved(ctx)
+    let afterLeft = snapshotSlotFacts(ctx)
+    let afterLeftQueryFacts = snapshotCondFacts(ctx)
+    let isAnd = op == .LogicalAnd
+    if op != .Implication {
+        refineSlotCondition(state, package, mut ctx, leftResult.exprId, !isAnd)
+    }
+    let skippedRightSlots = snapshotSlotFacts(ctx)
+    ctx.hasSlotFacts = move afterLeft
+    ctx.condFacts = copyCondFacts(afterLeftQueryFacts)
+    if op != .Implication {
+        refineSlotCondition(state, package, mut ctx, leftResult.exprId, isAnd)
+        addConditionFacts(mut ctx, arena, binary.left, isAnd, "short-circuit")
+    }
+    let rightResult = state.lowerExprOnState(package,
+        arena,
+        mut ctx,
+        binary.right,
+        boolHirTypeId(mut state, span),
+    )
+    // Reinitialization on the right does not run on the short-circuit edge.
+    let rightDiverges = isNeverType(state, rightResult.typeId)
+    let afterRight = snapshotSlotFacts(ctx)
+    if rightDiverges {
+        ctxRestoreMoved(mut ctx, skippedRight)
+        ctx.hasSlotFacts = copySlotFacts(skippedRightSlots)
+    } else {
+        ctxMergeMovedOr(mut ctx, skippedRight)
+        intersectSlotFacts(mut ctx, skippedRightSlots)
+    }
+    ctx.condFacts = copyCondFacts(afterLeftQueryFacts)
+    if !isBoolType(state, leftResult.typeId) || !isBoolType(state, rightResult.typeId) {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "logical operators require Bool operands",
+            "type",
+            span,
+        )
+}
+    var hirOp = HirBinaryOp.LogicalAnd
+    if op == BinaryOperator.LogicalOr || op == BinaryOperator.Implication {
+        hirOp = .LogicalOr
+}
+    let boolType = boolHirTypeId(mut state, span)
+    var hirExpr = state.hir.newExpr(span, boolType, .Binary)
+    hirExpr.binaryOp = hirOp
+    hirExpr.lhs = leftResult.exprId
+    hirExpr.rhs = rightResult.exprId
+    let id = state.hir.addExpr(hirExpr)
+    if !rightDiverges && op != .Implication {
+        // Refine the right edge from its post-state: evaluating the right
+        // operand may invalidate facts established by the left operand.
+        let joined = snapshotSlotFacts(ctx)
+        ctx.hasSlotFacts = copySlotFacts(afterRight)
+        refineSlotCondition(state, package, mut ctx, rightResult.exprId, true)
+        if !isAnd {
+            intersectSlotFacts(mut ctx, skippedRightSlots)
+        }
+        let whenTrue = snapshotSlotFacts(ctx)
+        ctx.hasSlotFacts = move afterRight
+        refineSlotCondition(state, package, mut ctx, rightResult.exprId, false)
+        if isAnd {
+            intersectSlotFacts(mut ctx, skippedRightSlots)
+        }
+        let whenFalse = snapshotSlotFacts(ctx)
+        ctx.hasSlotFacts = move joined
+        if whenTrue.len() > ctx.hasSlotFacts.len() || whenFalse.len() > ctx.hasSlotFacts.len() {
+            ctx.slotConditionEdges.push(SlotConditionEdges {
+                expr: id, whenTrue: move whenTrue, whenFalse: move whenFalse,
+            })
+        }
+    }
+    return exprResultFromType(mut state, id, boolType, span)
+}
+
+
+fun finishValueBinaryExpr(
+    mut state: SemaState,
+    mut ctx: BodyContext,
+    op: BinaryOperator,
+    leftResult: ExprResult,
+    rightResult: ExprResult,
+    span: Span,
+) -> ExprResult {
+    if !typesCompatible(mut state, rightResult.typeId, leftResult.typeId) {
+        var message = String.from("binary operands must have the same type")
+        semaError(mut state, .TypeMismatch, message.view(), "type", span)
+    }
+    var hirOp = HirBinaryOp.Add
+    var comparison = false
+    var wrappingOp = false
+    var panickingOp = false
+    if op == BinaryOperator.Add {
+        hirOp = .Add
+        panickingOp = true
+    } else if op == BinaryOperator.Subtract {
+        hirOp = .Subtract
+        panickingOp = true
+    } else if op == BinaryOperator.Multiply {
+        hirOp = .Multiply
+        panickingOp = true
+    } else if op == BinaryOperator.Divide {
+        hirOp = .Divide
+        panickingOp = !isPositiveIntegerLiteral(state, rightResult.exprId)
+    } else if op == BinaryOperator.Remainder {
+        hirOp = .Remainder
+        panickingOp = !isPositiveIntegerLiteral(state, rightResult.exprId)
+    } else if op == BinaryOperator.AddWrapping {
+        hirOp = .AddWrapping
+        wrappingOp = true
+    } else if op == BinaryOperator.SubtractWrapping {
+        hirOp = .SubtractWrapping
+        wrappingOp = true
+    } else if op == BinaryOperator.MultiplyWrapping {
+        hirOp = .MultiplyWrapping
+        wrappingOp = true
+    } else if op == BinaryOperator.ShiftLeft {
+        hirOp = .ShiftLeft
+        panickingOp = !isSafeShiftCount(state, leftResult.typeId, rightResult.exprId)
+    } else if op == BinaryOperator.ShiftRight {
+        hirOp = .ShiftRight
+        panickingOp = !isSafeShiftCount(state, leftResult.typeId, rightResult.exprId)
+    } else if op == BinaryOperator.BitAnd {
+        hirOp = .BitAnd
+    } else if op == BinaryOperator.BitXor {
+        hirOp = .BitXor
+    } else if op == BinaryOperator.BitOr {
+        hirOp = .BitOr
+    } else if op == BinaryOperator.Equal {
+        hirOp = .Equal
+        comparison = true
+    } else if op == BinaryOperator.NotEqual {
+        hirOp = .NotEqual
+        comparison = true
+    } else if op == BinaryOperator.Less {
+        hirOp = .Less
+        comparison = true
+    } else if op == BinaryOperator.LessEqual {
+        hirOp = .LessEqual
+        comparison = true
+    } else if op == BinaryOperator.Greater {
+        hirOp = .Greater
+        comparison = true
+    } else if op == BinaryOperator.GreaterEqual {
+        hirOp = .GreaterEqual
+        comparison = true
+    }
+    let integerShift = hirOp == HirBinaryOp.ShiftLeft || hirOp == HirBinaryOp.ShiftRight
+    let integerOnly = wrappingOp || integerShift || hirOp == .BitAnd || hirOp == .BitXor || hirOp == .BitOr
+    if !comparison {
+        checkNumericOperatorType(mut state, leftResult.typeId, integerOnly, span)
+    }
+    if panickingOp && (integerShift || !isFloatingArithmeticType(state, leftResult.typeId)) {
+        ctxAddDirectEffect(mut ctx, effectMayPanic, span)
+    }
+    var resultType = leftResult.typeId
+    if comparison {
+        resultType = boolHirTypeId(mut state, span)
+    }
+    var hirExpr = state.hir.newExpr(span, resultType, .Binary)
+    hirExpr.binaryOp = hirOp
+    hirExpr.lhs = leftResult.exprId
+    hirExpr.rhs = rightResult.exprId
+    let id = state.hir.addExpr(hirExpr)
+    if comparison && (leftResult.exprId as USize) < state.hir.exprCount() &&
+        typeMayHaveComparison(state, state.hir.expr(leftResult.exprId).typeId) {
+        ctx.effectExprs.push(id)
+    }
+    return exprResultFromType(mut state, id, resultType, span)
+}
+
+
+fun lowerValueBinaryExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    binary: BinaryExpr,
+    expectedType: HirTypeId,
+    span: Span,
+) -> ExprResult {
+    var op = binary.op
+    var leftNode = binary.left
+    var rightNode = binary.right
+    var currentSpan = span
+    var currentExpected = expectedType
+    var frames = Vec::<ValueBinaryFrame>.withCapacity(8)
+    var result = makeEmptyExprResult()
+    while true {
+        let nonComparisonExpected = if op == BinaryOperator.Equal || op == BinaryOperator.NotEqual ||
+            op == BinaryOperator.Less || op == BinaryOperator.LessEqual ||
+            op == BinaryOperator.Greater || op == BinaryOperator.GreaterEqual {
+            noHirType
+        } else {
+            currentExpected
+        }
+        var peeledLeft = leftNode
+        var peeling = true
+        while peeling {
+            if peeledLeft >= arena.exprs.len() {
+                peeling = false
+            } else {
+                match arena.exprs.at(peeledLeft).kind {
+                    .Paren(operand) => {
+                        peeledLeft = operand.operand
+                    }
+                    _ => {
+                        peeling = false
+                    }
+                }
+            }
+        }
+        var nextBinary = false
+        var nextOp = op
+        var nextLeft = leftNode
+        var nextRight = rightNode
+        var nextSpan = currentSpan
+        if peeledLeft < arena.exprs.len() {
+            match arena.exprs.at(peeledLeft).kind {
+                .Binary(lb) => {
+                    if lb.op != BinaryOperator.RangeExclusive && lb.op != BinaryOperator.RangeInclusive &&
+                        lb.op != BinaryOperator.LogicalAnd && lb.op != BinaryOperator.LogicalOr &&
+                        lb.op != BinaryOperator.Implication {
+                        nextBinary = true
+                        nextOp = lb.op
+                        nextLeft = lb.left
+                        nextRight = lb.right
+                        nextSpan = arena.exprs.at(peeledLeft).span
+                    }
+                }
+                _ => {}
+            }
+        }
+        if nextBinary {
+            frames.push(ValueBinaryFrame {
+                op: op,
+                right: rightNode,
+                span: currentSpan,
+            })
+            op = nextOp
+            leftNode = nextLeft
+            rightNode = nextRight
+            currentSpan = nextSpan
+            currentExpected = nonComparisonExpected
+            continue
+        }
+        var leftResult = makeEmptyExprResult()
+        var rightResult = makeEmptyExprResult()
+        if isUntypedIntLiteralNode(arena, leftNode) && !isUntypedIntLiteralNode(arena, rightNode) {
+            rightResult = state.lowerExprOnState(package, arena, mut ctx, rightNode, nonComparisonExpected)
+            leftResult = state.lowerExprOnState(package, arena, mut ctx, leftNode, rightResult.typeId)
+        } else {
+            leftResult = state.lowerExprOnState(package, arena, mut ctx, leftNode, nonComparisonExpected)
+            rightResult = state.lowerExprOnState(package, arena, mut ctx, rightNode, leftResult.typeId)
+        }
+        result = finishValueBinaryExpr(mut state, mut ctx, op, leftResult, rightResult, currentSpan)
+        break
+    }
+    while frames.len() > 0 {
+        match frames.pop() {
+            Some(frame) => {
+                let rightResult = state.lowerExprOnState(package, arena, mut ctx, frame.right, result.typeId)
+                let nextResult = finishValueBinaryExpr(
+                    mut state,
+                    mut ctx,
+                    frame.op,
+                    result,
+                    rightResult,
+                    frame.span,
+                )
+                result = move nextResult
+            }
+            None => {}
+        }
+    }
+    return move result
+}
+
+
+pub fun lowerTryExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    operandNode: NodeId,
+    span: Span,
+) -> ExprResult {
+    let operandResult = state.lowerExprOnState(package, arena, mut ctx, operandNode, noHirType)
+    return finishTryExpr(mut state, package, mut ctx, operandResult, span)
+}
+
+
+fun finishTryExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    mut ctx: BodyContext,
+    operandResult: ExprResult,
+    span: Span,
+) -> ExprResult {
+    let operandType = operandResult.typeId
+    let operandDecl = declOfNamedType(state, operandType)
+    let operandRole = declRoleOf(state, operandDecl)
+    if operandRole != HirBuiltinTypeRole.Option && operandRole != HirBuiltinTypeRole.Result {
+        semaError(
+            mut state,
+            .TypeMismatch,
+            "'?' requires an Option or Result value",
+            "type",
+            span,
+        )
+        return errorExprResult(mut state, span)
+    }
+    let args = typeGenericTypeArgs(state, operandType)
+    var successType = errorHirTypeId(mut state, span)
+    if args.len() > 0 {
+        successType = args.at(0)
+    }
+    let returnDecl = declOfNamedType(state, ctx.returnType)
+    let returnRole = declRoleOf(state, returnDecl)
+    var convertFnId = noHirFn
+    if operandRole == HirBuiltinTypeRole.Option {
+        if returnRole != HirBuiltinTypeRole.Option {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "Option '?' requires an Option return type",
+                "type",
+                span,
+            )
+        }
+    } else {
+        if returnRole != HirBuiltinTypeRole.Result {
+            semaError(
+                mut state,
+                .TypeMismatch,
+                "Result '?' requires a Result return type",
+                "type",
+                span,
+            )
+        } else {
+            let operandError = if args.len() >= 2 {
+                args.at(1)
+            } else {
+                errorHirTypeId(mut state, span)
+            }
+            let returnArgs = typeGenericTypeArgs(state, ctx.returnType)
+            if returnArgs.len() >= 2 {
+                let expectedError = returnArgs.at(1)
+                if !typesCompatible(mut state, operandError, expectedError) {
+                    if !hasErrorFromImpl(state, package, operandError, expectedError) {
+                        semaError(
+                            mut state,
+                            .ConstraintUnsatisfied,
+                            "error type does not implement ErrorFrom for return error type",
+                            "type",
+                            span,
+                        )
+                    } else {
+                        convertFnId = findErrorFromFnId(state, package, operandError, expectedError)
+                    }
+                }
+            }
+        }
+    }
+    var hirExpr = state.hir.newExpr(span, successType, .Try)
+    hirExpr.lhs = operandResult.exprId
+    hirExpr.fnId = convertFnId
+    hirExpr.targetType = ctx.returnType
+    let id = state.hir.addExpr(hirExpr)
+    if convertFnId != noHirFn {
+        ctx.effectExprs.push(id)
+    }
+    var result = exprResultFromType(mut state, id, successType, span)
+    result.borrowLocal = operandResult.borrowLocal
+    result.borrowParamIndex = operandResult.borrowParamIndex
+    result.borrowFieldPath = cloneStringArray(operandResult.borrowFieldPath)
+    result.otherBorrowSources = cloneBorrowSources(operandResult.otherBorrowSources)
+    result.hasBorrowSource = operandResult.hasBorrowSource
+    result.localOwnedSource = operandResult.localOwnedSource
+    result.temporaryBorrow = operandResult.temporaryBorrow
+    result.guardSourced = operandResult.guardSourced
+    result.viewKind = mergeHirViewKinds(result.viewKind, operandResult.viewKind)
+    return move result
+}
+
+
+pub fun lowerAwaitExpr(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    arena: AstArena,
+    mut ctx: BodyContext,
+    operandNode: NodeId,
+    span: Span,
+) -> ExprResult {
+    if !ctx.isAsync {
+        semaError(
+            mut state,
+            .AsyncHeldView,
+            "await is only valid in async functions",
+            "view",
+            span,
+        )
+    }
+    for b in 0..ctx.bindings.len() {
+        let binding = ctx.bindings.at(b)
+        if binding.moved {
+            continue
+        }
+        if binding.viewKind == HirViewKind.Guard || binding.guardSourced {
+            semaError(
+                mut state,
+                .AsyncHeldView,
+                "MutexGuard and other guard views cannot be held across await",
+                "type",
+                span,
+            )
+        } else if binding.viewKind != HirViewKind.None && binding.localOwnedSource {
+            semaError(
+                mut state,
+                .AsyncHeldView,
+                "view borrowing a local variable cannot be held across await",
+                "type",
+                span,
+            )
+        }
+    }
+    let operandResult = state.lowerExprOnState(package, arena, mut ctx, operandNode, noHirType)
+    ctxAddDirectEffect(mut ctx, effectAsync, span)
+    let awaitedType = awaitedTypeOf(mut state, operandResult.typeId, span)
+    var helperId = noHirFn
+    for i in 0..state.hir.functionCount() {
+        let fnItem = state.hir.function(U32.truncate(i as U64))
+        if fnItem.name.view() == "pollFuture" &&
+            fnItem.qualifiedName.view().startsWith("core.future.") {
+            helperId = fnItem.id
+            break
+        }
+    }
+    var contextLocal = noHirLocal
+    var contextType = noHirType
+    for i in 0..ctx.locals.len() {
+        let local = ctx.locals.at(i)
+        if local.name.view() == "__zeno_poll_context" {
+            contextLocal = local.id
+            contextType = local.typeId
+            break
+        }
+    }
+    if helperId != noHirFn && contextLocal != noHirLocal {
+        var cxExpr = state.hir.newExpr(span, contextType, .Local)
+        cxExpr.localId = contextLocal
+        let cxExprId = state.hir.addExpr(cxExpr)
+        if operandResult.placeLocal != noHirLocal && !typeIsCopy(state, operandResult.typeId) {
+            match ctxFindLocalById(ctx, operandResult.placeLocal) {
+                Some(ref) => {
+                    let binding = ctxGetLocal(ctx, ref)
+                    let movedName = String.from(binding.name.view())
+                    ctxMarkMoved(mut ctx, movedName.view(), span)
+                }
+                None => {}
+            }
+        }
+        var callArgs = Vec::<HirExprId>.withCapacity(2)
+        callArgs.push(operandResult.exprId)
+        callArgs.push(cxExprId)
+        var helperGenericArgs = Vec::<HirGenericArg>.withCapacity(2)
+        helperGenericArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: awaitedType,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+        helperGenericArgs.push(HirGenericArg {
+            kind: .Type,
+            typeId: operandResult.typeId,
+            intValue: 0,
+            boolValue: false,
+            stringValue: String.empty(),
+        })
+        var callExpr = state.hir.newExpr(span, awaitedType, .Call)
+        callExpr.callKind = .Direct
+        callExpr.fnId = helperId
+        callExpr.nameId = state.hir.internSymbol("pollFuture")
+        let exprId = state.hir.addExpr(callExpr)
+        state.hir.setExprArgs(exprId, callArgs)
+        state.hir.setExprGenericArgs(exprId, move helperGenericArgs)
+        var helperTypes = Vec::<HirTypeId>.withCapacity(2)
+        helperTypes.push(awaitedType)
+        helperTypes.push(operandResult.typeId)
+        let monoIdx = enqueueMonoRequest(
+            mut state,
+            helperId,
+            move helperTypes,
+            noHirDecl,
+            Vec::<HirTypeId>.withCapacity(0),
+            noHirType,
+        )
+        if monoIdx != noModule && !isGenericTemplateContext(state, ctx) {
+            state.monoCallExprs.push(exprId)
+            state.monoCallTargets.push(monoIdx)
+        }
+        return exprResultFromType(mut state, exprId, awaitedType, span)
+    }
+    var hirExpr = state.hir.newExpr(span, awaitedType, .Await)
+    hirExpr.lhs = operandResult.exprId
+    let id = state.hir.addExpr(hirExpr)
+    return exprResultFromType(mut state, id, awaitedType, span)
+}

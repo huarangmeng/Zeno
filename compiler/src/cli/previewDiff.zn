@@ -1,0 +1,1105 @@
+//! Preview patch parsing, overlay construction, public API diffing, and call-graph impact analysis.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use core.traits.Ordering
+use zeno.cli.options.{
+    CliOptions,
+    readTextFile,
+}
+use zeno.diag.{
+    FileId,
+    FileTable,
+}
+use zeno.hir.{
+    HirBodyId,
+    HirExampleEntry,
+    HirExprId,
+    HirExprKind,
+    HirFnId,
+    HirModule,
+    PublicApiItem,
+    PublicApiSummary,
+    ResolvedPackage,
+    SemaResult,
+    SourceOverlay,
+    noHirBody,
+    noHirExpr,
+    noHirFn,
+}
+use zeno.session.snapshot.projectRootDir
+use zeno.driver.dependencyGraph.{normalizePathText, pathJoin}
+use zeno.lex.lexSource
+use zeno.stableId.fingerprintText
+use zeno.manifest.TrustConfig
+
+pub fun trustChanges(mut out: JsonTextWriter, before: TrustConfig, after: TrustConfig) {
+    out.beginObject()
+    if before.ffi != after.ffi { out.putBool("ffi", after.ffi) }
+    if before.rawMemory != after.rawMemory { out.putBool("rawMemory", after.rawMemory) }
+    if before.hardware != after.hardware { out.putBool("hardware", after.hardware) }
+    if before.inlineAsm != after.inlineAsm { out.putBool("inlineAsm", after.inlineAsm) }
+    if before.interrupts != after.interrupts { out.putBool("interrupts", after.interrupts) }
+    if before.threadSafety != after.threadSafety { out.putBool("threadSafety", after.threadSafety) }
+    if before.dependencyTrust != after.dependencyTrust { out.putBool("dependencyTrust", after.dependencyTrust) }
+    if before.requireReport != after.requireReport { out.putBool("requireReport", after.requireReport) }
+    out.putBool("allowedPackagesChanged", before.allowedPackagesSpecified != after.allowedPackagesSpecified ||
+        joinTextList(before.allowedPackages).view() != joinTextList(after.allowedPackages).view())
+    out.endObject()
+}
+
+pub fun markBoundaryModules(package: ResolvedPackage, changes: Vec<String>,
+    mut trusts: Vec<String>, mut foreign: Vec<String>) {
+    for i in 0..package.modules.len() {
+        let module = package.modules.at(i)
+        if !containsText(changes, module.modulePath.view()) { continue }
+        let tokens = lexSource(module.fileId, module.sourceText.view())
+        for j in 0..tokens.tokens.len() {
+            let kind = tokens.tokens.at(j).kind
+            if kind == .KwTrust && !containsText(trusts, module.modulePath.view()) {
+                trusts.push(String.from(module.modulePath.view()))
+            }
+            if kind == .KwExtern && !containsText(foreign, module.modulePath.view()) {
+                foreign.push(String.from(module.modulePath.view()))
+            }
+        }
+    }
+}
+
+pub fun reviewFileDiff(base: Text, current: Text, file: Text) -> Bool {
+    let a = readTextFile(pathJoin(base, file).view())
+    let b = readTextFile(pathJoin(current, file).view())
+    match a {
+        Some(old) => {
+            match b {
+                Some(newText) => return old.view() != newText.view()
+                None => return true
+            }
+        }
+        None => return b.isSome()
+    }
+}
+
+// ============================================================================
+// Minimal JSON reader for the edits document.
+// ============================================================================
+
+pub struct PatchEditRecord {
+    pub path: String
+    pub sourceFingerprint: String
+    pub startByte: USize
+    pub endByte: USize
+    pub replacement: String
+}
+
+pub struct EditsDocument {
+    pub hasBase: Bool
+    pub baseSnapshotId: String
+    pub edits: Vec<PatchEditRecord>
+    pub valid: Bool
+    pub error: String
+}
+
+fun parseEditValue(value: JsonValue) -> Option<PatchEditRecord> {
+    let obj = match value.asObject() {
+        Some(view) => view,
+        None => return None,
+    }
+    var edit = PatchEditRecord {
+        path: String.empty(),
+        sourceFingerprint: String.empty(),
+        startByte: 0,
+        endByte: 0,
+        replacement: String.empty(),
+    }
+    match obj.indexOf("path") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(text) => { edit.path = String.from(text) }
+                None => return None
+            }
+        }
+        None => {}
+    }
+    match obj.indexOf("sourceFingerprint") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(text) => {
+                    if text.len() == 0 { return None }
+                    edit.sourceFingerprint = String.from(text)
+                }
+                None => return None
+            }
+        }
+        None => {}
+    }
+    match obj.indexOf("startByte") {
+        Some(index) => {
+            match obj.at(index).asU64() {
+                Some(value) => { edit.startByte = value as USize }
+                None => return None
+            }
+        }
+        None => {}
+    }
+    match obj.indexOf("endByte") {
+        Some(index) => {
+            match obj.at(index).asU64() {
+                Some(value) => { edit.endByte = value as USize }
+                None => return None
+            }
+        }
+        None => {}
+    }
+    match obj.indexOf("replacement") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(text) => { edit.replacement = String.from(text) }
+                None => return None
+            }
+        }
+        None => {}
+    }
+    return Some(move edit)
+}
+
+pub fun parseEditsDocument(text: Text) -> EditsDocument {
+    var doc = EditsDocument {
+        hasBase: false,
+        baseSnapshotId: String.empty(),
+        edits: Vec::<PatchEditRecord>.withCapacity(4),
+        valid: true,
+        error: String.empty(),
+    }
+    let root: JsonValue = match parseJson(text) {
+        Ok(value) => move value,
+        Err(_) => {
+            doc.valid = false
+            doc.error = String.from("invalid edits JSON")
+            return move doc
+        }
+    }
+    let obj = match root.asObject() {
+        Some(view) => view,
+        None => {
+            doc.valid = false
+            doc.error = String.from("edits document must be a JSON object")
+            return move doc
+        }
+    }
+    match obj.indexOf("baseSnapshotId") {
+        Some(index) => {
+            match obj.at(index).asString() {
+                Some(value) => {
+                    doc.baseSnapshotId = String.from(value)
+                    doc.hasBase = true
+                }
+                None => {
+                    doc.valid = false
+                    doc.error = String.from("invalid edits JSON")
+                    return move doc
+                }
+            }
+        }
+        None => {}
+    }
+    match obj.indexOf("edits") {
+        Some(index) => {
+            match obj.at(index).asArray() {
+                Some(items) => {
+                    for i in 0..items.len() {
+                        match parseEditValue(items.at(i)) {
+                            Some(edit) => doc.edits.push(move edit)
+                            None => {
+                                doc.valid = false
+                                doc.error = String.from("invalid edits JSON")
+                                return move doc
+                            }
+                        }
+                    }
+                }
+                None => {
+                    doc.valid = false
+                    doc.error = String.from("invalid edits JSON")
+                    return move doc
+                }
+            }
+        }
+        None => {}
+    }
+    return move doc
+}
+
+// ============================================================================
+// Patch validation and application.
+// ============================================================================
+
+pub struct EffectiveEdit {
+    pub actualPath: String
+    pub projectedPath: String
+    pub startByte: USize
+    pub endByte: USize
+    pub replacement: String
+}
+
+pub struct ModuleSnapshotInfo {
+    pub modulePath: String
+    pub filePath: String
+    pub displayPath: String
+    pub sourceHash: String
+}
+
+pub struct PatchApplyResult {
+    pub ok: Bool
+    pub error: String
+    pub overlays: Vec<SourceOverlay>
+    pub changedModulePaths: Vec<String>
+    pub changedFiles: Vec<String>
+}
+
+pub fun pathsEquivalent(left: Text, right: Text) -> Bool {
+    if left == right {
+        return true
+    }
+    let nl = normalizePathText(left)
+    let nr = normalizePathText(right)
+    if nl.view() == nr.view() {
+        return true
+    }
+    if left.len() > right.len() && left.endsWith(right) &&
+        left.byteAt(left.len() - right.len() - 1) == 47 {
+        return true
+    }
+    if right.len() > left.len() && right.endsWith(left) &&
+        right.byteAt(right.len() - left.len() - 1) == 47 {
+        return true
+    }
+    return false
+}
+
+pub fun findModuleForEdit(modules: Vec<ModuleSnapshotInfo>, editPath: Text) -> USize {
+    for i in 0..modules.len() {
+        let module = modules.at(i)
+        if pathsEquivalent(module.filePath.view(), editPath) ||
+            pathsEquivalent(module.displayPath.view(), editPath) {
+            return i
+        }
+    }
+    return 18446744073709551615
+}
+
+pub fun isUtf8Boundary(text: Text, offset: USize) -> Bool {
+    if offset == 0 || offset >= text.len() {
+        return true
+    }
+    let b = text.byteAt(offset)
+    return (b & 192) != 128
+}
+
+pub fun applyEditsToText(original: Text, edits: Vec<PatchEditRecord>, mut failed: Bool) -> String {
+    // Sort indices by startByte ascending.
+    var order = Vec::<USize>.withCapacity(edits.len())
+    for i in 0..edits.len() {
+        order.push(i)
+    }
+    var a: USize = 1
+    while a < order.len() {
+        var b = a
+        while b > 0 {
+            if edits.at(order.at(b)).startByte >= edits.at(order.at(b - 1)).startByte {
+                break
+            }
+            order.swap(b, b - 1)
+            b -= 1
+        }
+        a += 1
+    }
+    var out = String.withCapacity(original.len() + 32)
+    var cursor: USize = 0
+    for k in 0..order.len() {
+        let edit = edits.at(order.at(k))
+        if edit.startByte < cursor || edit.startByte > edit.endByte || edit.endByte > original.len() {
+            failed = true
+            return move out
+        }
+        if edit.startByte > cursor {
+            out.push(original.slice(cursor, edit.startByte))
+        }
+        out.push(edit.replacement.view())
+        cursor = edit.endByte
+    }
+    if cursor < original.len() {
+        out.push(original.slice(cursor, original.len()))
+    }
+    return move out
+}
+
+pub fun buildOverlays(
+    options: CliOptions,
+    baseModules: Vec<ModuleSnapshotInfo>,
+    edits: Vec<PatchEditRecord>,
+) -> PatchApplyResult {
+    var result = PatchApplyResult {
+        ok: true,
+        error: String.empty(),
+        overlays: Vec::<SourceOverlay>.withCapacity(edits.len()),
+        changedModulePaths: Vec::<String>.withCapacity(edits.len()),
+        changedFiles: Vec::<String>.withCapacity(edits.len()),
+    }
+    if edits.len() == 0 {
+        return move result
+    }
+    let rootDir = projectRootDir(options)
+    // Validate all edits before producing any candidate text.
+    var originals = Vec::<String>.withCapacity(edits.len())
+    var projectedPaths = Vec::<String>.withCapacity(edits.len())
+    var actualPaths = Vec::<String>.withCapacity(edits.len())
+    for i in 0..edits.len() {
+        let edit = edits.at(i)
+        if edit.path.len() == 0 {
+            result.ok = false
+            result.error = String.from("edit path must not be empty")
+            return move result
+        }
+        var projected = String.from(edit.path.view())
+        var actual = String.from(edit.path.view())
+        var moduleIdx = findModuleForEdit(baseModules, projected.view())
+        if moduleIdx != 18446744073709551615 {
+            let module = baseModules.at(moduleIdx)
+            actual = String.from(module.filePath.view())
+            projected = String.from(module.filePath.view())
+        } else {
+            let joined = pathJoin(rootDir.view(), edit.path.view())
+            if readTextFile(joined.view()).isSome() {
+                actual = move joined
+            }
+        }
+        var source = String.empty()
+        match readTextFile(actual.view()) {
+            Some(text) => {
+                source = move text
+            }
+            None => {
+                result.ok = false
+                result.error = String.from("cannot read file for edit: ")
+                result.error.push(edit.path.view())
+                return move result
+            }
+        }
+        if edit.sourceFingerprint.len() > 0 && edit.sourceFingerprint.view() != fingerprintText(source.view()).view() {
+            result.ok = false
+            result.error = String.from("stale sourceFingerprint; edit group rejected")
+            return move result
+        }
+        if edit.startByte > edit.endByte || edit.endByte > source.len() {
+            result.ok = false
+            result.error = String.from("edit range is outside the original source")
+            return move result
+        }
+        if !isUtf8Boundary(source.view(), edit.startByte) || !isUtf8Boundary(source.view(), edit.endByte) {
+            result.ok = false
+            result.error = String.from("edit range does not fall on UTF-8 boundaries")
+            return move result
+        }
+        // Reject overlaps with previously accepted edits against the same original.
+        for j in 0..i {
+            if pathsEquivalent(actualPaths.at(j).view(), actual.view()) {
+                let prior = edits.at(j)
+                if edit.startByte < prior.endByte && prior.startByte < edit.endByte {
+                    result.ok = false
+                    result.error = String.from("overlapping edits in the same file")
+                    return move result
+                }
+            }
+        }
+        originals.push(move source)
+        projectedPaths.push(move projected)
+        actualPaths.push(move actual)
+    }
+    // Group per file and apply.
+    var processed = Vec::<Bool>.withCapacity(edits.len())
+    for i in 0..edits.len() {
+        processed.push(false)
+    }
+    for i in 0..edits.len() {
+        if processed.at(i) {
+            continue
+        }
+        var group = Vec::<PatchEditRecord>.withCapacity(2)
+        for j in 0..edits.len() {
+            if processed.at(j) {
+                continue
+            }
+            if pathsEquivalent(actualPaths.at(j).view(), actualPaths.at(i).view()) {
+                let e = edits.at(j)
+                group.push(PatchEditRecord {
+                    path: String.from(projectedPaths.at(j).view()),
+                    sourceFingerprint: String.from(e.sourceFingerprint.view()),
+                    startByte: e.startByte,
+                    endByte: e.endByte,
+                    replacement: String.from(e.replacement.view()),
+                })
+                let _ = processed.replaceAt(j, true)
+            }
+        }
+        var failed = false
+        let updated = applyEditsToText(originals.at(i).view(), group, mut failed)
+        if failed {
+            result.ok = false
+            result.error = String.from("invalid edit ranges or overlapping edits")
+            return move result
+        }
+        result.overlays.push(SourceOverlay {
+            path: String.from(actualPaths.at(i).view()),
+            text: move updated,
+        })
+        result.changedFiles.push(String.from(actualPaths.at(i).view()))
+        let moduleIdx = findModuleForEdit(baseModules, projectedPaths.at(i).view())
+        if moduleIdx != 18446744073709551615 {
+            let modulePath = String.from(baseModules.at(moduleIdx).modulePath.view())
+            var present = false
+            for k in 0..result.changedModulePaths.len() {
+                if result.changedModulePaths.at(k).view() == modulePath.view() {
+                    present = true
+                    break
+                }
+            }
+            if !present {
+                result.changedModulePaths.push(move modulePath)
+            }
+        }
+    }
+    return move result
+}
+
+// ============================================================================
+// Public API diff and call-graph analysis.
+// ============================================================================
+
+pub fun joinTextList(values: Vec<String>) -> String {
+    var out = String.withCapacity(32)
+    for i in 0..values.len() {
+        if i != 0 {
+            out.push("; ")
+        }
+        out.push(values.at(i).view())
+    }
+    return move out
+}
+
+pub fun publicApiItemText(item: PublicApiItem) -> String {
+    var out = String.withCapacity(128)
+    out.push(item.kind.view())
+    out.push(" | ")
+    out.push(item.signature.view())
+    out.push(" | view=")
+    out.push(item.viewKind.view())
+    out.push(" | effects=[")
+    out.push(joinTextList(item.effects).view())
+    out.push("] | contracts=[")
+    out.push(joinTextList(item.contracts).view())
+    out.pushChar(']')
+    return move out
+}
+
+pub struct ApiChange {
+    pub symbol: String
+    pub change: String
+    pub fields: String
+    pub before: String
+    pub after: String
+}
+
+pub fun findApiItem(summary: PublicApiSummary, symbol: Text) -> USize {
+    for i in 0..summary.items.len() {
+        if summary.items.at(i).symbol.view() == symbol {
+            return i
+        }
+    }
+    return 18446744073709551615
+}
+
+pub fun diffPublicApi(
+    base: PublicApiSummary,
+    candidate: PublicApiSummary,
+) -> Vec<ApiChange> {
+    var changes = Vec::<ApiChange>.withCapacity(8)
+    var used = Vec::<Bool>.withCapacity(candidate.items.len())
+    for _ in 0..candidate.items.len() {
+        used.push(false)
+    }
+    var matched = Vec::<Bool>.withCapacity(base.items.len())
+    for _ in 0..base.items.len() {
+        matched.push(false)
+    }
+    // First pass: identical items (handles duplicate symbol labels and reordering).
+    for i in 0..base.items.len() {
+        let baseText = publicApiItemText(base.items.at(i))
+        for j in 0..candidate.items.len() {
+            if used.at(j) || base.items.at(i).symbol.view() != candidate.items.at(j).symbol.view() {
+                continue
+            }
+            let nextText = publicApiItemText(candidate.items.at(j))
+            if baseText.view() == nextText.view() {
+                let _ = used.replaceAt(j, true)
+                let _ = matched.replaceAt(i, true)
+                break
+            }
+        }
+    }
+    // Second pass: pair remaining items by symbol and report field differences.
+    for i in 0..base.items.len() {
+        if matched.at(i) {
+            continue
+        }
+        let item = base.items.at(i)
+        var found: USize = 18446744073709551615
+        for j in 0..candidate.items.len() {
+            if !used.at(j) && candidate.items.at(j).symbol.view() == item.symbol.view() {
+                found = j
+                break
+            }
+        }
+        if found == 18446744073709551615 {
+            changes.push(ApiChange {
+                symbol: String.from(item.symbol.view()),
+                change: String.from("removed"),
+                fields: String.from("symbol"),
+                before: publicApiItemText(item),
+                after: String.empty(),
+            })
+            continue
+        }
+        let _ = used.replaceAt(found, true)
+        let next = candidate.items.at(found)
+        var fields = Vec::<String>.withCapacity(4)
+        if item.kind.view() != next.kind.view() {
+            fields.push(String.from("kind"))
+        }
+        if item.signature.view() != next.signature.view() {
+            fields.push(String.from("signature"))
+        }
+        if joinTextList(item.effects).view() != joinTextList(next.effects).view() {
+            fields.push(String.from("effects"))
+        }
+        if joinTextList(item.contracts).view() != joinTextList(next.contracts).view() {
+            fields.push(String.from("contracts"))
+        }
+        if item.viewKind.view() != next.viewKind.view() {
+            fields.push(String.from("view"))
+        }
+        changes.push(ApiChange {
+            symbol: String.from(item.symbol.view()),
+            change: String.from("changed"),
+            fields: joinTextList(fields),
+            before: publicApiItemText(item),
+            after: publicApiItemText(next),
+        })
+    }
+    for j in 0..candidate.items.len() {
+        if used.at(j) {
+            continue
+        }
+        let item = candidate.items.at(j)
+        changes.push(ApiChange {
+            symbol: String.from(item.symbol.view()),
+            change: String.from("added"),
+            fields: String.from("symbol"),
+            before: String.empty(),
+            after: publicApiItemText(item),
+        })
+    }
+    var i: USize = 1
+    while i < changes.len() {
+        var j = i
+        while j > 0 {
+            if changes.at(j).symbol.view().cmp(changes.at(j - 1).symbol.view()) != Ordering.Less {
+                break
+            }
+            changes.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    return move changes
+}
+
+pub struct CallEdge {
+    pub caller: String
+    pub callerFnId: HirFnId
+    pub callerIsExample: Bool
+    pub callee: String
+    pub file: FileId
+    pub startByte: USize
+    pub endByte: USize
+}
+
+pub struct CallWalker {
+    pub ownerName: String
+    pub ownerFnId: HirFnId
+    pub ownerIsExample: Bool
+    pub visitedBodies: Vec<Bool>
+    pub visitedExprs: Vec<Bool>
+    pub edges: Vec<CallEdge>
+}
+
+impl CallWalker {
+    fun visitBody(mut self, hir: HirModule, bodyId: HirBodyId, depth: USize) {
+        if bodyId == noHirBody || (bodyId as USize) >= hir.bodies.len() || depth > 64 {
+            return
+        }
+        let bodyIdx = bodyId as USize
+        if bodyIdx < self.visitedBodies.len() && self.visitedBodies.at(bodyIdx) {
+            return
+        }
+        if bodyIdx < self.visitedBodies.len() {
+            let _ = self.visitedBodies.replaceAt(bodyIdx, true)
+        }
+        let body = hir.bodies.at(bodyIdx)
+        let stmtCount = body.stmtCount()
+        for i in 0..stmtCount {
+            let stmt = hir.bodyStmtAt(bodyId, i)
+            self.visitExpr(hir, stmt.expr, depth + 1)
+        }
+        if body.hasTail {
+            self.visitExpr(hir, body.tailExpr, depth + 1)
+        }
+    }
+
+    fun visitExpr(mut self, hir: HirModule, exprId: HirExprId, depth: USize) {
+        if exprId == noHirExpr || (exprId as USize) >= hir.exprs.len() || depth > 96 {
+            return
+        }
+        let exprIdx = exprId as USize
+        if exprIdx < self.visitedExprs.len() && self.visitedExprs.at(exprIdx) {
+            return
+        }
+        if exprIdx < self.visitedExprs.len() {
+            let _ = self.visitedExprs.replaceAt(exprIdx, true)
+        }
+        let expr = hir.exprs.at(exprIdx)
+        if expr.kind == HirExprKind.Call && expr.fnId != noHirFn &&
+            (expr.fnId as USize) < hir.functions.len() {
+            let callee = hir.functions.at(expr.fnId as USize).qualifiedName
+            let sp = hir.spanOf(expr.spanId)
+            self.edges.push(CallEdge {
+                caller: String.from(self.ownerName.view()),
+                callerFnId: self.ownerFnId,
+                callerIsExample: self.ownerIsExample,
+                callee: String.from(callee.view()),
+                file: sp.file,
+                startByte: sp.begin.byte,
+                endByte: sp.end.byte,
+            })
+        }
+        self.visitExpr(hir, expr.lhs, depth + 1)
+        self.visitExpr(hir, expr.rhs, depth + 1)
+        self.visitExpr(hir, expr.third, depth + 1)
+        let argCount = hir.exprArgCount(exprId)
+        for i in 0..argCount {
+            self.visitExpr(hir, hir.exprArgAt(exprId, i), depth + 1)
+        }
+        if expr.bodyId != noHirBody {
+            self.visitBody(hir, expr.bodyId, depth + 1)
+        }
+        if expr.elseBodyId != noHirBody {
+            self.visitBody(hir, expr.elseBodyId, depth + 1)
+        }
+        let armCount = hir.exprArmCount(exprId)
+        for i in 0..armCount {
+            let arm = hir.exprArmAt(exprId, i)
+            if arm.hasGuard {
+                self.visitExpr(hir, arm.guardExpr, depth + 1)
+            }
+            self.visitBody(hir, arm.body, depth + 1)
+        }
+    }
+}
+
+pub fun collectCallEdges(hir: HirModule) -> Vec<CallEdge> {
+    var edges = Vec::<CallEdge>.withCapacity(32)
+    for fi in 0..hir.functions.len() {
+        let func = hir.functions.at(fi)
+        if !func.hasBody || func.bodyId == noHirBody || (func.bodyId as USize) >= hir.bodies.len() {
+            continue
+        }
+        var walker = CallWalker {
+            ownerName: String.from(func.qualifiedName.view()),
+            ownerFnId: U32.truncate(fi as U64),
+            ownerIsExample: func.isExample,
+            visitedBodies: Vec::<Bool>.withCapacity(hir.bodies.len()),
+            visitedExprs: Vec::<Bool>.withCapacity(hir.exprs.len()),
+            edges: Vec::<CallEdge>.withCapacity(8),
+        }
+        for _ in 0..hir.bodies.len() {
+            walker.visitedBodies.push(false)
+        }
+        for _ in 0..hir.exprs.len() {
+            walker.visitedExprs.push(false)
+        }
+        walker.visitBody(hir, func.bodyId, 0)
+        for i in 0..walker.edges.len() {
+            let edge = walker.edges.at(i)
+            edges.push(CallEdge {
+                caller: String.from(edge.caller.view()),
+                callerFnId: edge.callerFnId,
+                callerIsExample: edge.callerIsExample,
+                callee: String.from(edge.callee.view()),
+                file: edge.file,
+                startByte: edge.startByte,
+                endByte: edge.endByte,
+            })
+        }
+    }
+    return move edges
+}
+
+pub struct AffectedCaller {
+    pub symbol: String
+    pub reason: String
+    pub file: FileId
+    pub startByte: USize
+    pub endByte: USize
+}
+
+pub struct TestSuggestion {
+    pub entry: HirExampleEntry
+    pub reason: String
+    pub status: String
+    pub failureKind: String
+    pub detail: String
+}
+
+pub struct PreviewAnalysis {
+    pub affected: Vec<AffectedCaller>,
+    pub tests: Vec<TestSuggestion>,
+    pub unknowns: Vec<String>,
+    pub testFallback: String,
+}
+
+pub fun containsText(values: Vec<String>, text: Text) -> Bool {
+    for i in 0..values.len() {
+        if values.at(i).view() == text {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun collectMatchedExamplesFromEdges(edges: Vec<CallEdge>, targets: Vec<String>) -> Vec<String> {
+    var matched = Vec::<String>.withCapacity(4)
+    var queue = Vec::<String>.withCapacity(targets.len())
+    var seen = Vec::<String>.withCapacity(targets.len() * 2)
+    for i in 0..targets.len() {
+        queue.push(String.from(targets.at(i).view()))
+        seen.push(String.from(targets.at(i).view()))
+    }
+    var cursor: USize = 0
+    while cursor < queue.len() {
+        let current = String.from(queue.at(cursor).view())
+        cursor += 1
+        for ei in 0..edges.len() {
+            let edge = edges.at(ei)
+            if edge.callee.view() != current.view() || edge.caller.view() == current.view() {
+                continue
+            }
+            if edge.callerIsExample {
+                if !containsText(matched, edge.caller.view()) {
+                    matched.push(String.from(edge.caller.view()))
+                }
+                continue
+            }
+            if !containsText(seen, edge.caller.view()) {
+                seen.push(String.from(edge.caller.view()))
+                queue.push(String.from(edge.caller.view()))
+            }
+        }
+    }
+    return move matched
+}
+
+pub fun analyzeImpact(
+    candidate: SemaResult,
+    baselineHir: HirModule,
+    baselineExamples: Vec<HirExampleEntry>,
+    baselineFiles: FileTable,
+    apiChanges: Vec<ApiChange>,
+    changedModulePaths: Vec<String>,
+    changedFiles: Vec<String>,
+    files: FileTable,
+) -> PreviewAnalysis {
+    var result = PreviewAnalysis {
+        affected: Vec::<AffectedCaller>.withCapacity(8),
+        tests: Vec::<TestSuggestion>.withCapacity(4),
+        unknowns: Vec::<String>.withCapacity(4),
+        testFallback: String.empty(),
+    }
+    let hir = candidate.module
+    let edges = collectCallEdges(hir)
+    // Seed changed targets from public API changes plus functions in changed modules.
+    var targets = Vec::<String>.withCapacity(16)
+    for i in 0..apiChanges.len() {
+        let symbol = String.from(apiChanges.at(i).symbol.view())
+        if !containsText(targets, symbol.view()) {
+            targets.push(move symbol)
+        }
+    }
+    for fi in 0..hir.functions.len() {
+        let func = hir.functions.at(fi)
+        if func.isExtern || func.isExample {
+            continue
+        }
+        var moduleChanged = false
+        for i in 0..changedFiles.len() {
+            if pathsEquivalent(files.path(func.span.file), changedFiles.at(i).view()) {
+                moduleChanged = true
+                break
+            }
+        }
+        if moduleChanged {
+            let name = String.from(func.qualifiedName.view())
+            if !containsText(targets, name.view()) {
+                targets.push(move name)
+            }
+        }
+    }
+    // BFS over reverse call edges.
+    var queue = Vec::<String>.withCapacity(targets.len())
+    var seen = Vec::<String>.withCapacity(targets.len() * 2)
+    var affectedSymbols = Vec::<String>.withCapacity(8)
+    for i in 0..targets.len() {
+        queue.push(String.from(targets.at(i).view()))
+        seen.push(String.from(targets.at(i).view()))
+    }
+    var testMatched = Vec::<String>.withCapacity(4)
+    var cursor: USize = 0
+    while cursor < queue.len() {
+        let current = String.from(queue.at(cursor).view())
+        cursor += 1
+        for ei in 0..edges.len() {
+            let edge = edges.at(ei)
+            if edge.callee.view() != current.view() {
+                continue
+            }
+            if edge.caller.view() == current.view() {
+                continue
+            }
+            if edge.callerIsExample {
+                if !containsText(testMatched, edge.caller.view()) {
+                    testMatched.push(String.from(edge.caller.view()))
+                }
+                continue
+            }
+            if !containsText(affectedSymbols, edge.caller.view()) {
+                affectedSymbols.push(String.from(edge.caller.view()))
+                var reason = String.from("calls ")
+                reason.push(current.view())
+                result.affected.push(AffectedCaller {
+                    symbol: String.from(edge.caller.view()),
+                    reason: move reason,
+                    file: edge.file,
+                    startByte: edge.startByte,
+                    endByte: edge.endByte,
+                })
+            }
+            if !containsText(seen, edge.caller.view()) {
+                seen.push(String.from(edge.caller.view()))
+                queue.push(String.from(edge.caller.view()))
+            }
+        }
+    }
+    // Baseline call edges may point to examples that the candidate removed or
+    // rewrote; still protect their behavior tests.
+    let baselineEdges = collectCallEdges(baselineHir)
+    let baselineMatched = collectMatchedExamplesFromEdges(baselineEdges, targets)
+    for i in 0..baselineMatched.len() {
+        if !containsText(testMatched, baselineMatched.at(i).view()) {
+            testMatched.push(String.from(baselineMatched.at(i).view()))
+        }
+    }
+    // Deduplicate affected callers by symbol, keeping the first and sorted.
+    var unique = Vec::<AffectedCaller>.withCapacity(result.affected.len())
+    for i in 0..result.affected.len() {
+        let item = result.affected.at(i)
+        var duplicate = false
+        for j in 0..unique.len() {
+            if unique.at(j).symbol.view() == item.symbol.view() {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            unique.push(AffectedCaller {
+                symbol: String.from(item.symbol.view()),
+                reason: String.from(item.reason.view()),
+                file: item.file,
+                startByte: item.startByte,
+                endByte: item.endByte,
+            })
+        }
+    }
+    var a: USize = 1
+    while a < unique.len() {
+        var b = a
+        while b > 0 {
+            if unique.at(b).symbol.view().cmp(unique.at(b - 1).symbol.view()) != Ordering.Less {
+                break
+            }
+            unique.swap(b, b - 1)
+            b -= 1
+        }
+        a += 1
+    }
+    result.affected = move unique
+    // Suggest tests from examples in changed files/modules and affected examples.
+    for i in 0..candidate.examples.len() {
+        let entry = candidate.examples.at(i)
+        var reason = String.empty()
+        var testSymbol = String.from(entry.modulePath.view())
+        testSymbol.pushChar('.')
+        testSymbol.push(entry.name.view())
+        for k in 0..testMatched.len() {
+            if testMatched.at(k).view() == testSymbol.view() {
+                reason = String.from("calls changed declaration")
+                break
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedFiles.len() {
+                if pathsEquivalent(files.path(entry.span.file), changedFiles.at(k).view()) {
+                    reason = String.from("in changed file")
+                    break
+                }
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedModulePaths.len() {
+                if entry.modulePath.view() == changedModulePaths.at(k).view() {
+                    reason = String.from("in changed module")
+                    break
+                }
+            }
+        }
+        if reason.len() > 0 {
+            result.tests.push(TestSuggestion {
+                entry: HirExampleEntry {
+                    name: String.from(entry.name.view()),
+                    modulePath: String.from(entry.modulePath.view()),
+                    llvmSymbol: String.from(entry.llvmSymbol.view()),
+                    fnId: entry.fnId,
+                    span: entry.span,
+                },
+                reason: move reason,
+                status: String.from("not_run"),
+                failureKind: String.empty(),
+                detail: String.empty(),
+            })
+        }
+    }
+    // Ensure baseline examples remain selected even when the candidate edited
+    // or deleted the example block.
+    for i in 0..baselineExamples.len() {
+        let entry = baselineExamples.at(i)
+        var symbol = String.withCapacity(entry.modulePath.len() + entry.name.len() + 2)
+        symbol.push(entry.modulePath.view())
+        symbol.pushChar('.')
+        symbol.push(entry.name.view())
+        var already = false
+        for k in 0..result.tests.len() {
+            let existing = result.tests.at(k)
+            if existing.entry.modulePath.view() == entry.modulePath.view() &&
+                existing.entry.name.view() == entry.name.view() {
+                already = true
+                break
+            }
+        }
+        if already {
+            continue
+        }
+        var reason = String.empty()
+        for k in 0..testMatched.len() {
+            if testMatched.at(k).view() == symbol.view() {
+                reason = String.from("calls changed declaration")
+                break
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedFiles.len() {
+                if pathsEquivalent(baselineFiles.path(entry.span.file), changedFiles.at(k).view()) {
+                    reason = String.from("baseline example in changed file")
+                    break
+                }
+            }
+        }
+        if reason.len() == 0 {
+            for k in 0..changedModulePaths.len() {
+                if entry.modulePath.view() == changedModulePaths.at(k).view() {
+                    reason = String.from("baseline example in changed module")
+                    break
+                }
+            }
+        }
+        if reason.len() > 0 {
+            result.tests.push(TestSuggestion {
+                entry: HirExampleEntry {
+                    name: String.from(entry.name.view()),
+                    modulePath: String.from(entry.modulePath.view()),
+                    llvmSymbol: String.from(entry.llvmSymbol.view()),
+                    fnId: entry.fnId,
+                    span: entry.span,
+                },
+                reason: move reason,
+                status: String.from("not_run"),
+                failureKind: String.empty(),
+                detail: String.empty(),
+            })
+        }
+    }
+    if result.tests.len() == 0 && (changedFiles.len() > 0 || apiChanges.len() > 0) {
+        if candidate.examples.len() > 0 {
+            result.testFallback = String.from("no test dependency edge found; expanded to package examples")
+            result.unknowns.push(String.from("test dependency index is incomplete; tests were widened to package scope"))
+            for i in 0..candidate.examples.len() {
+                let entry = candidate.examples.at(i)
+                result.tests.push(TestSuggestion {
+                    entry: HirExampleEntry {
+                        name: String.from(entry.name.view()),
+                        modulePath: String.from(entry.modulePath.view()),
+                        llvmSymbol: String.from(entry.llvmSymbol.view()),
+                        fnId: entry.fnId,
+                        span: entry.span,
+                    },
+                    reason: String.from("fallback: package examples"),
+                    status: String.from("not_run"),
+                    failureKind: String.empty(),
+                    detail: String.empty(),
+                })
+            }
+        } else {
+            result.unknowns.push(String.from("no affected test was found; the package has no examples or the test index is incomplete"))
+        }
+    }
+    var t: USize = 1
+    while t < result.tests.len() {
+        var u = t
+        while u > 0 {
+            let left = result.tests.at(u - 1)
+            let right = result.tests.at(u)
+            var cmp = left.entry.modulePath.view().cmp(right.entry.modulePath.view())
+            if cmp == Ordering.Equal {
+                cmp = left.entry.name.view().cmp(right.entry.name.view())
+            }
+            if cmp != Ordering.Greater {
+                break
+            }
+            result.tests.swap(u - 1, u)
+            u -= 1
+        }
+        t += 1
+    }
+    return move result
+}
+
+// ============================================================================
+// JSON output.
+// ============================================================================
+

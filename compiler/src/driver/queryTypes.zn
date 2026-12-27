@@ -1,0 +1,1473 @@
+//! Data structures, fingerprint helpers, and deterministic sorting for the incremental query engine.
+
+use core.traits.Ordering
+use zeno.ast.Visibility
+use zeno.cache.store.cachedToolContentDigestOr
+use zeno.cli.options.CliOptions
+use zeno.driver.depIndex.ReverseBucketMap
+use zeno.driver.depStore.{
+    ShardedDepIndex,
+    emptyShardedDepIndex,
+    readerLocalSlot,
+    readerShardId,
+}
+use zeno.driver.queryStore.{
+    ColdBodyRow,
+    ColdInstanceRow,
+    DecodedColdShard,
+    HotBodyRow,
+    HotInstanceRow,
+    IndexedColdShard,
+    QueryDepPair,
+    QueryShardDirEntry,
+    RootDeclSnapshot,
+    RootModSnapshot,
+    RootTypeEdge,
+    RootUnitRow,
+}
+use zeno.hir.{
+    HirAbi,
+    HirDeclId,
+    HirDeclKind,
+    HirEffectBits,
+    HirFnId,
+    HirFunction,
+    HirLayoutKind,
+    HirModule,
+    HirTrustLevel,
+    HirTypeId,
+    LoadedModule,
+    ResolvedPackage,
+    hirCanonicalTypeText,
+    hirCanonicalTypeTextRef,
+    noHirDecl,
+    noHirExpr,
+    noHirType,
+}
+use zeno.sema.summaryCodec.{hashEvaluatedConstValue, tryEvalConstHirExpr}
+use zeno.sema.signatures.{declarationSignature, functionSignature}
+use zeno.sema.state.SemaState
+use zeno.sema.support.containsStringValue
+use zeno.stableId.{Digest256, fingerprintText}
+use zeno.sema.imageBindings.StringIndexTable
+
+pub const noIdx: USize = 18446744073709551615
+pub const queryFormatHeader: Text = "ZENO_QUERY_BIN_V5"
+
+
+pub struct StringValueTable {
+    pub index: StringIndexTable
+    pub values: Vec<String>
+}
+
+impl StringValueTable {
+    pub fun new(cap: USize) -> StringValueTable {
+        return StringValueTable {
+            index: StringIndexTable.new(cap),
+            values: Vec::<String>.withCapacity(cap),
+        }
+    }
+
+    pub fun get(self, key: Text) -> Option<String> {
+        let idx = self.index.get(key)
+        if idx == noIdx || idx >= self.values.len() {
+            return None
+        }
+        return Some(String.from(self.values.at(idx).view()))
+    }
+
+    pub fun set(mut self, key: Text, value: Text) {
+        let existing = self.index.get(key)
+        if existing != noIdx && existing < self.values.len() {
+            let _ = self.values.replaceAt(existing, String.from(value))
+            return
+        }
+        let idx = self.values.len()
+        self.values.push(String.from(value))
+        let _ = self.index.insert(key, idx)
+    }
+}
+
+pub struct DepPair {
+    pub key: String
+    pub hash: String
+}
+
+pub struct CachedBodyRow {
+    pub defId: String
+    pub bodyHash: String
+    pub selfSigHash: String
+    pub directEffects: HirEffectBits
+    pub inferredEffects: HirEffectBits
+    pub outputHash: String
+    pub unitFp: String
+    pub calls: Vec<String>
+    pub refDefIds: Vec<String>
+    pub depSigs: Vec<DepPair>
+    pub depConsts: Vec<DepPair>
+    pub depLayouts: Vec<DepPair>
+    pub depMethods: Vec<DepPair>
+    pub depTraits: Vec<DepPair>
+    pub depNames: Vec<DepPair>
+    pub depMonos: Vec<String>
+}
+
+pub struct CachedInstanceRow {
+    pub instanceId: String
+    pub baseDefId: String
+    pub templateBodyHash: String
+    pub directEffects: HirEffectBits
+    pub inferredEffects: HirEffectBits
+    pub outputHash: String
+    pub unitFp: String
+    pub isConcrete: Bool
+    pub argLayouts: Vec<DepPair>
+    pub argTraits: Vec<DepPair>
+    pub calledDefIds: Vec<String>
+    pub nestedInstances: Vec<String>
+    pub ownerDeclDefId: String
+    pub argTypeSpecs: Vec<String>
+    pub ownerArgTypeSpecs: Vec<String>
+    pub receiverTypeSpec: String
+}
+
+pub struct CachedMirRow {
+    pub instanceId: String
+    pub inputHash: String
+    pub outputHash: String
+}
+
+pub struct CachedUnitRow {
+    pub unitId: USize
+    pub unitInputHash: String
+    pub objectKey: String
+}
+
+pub struct PrevModuleSnapshot {
+    pub modulePath: String
+    pub sourceHash: String
+    pub useHash: String
+    pub implSetHash: String
+    pub implTargets: Vec<String>
+    pub implTraits: Vec<String>
+    pub implMethods: Vec<String>
+}
+
+pub struct PrevDeclSnapshot {
+    pub defId: String
+    pub modulePath: String
+    pub layoutHash: String
+    pub visCode: U64
+}
+
+/// Unified per-function semantic & codegen summary computed AT MOST ONCE per session
+/// and shared across Effect Analysis, Dependency Index, Codegen Plan, and Cache Persistence.
+pub struct FunctionSummary {
+    pub cacheable: Bool
+    pub hot: HotBodyRow
+    pub cold: ColdBodyRow
+}
+
+/// Unified per-monomorphized-instance summary computed AT MOST ONCE per session
+/// and shared across Effect Analysis, Dependency Index, Codegen Plan, and Cache Persistence.
+pub struct InstanceSummary {
+    pub hot: HotInstanceRow
+    pub cold: ColdInstanceRow
+}
+
+pub struct MonoTransitiveEntry {
+    pub extraEffects: HirEffectBits
+    pub nonGenCalls: Vec<HirFnId>
+    pub nestedInsts: Vec<HirFnId>
+}
+
+pub struct PendingQueryCommit {
+    pub indexPath: String
+    pub indexBytes: Buffer
+    pub chunkBytesWritten: USize
+}
+
+/// Self-contained staged shard payload handed to in-process background cache encoder.
+pub struct StagedQueryShard {
+    pub shardId: USize
+    pub dirty: Bool
+    pub prevDir: QueryShardDirEntry
+    pub hotBodies: Vec<HotBodyRow>
+    pub coldBodies: Vec<ColdBodyRow>
+    pub hotInsts: Vec<HotInstanceRow>
+    pub coldInsts: Vec<ColdInstanceRow>
+    pub hasOldSnapshot: Bool
+    pub oldHotBodies: Vec<HotBodyRow>
+    pub oldColdBodies: Vec<ColdBodyRow>
+    pub oldHotInsts: Vec<HotInstanceRow>
+    pub oldColdInsts: Vec<ColdInstanceRow>
+}
+
+/// Fully owned, `Send + Escapable` cache build job that can run asynchronously in a
+/// background thread overlapping with MIR -> LLVM -> Clang and returns an uncommitted
+/// atomic `.qidx` payload to publish only after the build succeeds.
+pub struct StagedQueryPublishJob {
+    pub active: Bool
+    pub cacheDir: String
+    pub cachePath: String
+    pub envFingerprint: String
+    pub shardCount: USize
+    pub depBucketCount: USize
+    pub sameTopology: Bool
+    pub prevIndexLoaded: Bool
+    pub anyShardDirty: Bool
+    pub needFullDepRebuild: Bool
+    pub prevRootIndexDigest: String
+    pub prevDepDirHash: String
+    pub publishedBodyCount: USize
+    pub publishedInstCount: USize
+    pub depStore: ShardedDepIndex
+    pub shards: Vec<StagedQueryShard>
+    pub rootMods: Vec<RootModSnapshot>
+    pub rootDecls: Vec<RootDeclSnapshot>
+    pub rootEdges: Vec<RootTypeEdge>
+    pub rootUnits: Vec<RootUnitRow>
+}
+
+pub struct ExecutedQueryPublish {
+    pub commit: PendingQueryCommit
+    pub bytesRead: USize
+    pub bytesWritten: USize
+    pub shardsRead: USize
+    pub shardsWritten: USize
+    pub chunksReused: USize
+    pub publishedBodyCount: USize
+    pub publishedInstCount: USize
+}
+
+pub fun emptyStagedQueryPublishJob() -> StagedQueryPublishJob {
+    return StagedQueryPublishJob {
+        active: false,
+        cacheDir: String.empty(),
+        cachePath: String.empty(),
+        envFingerprint: String.empty(),
+        shardCount: 0,
+        depBucketCount: 0,
+        sameTopology: false,
+        prevIndexLoaded: false,
+        anyShardDirty: false,
+        needFullDepRebuild: false,
+        prevRootIndexDigest: String.empty(),
+        prevDepDirHash: String.empty(),
+        publishedBodyCount: 0,
+        publishedInstCount: 0,
+        depStore: emptyShardedDepIndex(""),
+        shards: Vec::<StagedQueryShard>.withCapacity(0),
+        rootMods: Vec::<RootModSnapshot>.withCapacity(0),
+        rootDecls: Vec::<RootDeclSnapshot>.withCapacity(0),
+        rootEdges: Vec::<RootTypeEdge>.withCapacity(0),
+        rootUnits: Vec::<RootUnitRow>.withCapacity(0),
+    }
+}
+
+pub struct QuerySession {
+    pub active: Bool
+    pub cacheDir: String
+    pub cachePath: String
+    pub envFingerprint: String
+    pub reusedBodies: USize
+    pub reusedInstances: USize
+    pub earlyCutoffCount: USize
+    pub sccEarlyCutoffCount: USize
+    pub queriesLoaded: USize
+    pub queriesValidated: USize
+    pub queryHotRowsDecoded: USize
+    pub queryHotBytesDecoded: USize
+    pub queryHotShardsDecoded: USize
+    pub queryEffectRowsVisited: USize
+    pub queryColdRowsDecoded: USize
+    pub queryColdRowsIndexed: USize
+    pub queryColdBytesDecoded: USize
+    pub queryColdShardsDecoded: USize
+    pub cacheBytesRead: USize
+    pub cacheBytesWritten: USize
+    pub shardsRead: USize
+    pub shardsWritten: USize
+    pub chunksReused: USize
+    pub publishedBodyCount: USize
+    pub publishedInstCount: USize
+    pub queryLoadNanos: U64
+    pub defIdToFn: StringIndexTable
+    pub duplicateFnDefIds: Vec<Bool>
+    pub defIdToDecl: StringIndexTable
+    pub modPathToId: StringIndexTable
+    pub fnsByModuleBuilt: Bool
+    pub fnsByModule: Vec<Vec<HirFnId>>
+    pub declsByModule: Vec<Vec<HirDeclId>>
+    pub implsByModule: Vec<Vec<USize>>
+    pub implsByTarget: Vec<Vec<USize>>
+    pub ifaceImplIndices: Vec<USize>
+    pub constPendingByDecl: Vec<USize>
+    pub bodyHashMemo: Vec<String>
+    pub sigHashByFn: Vec<String>
+    pub layoutHashByDecl: Vec<String>
+    pub constHashByDecl: Vec<String>
+    pub sigMemo: StringValueTable
+    pub layoutMemo: StringValueTable
+    pub rootLayoutMemo: StringValueTable
+    pub constMemo: StringValueTable
+    pub methodMemo: StringValueTable
+    pub traitMemo: StringValueTable
+    pub nameMemo: StringValueTable
+    pub baseTemplateUnitFpMemo: StringValueTable
+    // Unified computed summaries (compute once, share across unitPlan & queryPublish).
+    pub closuresIndexBuilt: Bool
+    pub closuresByParentFn: Vec<Vec<HirFnId>>
+    pub fnSummaries: Vec<Option<FunctionSummary>>
+    pub fnSummaryTried: Vec<Bool>
+    pub monoSummaries: Vec<Option<InstanceSummary>>
+    pub monoSummaryTried: Vec<Bool>
+    pub monoTransitiveCache: Vec<Option<MonoTransitiveEntry>>
+    // Two-tier sharded query cache state (Hot loaded eagerly; Cold & DepIndex loaded lazily).
+    pub hotBodies: Vec<HotBodyRow>
+    pub cachedBodyIndex: StringIndexTable
+    pub hotInsts: Vec<HotInstanceRow>
+    pub cachedInstIndex: StringIndexTable
+    pub cachedBodyValid: Vec<Bool>
+    pub cachedInstValid: Vec<Bool>
+    pub cachedUnitRows: Vec<CachedUnitRow>
+    pub prevShardCount: USize
+    pub prevShardDirs: Vec<QueryShardDirEntry>
+    pub prevShardHotOk: Vec<Bool>
+    pub shardBodyRowMap: Vec<Vec<USize>>
+    pub shardInstRowMap: Vec<Vec<USize>>
+    pub coldShardsLoaded: Vec<Bool>
+    pub coldImageSlots: Vec<USize>
+    pub coldImages: Vec<IndexedColdShard>
+    pub coldShards: Vec<DecodedColdShard>
+    pub prevModules: Vec<PrevModuleSnapshot>
+    pub prevModuleIndex: StringIndexTable
+    pub prevDecls: Vec<PrevDeclSnapshot>
+    pub prevDeclIndex: StringIndexTable
+    pub layoutTypeDeps: ReverseBucketMap
+    pub layoutTypeKeys: Vec<String>
+    pub bodiesByModule: ReverseBucketMap
+    pub depStore: ShardedDepIndex
+    pub prevIndexLoaded: Bool
+    pub prevRootIndexDigest: String
+    pub prevDepDirHash: String
+    pub restoredBodyRowOfFn: Vec<USize>
+    pub prevInferredEffects: Vec<HirEffectBits>
+    pub hasPrevEffects: Vec<Bool>
+    pub upstreamPkgInterfaceFps: StringValueTable
+}
+
+pub fun hash128(text: Text) -> String {
+    return String.from(fingerprintText(text).view().slice(0, 32))
+}
+
+fun siftDownString(mut items: Vec<String>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if items.at(largest).view().cmp(items.at(left).view()) == Ordering.Less {
+            largest = left
+        }
+        if left + 1 < end && items.at(largest).view().cmp(items.at(left + 1).view()) == Ordering.Less {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        items.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortStringsInPlace(mut items: Vec<String>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownString(mut items, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        items.swap(0, end)
+        siftDownString(mut items, 0, end)
+    }
+}
+
+pub fun sortAndDedupeStringsInPlace(mut items: Vec<String>) {
+    if items.len() <= 1 {
+        return
+    }
+    sortStringsInPlace(mut items)
+    var writeIdx: USize = 1
+    var readIdx: USize = 1
+    while readIdx < items.len() {
+        if items.at(readIdx).view() != items.at(writeIdx - 1).view() {
+            if writeIdx != readIdx {
+                items.swap(writeIdx, readIdx)
+            }
+            writeIdx += 1
+        }
+        readIdx += 1
+    }
+    items.truncate(writeIdx)
+}
+
+fun depPairLess(a: DepPair, b: DepPair) -> Bool {
+    let cmpKey = a.key.view().cmp(b.key.view())
+    if cmpKey != Ordering.Equal {
+        return cmpKey == Ordering.Less
+    }
+    return a.hash.view().cmp(b.hash.view()) == Ordering.Less
+}
+
+fun siftDownDepPair(mut items: Vec<DepPair>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if depPairLess(items.at(largest), items.at(left)) {
+            largest = left
+        }
+        if left + 1 < end && depPairLess(items.at(largest), items.at(left + 1)) {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        items.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortDepPairsInPlace(mut items: Vec<DepPair>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownDepPair(mut items, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        items.swap(0, end)
+        siftDownDepPair(mut items, 0, end)
+    }
+}
+
+fun queryDepPairLess(a: QueryDepPair, b: QueryDepPair) -> Bool {
+    let cmpKey = a.key.view().cmp(b.key.view())
+    if cmpKey != Ordering.Equal {
+        return cmpKey == Ordering.Less
+    }
+    return a.hash.view().cmp(b.hash.view()) == Ordering.Less
+}
+
+fun siftDownQueryDepPair(mut items: Vec<QueryDepPair>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if queryDepPairLess(items.at(largest), items.at(left)) {
+            largest = left
+        }
+        if left + 1 < end && queryDepPairLess(items.at(largest), items.at(left + 1)) {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        items.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortQueryDepPairsInPlace(mut items: Vec<QueryDepPair>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownQueryDepPair(mut items, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        items.swap(0, end)
+        siftDownQueryDepPair(mut items, 0, end)
+    }
+}
+
+fun siftDownHirFnId(mut items: Vec<HirFnId>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if items.at(largest) < items.at(left) {
+            largest = left
+        }
+        if left + 1 < end && items.at(largest) < items.at(left + 1) {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        items.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortAndDedupeHirFnIds(mut items: Vec<HirFnId>) {
+    let n = items.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownHirFnId(mut items, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        items.swap(0, end)
+        siftDownHirFnId(mut items, 0, end)
+    }
+    var writeIdx: USize = 1
+    var readIdx: USize = 1
+    while readIdx < items.len() {
+        if items.at(readIdx) != items.at(writeIdx - 1) {
+            if writeIdx != readIdx {
+                let _ = items.replaceAt(writeIdx, items.at(readIdx))
+            }
+            writeIdx += 1
+        }
+        readIdx += 1
+    }
+    items.truncate(writeIdx)
+}
+
+pub fun cloneStringVec(items: Vec<String>) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(items.len())
+    for i in 0..items.len() {
+        out.push(String.from(items.at(i).view()))
+    }
+    return move out
+}
+
+pub fun cloneDepPairs(items: Vec<DepPair>) -> Vec<DepPair> {
+    var out = Vec::<DepPair>.withCapacity(items.len())
+    for i in 0..items.len() {
+        let p = items.at(i)
+        out.push(DepPair {
+            key: String.from(p.key.view()),
+            hash: String.from(p.hash.view()),
+        })
+    }
+    return move out
+}
+
+pub fun cloneCachedBodyRow(row: CachedBodyRow) -> CachedBodyRow {
+    return CachedBodyRow {
+        defId: String.from(row.defId.view()),
+        bodyHash: String.from(row.bodyHash.view()),
+        selfSigHash: String.from(row.selfSigHash.view()),
+        directEffects: row.directEffects,
+        inferredEffects: row.inferredEffects,
+        outputHash: String.from(row.outputHash.view()),
+        unitFp: String.from(row.unitFp.view()),
+        calls: cloneStringVec(row.calls),
+        refDefIds: cloneStringVec(row.refDefIds),
+        depSigs: cloneDepPairs(row.depSigs),
+        depConsts: cloneDepPairs(row.depConsts),
+        depLayouts: cloneDepPairs(row.depLayouts),
+        depMethods: cloneDepPairs(row.depMethods),
+        depTraits: cloneDepPairs(row.depTraits),
+        depNames: cloneDepPairs(row.depNames),
+        depMonos: cloneStringVec(row.depMonos),
+    }
+}
+
+pub fun cloneCachedInstanceRow(row: CachedInstanceRow) -> CachedInstanceRow {
+    return CachedInstanceRow {
+        instanceId: String.from(row.instanceId.view()),
+        baseDefId: String.from(row.baseDefId.view()),
+        templateBodyHash: String.from(row.templateBodyHash.view()),
+        directEffects: row.directEffects,
+        inferredEffects: row.inferredEffects,
+        outputHash: String.from(row.outputHash.view()),
+        unitFp: String.from(row.unitFp.view()),
+        isConcrete: row.isConcrete,
+        argLayouts: cloneDepPairs(row.argLayouts),
+        argTraits: cloneDepPairs(row.argTraits),
+        calledDefIds: cloneStringVec(row.calledDefIds),
+        nestedInstances: cloneStringVec(row.nestedInstances),
+        ownerDeclDefId: String.from(row.ownerDeclDefId.view()),
+        argTypeSpecs: cloneStringVec(row.argTypeSpecs),
+        ownerArgTypeSpecs: cloneStringVec(row.ownerArgTypeSpecs),
+        receiverTypeSpec: String.from(row.receiverTypeSpec.view()),
+    }
+}
+
+pub fun hashQueryDepPairs(mut d: Digest256, pairs: Vec<QueryDepPair>) {
+    d.updateU64(pairs.len() as U64)
+    for i in 0..pairs.len() {
+        let p = pairs.at(i)
+        d.updateField(p.key.view())
+        d.updateField(p.hash.view())
+    }
+}
+
+pub fun hashDepPairs(mut d: Digest256, pairs: Vec<DepPair>) {
+    d.updateU64(pairs.len() as U64)
+    for i in 0..pairs.len() {
+        let p = pairs.at(i)
+        d.updateField(p.key.view())
+        d.updateField(p.hash.view())
+    }
+}
+
+pub fun hashStringVec(mut d: Digest256, items: Vec<String>) {
+    d.updateU64(items.len() as U64)
+    for i in 0..items.len() {
+        d.updateField(items.at(i).view())
+    }
+}
+
+/// Canonical codegen fingerprint computed directly from `(HotBodyRow, ColdBodyRow)` without
+/// intermediate `CachedBodyRow`/`DepPair` cloning; bit-for-bit identical to `bodyUnitFingerprint`.
+pub fun bodyUnitFingerprintFromHotCold(
+    hot: HotBodyRow, cold: ColdBodyRow, llvmSymbol: Text, hasExportedSymbol: Bool,
+    exportedSymbol: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("BODY_UNIT_V1")
+    d.updateField(hot.defId.view())
+    d.updateField(hot.bodyHash.view())
+    d.updateField(hot.selfSigHash.view())
+    d.updateField(llvmSymbol)
+    d.updateBool(hasExportedSymbol)
+    d.updateField(exportedSymbol)
+    hashStringVec(mut d, hot.calls)
+    hashStringVec(mut d, hot.refDefIds)
+    hashQueryDepPairs(mut d, cold.depSigs)
+    hashQueryDepPairs(mut d, cold.depConsts)
+    hashQueryDepPairs(mut d, cold.depLayouts)
+    hashQueryDepPairs(mut d, cold.depMethods)
+    hashQueryDepPairs(mut d, cold.depTraits)
+    hashQueryDepPairs(mut d, cold.depNames)
+    hashStringVec(mut d, hot.depMonos)
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+/// Canonical codegen fingerprint computed directly from `(HotInstanceRow, ColdInstanceRow)`
+/// without intermediate `CachedInstanceRow`/`DepPair` cloning; bit-for-bit identical to
+/// `instanceUnitFingerprint`.
+pub fun instanceUnitFingerprintFromHotCold(
+    hot: HotInstanceRow, cold: ColdInstanceRow, baseSigHash: Text, baseBodyFp: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("INST_UNIT_V1")
+    d.updateField(hot.instanceId.view())
+    d.updateField(hot.baseDefId.view())
+    d.updateField(hot.templateBodyHash.view())
+    d.updateField(baseSigHash)
+    d.updateField(baseBodyFp)
+    d.updateField(cold.ownerDeclDefId.view())
+    hashStringVec(mut d, cold.argTypeSpecs)
+    hashStringVec(mut d, cold.ownerArgTypeSpecs)
+    d.updateField(cold.receiverTypeSpec.view())
+    hashQueryDepPairs(mut d, cold.argLayouts)
+    hashQueryDepPairs(mut d, cold.argTraits)
+    hashStringVec(mut d, hot.calledDefIds)
+    hashStringVec(mut d, hot.nestedInstances)
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun updateDigestCanonicalType(mut d: Digest256, hir: HirModule, typeId: HirTypeId) {
+    let text = hirCanonicalTypeTextRef(hir, typeId)
+    if text.len() > 0 {
+        d.updateField(text)
+    } else {
+        d.updateField(hirCanonicalTypeText(hir, typeId).view())
+    }
+}
+
+pub fun pushCanonicalTypeText(mut out: String, hir: HirModule, typeId: HirTypeId) {
+    let text = hirCanonicalTypeTextRef(hir, typeId)
+    if text.len() > 0 {
+        out.push(text)
+    } else {
+        out.push(hirCanonicalTypeText(hir, typeId).view())
+    }
+}
+
+/// Canonical codegen fingerprint for a function body row; identical for fresh and restored rows.
+pub fun bodyUnitFingerprint(
+    row: CachedBodyRow, llvmSymbol: Text, hasExportedSymbol: Bool, exportedSymbol: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("BODY_UNIT_V1")
+    d.updateField(row.defId.view())
+    d.updateField(row.bodyHash.view())
+    d.updateField(row.selfSigHash.view())
+    d.updateField(llvmSymbol)
+    d.updateBool(hasExportedSymbol)
+    d.updateField(exportedSymbol)
+    hashStringVec(mut d, row.calls)
+    hashStringVec(mut d, row.refDefIds)
+    hashDepPairs(mut d, row.depSigs)
+    hashDepPairs(mut d, row.depConsts)
+    hashDepPairs(mut d, row.depLayouts)
+    hashDepPairs(mut d, row.depMethods)
+    hashDepPairs(mut d, row.depTraits)
+    hashDepPairs(mut d, row.depNames)
+    hashStringVec(mut d, row.depMonos)
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+/// Canonical codegen fingerprint for a generic instance row; identical for live and cached rows.
+pub fun instanceUnitFingerprint(
+    row: CachedInstanceRow, baseSigHash: Text, baseBodyFp: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("INST_UNIT_V1")
+    d.updateField(row.instanceId.view())
+    d.updateField(row.baseDefId.view())
+    d.updateField(row.templateBodyHash.view())
+    d.updateField(baseSigHash)
+    d.updateField(baseBodyFp)
+    d.updateField(row.ownerDeclDefId.view())
+    hashStringVec(mut d, row.argTypeSpecs)
+    hashStringVec(mut d, row.ownerArgTypeSpecs)
+    d.updateField(row.receiverTypeSpec.view())
+    hashDepPairs(mut d, row.argLayouts)
+    hashDepPairs(mut d, row.argTraits)
+    hashStringVec(mut d, row.calledDefIds)
+    hashStringVec(mut d, row.nestedInstances)
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun pushUniqueString(mut items: Vec<String>, value: Text) {
+    if value.len() == 0 {
+        return
+    }
+    if !containsStringValue(items, value) {
+        items.push(String.from(value))
+    }
+}
+
+pub fun computeEnvFingerprint(
+    options: CliOptions,
+    package: ResolvedPackage,
+    cacheDir: Text,
+    precomputedCompilerDigest: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField(queryFormatHeader)
+    // Intentionally omit `cwd` and `programPath` so cross-worktree builds and identical
+    // compiler binaries at different paths (e.g. out/dev/zeno vs ~/.zeno/bootstrap/zeno)
+    // share 100% of query shards and object caches.
+    d.updateField(package.rootPackage.view())
+    d.updateField(package.rootManifest.target.triple.view())
+    d.updateU64(match package.rootManifest.target.profile {
+        .Hosted => 1
+        .Freestanding => 2
+        .Kernel => 3
+        .Embedded => 4
+    })
+    d.updateU64(match package.rootManifest.panic.strategy {
+        .Abort => 1
+        .Trap => 2
+        .Unwind => 3
+        .Handler => 4
+    })
+    d.updateField(package.rootManifest.panic.handler.view())
+    d.updateU64(match package.rootManifest.panic.stack {
+        .None => 1
+        .Addresses => 2
+        .Symbols => 3
+    })
+    d.updateU64(match package.rootManifest.oom.strategy {
+        .Abort => 1
+        .Trap => 2
+        .Handler => 3
+        .Panic => 4
+    })
+    d.updateField(package.rootManifest.oom.handler.view())
+    let trustCfg = package.rootManifest.trustConfig
+    d.updateBool(trustCfg.ffi)
+    d.updateBool(trustCfg.rawMemory)
+    d.updateBool(trustCfg.hardware)
+    d.updateBool(trustCfg.inlineAsm)
+    d.updateBool(trustCfg.interrupts)
+    d.updateBool(trustCfg.threadSafety)
+    d.updateBool(trustCfg.dependencyTrust)
+    d.updateBool(trustCfg.requireReport)
+    d.updateU64(trustCfg.allowedPackages.len() as U64)
+    for i in 0..trustCfg.allowedPackages.len() {
+        d.updateField(trustCfg.allowedPackages.at(i).view())
+    }
+    // Cached content digest of the compiler binary (<cache>/snapshots/tools.zbin):
+    // 0.05 ms on hit, and content-addressed across binary copies.
+    if options.programPath.len() > 0 {
+        let toolDigest = cachedToolContentDigestOr(
+            cacheDir,
+            options.programPath.view(),
+            precomputedCompilerDigest,
+        )
+        if toolDigest.len() > 0 {
+            d.updateField(toolDigest.view())
+        } else {
+            d.updateField(options.programPath.view())
+        }
+    }
+    return d.finishHex()
+}
+
+pub fun computeModuleUseHash(modEntry: LoadedModule) -> String {
+    var d = Digest256.new()
+    d.updateU64(modEntry.ast.uses.len() as U64)
+    for ui in 0..modEntry.ast.uses.len() {
+        let u = modEntry.ast.uses.at(ui)
+        d.updateU64(u.path.len() as U64)
+        for pi in 0..u.path.len() {
+            d.updateField(u.path.at(pi).name.view())
+        }
+        d.updateBool(u.hasGroup)
+        d.updateU64(u.group.len() as U64)
+        for gi in 0..u.group.len() {
+            d.updateField(u.group.at(gi).name.view())
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun computeModuleImplSnapshot(
+    state: SemaState,
+    modEntry: LoadedModule,
+    implIndices: Vec<USize>,
+) -> PrevModuleSnapshot {
+    var d = Digest256.new()
+    var targets = Vec::<String>.withCapacity(implIndices.len())
+    var traits = Vec::<String>.withCapacity(implIndices.len())
+    var methods = Vec::<String>.withCapacity(implIndices.len() * 2)
+    d.updateU64(implIndices.len() as U64)
+    for i in 0..implIndices.len() {
+        let rec = state.hir.impls.at(implIndices.at(i))
+        d.updateBool(rec.hasInterface)
+        d.updateBool(rec.hasDestroy)
+        if rec.targetDecl != noHirDecl && (rec.targetDecl as USize) < state.hir.decls.len() {
+            let td = state.hir.decls.at(rec.targetDecl as USize).defId.view()
+            d.updateField(td)
+            pushUniqueString(mut targets, td)
+        }
+        if rec.hasInterface && rec.interfaceDecl != noHirDecl && (rec.interfaceDecl as USize) < state.hir.decls.len() {
+            let iface = state.hir.decls.at(rec.interfaceDecl as USize)
+            d.updateField(iface.defId.view())
+            pushUniqueString(mut traits, iface.name.view())
+            pushUniqueString(mut traits, iface.qualifiedName.view())
+        }
+        updateDigestCanonicalType(mut d, state.hir, rec.targetType)
+        updateDigestCanonicalType(mut d, state.hir, rec.interfaceType)
+        d.updateU64(rec.methods.len() as U64)
+        for mi in 0..rec.methods.len() {
+            let mFn = rec.methods.at(mi)
+            if (mFn as USize) < state.fnMetas.len() {
+                let mMeta = state.fnMetas.at(mFn as USize)
+                d.updateField(mMeta.defId.view())
+                pushUniqueString(mut methods, mMeta.name.view())
+            }
+        }
+        if rec.hasDestroy && (rec.destroyFn as USize) < state.fnMetas.len() {
+            d.updateField(state.fnMetas.at(rec.destroyFn as USize).defId.view())
+        }
+    }
+    sortStringsInPlace(mut targets)
+    sortStringsInPlace(mut traits)
+    sortStringsInPlace(mut methods)
+    return PrevModuleSnapshot {
+        modulePath: String.from(modEntry.modulePath.view()),
+        sourceHash: String.from(modEntry.sourceHash.view()),
+        useHash: computeModuleUseHash(modEntry),
+        implSetHash: String.from(d.finishHex().view().slice(0, 32)),
+        implTargets: move targets,
+        implTraits: move traits,
+        implMethods: move methods,
+    }
+}
+
+pub fun findQueryDepPairHash(pairs: Vec<QueryDepPair>, key: Text) -> Option<Text> {
+    for i in 0..pairs.len() {
+        if pairs.at(i).key.view() == key {
+            return Some(pairs.at(i).hash.view())
+        }
+    }
+    return None
+}
+
+pub fun depPairsToQuery(pairs: Vec<DepPair>) -> Vec<QueryDepPair> {
+    var out = Vec::<QueryDepPair>.withCapacity(pairs.len())
+    for i in 0..pairs.len() {
+        out.push(QueryDepPair {
+            key: String.from(pairs.at(i).key.view()),
+            hash: String.from(pairs.at(i).hash.view()),
+        })
+    }
+    return move out
+}
+
+pub fun queryPairsToDep(pairs: Vec<QueryDepPair>) -> Vec<DepPair> {
+    var out = Vec::<DepPair>.withCapacity(pairs.len())
+    for i in 0..pairs.len() {
+        out.push(DepPair {
+            key: String.from(pairs.at(i).key.view()),
+            hash: String.from(pairs.at(i).hash.view()),
+        })
+    }
+    return move out
+}
+
+pub fun expandTransitiveLayoutDeclKeys(
+    layoutTypeDeps: ReverseBucketMap,
+    layoutTypeKeys: Vec<String>,
+    seedDeclDefIds: Vec<String>,
+) -> Vec<String> {
+    var result = Vec::<String>.withCapacity(seedDeclDefIds.len() * 2 + 4)
+    var visited = ReverseBucketMap.new(seedDeclDefIds.len() * 2 + 16)
+    var cursor: USize = 0
+    for i in 0..seedDeclDefIds.len() {
+        let key = seedDeclDefIds.at(i).view()
+        if key.len() > 0 && visited.bucketIndex(key) == noIdx {
+            visited.add(key, 1)
+            result.push(String.from(key))
+        }
+    }
+    while cursor < result.len() {
+        let curKey = String.from(result.at(cursor).view())
+        cursor += 1
+        let bIdx = layoutTypeDeps.bucketIndex(curKey.view())
+        if bIdx == noIdx {
+            continue
+        }
+        let outers = layoutTypeDeps.lists.at(bIdx)
+        for j in 0..outers.len() {
+            let keyIdx = outers.at(j)
+            if keyIdx < layoutTypeKeys.len() {
+                let nextKey = layoutTypeKeys.at(keyIdx).view()
+                if nextKey.len() > 0 && visited.bucketIndex(nextKey) == noIdx {
+                    visited.add(nextKey, 1)
+                    result.push(String.from(nextKey))
+                }
+            }
+        }
+    }
+    return move result
+}
+
+pub fun enqueueBodyReaderRefs(
+    shardBodyRowMap: Vec<Vec<USize>>,
+    refs: Vec<U64>,
+    bodyCount: USize,
+    mut flags: Vec<Bool>,
+    mut queue: Vec<USize>,
+) {
+    for i in 0..refs.len() {
+        let r = refs.at(i)
+        let sid = readerShardId(r)
+        let slot = readerLocalSlot(r)
+        if sid < shardBodyRowMap.len() && slot < shardBodyRowMap.at(sid).len() {
+            let idx = shardBodyRowMap.at(sid).at(slot)
+            if idx < bodyCount && !flags.at(idx) {
+                let _ = flags.replaceAt(idx, true)
+                queue.push(idx)
+            }
+        }
+    }
+}
+
+pub fun enqueueInstReaderRefs(
+    shardInstRowMap: Vec<Vec<USize>>,
+    refs: Vec<U64>,
+    instCount: USize,
+    mut flags: Vec<Bool>,
+    mut queue: Vec<USize>,
+) {
+    for i in 0..refs.len() {
+        let r = refs.at(i)
+        let sid = readerShardId(r)
+        let slot = readerLocalSlot(r)
+        if sid < shardInstRowMap.len() && slot < shardInstRowMap.at(sid).len() {
+            let idx = shardInstRowMap.at(sid).at(slot)
+            if idx < instCount && !flags.at(idx) {
+                let _ = flags.replaceAt(idx, true)
+                queue.push(idx)
+            }
+        }
+    }
+}
+
+pub fun collectDirectTypeDeclRefs(state: SemaState, typeId: HirTypeId, depth: USize, mut out: Vec<HirDeclId>) {
+    if depth > 12 || typeId == noHirType || (typeId as USize) >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(typeId as USize)
+    if ty.declId != noHirDecl && (ty.declId as USize) < state.hir.decls.len() {
+        if !declListContains(out, ty.declId) {
+            out.push(ty.declId)
+        }
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == .Type {
+            collectDirectTypeDeclRefs(state, arg.typeId, depth + 1, mut out)
+        }
+    }
+    for i in 0..ty.elements.len() {
+        collectDirectTypeDeclRefs(state, ty.elements.at(i), depth + 1, mut out)
+    }
+    if ty.innerType != noHirType {
+        collectDirectTypeDeclRefs(state, ty.innerType, depth + 1, mut out)
+    }
+}
+
+pub fun enqueueBodyCandidates(
+    readers: Vec<USize>,
+    bodyCount: USize,
+    mut flags: Vec<Bool>,
+    mut queue: Vec<USize>,
+) {
+    for i in 0..readers.len() {
+        let idx = readers.at(i)
+        if idx < bodyCount && !flags.at(idx) {
+            let _ = flags.replaceAt(idx, true)
+            queue.push(idx)
+        }
+    }
+}
+
+pub fun enqueueInstCandidates(
+    readers: Vec<USize>,
+    instCount: USize,
+    mut flags: Vec<Bool>,
+    mut queue: Vec<USize>,
+) {
+    for i in 0..readers.len() {
+        let idx = readers.at(i)
+        if idx < instCount && !flags.at(idx) {
+            let _ = flags.replaceAt(idx, true)
+            queue.push(idx)
+        }
+    }
+}
+
+pub fun visibilityCode(vis: Visibility) -> U64 {
+    match vis {
+        .Private => return 1
+        .Package => return 2
+        .Public => return 3
+    }
+    return 0
+}
+
+pub fun trustLevelCode(level: HirTrustLevel) -> U64 {
+    match level {
+        .Safe => return 1
+        .Trusted => return 2
+        .Unsafe => return 3
+    }
+    return 0
+}
+
+pub fun layoutKindCode(kind: HirLayoutKind) -> U64 {
+    match kind {
+        .Auto => return 1
+        .C => return 2
+        .Packed => return 3
+        .Transparent => return 4
+        .CachePadded => return 5
+    }
+    return 0
+}
+
+pub fun declKindCode(kind: HirDeclKind) -> U64 {
+    match kind {
+        .Function => return 1
+        .Struct => return 2
+        .Enum => return 3
+        .Interface => return 4
+        .Const => return 5
+        .Static => return 6
+        .TypeAlias => return 7
+    }
+    return 0
+}
+
+pub fun functionBodySliceHash(package: ResolvedPackage, state: SemaState, fnId: HirFnId) -> String {
+    if (fnId as USize) >= state.fnMetas.len() {
+        return String.empty()
+    }
+    let meta = state.fnMetas.at(fnId as USize)
+    if !meta.hasBody || meta.moduleId >= package.modules.len() {
+        return String.empty()
+    }
+    if meta.bodyHash.len() > 0 {
+        return String.from(meta.bodyHash.view())
+    }
+    let module = package.modules.at(meta.moduleId)
+    if !module.parsed || meta.astBlockId >= module.arena.blocks.len() {
+        return String.empty()
+    }
+    let span = module.arena.block(meta.astBlockId).span
+    let textLen = module.sourceText.len()
+    if span.begin.byte >= span.end.byte || span.end.byte > textLen {
+        return String.empty()
+    }
+    let slice = module.sourceText.view().slice(span.begin.byte, span.end.byte)
+    return hash128(slice)
+}
+
+pub fun computeFromHash(func: HirFunction) -> String {
+    var d = Digest256.new()
+    d.updateU64(match func.returnMode {
+        .Owned => 1
+        .SharedBorrow => 2
+        .MutableBorrow => 3
+    })
+    d.updateBool(func.hasExplicitFrom)
+    d.updateU64(func.returnSources.len() as U64)
+    for i in 0..func.returnSources.len() {
+        let src = func.returnSources.at(i)
+        d.updateBool(src.hasParameter)
+        d.updateU64(src.parameterIndex as U64)
+        d.updateBool(src.isSelf)
+        d.updateU64(src.fields.len() as U64)
+        for f in 0..src.fields.len() {
+            d.updateField(src.fields.at(f).name.view())
+            d.updateU64(src.fields.at(f).fieldIndex as U64)
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun abiCode(abi: HirAbi) -> U64 {
+    match abi {
+        .Zeno => return 1
+        .C => return 2
+        .BridgeC => return 3
+    }
+    return 0
+}
+
+pub fun computeSignatureHash(state: SemaState, fnId: HirFnId) -> String {
+    if (fnId as USize) >= state.hir.functions.len() || (fnId as USize) >= state.fnMetas.len() {
+        return String.empty()
+    }
+    let func = state.hir.function(fnId)
+    let meta = state.fnMetas.at(fnId as USize)
+    var d = Digest256.new()
+    d.updateField(func.defId.view())
+    d.updateField(func.llvmSymbol.view())
+    d.updateBool(func.hasExportedSymbol)
+    d.updateField(func.exportedSymbol.view())
+    d.updateU64(abiCode(func.abi))
+    d.updateField(functionSignature(state, func).view())
+    d.updateField(computeFromHash(func).view())
+    d.updateU64(visibilityCode(func.visibility))
+    d.updateU64(trustLevelCode(func.trustLevel))
+    d.updateBool(func.isExtern)
+    d.updateBool(func.isMethod)
+    d.updateBool(func.isInterfaceMethod)
+    d.updateBool(func.isDestroy)
+    d.updateBool(func.isConst)
+    d.updateBool(func.isAsync)
+    if meta.ownerDecl != noHirDecl && (meta.ownerDecl as USize) < state.hir.decls.len() {
+        d.updateField(state.hir.decls.at(meta.ownerDecl as USize).defId.view())
+    }
+    if meta.interfaceDecl != noHirDecl && (meta.interfaceDecl as USize) < state.hir.decls.len() {
+        d.updateField(state.hir.decls.at(meta.interfaceDecl as USize).defId.view())
+    }
+    // Include ALL annotations (effect bounds, contracts, inline, export, abi).
+    d.updateU64(func.annotations.len() as U64)
+    for i in 0..func.annotations.len() {
+        let ann = func.annotations.at(i)
+        d.updateField(ann.name.view())
+        d.updateU64(ann.arguments.len() as U64)
+        for a in 0..ann.arguments.len() {
+            d.updateField(ann.arguments.at(a).view())
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun computeConstHash(package: ResolvedPackage, state: SemaState, declId: HirDeclId, pendingIdx: USize) -> String {
+    if declId == noHirDecl || (declId as USize) >= state.hir.decls.len() {
+        return String.empty()
+    }
+    let decl = state.hir.decls.at(declId as USize)
+    var d = Digest256.new()
+    d.updateField(decl.defId.view())
+    d.updateU64(declKindCode(decl.kind))
+    d.updateU64(visibilityCode(decl.visibility))
+    updateDigestCanonicalType(mut d, state.hir, decl.targetType)
+    // Prefer evaluated constant value so rewriting an expression with identical result
+    // stops downstream invalidation (P3.3 constant early cutoff).
+    if decl.kind == HirDeclKind.Const && decl.initExpr != noHirExpr {
+        match tryEvalConstHirExpr(state.hir, decl.initExpr, 0) {
+            Some(evalVal) => {
+                d.updateField("eval")
+                d.updateField(hashEvaluatedConstValue(evalVal).view())
+                return String.from(d.finishHex().view().slice(0, 32))
+            }
+            None => {}
+        }
+    }
+    d.updateField(declarationSignature(state, decl).view())
+    if pendingIdx != noIdx && pendingIdx < state.pendingConsts.len() {
+        let pc = state.pendingConsts.at(pendingIdx)
+        if pc.exprHash.len() > 0 {
+            d.updateField(pc.exprHash.view())
+        } else if pc.moduleId < package.modules.len() {
+            let modEntry = package.modules.at(pc.moduleId)
+            if modEntry.parsed && pc.exprNode < modEntry.arena.exprs.len() {
+                let sp = modEntry.arena.exprs.at(pc.exprNode).span
+                if sp.begin.byte < sp.end.byte && sp.end.byte <= modEntry.sourceText.len() {
+                    d.updateField(modEntry.sourceText.view().slice(sp.begin.byte, sp.end.byte))
+                }
+            }
+        }
+    }
+    return String.from(d.finishHex().view().slice(0, 32))
+}
+
+pub fun declListContains(list: Vec<HirDeclId>, target: HirDeclId) -> Bool {
+    for i in 0..list.len() {
+        if list.at(i) == target {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun appendTypeLayoutDeps(
+    mut session: QuerySession,
+    state: SemaState,
+    typeId: HirTypeId,
+    mut visited: Vec<HirDeclId>,
+    mut digest: Digest256,
+    depth: USize,
+    mut hitCycle: Bool,
+) {
+    if depth > 12 || typeId == noHirType || (typeId as USize) >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(typeId as USize)
+    if ty.declId != noHirDecl && (ty.declId as USize) < state.hir.decls.len() {
+        let subHash = session.layoutFingerprintById(state, ty.declId, mut visited, mut hitCycle)
+        digest.updateField(subHash.view())
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == .Type {
+            appendTypeLayoutDeps(mut session, state, arg.typeId, mut visited, mut digest, depth + 1, mut hitCycle)
+        }
+    }
+    for i in 0..ty.elements.len() {
+        appendTypeLayoutDeps(mut session, state, ty.elements.at(i), mut visited, mut digest, depth + 1, mut hitCycle)
+    }
+    if ty.innerType != noHirType {
+        appendTypeLayoutDeps(mut session, state, ty.innerType, mut visited, mut digest, depth + 1, mut hitCycle)
+    }
+}
+
+pub fun isStructuralComparisonTrait(qualName: Text) -> Bool {
+    return qualName == "core.traits.Eq" || qualName == "core.traits.Ord" ||
+        qualName == "core.traits.Hash" || qualName == "core.traits.Clone"
+}
+
+
+fun siftDownShardBodies(mut hot: Vec<HotBodyRow>, mut cold: Vec<ColdBodyRow>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if hot.at(largest).defId.view().cmp(hot.at(left).defId.view()) == Ordering.Less {
+            largest = left
+        }
+        if left + 1 < end &&
+            hot.at(largest).defId.view().cmp(hot.at(left + 1).defId.view()) == Ordering.Less {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        hot.swap(root, largest)
+        cold.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortShardBodiesInPlace(mut hot: Vec<HotBodyRow>, mut cold: Vec<ColdBodyRow>) {
+    let n = hot.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownShardBodies(mut hot, mut cold, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        hot.swap(0, end)
+        cold.swap(0, end)
+        siftDownShardBodies(mut hot, mut cold, 0, end)
+    }
+}
+
+fun siftDownShardInsts(
+    mut hot: Vec<HotInstanceRow>,
+    mut cold: Vec<ColdInstanceRow>,
+    start: USize,
+    end: USize,
+) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if hot.at(largest).instanceId.view().cmp(hot.at(left).instanceId.view()) == Ordering.Less {
+            largest = left
+        }
+        if left + 1 < end &&
+            hot.at(largest).instanceId.view().cmp(hot.at(left + 1).instanceId.view()) == Ordering.Less {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        hot.swap(root, largest)
+        cold.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortShardInstsInPlace(mut hot: Vec<HotInstanceRow>, mut cold: Vec<ColdInstanceRow>) {
+    let n = hot.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownShardInsts(mut hot, mut cold, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        hot.swap(0, end)
+        cold.swap(0, end)
+        siftDownShardInsts(mut hot, mut cold, 0, end)
+    }
+}
+
+fun rootTypeEdgeLess(a: RootTypeEdge, b: RootTypeEdge) -> Bool {
+    let cmpIn = a.innerDef.view().cmp(b.innerDef.view())
+    if cmpIn != Ordering.Equal {
+        return cmpIn == Ordering.Less
+    }
+    return a.outerDef.view().cmp(b.outerDef.view()) == Ordering.Less
+}
+
+fun siftDownRootTypeEdge(mut edges: Vec<RootTypeEdge>, start: USize, end: USize) {
+    var root = start
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1
+        var largest = root
+        if rootTypeEdgeLess(edges.at(largest), edges.at(left)) {
+            largest = left
+        }
+        if left + 1 < end && rootTypeEdgeLess(edges.at(largest), edges.at(left + 1)) {
+            largest = left + 1
+        }
+        if largest == root {
+            return
+        }
+        edges.swap(root, largest)
+        root = largest
+    }
+}
+
+pub fun sortAndDedupeRootTypeEdgesInPlace(mut edges: Vec<RootTypeEdge>) {
+    let n = edges.len()
+    if n <= 1 {
+        return
+    }
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        siftDownRootTypeEdge(mut edges, start, n)
+    }
+    var end = n
+    while end > 1 {
+        end -= 1
+        edges.swap(0, end)
+        siftDownRootTypeEdge(mut edges, 0, end)
+    }
+    var writeIdx: USize = 1
+    var readIdx: USize = 1
+    while readIdx < edges.len() {
+        let cur = edges.at(readIdx)
+        let prev = edges.at(writeIdx - 1)
+        if cur.innerDef.view() != prev.innerDef.view() ||
+            cur.outerDef.view() != prev.outerDef.view() {
+            if writeIdx != readIdx {
+                edges.swap(writeIdx, readIdx)
+            }
+            writeIdx += 1
+        }
+        readIdx += 1
+    }
+    edges.truncate(writeIdx)
+}
+
+pub fun collectMonoArgDecls(state: SemaState, typeId: HirTypeId, depth: USize, mut out: Vec<HirDeclId>) {
+    if depth > 12 || typeId == noHirType || (typeId as USize) >= state.hir.types.len() {
+        return
+    }
+    let ty = state.hir.types.at(typeId as USize)
+    if ty.declId != noHirDecl && (ty.declId as USize) < state.hir.decls.len() {
+        var found = false
+        for i in 0..out.len() {
+            if out.at(i) == ty.declId {
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(ty.declId)
+        }
+    }
+    for i in 0..ty.genericArgs.len() {
+        let arg = ty.genericArgs.at(i)
+        if arg.kind == .Type {
+            collectMonoArgDecls(state, arg.typeId, depth + 1, mut out)
+        }
+    }
+    for i in 0..ty.elements.len() {
+        collectMonoArgDecls(state, ty.elements.at(i), depth + 1, mut out)
+    }
+    if ty.innerType != noHirType {
+        collectMonoArgDecls(state, ty.innerType, depth + 1, mut out)
+    }
+}
+
