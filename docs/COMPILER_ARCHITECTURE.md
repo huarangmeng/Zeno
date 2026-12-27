@@ -21,3 +21,5 @@
 全局快照命中可以在解析前结束请求；快照未命中也不等于冷构建。要检验复用是否正确，可在同一源码位置分别用旧缓存和空缓存构建，对照完整 IR 清单，再实际运行两份程序。这样既检查遗漏失效，也检查缓存恢复后的顺序是否稳定。
 
 详见[流水线与实现导览](reference/COMPILER_ARCHITECTURE.md)、[编译与缓存契约](reference/COMPILATION.md)、[IR 验证](reference/IR.md)。
+
+后续演进见[编译架构优化方案](reference/COMPILER_ARCHITECTURE_PLAN.md)，涵盖统一编译执行模型、常驻增量计算及分阶段验收。该方案描述目标设计。

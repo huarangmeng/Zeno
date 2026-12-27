@@ -2,6 +2,8 @@
 
 Zeno 编译器是一个用 Zeno 编写的原生程序。理解它要区分两件事：**前端、中端和后端决定源码如何成为可执行文件；构建驱动决定这一次有哪些步骤需要执行。** 冷构建和热构建共用同一套语义规则。本文说明当前主线实现；具体语言规则、命令行和磁盘格式分别以[语言规范](SPEC.md)、[CLI 契约](CLI_CONTRACT.md)、[编译与缓存](COMPILATION.md)和[编译包格式](COMPILED_PACKAGES.md)为准。
 
+统一执行模型、常驻查询与迁移验收的目标设计见[编译架构优化方案](COMPILER_ARCHITECTURE_PLAN.md)。
+
 ## 一次普通 Dev 构建
 
 ```mermaid
