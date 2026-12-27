@@ -48,7 +48,7 @@ Dev 始终自动启用 `-O0`、多态泛型代码共享、统一纯 Zeno 常驻�
 
 ## 调度、常驻服务与确定性
 
-常规 CLI 请求默认透明连接统一常驻服务 `zeno-daemon`（[daemon.zn](../../compiler/src/daemon.zn) + [packages/daemon](../../packages/daemon/src/main.zn)），在单实例多工作区 LRU 缓存池（默认上限 6 个热工作区、1024 MiB 内存预算）中维护 `FileSummaryCache` / 原地增量 `ModuleSummaryCache`、后台自适应文件监听与单调 `revision`，并通过纯 Zeno `Condvar` 进程内通道（[inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn)）零二次 IPC 直调 `libLLVM-23` 编译 CGU，同时按需独占托管单个 fork 隔离 MCJIT 子进程执行 Dev 测试；CI 与单文件请求走进程内统一调度器（`scheduler.zn`）直连路径。
+常规 CLI 请求默认透明连接统一常驻服务 `zeno-daemon`（[daemon.zn](../../compiler/src/daemon.zn) + [packages/daemon](../../packages/daemon/src/main.zn)），在单实例多工作区 LRU 缓存池（默认上限 6 个热工作区、1024 MiB 内存预算）中维护 `FileSummaryCache` / 原地增量 `ModuleSummaryCache` / 有界 L2 热查询分片池（[queryResident.zn](../../compiler/src/driver/queryResident.zn)）、后台自适应文件监听与单调 `revision`，并通过纯 Zeno `Condvar` 进程内通道（[inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn)）零二次 IPC 直调 `libLLVM-23` 流式编译 CGU，同时按需托管 fork 隔离 ORC/MCJIT 子进程（单次 `.o` 代码生成并持久化原生 test harness 以支持 `test-hit` 零重编复跑）；根包、上游包与检查入口统一经由 [packageAnalysis.zn](../../compiler/src/driver/packageAnalysis.zn) 共享语义分析与单次安全回退，配合增量反锥效果求解（[effects.zn](../../compiler/src/sema/effects.zn)）与优化后 MIR 结构校验（[verify.zn](../../compiler/src/lowerMir/verify.zn)）。CI 与单文件请求走进程内统一调度器（`scheduler.zn`）直连路径。
 
 上游的“接口就绪”和“对象就绪”是两个时点；下游只在真正要链接时等待所需对象。根包后端按单元流式发射 LLVM IR，交给常驻后端 Worker 批量并行编译或有界队列中的 `clang` 工作者，发射和编译可以重叠。
 

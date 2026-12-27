@@ -2671,6 +2671,125 @@ def release_o3_thinlto_runtime_bitcode(zeno: Path, root: Path):
     assert "missing release runtime bitcode 'libzeno-runtime.bc'" in r_missing.stderr, r_missing.stderr
 
 
+def s0_cache_boundary_and_continuous_edit_recovery(zeno, root):
+    """S0: Verify continuous edits, cache-root switch, and shard corruption never leak `file-index/` to CWD."""
+    work_cwd = root / "isolated_cwd"
+    work_cwd.mkdir(parents=True)
+    pkg = root / "s0_pkg"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "s0pkg"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n'
+    )
+    main_zn = pkg / "src" / "main.zn"
+    main_zn.write_text('pub fun banner() -> Text { return "hello-01" }\n')
+    cache_a = (root / "cache_a").resolve()
+    cache_b = (root / "cache_b").resolve()
+    env = dict(os.environ)
+    env["ZENO_DAEMON_DIR"] = str((root / "s0_daemons").resolve())
+
+    def check_in_cwd(cache_dir: Path):
+        proc = subprocess.run(
+            [str(zeno), "check", str(pkg), "--cache-dir", str(cache_dir)],
+            cwd=str(work_cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+        assert not (work_cwd / "file-index").exists(), "leaked file-index/ into CWD"
+        assert not (work_cwd / "module-summaries").exists(), "leaked module-summaries/ into CWD"
+
+    check_in_cwd(cache_a)
+    # Consecutive same-size edit with preserved mtime
+    st = main_zn.stat()
+    main_zn.write_text('pub fun banner() -> Text { return "hello-02" }\n')
+    os.utime(main_zn, ns=(st.st_atime_ns, st.st_mtime_ns))
+    check_in_cwd(cache_a)
+    main_zn.write_text('pub fun banner() -> Text { return "hello-03" }\n')
+    check_in_cwd(cache_a)
+    # Switch cache root and corrupt a `.zfs` shard in cache_a
+    check_in_cwd(cache_b)
+    for zfs in cache_a.rglob("*.zfs"):
+        zfs.write_bytes(b"corrupt")
+        break
+    check_in_cwd(cache_a)
+
+
+def s4_incremental_scc_effect_addition_and_revocation(zeno, root):
+    """S4: Verify recursive SCC effect addition AND revocation + unrelated module cutoff."""
+    pkg = root / "s4_scc"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "s4scc"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\nalloc = "builtin"\n'
+    )
+    for i in range(16):
+        (pkg / "src" / f"extra{i}.zn").write_text(
+            f"pub fun helper{i}(x: I32) -> I32 {{ return x + {i} }}\n"
+        )
+    cycle_zn = pkg / "src" / "cycle.zn"
+    caller_zn = pkg / "src" / "caller.zn"
+    cache = (root / "s4_cache").resolve()
+
+    cycle_zn.write_text(
+        "use alloc.vec.Vec\n"
+        "pub fun a(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return b(n - 1)\n"
+        "}\n"
+        "pub fun b(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 2 }\n"
+        "    return a(n - 1)\n"
+        "}\n"
+    )
+    caller_zn.write_text(
+        "use s4scc.cycle.a\n"
+        "@NoAlloc\n"
+        "pub fun entry() -> I32 { return a(3) }\n"
+    )
+    run([zeno, "check", pkg, "--cache-dir", cache])
+
+    # 1. Private literal edit with unchanged direct effects -> O(dirty) zero-propagation cutoff!
+    stats_lit = root / "lit.json"
+    cycle_zn.write_text(cycle_zn.read_text().replace("return 2", "return 7"))
+    run([zeno, "check", pkg, "--cache-dir", cache], stats_json=stats_lit)
+    sl = json.loads(stats_lit.read_text())
+    assert sl["effect_solver_nodes"] <= 4, sl
+
+    # 2. Introduce Alloc inside recursive cycle `b`: `@NoAlloc` caller MUST fail!
+    cycle_zn.write_text(
+        "use alloc.vec.Vec\n"
+        "pub fun a(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return b(n - 1)\n"
+        "}\n"
+        "pub fun b(n: I32) -> I32 {\n"
+        "    if n <= 0 {\n"
+        "        var v = Vec::<I32>.withCapacity(4)\n"
+        "        v.push(1)\n"
+        "        return v.len() as I32\n"
+        "    }\n"
+        "    return a(n - 1)\n"
+        "}\n"
+    )
+    r_fail = run([zeno, "check", pkg, "--cache-dir", cache], expected=1)
+    assert "reaches Alloc effect" in r_fail.stderr, r_fail.stderr
+
+    # 3. Revoke Alloc from `b`: `@NoAlloc` diagnostic MUST disappear (sound cycle revocation)!
+    cycle_zn.write_text(
+        "use alloc.vec.Vec\n"
+        "pub fun a(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return b(n - 1)\n"
+        "}\n"
+        "pub fun b(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 9 }\n"
+        "    return a(n - 1)\n"
+        "}\n"
+    )
+    run([zeno, "check", pkg, "--cache-dir", cache])
+
+
 def main():
     default_jobs = max(1, min(8, os.cpu_count() or 1))
     parser = argparse.ArgumentParser()
@@ -2689,6 +2808,8 @@ def main():
         separate_package_sibling_generic_dedup_and_vtable,
         separate_package_stdlib_cross_project_reuse,
         separate_package_artifact_corruption_fallback,
+        s0_cache_boundary_and_continuous_edit_recovery,
+        s4_incremental_scc_effect_addition_and_revocation,
         release_o3_thinlto_runtime_bitcode,
         function_cache,
         check_build_bridge,

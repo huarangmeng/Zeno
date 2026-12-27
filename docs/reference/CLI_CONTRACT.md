@@ -234,7 +234,7 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 ```
 
-- 常驻服务 `zenod` 由 `check`/`build`/`test`/`api` 始终透明自动拉起（按 `(workspaceRoot, compilerDigest, cacheDir, toolchainEnv)` 隔离端点，通过原子目录选主避免并发双启，默认空闲 `300s` 或工作区目录被删除时自动退出，内存上限 `2048 MB`，维护后台文件监听、单调 `revision` 与常驻文件/模块摘要缓存）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止（内部同时支持 `start` 与 `stdio`）。
+- 统一单实例常驻服务 `zeno-daemon` 由 `check`/`build`/`test`/`api` 始终透明自动拉起（按 `(compilerDigest, toolchainEnv)` 隔离全局端点，通过原子目录选主避免并发双启，内置多工作区 LRU 缓存池，默认最多 6 个热工作区、内存上限 `1024 MiB`，空闲 `60s` 收缩冷工作区、`300s` 无活动自动退出，维护后台文件监听、单调 `revision`、常驻文件/模块/查询摘要缓存与进程内 `libLLVM` 编译/MCJIT 测试执行）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止（内部同时支持 `start` 与 `stdio`）。
 
 ## 3. 输出流与诊断 JSON Lines 契约
 

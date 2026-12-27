@@ -1,12 +1,16 @@
 // Validate the complete CFG before pruning. Reachability is indexed by HIR
 // identity, while the work queue contains MIR ids (including the test harness).
-use zeno.diag.Span
+use zeno.diag.{Diagnostic, Span, makeError}
 use zeno.hir.{HirFnId, HirFunction, noHirFn}
 use zeno.lowerMir.context.MirLowerContext
+use zeno.manifest.zeroSpan
 use zeno.mir.{
-    MirBuiltin, MirFnId, MirFunction, MirOperandKind, MirTerminator, MirTerminatorKind,
-    noMirBlock, noMirFn,
+    MirBuiltin, MirFnId, MirFunction, MirModule, MirOperandKind, MirStmtKind, MirTerminator,
+    MirTerminatorKind, gotoTerminatorId, noMirBlock, noMirFn, noMirLocal, returnTerminatorId,
+    setDropFlagStmtId,
 }
+
+const noMirPayloadLocal: U32 = 4294967295
 
 fun builtinFor(func: HirFunction, arity: USize) -> MirBuiltin {
     let name = func.qualifiedName.view()
@@ -143,4 +147,103 @@ impl MirLowerContext {
             }
         }
     }
+}
+
+fun pushMirVerifyError(
+    mut diagnostics: Vec<Diagnostic>,
+    fnName: Text,
+    detail: Text,
+    span: Span,
+) {
+    var msg = String.from("MIR verification failed in '")
+    msg.push(fnName)
+    msg.push("': ")
+    msg.push(detail)
+    diagnostics.push(makeError(.CodegenVerificationFailed, msg.view(), "mir", "verify", span))
+}
+
+/// Post-optimization MIR structural verifier: validates CFG targets, cleanup
+/// unwind edges, local bounds, and drop-flag indices before LLVM emission.
+pub fun verifyMirModule(module: MirModule, mut diagnostics: Vec<Diagnostic>) -> Bool {
+    var allOk = true
+    for fi in 0..module.functions.len() {
+        let fnItem = module.functions.at(fi)
+        let blockCount = fnItem.blocks.len()
+        if blockCount == 0 {
+            continue
+        }
+        let fnSpan = fnItem.spanOf(fnItem.spanId)
+        let fnName = fnItem.name.view()
+        if (fnItem.entryBlock as USize) >= blockCount {
+            pushMirVerifyError(mut diagnostics, fnName, "entry block out of range", fnSpan)
+            allOk = false
+            continue
+        }
+        let localCount = fnItem.locals.len()
+        let flagCount = fnItem.dropFlags.len()
+        for bi in 0..blockCount {
+            let block = fnItem.blocks.at(bi)
+            for si in 0..block.statements.len() {
+                let stmt = block.statements.at(si)
+                if stmt.kind == MirStmtKind.SetDropFlag && (stmt.payloadId as USize) >= flagCount {
+                    pushMirVerifyError(mut diagnostics, fnName, "SetDropFlag index out of range", fnSpan)
+                    allOk = false
+                }
+                if stmt.destination.local != noMirLocal && (stmt.destination.local as USize) >= localCount {
+                    pushMirVerifyError(mut diagnostics, fnName, "statement destination local out of range", fnSpan)
+                    allOk = false
+                }
+            }
+            let term = block.terminator
+            if term.hasCleanup &&
+                (term.cleanup == noMirBlock || (term.cleanup as USize) >= blockCount || (term.cleanup as USize) == bi) {
+                pushMirVerifyError(mut diagnostics, fnName, "invalid cleanup unwind block target", fnSpan)
+                allOk = false
+            }
+            if !validEdges(fnItem, term, blockCount) {
+                pushMirVerifyError(mut diagnostics, fnName, "invalid post-opt MIR successor", fnSpan)
+                allOk = false
+            }
+            if term.kind == MirTerminatorKind.Drop && term.payloadId != noMirPayloadLocal &&
+                (term.payloadId as USize) < fnItem.dropPayloads.len() {
+                let dp = fnItem.dropPayloads.at(term.payloadId as USize)
+                if dp.hasDropFlag && (dp.dropFlag as USize) >= flagCount {
+                    pushMirVerifyError(mut diagnostics, fnName, "Drop flag index out of range", fnSpan)
+                    allOk = false
+                }
+                if dp.dropPlace.local != noMirLocal && (dp.dropPlace.local as USize) >= localCount {
+                    pushMirVerifyError(mut diagnostics, fnName, "Drop local out of range", fnSpan)
+                    allOk = false
+                }
+            }
+        }
+    }
+    return allOk
+}
+
+example mirVerifierCatchesInvalidTerminatorAndDropFlag {
+    let span = zeroSpan(0)
+    var modOk = MirModule.new("demo", span)
+    var fnOk = MirFunction.new(noHirFn, span, "good", "demo.good")
+    let bb0 = fnOk.addBlock(span, false)
+    let sid = fnOk.internSpan(span)
+    fnOk.blockMut(bb0).terminator = returnTerminatorId(sid)
+    let _ = modOk.addFunction(move fnOk)
+    var diagsOk = Vec::<Diagnostic>.withCapacity(2)
+    expect verifyMirModule(modOk, mut diagsOk)
+    expect diagsOk.len() == 0
+
+    var modBad = MirModule.new("demo", span)
+    var fnBad = MirFunction.new(noHirFn, span, "bad", "demo.bad")
+    let loc0 = fnBad.addNamedLocal(span, "x", 0, .User, .Owned, true)
+    let b0 = fnBad.addBlock(span, false)
+    let sidBad = fnBad.internSpan(span)
+    fnBad.blockMut(b0).statements.push(setDropFlagStmtId(sidBad, loc0, 99, false))
+    fnBad.blockMut(b0).terminator = gotoTerminatorId(sidBad, 42)
+    fnBad.blockMut(b0).terminator.hasCleanup = true
+    fnBad.blockMut(b0).terminator.cleanup = b0
+    let _ = modBad.addFunction(move fnBad)
+    var diagsBad = Vec::<Diagnostic>.withCapacity(4)
+    expect !verifyMirModule(modBad, mut diagsBad)
+    expect diagsBad.len() >= 3
 }

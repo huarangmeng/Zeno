@@ -21,7 +21,9 @@ use zeno.cli.options.{
 }
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
-use zeno.driver.queryEngine.beginQuerySessionInCacheWithDigest
+use zeno.driver.packageAnalysis.{
+    PackageRole, analyzePackage, defaultPackageAnalysisRequest, needsPackageBody,
+}
 use zeno.driver.queryPublish.{PendingAsyncCacheBuild, spawnAsyncCacheBuild}
 use zeno.driver.queryTypes.{CachedUnitRow, emptyStagedQueryPublishJob, sortStringsInPlace}
 use zeno.driver.unitPlan.{
@@ -309,30 +311,11 @@ pub fun runPackageObjectJob(
     }
 }
 
-/// Stage 1 (`InterfaceReady`): runs frontend, sema, interface/layout/effect/impl
-/// extraction, unit planning, and dirty-unit materialization. Immediately returns
-/// the complete `PackageArtifact` (unblocking downstream packages) plus an
-/// optional deferred `PackageObjectJob` when dirty objects need compilation.
-fun needsPackageBody(state: SemaState, id: HirFnId) -> Bool {
-    let owner = state.fnMetaAt(id).ownerDecl
-    return state.hir.function(id).name.view().startsWith("__closure_") || isGenericTemplateFn(state, id) ||
-        (owner != noHirDecl && state.hir.decl(owner).genericParams.len() != 0)
-}
-
-fun capturePackageBodies(mut state: SemaState, mut package: ResolvedPackage, name: Text) -> Vec<Buffer> {
-    let n = state.hir.functions.len()
-    var out = Vec::<Buffer>.withCapacity(n)
-    for i in 0..n {
-        let id = U32.truncate(i as U64)
-        let f = state.hir.function(id)
-        if f.hasBody && state.fnMetaAt(id).packageName.view() == name && needsPackageBody(state, id) {
-            let _ = materializePendingBodyByFnId(mut state, mut package, id)
-            out.push(captureTypedBody(state, id))
-        } else { out.push(Buffer.empty()) }
-    }
-    return move out
-}
-
+/// Stage 1 (`InterfaceReady`): runs frontend, unified `analyzePackage`,
+/// interface/layout/effect/impl extraction, unit planning, and dirty-unit
+/// materialization. Immediately returns the complete `PackageArtifact`
+/// (unblocking downstream packages) plus an optional deferred `PackageObjectJob`
+/// when dirty objects need compilation.
 pub fun compilePackageInterfaceStage(
     bodyScheduler: BuildScheduler,
     move sources: SourceStage,
@@ -442,45 +425,30 @@ pub fun compilePackageInterfaceStage(
     semaOptions.profile = package.rootManifest.target.profile
 
     // Intra-package continuous incremental frontend & function-level QuerySession stored in `pkgStoreDir`.
-    var state = prepareDeclarations(mut package, semaOptions)
     let publishing = match env.var("ZENO_EXPORT_TEMPLATES") {
         Some(v) => v.view() == "1"
         None => false
     }
-    var pkgSession = beginQuerySessionInCacheWithDigest(
+    var pkgAnalysisReq = defaultPackageAnalysisRequest(.UpstreamPackage)
+    pkgAnalysisReq.enableQueryReuse = true
+    pkgAnalysisReq.useCustomCacheDir = true
+    pkgAnalysisReq.customCacheDir = String.from(pkgStoreDir)
+    pkgAnalysisReq.customProjectRoot = String.from(planned.rootDir.view())
+    pkgAnalysisReq.compilerDigest = String.from(compilerDigest)
+    pkgAnalysisReq.captureTemplateBodies = publishing
+    pkgAnalysisReq.templatePackageName = String.from(planned.name.view())
+    var pkgAnalysis = analyzePackage(
+        bodyScheduler.share(),
         options,
         req,
         mut package,
-        mut state,
-        true,
-        pkgStoreDir,
-        planned.rootDir.view(),
-        compilerDigest,
+        semaOptions,
+        move pkgAnalysisReq,
     )
-    var pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
-    let _ = injectUpstreamArtifactEffects(mut state, package, req.preloadedArtifacts)
-    lowerPendingBodiesWithScheduler(mut state, mut package, bodyScheduler.share())
-    var templateBodies = if publishing { capturePackageBodies(mut state, mut package, planned.name.view()) } else { Vec::<Buffer>.withCapacity(0) }
-    var pkgSummary = finalizeState(mut state, mut package, semaOptions)
-    if pkgBodyReused > 0 && !pkgSummary.checkedCleanup {
-        state = prepareDeclarations(mut package, semaOptions)
-        pkgSession = beginQuerySessionInCacheWithDigest(
-            options,
-            req,
-            mut package,
-            mut state,
-            false,
-            pkgStoreDir,
-            planned.rootDir.view(),
-            compilerDigest,
-        )
-        pkgBodyReused = pkgSession.probeCheckBodies(mut state, package)
-        let _ = injectUpstreamArtifactEffects(mut state, package, req.preloadedArtifacts)
-        lowerPendingBodiesWithScheduler(mut state, mut package, bodyScheduler.share())
-        if publishing { templateBodies = capturePackageBodies(mut state, mut package, planned.name.view()) }
-        pkgSummary = finalizeState(mut state, mut package, semaOptions)
-    }
-    let _ = pkgSession.analyzeEffectCutoffWithTarjanScc(state)
+    var state = move pkgAnalysis.state
+    var pkgSession = move pkgAnalysis.session
+    let pkgBodyReused = pkgAnalysis.queryReused
+    var templateBodies = move pkgAnalysis.templateBodies
     pkgBytesRead += pkgSession.cacheBytesRead
     let pkgFnsChecked = state.timings.checkedBodies
     let pkgFnsReused = pkgBodyReused

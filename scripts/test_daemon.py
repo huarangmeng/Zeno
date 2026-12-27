@@ -188,8 +188,24 @@ def test_3_mcjit_tests_and_panic_isolation(zeno: Path, daemon_bin: Path, tmp: Pa
         rj, dt_j = run_cmd([str(zeno), "test", str(app), "--explain-rebuild", "--cache-dir", str(cache)], env=env, check=True)
         assert "zeno test-jit engine=libllvm-mcjit" in rj.stderr and "2 passed; 0 failed" in rj.stdout, (rj.stdout, rj.stderr)
 
+        # S2: Exact repeat run must hit `test-hit` with 0 parse/check/compile/link while executing tests!
+        stats_hit = tmp / "test_hit_stats.json"
+        env_hit = dict(env, ZENO_STATS_JSON=str(stats_hit))
+        rhit, _ = run_cmd([str(zeno), "test", str(app), "--cache-dir", str(cache)], env=env_hit, check=True)
+        assert "2 passed; 0 failed" in rhit.stdout, rhit.stdout
+        sh = json.loads(stats_hit.read_text(encoding="utf-8"))
+        assert sh["cache_hit_kind"] == "test-hit" and sh["files_parsed"] == 0 and sh["functions_checked"] == 0 and sh["objects_compiled"] == 0 and sh["link_time"] == 0, sh
+
         rf, _ = run_cmd([str(zeno), "test", str(app), "--filter", "testSecond", "--cache-dir", str(cache)], env=env, check=True)
         assert "1 passed; 0 failed" in rf.stdout, rf.stdout
+
+        # S2: Exact repeat of filtered run also hits `test-hit` cleanly (independent selection harness)
+        stats_fhit = tmp / "test_fhit_stats.json"
+        env_fhit = dict(env, ZENO_STATS_JSON=str(stats_fhit))
+        rfhit, _ = run_cmd([str(zeno), "test", str(app), "--filter", "testSecond", "--cache-dir", str(cache)], env=env_fhit, check=True)
+        assert "1 passed; 0 failed" in rfhit.stdout, rfhit.stdout
+        sfh = json.loads(stats_fhit.read_text(encoding="utf-8"))
+        assert sfh["cache_hit_kind"] == "test-hit" and sfh["files_parsed"] == 0 and sfh["objects_compiled"] == 0, sfh
 
         # Add a failing test before a passing test: fork isolation must report BOTH without killing daemon
         main_zn = app / "src" / "main.zn"

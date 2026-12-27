@@ -8,6 +8,7 @@
 //! canonical ascending `unit0.o..unitN-1.o` order.
 
 use alloc.shared.Shared
+use core.mem.replace
 use core.traits.Ordering
 use std.env
 use std.fs.{createDirAll, removeFile}
@@ -15,6 +16,7 @@ use std.io.eprintln
 use std.path.PathBuf
 use std.sync.{AtomicBool, Mutex, MutexGuard}
 use std.task.{Task, TaskError, offload, spawn}
+use std.thread.{Thread, ThreadHandle}
 use std.temp.TempDir
 use std.time.Instant
 use zeno.arena.CodegenUnitArena
@@ -30,13 +32,15 @@ use zeno.backend.linkPlan.{
     computeDevLinkInputFingerprint, persistZln3LinkPlan, verifyLinkOutputMatchesForSkip,
 }
 use zeno.backend.workerClient.{
-    WorkerIrJob, compileIrBatchViaWorker, resolveBackendWorkerPath, shouldUseBackendWorker,
+    WorkerBatchOutcome, WorkerIrJob, compileIrBatchViaWorker, resolveBackendWorkerPath,
+    shouldUseBackendWorker,
 }
+use zeno.backend.inprocBridge.{InprocBackendBridge, cloneInprocBridgeOpt}
+use zeno.driver.compileConfig.{CompileConfig, usesThinLto}
 use zeno.cache.store.{
     VerifiedObject,
     canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, restoreObjectBlob, writeObjectIrHash,
 }
-use zeno.driver.compileConfig.usesThinLto
 use zeno.cli.options.{CliOptions, appendDiagnostics, emitToolStderr, ensureParentDirectory}
 use zeno.diag.{Diagnostic, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
@@ -217,6 +221,8 @@ struct PipelineSharedResults {
 pub struct OverlappedPipelineOutcome {
     pub toolchain: ToolchainResult
     pub llvmEmitNs: U64
+    pub verifiedReusedBytes: USize
+    pub duplicateReadBytes: USize
     pub unitIrHashes: Vec<String>
     pub diagnostics: Vec<Diagnostic>
 }
@@ -233,6 +239,8 @@ fun failedOverlappedOutcome(move diags: Vec<Diagnostic>, llvmNs: U64) -> Overlap
             cacheBytesWritten: 0,
         },
         llvmEmitNs: llvmNs,
+        verifiedReusedBytes: 0,
+        duplicateReadBytes: 0,
         unitIrHashes: Vec::<String>.withCapacity(0),
         diagnostics: move diags,
     }
@@ -595,6 +603,35 @@ async fun runProducerConsumerCodegen(
     })
 }
 
+struct OverlappedInprocSlot {
+    workerPath: String
+    bridge: Option<InprocBackendBridge>
+    jobs: Vec<WorkerIrJob>
+    triple: String
+    compile: CompileConfig
+    pic: Bool
+}
+
+fun runSpawnedOverlappedInproc(slot: Shared<Mutex<OverlappedInprocSlot>>) -> WorkerBatchOutcome {
+    var g = slot.lock()
+    let workerPath = String.from(g.workerPath.view())
+    let bridge = cloneInprocBridgeOpt(g.bridge)
+    let jobs = replace(mut g.jobs, Vec::<WorkerIrJob>.withCapacity(0))
+    let triple = String.from(g.triple.view())
+    let compile = g.compile
+    let pic = g.pic
+    MutexGuard.unlock(move g)
+    return compileIrBatchViaWorker(
+        workerPath.view(),
+        bridge,
+        move jobs,
+        triple.view(),
+        compile,
+        pic,
+        1,
+    )
+}
+
 pub struct StagedOverlappedUnits {
     pub ok: Bool
     pub llvmEmitNs: U64
@@ -603,6 +640,8 @@ pub struct StagedOverlappedUnits {
     pub totalUnits: USize
     pub cacheRead: USize
     pub cacheWrite: USize
+    pub verifiedReusedBytes: USize
+    pub duplicateReadBytes: USize
     pub unitIrHashes: Vec<String>
     pub diagnostics: Vec<Diagnostic>
     tempDirGuard: Option<TempDir>
@@ -629,6 +668,8 @@ fun failedStagedUnits(move diags: Vec<Diagnostic>, llvmNs: U64) -> StagedOverlap
         totalUnits: 0,
         cacheRead: 0,
         cacheWrite: 0,
+        verifiedReusedBytes: 0,
+        duplicateReadBytes: 0,
         unitIrHashes: Vec::<String>.withCapacity(0),
         diagnostics: move diags,
         tempDirGuard: None,
@@ -797,6 +838,9 @@ pub fun runOverlappedUnitCodegen(
                 measuredMicros.push(0)
             }
             var llvmEmitNs: U64 = 0
+            var firstUnitHandle: Option<ThreadHandle<WorkerBatchOutcome>> = None
+            let overlapFirstInproc = options.inprocBridge.isSome() &&
+                scheduledOrder.len() >= 2 && scheduler.hasPool
             match move sessionOpt {
                 Some(rawSess) => {
                     var sess = move rawSess
@@ -825,6 +869,10 @@ pub fun runOverlappedUnitCodegen(
                         if !emittedOk {
                             cguArena.release()
                             sess.emitter.ssaScratch.release()
+                            match move firstUnitHandle {
+                                Some(h) => { let _ = h.join() }
+                                None => {}
+                            }
                             appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
                             return failedStagedUnits(move diagnostics, llvmEmitNs)
                         }
@@ -834,7 +882,7 @@ pub fun runOverlappedUnitCodegen(
                             }
                             let _ = unitIrHashes.replaceAt(uid, move irHash)
                         }
-                        workerJobs.push(WorkerIrJob {
+                        let unitJob = WorkerIrJob {
                             unitId: uid,
                             irPath: move irPath,
                             outPath: move objPath,
@@ -842,20 +890,48 @@ pub fun runOverlappedUnitCodegen(
                             objectKey: String.from(objectKeys.at(uid).view()),
                             emitBitcode: emitBc,
                             removeIr: true,
-                        })
+                        }
+                        if si == 0 && overlapFirstInproc {
+                            var firstJobs = Vec::<WorkerIrJob>.withCapacity(1)
+                            firstJobs.push(move unitJob)
+                            let jobSlot = Shared.new(Mutex.new(OverlappedInprocSlot {
+                                workerPath: String.from(workerPath.view()),
+                                bridge: cloneInprocBridgeOpt(options.inprocBridge),
+                                jobs: move firstJobs,
+                                triple: String.from(triple),
+                                compile: options.compile,
+                                pic: pic,
+                            }))
+                            match Thread.spawn(|| [move jobSlot] {
+                                runSpawnedOverlappedInproc(jobSlot)
+                            }) {
+                                Ok(handle) => {
+                                    firstUnitHandle = Some(move handle)
+                                }
+                                Err(_) => {}
+                            }
+                        } else {
+                            workerJobs.push(move unitJob)
+                        }
                     }
                     cguArena.release()
                     sess.emitter.ssaScratch.release()
                     appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
                     if hasErrorDiagnostic(diagnostics) {
+                        match move firstUnitHandle {
+                            Some(h) => { let _ = h.join() }
+                            None => {}
+                        }
                         return failedStagedUnits(move diagnostics, llvmEmitNs)
                     }
                 }
                 None => {}
             }
-            // Restore clean cached root objects into tempDir
+            // Restore clean cached root objects into tempDir (reusing probed VerifiedObject buffers first!).
             var restored: USize = 0
             var cacheRead: USize = 0
+            var verifiedReusedBytes: USize = 0
+            var duplicateReadBytes: USize = 0
             for uid in 0..count {
                 if uid < hits.len() && hits.at(uid) {
                     var objName = String.from("obj")
@@ -866,7 +942,11 @@ pub fun runOverlappedUnitCodegen(
                     if uid < verified.len() {
                         match verified.at(uid) {
                             Some(vObj) => {
-                                stagedOk = vObj.restore(objPath.view()) > 0
+                                let restoredB = vObj.restore(objPath.view())
+                                if restoredB > 0 {
+                                    stagedOk = true
+                                    verifiedReusedBytes += restoredB
+                                }
                             }
                             None => {}
                         }
@@ -874,10 +954,15 @@ pub fun runOverlappedUnitCodegen(
                     if !stagedOk {
                         let rb = restoreObjectBlob(buildRoot, objectKeys.at(uid).view(), objPath.view())
                         if rb == 0 {
+                            match move firstUnitHandle {
+                                Some(h) => { let _ = h.join() }
+                                None => {}
+                            }
                             diagnostics.push(makeToolchainDiagnostic("cannot restore cached object for worker build"))
                             return failedStagedUnits(move diagnostics, llvmEmitNs)
                         }
                         cacheRead += rb
+                        duplicateReadBytes += rb
                     }
                     restored += 1
                     if unitIrHashes.at(uid).len() == 0 && buildRoot.len() > 0 {
@@ -888,28 +973,61 @@ pub fun runOverlappedUnitCodegen(
                     }
                 }
             }
-            let batchOut = compileIrBatchViaWorker(
-                workerPath.view(),
-                options.inprocBridge,
-                move workerJobs,
-                triple,
-                options.compile,
-                pic,
-                workers,
-            )
-            let wallNs = wallStart.elapsed().nanos
-            if !batchOut.ok {
-                var msg = String.from("zeno-daemon compile failed: ")
-                msg.push(batchOut.error.view())
-                diagnostics.push(makeToolchainDiagnostic(msg.view()))
-                return failedStagedUnits(move diagnostics, llvmEmitNs)
+            var totalWorkerCacheWritten: USize = 0
+            var totalWorkerWallNs: U64 = 0
+            match move firstUnitHandle {
+                Some(h) => {
+                    match h.join() {
+                        Ok(firstOut) => {
+                            if !firstOut.ok {
+                                var msg = String.from("zeno-daemon overlapped unit 0 compile failed: ")
+                                msg.push(firstOut.error.view())
+                                diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                                return failedStagedUnits(move diagnostics, llvmEmitNs)
+                            }
+                            totalWorkerCacheWritten += firstOut.cacheWritten
+                            totalWorkerWallNs +%= firstOut.wallNs
+                            for ui in 0..firstOut.units.len() {
+                                let u = firstOut.units.at(ui)
+                                if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
+                                    let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            diagnostics.push(makeToolchainDiagnostic("zeno-daemon overlapped unit 0 thread failed"))
+                            return failedStagedUnits(move diagnostics, llvmEmitNs)
+                        }
+                    }
+                }
+                None => {}
             }
-            for ui in 0..batchOut.units.len() {
-                let u = batchOut.units.at(ui)
-                if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
-                    let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+            if workerJobs.len() > 0 {
+                let batchOut = compileIrBatchViaWorker(
+                    workerPath.view(),
+                    options.inprocBridge,
+                    move workerJobs,
+                    triple,
+                    options.compile,
+                    pic,
+                    workers,
+                )
+                if !batchOut.ok {
+                    var msg = String.from("zeno-daemon compile failed: ")
+                    msg.push(batchOut.error.view())
+                    diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                    return failedStagedUnits(move diagnostics, llvmEmitNs)
+                }
+                totalWorkerCacheWritten += batchOut.cacheWritten
+                totalWorkerWallNs +%= batchOut.wallNs
+                for ui in 0..batchOut.units.len() {
+                    let u = batchOut.units.at(ui)
+                    if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
+                        let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+                    }
                 }
             }
+            let wallNs = wallStart.elapsed().nanos
             if buildRoot.len() > 0 {
                 saveCguCostHistoryMicros(buildRoot, count, prevHistory, measuredMicros)
             }
@@ -919,7 +1037,7 @@ pub fun runOverlappedUnitCodegen(
                 summary.push(" reused=")
                 summary.pushFormat(restored)
                 summary.push(" worker_ns=")
-                summary.pushFormat(batchOut.wallNs)
+                summary.pushFormat(totalWorkerWallNs)
                 emitToolStderr(options, summary.view())
             }
             return StagedOverlappedUnits {
@@ -929,7 +1047,9 @@ pub fun runOverlappedUnitCodegen(
                 restoredCount: restored,
                 totalUnits: count,
                 cacheRead: cacheRead,
-                cacheWrite: batchOut.cacheWritten,
+                cacheWrite: totalWorkerCacheWritten,
+                verifiedReusedBytes: verifiedReusedBytes,
+                duplicateReadBytes: duplicateReadBytes,
                 unitIrHashes: move unitIrHashes,
                 diagnostics: move diagnostics,
                 tempDirGuard: Some(move temp),
@@ -946,6 +1066,13 @@ pub fun runOverlappedUnitCodegen(
                 profile: profile,
                 runtimePath: String.from(runtimePath),
             }
+        }
+    }
+    var probedSizes = Vec::<USize>.withCapacity(verified.len())
+    for vi in 0..verified.len() {
+        match verified.at(vi) {
+            Some(vObj) => probedSizes.push(vObj.byteCount())
+            None => probedSizes.push(0)
         }
     }
     let runRes = scheduler.runAsync(runProducerConsumerCodegen(
@@ -989,6 +1116,8 @@ pub fun runOverlappedUnitCodegen(
     var restored: USize = 0
     var cacheRead: USize = 0
     var cacheWrite: USize = 0
+    var verifiedReusedBytes: USize = 0
+    var duplicateReadBytes: USize = 0
     var failure = false
     var firstError = String.empty()
     for oi in 0..pipeOut.outcomes.len() {
@@ -997,6 +1126,11 @@ pub fun runOverlappedUnitCodegen(
                 if o.ok {
                     if o.restored {
                         restored += 1
+                        if o.cacheRead == 0 && oi < probedSizes.len() {
+                            verifiedReusedBytes += probedSizes.at(oi)
+                        } else {
+                            duplicateReadBytes += o.cacheRead
+                        }
                     }
                     cacheRead += o.cacheRead
                     cacheWrite += o.cacheWrite
@@ -1039,6 +1173,8 @@ pub fun runOverlappedUnitCodegen(
         totalUnits: count,
         cacheRead: cacheRead,
         cacheWrite: cacheWrite,
+        verifiedReusedBytes: verifiedReusedBytes,
+        duplicateReadBytes: duplicateReadBytes,
         unitIrHashes: move unitIrHashes,
         diagnostics: move diagnostics,
         tempDirGuard: Some(move temp),
@@ -1146,6 +1282,8 @@ pub fun finishStagedOverlappedLink(
     return OverlappedPipelineOutcome {
         toolchain: linkRes,
         llvmEmitNs: llvmNs,
+        verifiedReusedBytes: staged.verifiedReusedBytes,
+        duplicateReadBytes: staged.duplicateReadBytes,
         unitIrHashes: move staged.unitIrHashes,
         diagnostics: move diagnostics,
     }
@@ -1286,6 +1424,8 @@ pub fun runOverlappedUnitsAndLink(
                     cacheBytesWritten: 0,
                 },
                 llvmEmitNs: 0,
+                verifiedReusedBytes: 0,
+                duplicateReadBytes: 0,
                 unitIrHashes: move cachedHashes,
                 diagnostics: move diagnostics,
             }
@@ -1349,6 +1489,8 @@ pub fun compilePackageUnitsOverlapped(
                 cacheBytesWritten: 0,
             },
             llvmEmitNs: 0,
+            verifiedReusedBytes: 0,
+            duplicateReadBytes: 0,
             unitIrHashes: move cachedHashes,
             diagnostics: move diagnostics,
         }
@@ -1375,6 +1517,8 @@ pub fun compilePackageUnitsOverlapped(
                 cacheBytesWritten: 0,
             },
             llvmEmitNs: prepNs +% manOut.llvmEmitNs,
+            verifiedReusedBytes: 0,
+            duplicateReadBytes: 0,
             unitIrHashes: move manOut.unitIrHashes,
             diagnostics: move diagnostics,
         }
@@ -1497,6 +1641,8 @@ pub fun compilePackageUnitsOverlapped(
                     cacheBytesWritten: batchOut.cacheWritten,
                 },
                 llvmEmitNs: llvmNs,
+                verifiedReusedBytes: 0,
+                duplicateReadBytes: 0,
                 unitIrHashes: move unitIrHashes,
                 diagnostics: move diagnostics,
             }
@@ -1580,6 +1726,8 @@ pub fun compilePackageUnitsOverlapped(
                 cacheBytesWritten: cacheWrite,
             },
             llvmEmitNs: llvmNs,
+            verifiedReusedBytes: 0,
+            duplicateReadBytes: 0,
             unitIrHashes: move unitIrHashes,
             diagnostics: move diagnostics,
         }
@@ -1678,6 +1826,8 @@ pub fun compilePackageUnitsOverlapped(
             cacheBytesWritten: cacheWrite,
         },
         llvmEmitNs: prepNs +% pipeOut.llvmEmitNs,
+        verifiedReusedBytes: 0,
+        duplicateReadBytes: 0,
         unitIrHashes: move unitIrHashes,
         diagnostics: move diagnostics,
     }

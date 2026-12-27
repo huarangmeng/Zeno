@@ -1,6 +1,6 @@
 # 编译架构优化方案
 
-本文是以 `2f93f82` 为起点的**目标设计与分期验收方案**。现状见[架构与实现](COMPILER_ARCHITECTURE.md)。文中的新类型、计数器、测试夹具和切换条件均为拟议设计。已发布行为仍以[编译与缓存](COMPILATION.md)、[CLI](CLI_CONTRACT.md)、[测试](TESTING.md)和 [IR 验证](IR.md)为准。
+本文是以 `2f93f82` 为起点的**目标设计与分期验收方案**。现状见[架构与实现](COMPILER_ARCHITECTURE.md)。S0–S6 核心工程实现均已落地并通过回归与双不动点验收（其中 S2 采用单次 LLVM 代码生成 `.o` 共享 ORC LLJIT 执行与持久化原生 harness 实现 `test-hit` 零重编复跑；S3 采用按不可变 `hotHash` 寻址的有界 LRU L2 `ResidentQueryPool` 以保证跨进程与切缓存根天然版本安全；S4 在效果求解器内实现“无变更零传播早退 + 变更反锥重解”以在保证递归环效果撤销完备性的同时消除无关模块工作量）。已发布行为仍以[编译与缓存](COMPILATION.md)、[CLI](CLI_CONTRACT.md)、[测试](TESTING.md)和 [IR 验证](IR.md)为准。
 
 **决策**　保留 AST / ItemTree → HIR → MIR → LLVM、包级并行、自举和已有磁盘分片。先把所有需要语义分析的入口收敛到一个包分析过程，再让这个过程跨请求复用有版本的计算结果。一次局部编辑的语义和规划成本应主要取决于变动事实及其读者。文件系统内容验证、输出校验和必要链接单独计量。
 

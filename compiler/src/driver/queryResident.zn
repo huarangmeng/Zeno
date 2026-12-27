@@ -1,0 +1,292 @@
+//! Bounded resident L2 cache for content-addressed Hot query shards (`ZQH2`).
+//!
+//! Each shard is keyed strictly by its immutable cryptographic `hotHash` (SHA-256
+//! hex digest of the on-disk `ZQH2` chunk). Because every request still verifies
+//! the live `.qidx` root header on disk to discover current `hotHash` values,
+//! external edits, cache-root switches, concurrent writers, and shard corruption
+//! automatically miss L2 for changed shards while unchanged shards serve directly
+//! from memory with zero disk I/O and zero binary decoding.
+
+use alloc.shared.Shared
+use std.sync.{Mutex, MutexGuard}
+use zeno.driver.queryStore.{
+    DecodedHotShard, HotBodyRow, HotInstanceRow, cloneHotBodyRow, cloneHotInstanceRow,
+}
+use zeno.sema.imageBindings.StringIndexTable
+
+const noSlot: USize = 18446744073709551615
+
+struct ResidentHotShardEntry {
+    hotHash: String
+    estimatedBytes: USize
+    lastUsedTick: U64
+    decoded: DecodedHotShard
+    evicted: Bool
+}
+
+struct ResidentQueryPoolState {
+    entries: Vec<ResidentHotShardEntry>
+    index: StringIndexTable
+    totalBytes: USize
+    budgetBytes: USize
+    liveCount: USize
+    tick: U64
+}
+
+pub struct ResidentQueryPool {
+    inner: Shared<Mutex<ResidentQueryPoolState>>
+}
+
+pub fun cloneResidentQueryPoolOpt(
+    pool: Option<ResidentQueryPool>,
+) -> Option<ResidentQueryPool> {
+    match pool {
+        Some(p) => return Some(p.share())
+        None => return None
+    }
+}
+
+fun cloneDecodedHotShardWithShardId(
+    shard: DecodedHotShard,
+    shardId: USize,
+) -> DecodedHotShard {
+    let sidU16 = U16.truncate(shardId as U64)
+    var bodies = Vec::<HotBodyRow>.withCapacity(shard.bodies.len())
+    for i in 0..shard.bodies.len() {
+        var row = cloneHotBodyRow(shard.bodies.at(i))
+        row.shardId = sidU16
+        bodies.push(move row)
+    }
+    var instances = Vec::<HotInstanceRow>.withCapacity(shard.instances.len())
+    for i in 0..shard.instances.len() {
+        var row = cloneHotInstanceRow(shard.instances.at(i))
+        row.shardId = sidU16
+        instances.push(move row)
+    }
+    return DecodedHotShard {
+        bodies: move bodies,
+        instances: move instances,
+    }
+}
+
+fun estimateHotShardBytes(shard: DecodedHotShard, rawBytes: USize) -> USize {
+    var est = rawBytes * 2 + 256
+    for i in 0..shard.bodies.len() {
+        let b = shard.bodies.at(i)
+        est += b.defId.len() + b.calls.len() * 48 + b.refDefIds.len() * 48 +
+            b.depMonos.len() * 48 + 160
+    }
+    for i in 0..shard.instances.len() {
+        let inst = shard.instances.at(i)
+        est += inst.instanceId.len() + inst.baseDefId.len() + 192
+    }
+    return est
+}
+
+fun evictLruToTarget(mut state: MutexGuard<ResidentQueryPoolState>, targetBytes: USize) {
+    while state.totalBytes > targetBytes && state.liveCount > 0 {
+        var victim: USize = noSlot
+        var oldestTick: U64 = 18446744073709551615u64
+        for i in 0..state.entries.len() {
+            let e = state.entries.at(i)
+            if !e.evicted && e.lastUsedTick < oldestTick {
+                oldestTick = e.lastUsedTick
+                victim = i
+            }
+        }
+        if victim == noSlot {
+            break
+        }
+        let freed = state.entries.at(victim).estimatedBytes
+        if state.totalBytes >= freed {
+            state.totalBytes -= freed
+        } else {
+            state.totalBytes = 0
+        }
+        if state.liveCount > 0 {
+            state.liveCount -= 1
+        }
+        let _ = state.entries.replaceAt(victim, ResidentHotShardEntry {
+            hotHash: String.empty(),
+            estimatedBytes: 0,
+            lastUsedTick: 0u64,
+            decoded: DecodedHotShard {
+                bodies: Vec::<HotBodyRow>.withCapacity(0),
+                instances: Vec::<HotInstanceRow>.withCapacity(0),
+            },
+            evicted: true,
+        })
+    }
+    // Compact table if mostly evicted so lookup index stays bounded too.
+    if state.entries.len() > 64 && state.liveCount * 2 < state.entries.len() {
+        var nextEntries = Vec::<ResidentHotShardEntry>.withCapacity(state.liveCount + 8)
+        var nextIndex = StringIndexTable.new(state.liveCount * 2 + 16)
+        for i in 0..state.entries.len() {
+            if !state.entries.at(i).evicted {
+                let slot = nextEntries.len()
+                let h = String.from(state.entries.at(i).hotHash.view())
+                let est = state.entries.at(i).estimatedBytes
+                let tick = state.entries.at(i).lastUsedTick
+                let dec = cloneDecodedHotShardWithShardId(state.entries.at(i).decoded, 0)
+                let _ = nextIndex.insert(h.view(), slot)
+                nextEntries.push(ResidentHotShardEntry {
+                    hotHash: move h,
+                    estimatedBytes: est,
+                    lastUsedTick: tick,
+                    decoded: move dec,
+                    evicted: false,
+                })
+            }
+        }
+        state.entries = move nextEntries
+        state.index = move nextIndex
+    }
+}
+
+impl ResidentQueryPool {
+    pub fun new(budgetBytes: USize) -> ResidentQueryPool {
+        let clamped: USize = if budgetBytes < 8 * 1024 * 1024 {
+            8 * 1024 * 1024
+        } else {
+            budgetBytes
+        }
+        return ResidentQueryPool {
+            inner: Shared.new(Mutex.new(ResidentQueryPoolState {
+                entries: Vec::<ResidentHotShardEntry>.withCapacity(32),
+                index: StringIndexTable.new(64),
+                totalBytes: 0,
+                budgetBytes: clamped,
+                liveCount: 0,
+                tick: 1u64,
+            })),
+        }
+    }
+
+    pub fun share(self) -> ResidentQueryPool {
+        return ResidentQueryPool { inner: self.inner.clone() }
+    }
+
+    pub fun getHotShard(self, hotHash: Text, shardId: USize) -> Option<DecodedHotShard> {
+        if hotHash.len() == 0 {
+            return None
+        }
+        var g = self.inner.lock()
+        let idx = g.index.get(hotHash)
+        if idx == noSlot || idx >= g.entries.len() {
+            MutexGuard.unlock(move g)
+            return None
+        }
+        if g.entries.at(idx).evicted || g.entries.at(idx).hotHash.view() != hotHash {
+            MutexGuard.unlock(move g)
+            return None
+        }
+        let nextTick = g.tick + 1u64
+        g.tick = nextTick
+        g.entries.atMut(idx).lastUsedTick = nextTick
+        let res = cloneDecodedHotShardWithShardId(g.entries.at(idx).decoded, shardId)
+        MutexGuard.unlock(move g)
+        return Some(move res)
+    }
+
+    pub fun putHotShard(
+        self,
+        hotHash: Text,
+        shard: DecodedHotShard,
+        rawBytes: USize,
+    ) {
+        if hotHash.len() == 0 {
+            return
+        }
+        let est = estimateHotShardBytes(shard, rawBytes)
+        var g = self.inner.lock()
+        if est > g.budgetBytes {
+            MutexGuard.unlock(move g)
+            return
+        }
+        let existing = g.index.get(hotHash)
+        if existing != noSlot && existing < g.entries.len() &&
+            !g.entries.at(existing).evicted &&
+            g.entries.at(existing).hotHash.view() == hotHash {
+            let nextTick = g.tick + 1u64
+            g.tick = nextTick
+            g.entries.atMut(existing).lastUsedTick = nextTick
+            MutexGuard.unlock(move g)
+            return
+        }
+        let target = g.budgetBytes - est
+        evictLruToTarget(mut g, target)
+        let nextTick = g.tick + 1u64
+        g.tick = nextTick
+        let slot = g.entries.len()
+        let _ = g.index.insert(hotHash, slot)
+        g.entries.push(ResidentHotShardEntry {
+            hotHash: String.from(hotHash),
+            estimatedBytes: est,
+            lastUsedTick: nextTick,
+            decoded: cloneDecodedHotShardWithShardId(shard, 0),
+            evicted: false,
+        })
+        g.totalBytes += est
+        g.liveCount += 1
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun shrinkToBytes(self, targetBytes: USize) {
+        var g = self.inner.lock()
+        evictLruToTarget(mut g, targetBytes)
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun clear(self) {
+        var g = self.inner.lock()
+        let budget = g.budgetBytes
+        g.entries = Vec::<ResidentHotShardEntry>.withCapacity(16)
+        g.index = StringIndexTable.new(32)
+        g.totalBytes = 0
+        g.liveCount = 0
+        g.budgetBytes = budget
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun estimatedBytes(self) -> USize {
+        let g = self.inner.lock()
+        let total = g.totalBytes
+        MutexGuard.unlock(move g)
+        return total
+    }
+}
+
+example residentHotShardCacheEvictionAndHit {
+    let pool = ResidentQueryPool.new(8 * 1024 * 1024)
+    var bodies = Vec::<HotBodyRow>.withCapacity(1)
+    bodies.push(HotBodyRow {
+        defId: String.from("demo::demo.main::fun:f"),
+        bodyHash: String.from("0123456789abcdef0123456789abcdef"),
+        selfSigHash: String.from("fedcba9876543210fedcba9876543210"),
+        directEffects: 0,
+        inferredEffects: 0,
+        outputHash: String.from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        unitFp: String.from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        calls: Vec::<String>.withCapacity(0),
+        refDefIds: Vec::<String>.withCapacity(0),
+        depMonos: Vec::<String>.withCapacity(0),
+        shardId: 0,
+        localSlot: 0,
+    })
+    let shard = DecodedHotShard {
+        bodies: move bodies,
+        instances: Vec::<HotInstanceRow>.withCapacity(0),
+    }
+    pool.putHotShard("h_abc123", shard, 256)
+    expect pool.estimatedBytes() > 0
+    match pool.getHotShard("h_abc123", 5) {
+        Some(hit) => {
+            expect hit.bodies.len() == 1
+            expect hit.bodies.at(0).shardId == 5
+        }
+        None => { expect false }
+    }
+    pool.shrinkToBytes(0)
+    expect pool.estimatedBytes() == 0
+    expect pool.getHotShard("h_abc123", 5).isNone()
+}

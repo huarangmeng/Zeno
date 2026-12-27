@@ -15,26 +15,32 @@ use zeno.driver.buildState.{
     discoverTestSnapshotInputs, elapsed, explain, printTimingNanos, publishBuildReceiptWithHint,
     publishBuildReceiptWithPrune, resolveCacheLayoutForOptions,
 }
+use zeno.driver.packageAnalysis.{
+    PackageRole, analyzePackage, defaultPackageAnalysisRequest, recordAnalysisTelemetry,
+}
 use zeno.driver.packageBuild.prepareUpstreamPackageArtifactsWithDigests
 use zeno.driver.packagePlan.{
-    canUseSeparatePackageObjects, collectUpstreamLinkSummary, injectUpstreamArtifactEffects,
+    canUseSeparatePackageObjects, collectUpstreamLinkSummary,
 }
 use zeno.packageArtifactTypes.{UpstreamLinkSummary, UpstreamPackageGroup}
-use zeno.driver.queryEngine.beginQuerySessionWithDigest
 use zeno.driver.queryPublish.{PendingAsyncCacheBuild, spawnAsyncCacheBuild}
 use zeno.driver.unitPlan.{materializeDirtyDevUnits, planDevCodegenUnitsWithDigests}
 use zeno.cli.checkState.checkWithReuse
 use zeno.cli.testReport.{
-    TestCaseEntry, TestRunReport, collectTestCaseEntries, findTestIndexByName, parseTestMetadata,
-    renderTestMetadata, renderTestReportJson, renderTestReportText, testStatusFailed,
-    testStatusPassed, testStatusPending,
+    TestCaseEntry, TestRunReport, collectTestCaseEntries, findTestIndexByName,
+    parseTestMetadataChecked, renderTestMetadata, renderTestReportJson, renderTestReportText,
+    testStatusFailed, testStatusPassed, testStatusPending,
 }
 use zeno.backend.devDylib.ensureRuntimeSharedLibPublic
-use zeno.backend.linkConfig.{executableOutputPath, resolveClangPath, resolveRuntimeArtifact}
-use zeno.backend.workerClient.{
-    emptyBackendWorkerSession, resolveBackendWorkerPath, runJitRequestResidentOrSession,
-    shouldUseJitForTest, shutdownBackendWorker,
+use zeno.backend.linkConfig.{
+    clangTargetTriple, executableOutputPath, isWindowsTriple, resolveClangPath,
+    resolveFastLinkerArg, resolveRuntimeArtifact,
 }
+use zeno.backend.workerClient.{
+    WorkerIrJob, compileIrBatchViaWorker, emptyBackendWorkerSession, resolveBackendWorkerPath,
+    runJitRequestResidentOrSession, shouldUseJitForTest, shutdownBackendWorker,
+}
+use zeno.stableId.shortFingerprintText
 use zeno.driver.compileConfig.usesThinLto
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultOutputPath,
@@ -133,6 +139,8 @@ fun recordSemaTelemetry(mut telemetry: CompileTelemetry, timings: SemaTimings, f
     telemetry.functionsReused = timings.reusedBodies
     telemetry.functionsMaterialized = timings.materializedBodies
     telemetry.instancesCreated = timings.monomorphized
+    telemetry.effectSolverNodes = timings.effectSolverNodes
+    telemetry.effectSolverSccs = timings.effectSolverSccs
 }
 
 pub fun checkFixOverlays(options: CliOptions, move overlays: Vec<SourceOverlay>) -> I32 {
@@ -299,10 +307,11 @@ fun runSourceCommandInner(
         }
         testManifest.target.profile = .Hosted
         let cachedPackageName = String.from(testManifest.package.name.view())
-        let cachedOutputPath = testHarnessOutputPath(
+        let cachedOutputPath = testHarnessOutputPathForOptions(
             layout.buildRoot.view(),
             cachedPackageName.view(),
             testManifest.target.triple.view(),
+            options,
         )
         let cachedRootDir = if request.singleFile { String.empty() } else { projectRootDir(options) }
         let cachedInputs = discoverTestSnapshotInputs(options, request, cachedRootDir.view())
@@ -320,21 +329,33 @@ fun runSourceCommandInner(
             match readTextFile(metadataPath.view()) {
                 Some(metadataText) => {
                     var cachedFiles = FileTable.new()
-                    let cachedEntries = parseTestMetadata(metadataText.view(), mut cachedFiles)
-                    telemetry.cacheHitKind = String.from("test-hit")
-                    explain(options, "zeno reuse: verified test harness, rechecked=0 objects=0 links=0")
-                    return runTestHarness(
-                        move cachedEntries,
-                        cachedOutputPath.view(),
-                        cachedPackageName.view(),
-                        options,
-                        cachedFiles,
-                        mut projectDiagnostics,
-                        mut telemetry,
-                        capture,
-                        mut outStdout,
-                        mut outStderr,
-                    )
+                    match parseTestMetadataChecked(metadataText.view(), mut cachedFiles) {
+                        Some(cachedEntries) => {
+                            if !options.hasTestFilter || options.testFilter.len() == 0 ||
+                                cachedEntries.len() > 0 {
+                                if probed.token.view() == "hit" {
+                                    telemetry.cacheHitKind = String.from("test-hit")
+                                    explain(options, "zeno reuse: verified test harness, rechecked=0 objects=0 links=0")
+                                } else {
+                                    telemetry.cacheHitKind = String.from("test-relinked")
+                                    explain(options, "zeno reuse: repaired test harness via relink, rechecked=0 objects=0")
+                                }
+                                return runTestHarness(
+                                    move cachedEntries,
+                                    cachedOutputPath.view(),
+                                    cachedPackageName.view(),
+                                    options,
+                                    cachedFiles,
+                                    mut projectDiagnostics,
+                                    mut telemetry,
+                                    capture,
+                                    mut outStdout,
+                                    mut outStderr,
+                                )
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 None => {}
             }
@@ -610,70 +631,34 @@ fun runSourceCommandInner(
     if multiUnitBuild || separatePackageLink {
         var arenas = CompilationArena.new()
         let semaStart = Instant.now()
-        var state = prepareDeclarations(mut package, semaOptions)
         let probeStart = Instant.now()
         // Reconstruct concrete instances from source when repairing cached objects.
         // The saved check facts do not retain every specialization needed for codegen.
-        var session = beginQuerySessionWithDigest(
+        var rootAnalysisReq = defaultPackageAnalysisRequest(.RootBuild)
+        rootAnalysisReq.enableQueryReuse = !relinkFailed
+        rootAnalysisReq.compilerDigest = String.from(preCompDigest.view())
+        rootAnalysisReq.releaseParseArenaEarlyWhenCold = true
+        arenas.enterFunctionPhase()
+        var rootAnalysis = analyzePackage(
+            scheduler.share(),
             options,
             request,
             mut package,
-            mut state,
-            !relinkFailed,
-            preCompDigest.view(),
+            semaOptions,
+            move rootAnalysisReq,
         )
-        let reused = session.probeCheckBodies(mut state, package)
-        let _ = injectUpstreamArtifactEffects(mut state, package, request.preloadedArtifacts)
-        let probeNs = probeStart.elapsed().nanos
-        telemetry.queryLoadNs = session.queryLoadNanos
-        telemetry.queryProbeNs = if probeNs >= session.queryLoadNanos { probeNs - session.queryLoadNanos } else { probeNs }
-        telemetry.queriesLoaded = session.queriesLoaded
-        telemetry.queriesValidated = session.queriesValidated
-        telemetry.queryHotRowsDecoded = session.queryHotRowsDecoded
-        telemetry.queryHotBytesDecoded = session.queryHotBytesDecoded
-        telemetry.queryHotShardsDecoded = session.queryHotShardsDecoded
-        telemetry.queryEffectRowsVisited = session.queryEffectRowsVisited
-        telemetry.queryColdRowsIndexed = session.queryColdRowsIndexed
-        telemetry.queryColdRowsDecoded = session.queryColdRowsDecoded
-        telemetry.queryColdBytesDecoded = session.queryColdBytesDecoded
-        telemetry.queryColdShardsDecoded = session.queryColdShardsDecoded
-        telemetry.instancesReused = session.reusedInstances
-        telemetry.cacheBytesRead += session.cacheBytesRead
-        traceCacheRead(options, "query-probe", session.cacheBytesRead)
-        telemetry.cacheShardsRead += session.shardsRead
+        recordAnalysisTelemetry(mut telemetry, rootAnalysis)
+        traceCacheRead(options, "query-probe", rootAnalysis.session.cacheBytesRead)
         elapsed(options, "query-probe", probeStart)
-        arenas.enterFunctionPhase()
-        if semaOptions.lazyCheck {
-            lowerPendingBodiesLazy(mut state, mut package)
-        } else {
-            lowerPendingBodiesWithScheduler(mut state, mut package, scheduler.share())
-        }
-        semaOptions.releaseParseArenaEarly = !semaOptions.lazyCheck && reused == 0 && !semaOptions.hasQueryTarget
         arenas.enterMonoPhase()
-        var summary = finalizeState(mut state, mut package, semaOptions)
         arenas.markMonoScratchReleased()
-        if semaOptions.releaseParseArenaEarly {
+        if !semaOptions.lazyCheck && rootAnalysis.queryReused == 0 && !semaOptions.hasQueryTarget {
             arenas.markParseArenaEarlyReleased(package.modules.len())
         }
-        if !semaOptions.lazyCheck && reused > 0 && !summary.checkedCleanup {
-            // Re-run clean without restored root facts, keeping verified upstream package artifacts.
-            state = prepareDeclarations(mut package, semaOptions)
-            session = beginQuerySessionWithDigest(
-                options,
-                request,
-                mut package,
-                mut state,
-                false,
-                preCompDigest.view(),
-            )
-            let _ = session.probeCheckBodies(mut state, package)
-            let _ = injectUpstreamArtifactEffects(mut state, package, request.preloadedArtifacts)
-            lowerPendingBodiesWithScheduler(mut state, mut package, scheduler.share())
-            semaOptions.releaseParseArenaEarly = !semaOptions.hasQueryTarget
-            summary = finalizeState(mut state, mut package, semaOptions)
-            arenas.markMonoScratchReleased()
-        }
-        let _ = session.analyzeEffectCutoffWithTarjanScc(state)
+        var state = move rootAnalysis.state
+        var session = move rootAnalysis.session
+        var summary = move rootAnalysis.summary
+        let reused = rootAnalysis.queryReused
         elapsed(options, "sema", semaStart)
         printTimingNanos(options, "sema-decls", state.timings.declNanos)
         printTimingNanos(options, "sema-bodies", state.timings.bodyNanos)
@@ -1161,6 +1146,78 @@ fun joinCapturedLines(lines: Vec<String>, startIndex: USize) -> String {
     return move out
 }
 
+fun testHarnessOutputPathForOptions(
+    buildRoot: Text,
+    packageName: Text,
+    triple: Text,
+    options: CliOptions,
+) -> String {
+    var base = String.from(packageName)
+    if options.hasTestFilter || options.testExact {
+        var selKey = String.from(if options.testExact { "exact:" } else { "sub:" })
+        selKey.push(options.testFilter.view())
+        let tag = shortFingerprintText(selKey.view())
+        base.pushChar('.')
+        base.push(tag.view())
+    }
+    return testHarnessOutputPath(buildRoot, base.view(), triple)
+}
+
+fun parentDirText(path: Text) -> Text {
+    var last: USize = 0
+    var found = false
+    for i in 0..path.len() {
+        let b = path.byteAt(i)
+        if b == 47 || b == 92 {
+            last = i
+            found = true
+        }
+    }
+    if !found || last == 0 {
+        return "."
+    }
+    return path.slice(0, last)
+}
+
+fun linkTestHarnessFromObject(
+    clangPath: Text,
+    triple: Text,
+    linker: Text,
+    objPath: Text,
+    rtDylibPath: Text,
+    outputPath: Text,
+) -> Bool {
+    ensureParentDirectory(outputPath)
+    var cmd = Command.new(clangPath)
+    if triple.len() > 0 {
+        cmd.arg("-target")
+        cmd.arg(clangTargetTriple(triple).view())
+    }
+    let fastFlag = resolveFastLinkerArg(linker, triple, false)
+    if fastFlag.len() > 0 {
+        cmd.arg(fastFlag.view())
+    }
+    cmd.arg(objPath)
+    cmd.arg(rtDylibPath)
+    let rtDir = parentDirText(rtDylibPath)
+    if !isWindowsTriple(triple) {
+        var rpathArg = String.from("-Wl,-rpath,")
+        rpathArg.push(rtDir)
+        cmd.arg(rpathArg.view())
+        cmd.arg("-pthread")
+        if triple.contains("linux") {
+            cmd.arg("-lm")
+            cmd.arg("-ldl")
+        }
+    }
+    cmd.arg("-o")
+    cmd.arg(outputPath)
+    match cmd.output() {
+        Ok(out) => return out.status.success()
+        Err(_) => return false
+    }
+}
+
 fun testHarnessOutputPath(buildRoot: Text, packageName: Text, triple: Text) -> String {
     var outputPath = String.empty()
     if buildRoot.len() > 0 {
@@ -1621,6 +1678,24 @@ fun runTestCommand(
         return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     let testTriple = package.rootManifest.target.triple.view()
+    var testManifest = cloneManifest(package.rootManifest)
+    testManifest.target.profile = .Hosted
+    let outputPath = testHarnessOutputPathForOptions(
+        layout.buildRoot.view(),
+        packageNameCopy.view(),
+        testTriple,
+        options,
+    )
+    ensureParentDirectory(outputPath.view())
+    let probe = buildReceiptForSnapshot(
+        layout.buildRoot.view(),
+        options,
+        testManifest,
+        testInputs,
+        outputPath.view(),
+        "probe",
+    )
+    telemetry.cacheBytesRead += probe.bytesRead
     if shouldUseJitForTest(options, testTriple) {
         let workerPath = resolveBackendWorkerPath(options)
         let clangPath = resolveClangPath(options)
@@ -1641,12 +1716,10 @@ fun runTestCommand(
         )
         match move rtDylibOpt {
             Some(rtDylib) => {
-                var jitIrPath = testHarnessOutputPath(
-                    layout.buildRoot.view(),
-                    packageNameCopy.view(),
-                    testTriple,
-                )
+                var jitIrPath = String.from(outputPath.view())
                 jitIrPath.push(".jit.ll")
+                var jitObjPath = String.from(outputPath.view())
+                jitObjPath.push(".jit.o")
                 let emittedOk = emitTestHarnessIrFile(
                     options,
                     package,
@@ -1660,12 +1733,55 @@ fun runTestCommand(
                     let _ = removeFile(jitIrPath.view())
                     return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
                 }
+                // Single LLVM codegen: compile `.jit.ll` -> `.jit.o` once via in-proc libLLVM,
+                // execute that exact `.o` via fork-isolated ORC LLJIT, and persist a linked
+                // native harness + `.tests` + build receipt for zero-compile repeat `test-hit`!
+                var compiledSingleObj = false
+                if workerPath.len() > 0 || options.inprocBridge.isSome() {
+                    var jobs = Vec::<WorkerIrJob>.withCapacity(1)
+                    jobs.push(WorkerIrJob {
+                        unitId: 0,
+                        irPath: String.from(jitIrPath.view()),
+                        outPath: String.from(jitObjPath.view()),
+                        cacheDir: String.empty(),
+                        objectKey: String.empty(),
+                        emitBitcode: false,
+                        removeIr: false,
+                    })
+                    let batch = compileIrBatchViaWorker(
+                        workerPath.view(),
+                        options.inprocBridge,
+                        move jobs,
+                        testTriple,
+                        options.compile,
+                        true,
+                        1,
+                    )
+                    if batch.ok && batch.units.len() == 1 && batch.units.at(0).ok &&
+                        tryExists(jitObjPath.view()).unwrapOr(false) {
+                        compiledSingleObj = true
+                        telemetry.objectsCompiled += 1
+                    }
+                }
+                var entriesForPersist = Vec::<TestCaseEntry>.withCapacity(entries.len())
+                for ei in 0..entries.len() {
+                    let e = entries.at(ei)
+                    entriesForPersist.push(TestCaseEntry {
+                        name: String.from(e.name.view()),
+                        module: String.from(e.module.view()),
+                        file: String.from(e.file.view()),
+                        line: e.line,
+                        span: e.span,
+                        fnId: e.fnId,
+                    })
+                }
                 if options.explain || options.timings {
                     emitToolStderr(options, "zeno test-jit engine=libllvm-mcjit objects=0 links=0")
                 }
+                let jitInputPath: Text = if compiledSingleObj { jitObjPath.view() } else { jitIrPath.view() }
                 let jitCode = runTestHarnessJit(
                     move entries,
-                    jitIrPath.view(),
+                    jitInputPath,
                     rtDylib.view(),
                     workerPath.view(),
                     packageNameCopy.view(),
@@ -1677,7 +1793,38 @@ fun runTestCommand(
                     mut outStdout,
                     mut outStderr,
                 )
+                // Persist reusable native test harness + receipt from the single `.o` regardless
+                // of test case pass/fail so repeat runs hit `test-hit` with 0 compilation!
+                if compiledSingleObj && layout.buildRoot.len() > 0 && probe.token.len() == 64 {
+                    let linkStart = Instant.now()
+                    if linkTestHarnessFromObject(
+                        clangPath.view(),
+                        testTriple,
+                        options.linker.view(),
+                        jitObjPath.view(),
+                        rtDylib.view(),
+                        outputPath.view(),
+                    ) {
+                        telemetry.linkTimeNs += linkStart.elapsed().nanos
+                        writeTestMetadataIfPossible(outputPath.view(), entriesForPersist)
+                        telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
+                            layout.buildRoot.view(),
+                            options,
+                            testManifest,
+                            testInputs,
+                            outputPath.view(),
+                            probe.token.view(),
+                            true,
+                            probe.compilerDigest.view(),
+                            probe.clangDigest.view(),
+                            probe.runtimeDigest.view(),
+                            probe.freshColdCache,
+                            telemetry.cacheBytesWritten as U64,
+                        )
+                    }
+                }
                 let _ = removeFile(jitIrPath.view())
+                let _ = removeFile(jitObjPath.view())
                 return jitCode
             }
             None => {
@@ -1685,27 +1832,10 @@ fun runTestCommand(
             }
         }
     }
-    var testManifest = cloneManifest(package.rootManifest)
-    testManifest.target.profile = .Hosted
-    let outputPath = testHarnessOutputPath(
-        layout.buildRoot.view(),
-        packageNameCopy.view(),
-        package.rootManifest.target.triple.view(),
-    )
-    ensureParentDirectory(outputPath.view())
-    let probe = buildReceiptForSnapshot(
-        layout.buildRoot.view(),
-        options,
-        testManifest,
-        testInputs,
-        outputPath.view(),
-        "probe",
-    )
-    telemetry.cacheBytesRead += probe.bytesRead
     let cacheHit = probe.token.view() == "hit" || probe.token.view() == "relinked"
     if cacheHit {
         if telemetry.cacheHitKind.len() == 0 || telemetry.cacheHitKind.view() == "full" {
-            telemetry.cacheHitKind = String.from("test-hit")
+            telemetry.cacheHitKind = String.from(if probe.token.view() == "hit" { "test-hit" } else { "test-relinked" })
         }
     } else {
         let ok = compileProduct(

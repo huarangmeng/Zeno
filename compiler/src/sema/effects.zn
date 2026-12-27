@@ -1,5 +1,5 @@
 // ============================================================================
-// Semantic analysis: effect propagation and call-graph fixed point.
+// Semantic analysis: incremental SCC-aware effect propagation and checking.
 // ============================================================================
 
 use alloc.bitSet.BitVec
@@ -11,10 +11,10 @@ use zeno.hir.{
     hasEffect, noHirDecl
 }
 use zeno.sema.annotations.hasAnnotationKind
-use zeno.sema.state.{FnMeta, SemaState}
+use zeno.sema.state.{BodyReuse, FnMeta, SemaState, effectCallsSetHash}
 use zeno.sema.support.{
-    cExternCallEffects, effectBitsFromBound, externalEffectsForName, mayBoundBits, mergeEffectBits, newBuckets,
-    semaError
+    cExternCallEffects, effectBitsFromBound, externalEffectsForName, mayBoundBits, mergeEffectBits,
+    newBuckets, semaError,
 }
 
 fun effectViolationSpan(
@@ -40,55 +40,396 @@ fun effectViolationSpan(
     return meta.span
 }
 
-pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage) {
-    let fnCount = state.fnMetas.len()
-    // Initialize base effects for every function.
-    for fnId in 0..fnCount {
-        let meta = state.fnMetas.at(fnId)
-        var effects = meta.directEffects
-        if meta.isInterfaceMethod {
-            let bound = mayBoundBits(meta.annotations)
-            var allowed = effectBitsFromBound(bound)
-            if !hasAnnotationKind(meta.annotations, .NoPanic) || bound.mayPanic {
-                allowed = addEffect(allowed, effectMayPanic)
-            }
-            effects = allowed
-        } else if meta.isExtern {
-            if meta.abi == HirAbi.C {
-                effects = cExternCallEffects(meta, package)
-            } else {
-                let extName = String.from(meta.qualifiedName.view())
+fun computeBaseEffectsForFn(
+    state: SemaState,
+    package: ResolvedPackage,
+    fnId: USize,
+) -> HirEffectBits {
+    let meta = state.fnMetas.at(fnId)
+    var effects = meta.directEffects
+    if meta.isInterfaceMethod {
+        let bound = mayBoundBits(meta.annotations)
+        var allowed = effectBitsFromBound(bound)
+        if !hasAnnotationKind(meta.annotations, .NoPanic) || bound.mayPanic {
+            allowed = addEffect(allowed, effectMayPanic)
+        }
+        effects = allowed
+    } else if meta.isExtern {
+        if meta.abi == HirAbi.C {
+            effects = cExternCallEffects(meta, package)
+        } else {
+            let extName = String.from(meta.qualifiedName.view())
+            effects = mergeEffectBits(
+                effects,
+                externalEffectsForName(state, extName.view()),
+            )
+            if hasAnnotationKind(meta.annotations, .May) {
                 effects = mergeEffectBits(
                     effects,
-                    externalEffectsForName(state, extName.view()),
+                    effectBitsFromBound(mayBoundBits(meta.annotations)),
                 )
-                if hasAnnotationKind(meta.annotations, .May) {
-                    effects = mergeEffectBits(
-                        effects,
-                        effectBitsFromBound(mayBoundBits(meta.annotations)),
-                    )
-                }
-                if hasAnnotationKind(meta.annotations, .NoBlock) {
-                    effects = effects & ~effectMayBlock
-                }
-                if hasAnnotationKind(meta.annotations, .NoAlloc) {
-                    effects = effects & ~effectAllocates
-                }
-                if hasAnnotationKind(meta.annotations, .Pure) {
-                    effects = effects & ~(effectAllocates | effectWritesMemory |
-                        effectMayBlock | effectAsync | effectForeignCall)
-                }
-                if !hasAnnotationKind(meta.annotations, .NoPanic) &&
-                    !hasAnnotationKind(meta.annotations, .Requires) {
-                    effects = addEffect(effects, effectMayPanic)
+            }
+            if hasAnnotationKind(meta.annotations, .NoBlock) {
+                effects = effects & ~effectMayBlock
+            }
+            if hasAnnotationKind(meta.annotations, .NoAlloc) {
+                effects = effects & ~effectAllocates
+            }
+            if hasAnnotationKind(meta.annotations, .Pure) {
+                effects = effects & ~(effectAllocates | effectWritesMemory |
+                    effectMayBlock | effectAsync | effectForeignCall)
+            }
+            if !hasAnnotationKind(meta.annotations, .NoPanic) &&
+                !hasAnnotationKind(meta.annotations, .Requires) {
+                effects = addEffect(effects, effectMayPanic)
+            }
+        }
+    }
+    return effects
+}
+
+fun checkEffectRequirementsForFn(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    fnId: USize,
+) {
+    let meta = state.fnMetas.at(fnId)
+    let isBuiltinModule = meta.moduleId < package.modules.len() &&
+        package.modules.at(meta.moduleId).builtin
+    if isBuiltinModule || meta.isInterfaceMethod || meta.isExtern {
+        return
+    }
+    if !(hasAnnotationKind(meta.annotations, .NoAlloc) ||
+        hasAnnotationKind(meta.annotations, .NoPanic) ||
+        hasAnnotationKind(meta.annotations, .NoBlock) ||
+        hasAnnotationKind(meta.annotations, .Pure) ||
+        hasAnnotationKind(meta.annotations, .Total)) {
+        return
+    }
+    let effects = state.hir.functions.at(fnId).effects
+    if hasAnnotationKind(meta.annotations, .NoAlloc) &&
+        hasEffect(effects, effectAllocates) {
+        var message = String.from("@NoAlloc function ")
+        message.push(meta.name.view())
+        message.push(" reaches Alloc effect")
+        let siteSpan = effectViolationSpan(state, meta, effectAllocates)
+        semaError(mut state, .NoAllocViolation, message.view(), "effect", siteSpan)
+    }
+    if hasAnnotationKind(meta.annotations, .NoPanic) &&
+        hasEffect(effects, effectMayPanic) {
+        var message = String.from("@NoPanic function ")
+        message.push(meta.name.view())
+        message.push(" reaches Panic effect")
+        let siteSpan = effectViolationSpan(state, meta, effectMayPanic)
+        semaError(mut state, .NoPanicViolation, message.view(), "effect", siteSpan)
+    }
+    if hasAnnotationKind(meta.annotations, .NoBlock) &&
+        hasEffect(effects, effectMayBlock) {
+        var message = String.from("@NoBlock function ")
+        message.push(meta.name.view())
+        message.push(" reaches Block effect")
+        let siteSpan = effectViolationSpan(state, meta, effectMayBlock)
+        semaError(mut state, .NoBlockViolation, message.view(), "effect", siteSpan)
+    }
+    let pureForbidden = effectAllocates | effectWritesMemory | effectMayBlock |
+        effectAsync | effectForeignCall
+    if hasAnnotationKind(meta.annotations, .Pure) &&
+        (effects & pureForbidden) != 0 {
+        var message = String.from("@Pure function ")
+        message.push(meta.name.view())
+        message.push(" reaches forbidden effect")
+        let siteSpan = effectViolationSpan(state, meta, pureForbidden)
+        semaError(mut state, .PureViolation, message.view(), "effect", siteSpan)
+    }
+    if hasAnnotationKind(meta.annotations, .Total) {
+        var recursive = false
+        var callsNonTotal = false
+        for c in 0..meta.calls.len() {
+            let calleeId = meta.calls.at(c)
+            if (calleeId as USize) == fnId {
+                recursive = true
+            } else if (calleeId as USize) < state.fnMetas.len() {
+                let callee = state.fnMetas.at(calleeId as USize)
+                if !callee.isExtern && !callee.isInterfaceMethod &&
+                    !hasAnnotationKind(callee.annotations, .Total) {
+                    callsNonTotal = true
                 }
             }
         }
+        if recursive || callsNonTotal {
+            var message = String.from("@Total violation in function ")
+            message.push(meta.name.view())
+            semaError(
+                mut state,
+                .EffectBoundExceeded,
+                message.view(),
+                "effect",
+                meta.span,
+            )
+        }
+    }
+}
+
+fun checkInterfaceImplEffects(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    hasFilter: Bool,
+    inScope: BitVec,
+) {
+    for implIndex in 0..state.hir.impls.len() {
+        let record = state.hir.impls.at(implIndex)
+        if !record.hasInterface || record.interfaceDecl == noHirDecl {
+            continue
+        }
+        for m in 0..record.methods.len() {
+            let implFnId = record.methods.at(m)
+            let implIdx = implFnId as USize
+            if implIdx >= state.fnMetas.len() {
+                continue
+            }
+            if hasFilter && implIdx < inScope.len() && !inScope.test(implIdx) {
+                continue
+            }
+            let implMeta = state.fnMetas.at(implIdx)
+            if implMeta.moduleId < package.modules.len() &&
+                package.modules.at(implMeta.moduleId).builtin {
+                continue
+            }
+            let implName = String.from(implMeta.name.view())
+            for i in 0..state.methods.len() {
+                let interfaceMethod = state.methods.at(i)
+                if interfaceMethod.isInterfaceMethod &&
+                    interfaceMethod.ownerDecl == record.interfaceDecl &&
+                    interfaceMethod.name.view() == implName.view() {
+                    let allowedFnId = interfaceMethod.fnId
+                    if (allowedFnId as USize) < state.fnMetas.len() {
+                        let allowed = state.hir.function(allowedFnId).effects
+                        let actual = state.hir.function(implFnId).effects
+                        if (actual & ~allowed) != 0 {
+                            var message = String.from("implementation ")
+                            message.push(implName.view())
+                            message.push(" exceeds interface method effect upper bound")
+                            let siteSpan = effectViolationSpan(state, implMeta, actual & ~allowed)
+                            semaError(
+                                mut state,
+                                .EffectBoundExceeded,
+                                message.view(),
+                                "effect",
+                                siteSpan,
+                            )
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Propagates transitive effects across the call graph and validates all effect
+/// annotations and interface bounds.
+///
+/// Incremental fast paths (S4):
+///   1. Zero-propagation cutoff: when every rechecked/restored function kept
+///      identical `directEffects` and `calls` sets compared to the verified
+///      prior snapshot, restored effects are mathematically identical — zero
+///      reverse-graph construction, zero fixed-point work on unrelated modules.
+///   2. Incremental reverse-cone fixed point: when a small set of seed functions
+///      changed direct effects or call edges (including effect revocation inside
+///      recursive cycles `a -> b -> a`), collect only the reverse-reachable cone
+///      of callers, re-solve every node inside the cone from fresh `baseEffects`
+///      + verified external callees, and validate only nodes in the cone.
+pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage) {
+    let fnCount = state.fnMetas.len()
+    let prevCount = state.hasPrevEffect.len()
+    let reuseLen = state.bodyReuse.len()
+    let canIncremental = prevCount > 0 && state.prevEffects.len() == prevCount &&
+        state.prevDirectEffects.len() == prevCount &&
+        state.prevCallCount.len() == prevCount &&
+        state.prevCallsHash.len() == prevCount
+
+    if canIncremental {
+        var changedSeeds = Vec::<USize>.withCapacity(16)
+        var recheckedFns = Vec::<USize>.withCapacity(16)
+        var cleanCount: USize = 0
+        for fnId in 0..fnCount {
+            let meta = state.fnMetas.at(fnId)
+            let isRestored = fnId < reuseLen && state.bodyReuse.at(fnId) == BodyReuse.Restored
+            if fnId < prevCount && state.hasPrevEffect.at(fnId) && !meta.isInterfaceMethod && !meta.isExtern {
+                if isRestored {
+                    if meta.directEffects == state.prevDirectEffects.at(fnId) &&
+                        meta.calls.len() == state.prevCallCount.at(fnId) {
+                        state.hir.functions.atMut(fnId).effects = state.prevEffects.at(fnId)
+                        cleanCount += 1
+                        continue
+                    }
+                    changedSeeds.push(fnId)
+                } else {
+                    recheckedFns.push(fnId)
+                    let baseEff = computeBaseEffectsForFn(state, package, fnId)
+                    if baseEff == state.prevDirectEffects.at(fnId) &&
+                        effectCallsSetHash(meta.calls) == state.prevCallsHash.at(fnId) {
+                        state.hir.functions.atMut(fnId).effects = state.prevEffects.at(fnId)
+                        cleanCount += 1
+                    } else {
+                        changedSeeds.push(fnId)
+                    }
+                }
+            } else {
+                let baseEff = computeBaseEffectsForFn(state, package, fnId)
+                let modClean = meta.moduleId < state.prevModClean.len() &&
+                    state.prevModClean.at(meta.moduleId)
+                if modClean && meta.calls.len() == 0 &&
+                    (meta.isExtern || meta.isInterfaceMethod || !meta.hasBody ||
+                        meta.genericParams.len() > 0) {
+                    state.hir.functions.atMut(fnId).effects = baseEff
+                    cleanCount += 1
+                } else if fnId < prevCount && state.hasPrevEffect.at(fnId) &&
+                    baseEff == state.prevEffects.at(fnId) && meta.calls.len() == 0 {
+                    state.hir.functions.atMut(fnId).effects = baseEff
+                    cleanCount += 1
+                } else {
+                    if !isRestored {
+                        recheckedFns.push(fnId)
+                    }
+                    changedSeeds.push(fnId)
+                }
+            }
+        }
+
+        // Fast path 1: zero-propagation cutoff! No function changed direct effects or call edges.
+        if changedSeeds.len() == 0 && cleanCount == fnCount {
+            state.timings.effectSolverNodes = recheckedFns.len()
+            state.timings.effectSolverSccs = 0
+            var checkMask = BitVec.withCapacity(fnCount)
+            for _ in 0..fnCount {
+                checkMask.push(false)
+            }
+            for ri in 0..recheckedFns.len() {
+                let fid = recheckedFns.at(ri)
+                checkMask.set(fid)
+                checkEffectRequirementsForFn(mut state, package, fid)
+            }
+            if recheckedFns.len() > 0 {
+                checkInterfaceImplEffects(mut state, package, true, checkMask)
+            }
+            return
+        }
+
+        // Fast path 2: incremental reverse-cone fixed point (exact for both addition and revocation).
+        if cleanCount > 0 && changedSeeds.len() * 4 < fnCount {
+            var callers = newBuckets(fnCount)
+            for caller in 0..fnCount {
+                let edges = state.fnMetas.at(caller).calls
+                for c in 0..edges.len() {
+                    let callee = edges.at(c)
+                    if (callee as USize) < fnCount {
+                        callers.atMut(callee as USize).push(caller)
+                    }
+                }
+            }
+            var inCone = BitVec.withCapacity(fnCount)
+            for _ in 0..fnCount {
+                inCone.push(false)
+            }
+            var coneNodes = Vec::<USize>.withCapacity(changedSeeds.len() * 4 + 8)
+            var coneQueue = VecDeque::<USize>.withCapacity(changedSeeds.len() * 4 + 8)
+            for si in 0..changedSeeds.len() {
+                let seed = changedSeeds.at(si)
+                if !inCone.test(seed) {
+                    inCone.set(seed)
+                    coneNodes.push(seed)
+                    coneQueue.pushBack(seed)
+                }
+            }
+            loop {
+                let cur = match coneQueue.popFront() {
+                    Some(v) => v
+                    None => break
+                }
+                let parents = callers.at(cur)
+                for pi in 0..parents.len() {
+                    let p = parents.at(pi)
+                    if !inCone.test(p) {
+                        inCone.set(p)
+                        coneNodes.push(p)
+                        coneQueue.pushBack(p)
+                    }
+                }
+            }
+
+            // Re-initialize EVERY node inside the affected cone from fresh `baseEffects`
+            // plus verified `prevEffects` of external callees outside the cone. This guarantees
+            // exact least fixed-point results even when effects are REVOKED inside cycles!
+            var queue = VecDeque::<USize>.withCapacity(coneNodes.len() + 8)
+            var queued = BitVec.withCapacity(fnCount)
+            for _ in 0..fnCount {
+                queued.push(false)
+            }
+            for ci in 0..coneNodes.len() {
+                let u = coneNodes.at(ci)
+                var eff = computeBaseEffectsForFn(state, package, u)
+                let edges = state.fnMetas.at(u).calls
+                for ei in 0..edges.len() {
+                    let v = edges.at(ei) as USize
+                    if v < fnCount && !inCone.test(v) {
+                        eff = eff | state.hir.functions.at(v).effects
+                    }
+                }
+                state.hir.functions.atMut(u).effects = eff
+                if eff != 0 {
+                    queued.set(u)
+                    queue.pushBack(u)
+                }
+            }
+            loop {
+                let callee = match queue.popFront() {
+                    Some(v) => v
+                    None => break
+                }
+                queued.clear(callee)
+                let bits = state.hir.functions.at(callee).effects
+                let parents = callers.at(callee)
+                for pi in 0..parents.len() {
+                    let caller = parents.at(pi)
+                    if !inCone.test(caller) {
+                        continue
+                    }
+                    let previous = state.hir.functions.at(caller).effects
+                    let merged = previous | bits
+                    if merged != previous {
+                        state.hir.functions.atMut(caller).effects = merged
+                        if !queued.test(caller) {
+                            queued.set(caller)
+                            queue.pushBack(caller)
+                        }
+                    }
+                }
+            }
+            state.timings.effectSolverNodes = coneNodes.len()
+            state.timings.effectSolverSccs = if coneNodes.len() > 0 { 1 } else { 0 }
+            for ri in 0..recheckedFns.len() {
+                let fid = recheckedFns.at(ri)
+                if !inCone.test(fid) {
+                    inCone.set(fid)
+                }
+            }
+            for fnId in 0..fnCount {
+                if inCone.test(fnId) {
+                    checkEffectRequirementsForFn(mut state, package, fnId)
+                }
+            }
+            checkInterfaceImplEffects(mut state, package, true, inCone)
+            return
+        }
+    }
+
+    // Full-package solver (cold builds or widespread invalidation).
+    for fnId in 0..fnCount {
+        let effects = computeBaseEffectsForFn(state, package, fnId)
         var metaMut = state.hir.functions.atMut(fnId)
         metaMut.effects = effects
     }
-    // Reverse dependencies drive the fixed point, including recursive groups.
-    // Propagate only new bits. Diagnostic order still follows declaration order.
     var callers = newBuckets(fnCount)
     var queue = VecDeque::<USize>.withCapacity(fnCount)
     var queued = BitVec.withCapacity(fnCount)
@@ -127,126 +468,11 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
             }
         }
     }
-    // Check declared effect requirements, skipping builtin standard-library modules.
-    var fnId: USize = 0
-    while fnId < fnCount {
-        let meta = state.fnMetas.at(fnId)
-        let isBuiltinModule = meta.moduleId < package.modules.len() &&
-            package.modules.at(meta.moduleId).builtin
-        if !isBuiltinModule && !meta.isInterfaceMethod && !meta.isExtern &&
-            (hasAnnotationKind(meta.annotations, .NoAlloc) ||
-                hasAnnotationKind(meta.annotations, .NoPanic) ||
-                hasAnnotationKind(meta.annotations, .NoBlock) ||
-                hasAnnotationKind(meta.annotations, .Pure) ||
-                hasAnnotationKind(meta.annotations, .Total)) {
-            let effects = state.hir.functions.at(fnId).effects
-            if hasAnnotationKind(meta.annotations, .NoAlloc) &&
-                hasEffect(effects, effectAllocates) {
-                var message = String.from("@NoAlloc function ")
-                message.push(meta.name.view())
-                message.push(" reaches Alloc effect")
-                let siteSpan = effectViolationSpan(state, meta, effectAllocates)
-                semaError(mut state, .NoAllocViolation, message.view(), "effect", siteSpan)
-            }
-            if hasAnnotationKind(meta.annotations, .NoPanic) &&
-                hasEffect(effects, effectMayPanic) {
-                var message = String.from("@NoPanic function ")
-                message.push(meta.name.view())
-                message.push(" reaches Panic effect")
-                let siteSpan = effectViolationSpan(state, meta, effectMayPanic)
-                semaError(mut state, .NoPanicViolation, message.view(), "effect", siteSpan)
-            }
-            if hasAnnotationKind(meta.annotations, .NoBlock) &&
-                hasEffect(effects, effectMayBlock) {
-                var message = String.from("@NoBlock function ")
-                message.push(meta.name.view())
-                message.push(" reaches Block effect")
-                let siteSpan = effectViolationSpan(state, meta, effectMayBlock)
-                semaError(mut state, .NoBlockViolation, message.view(), "effect", siteSpan)
-            }
-            let pureForbidden = effectAllocates | effectWritesMemory | effectMayBlock |
-                effectAsync | effectForeignCall
-            if hasAnnotationKind(meta.annotations, .Pure) &&
-                (effects & pureForbidden) != 0 {
-                var message = String.from("@Pure function ")
-                message.push(meta.name.view())
-                message.push(" reaches forbidden effect")
-                let siteSpan = effectViolationSpan(state, meta, pureForbidden)
-                semaError(mut state, .PureViolation, message.view(), "effect", siteSpan)
-            }
-            if hasAnnotationKind(meta.annotations, .Total) {
-                var recursive = false
-                var callsNonTotal = false
-                for c in 0..meta.calls.len() {
-                    let calleeId = meta.calls.at(c)
-                    if (calleeId as USize) == fnId {
-                        recursive = true
-                    } else if (calleeId as USize) < state.fnMetas.len() {
-                        let callee = state.fnMetas.at(calleeId as USize)
-                        if !callee.isExtern && !callee.isInterfaceMethod &&
-                            !hasAnnotationKind(callee.annotations, .Total) {
-                            callsNonTotal = true
-                        }
-                    }
-                }
-                if recursive || callsNonTotal {
-                    var message = String.from("@Total violation in function ")
-                    message.push(meta.name.view())
-                    semaError(
-                        mut state,
-                        .EffectBoundExceeded,
-                        message.view(),
-                        "effect",
-                        meta.span,
-                    )
-                }
-            }
-        }
-        fnId += 1
+    state.timings.effectSolverNodes = fnCount
+    state.timings.effectSolverSccs = if fnCount > 0 { 1 } else { 0 }
+    for fnId in 0..fnCount {
+        checkEffectRequirementsForFn(mut state, package, fnId)
     }
-    // Implementation effects must stay within their interface method allowance.
-    for implIndex in 0..state.hir.impls.len() {
-        let record = state.hir.impls.at(implIndex)
-        if !record.hasInterface || record.interfaceDecl == noHirDecl {
-            continue
-        }
-        for m in 0..record.methods.len() {
-            let implFnId = record.methods.at(m)
-            if (implFnId as USize) >= state.fnMetas.len() {
-                continue
-            }
-            let implMeta = state.fnMetas.at(implFnId as USize)
-            if implMeta.moduleId < package.modules.len() &&
-                package.modules.at(implMeta.moduleId).builtin {
-                continue
-            }
-            let implName = String.from(implMeta.name.view())
-            for i in 0..state.methods.len() {
-                let interfaceMethod = state.methods.at(i)
-                if interfaceMethod.isInterfaceMethod &&
-                    interfaceMethod.ownerDecl == record.interfaceDecl &&
-                    interfaceMethod.name.view() == implName.view() {
-                    let allowedFnId = interfaceMethod.fnId
-                    if (allowedFnId as USize) < state.fnMetas.len() {
-                        let allowed = state.hir.function(allowedFnId).effects
-                        let actual = state.hir.function(implFnId).effects
-                        if (actual & ~allowed) != 0 {
-                            var message = String.from("implementation ")
-                            message.push(implName.view())
-                            message.push(" exceeds interface method effect upper bound")
-                            let siteSpan = effectViolationSpan(state, implMeta, actual & ~allowed)
-                            semaError(
-                                mut state,
-                                .EffectBoundExceeded,
-                                message.view(),
-                                "effect",
-                                siteSpan,
-                            )
-                        }
-                    }
-                    break
-                }
-            }
-        }
-    }
+    let emptyMask = BitVec.withCapacity(0)
+    checkInterfaceImplEffects(mut state, package, false, emptyMask)
 }

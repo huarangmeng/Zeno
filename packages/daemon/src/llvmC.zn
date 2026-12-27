@@ -4,7 +4,7 @@
 use core.ffi.{CConstPointer, CPointer}
 use core.raw.{
     addressOfMut, isNull, isNullConst, nullConstPtr, nullPtr, ptrAdd, ptrAsConst, ptrAsMut,
-    ptrCast, ptrRead, ptrWrite, sliceAsPtr, sliceFromRawParts,
+    ptrCast, ptrFromAddr, ptrRead, ptrWrite, sliceAsPtr, sliceFromRawParts,
 }
 use std.fs.{readBytes, removeFile, writeText}
 use std.temp.TempDir
@@ -49,6 +49,50 @@ trust extern "C" fun llvmLinkInMcJit()
 
 @Export("LLVMLoadLibraryPermanently")
 trust extern "C" fun llvmLoadLibraryPermanently(filename: CConstPointer<U8>) -> I32
+
+@Export("LLVMCreateMemoryBufferWithMemoryRangeCopy")
+trust extern "C" fun llvmCreateMemoryBufferWithMemoryRangeCopy(
+    inputData: CConstPointer<U8>,
+    inputDataLength: USize,
+    bufferName: CConstPointer<U8>,
+) -> CPointer<U8>
+
+@Export("LLVMOrcCreateLLJIT")
+trust extern "C" fun llvmOrcCreateLLJIT(
+    outJit: CPointer<CPointer<U8>>,
+    builder: CPointer<U8>,
+) -> CPointer<U8>
+
+@Export("LLVMOrcLLJITGetMainJITDylib")
+trust extern "C" fun llvmOrcLLJITGetMainJITDylib(jit: CPointer<U8>) -> CPointer<U8>
+
+@Export("LLVMOrcLLJITGetGlobalPrefix")
+trust extern "C" fun llvmOrcLLJITGetGlobalPrefix(jit: CPointer<U8>) -> U8
+
+@Export("LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess")
+trust extern "C" fun llvmOrcCreateDynamicLibrarySearchGeneratorForProcess(
+    outGen: CPointer<CPointer<U8>>,
+    globalPrefix: U8,
+    filter: CPointer<U8>,
+    filterCtx: CPointer<U8>,
+) -> CPointer<U8>
+
+@Export("LLVMOrcJITDylibAddGenerator")
+trust extern "C" fun llvmOrcJITDylibAddGenerator(jd: CPointer<U8>, gen: CPointer<U8>)
+
+@Export("LLVMOrcLLJITAddObjectFile")
+trust extern "C" fun llvmOrcLLJITAddObjectFile(
+    jit: CPointer<U8>,
+    jd: CPointer<U8>,
+    objBuf: CPointer<U8>,
+) -> CPointer<U8>
+
+@Export("LLVMOrcLLJITLookup")
+trust extern "C" fun llvmOrcLLJITLookup(
+    jit: CPointer<U8>,
+    outAddr: CPointer<U64>,
+    name: CConstPointer<U8>,
+) -> CPointer<U8>
 
 @Export("LLVMContextCreate")
 pub trust extern "C" fun llvmContextCreate() -> CPointer<U8>
@@ -983,6 +1027,186 @@ pub fun jitRunIrBufferIsolated(
     }
 
     // Parent process: wait for child and read captured stdout/stderr.
+    var rawStatus: I32 = 0
+    let _ = trust { cWaitPid(pid, addressOfMut::<I32>(mut rawStatus), 0) }
+    let sigBits = rawStatus & 127
+    var exitCode: I32 = 0
+    var signal: I32 = 0
+    if sigBits == 0 {
+        exitCode = (rawStatus >> 8) & 255
+    } else if sigBits != 127 {
+        signal = sigBits
+        exitCode = 128 + sigBits
+    }
+    let outBytes = match readBytes(outPath.view()) {
+        Ok(b) => move b
+        Err(_) => Buffer.empty()
+    }
+    let errBytes = match readBytes(errPath.view()) {
+        Ok(b) => move b
+        Err(_) => Buffer.empty()
+    }
+    let _ = removeFile(outPath.view())
+    let _ = removeFile(errPath.view())
+    return JitRunOutcome {
+        ok: true,
+        exitCode: exitCode,
+        signal: signal,
+        stdoutBytes: move outBytes,
+        stderrBytes: move errBytes,
+        error: String.empty(),
+        totalNanos: start.elapsed().nanos,
+    }
+}
+
+interface JitMainInvoker {
+    fun invokeJitMain(self, argv: CConstPointer<CConstPointer<U8>>) -> I32
+}
+
+@Layout(C)
+copy struct JitCallbackSlot {
+    callback: CPointer<U8>
+}
+
+@Layout(C)
+copy struct JitCallbackPair {
+    data: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+/// Executes a precompiled relocatable object buffer (`.o`) in a fork-isolated
+/// child process via LLVM ORC LLJIT (`LLVMOrcLLJITAddObjectFile`), avoiding a
+/// second LLVM codegen pass while preserving full crash/panic isolation.
+pub fun jitRunObjBufferIsolated(
+    objBytes: Bytes,
+    runtimeLibPath: Text,
+    args: Vec<String>,
+) -> JitRunOutcome {
+    let start = Instant.now()
+    initNativeLlvmTargets()
+    if runtimeLibPath.len() > 0 {
+        let _ = loadDynamicLibraryForJit(runtimeLibPath)
+    }
+    let tempDir = match TempDir.create("zeno-jit-obj") {
+        Ok(d) => move d
+        Err(_) => {
+            return JitRunOutcome {
+                ok: false,
+                exitCode: 2,
+                signal: 0,
+                stdoutBytes: Buffer.empty(),
+                stderrBytes: Buffer.empty(),
+                error: String.from("cannot create temp dir for JIT capture"),
+                totalNanos: start.elapsed().nanos,
+            }
+        }
+    }
+    var outPath = String.from(tempDir.path())
+    outPath.push("/stdout.bin")
+    var errPath = String.from(tempDir.path())
+    errPath.push("/stderr.bin")
+    let _ = writeText(outPath.view(), "")
+    let _ = writeText(errPath.view(), "")
+
+    let cOutPath = cStrBuf(outPath.view())
+    let cErrPath = cStrBuf(errPath.view())
+    let cObjName = cStrBuf("zeno_jit_test.o")
+    let cMainName = cStrBuf("main")
+
+    var argBufs = Vec::<Buffer>.withCapacity(args.len() + 1)
+    argBufs.push(cStrBuf("zeno-test-jit"))
+    for i in 0..args.len() {
+        argBufs.push(cStrBuf(args.at(i).view()))
+    }
+    var argvPtrs = Vec::<CConstPointer<U8>>.withCapacity(argBufs.len() + 1)
+    for i in 0..argBufs.len() {
+        argvPtrs.push(sliceAsPtr(argBufs.at(i).view()))
+    }
+    argvPtrs.push(nullConstPtr::<U8>())
+
+    let pid: I32 = trust { cFork() }
+    if pid < 0 {
+        return JitRunOutcome {
+            ok: false,
+            exitCode: 2,
+            signal: 0,
+            stdoutBytes: Buffer.empty(),
+            stderrBytes: Buffer.empty(),
+            error: String.from("fork failed for object JIT execution"),
+            totalNanos: start.elapsed().nanos,
+        }
+    }
+    if pid == 0 {
+        let flags = openWriteTruncFlags()
+        let outFd: I32 = trust { cOpenWriteOnly(sliceAsPtr(cOutPath.view()), flags) }
+        if outFd >= 0 {
+            let _ = trust { cDup2(outFd, 1) }
+            let _ = trust { cClose(outFd) }
+        }
+        let errFd: I32 = trust { cOpenWriteOnly(sliceAsPtr(cErrPath.view()), flags) }
+        if errFd >= 0 {
+            let _ = trust { cDup2(errFd, 2) }
+            let _ = trust { cClose(errFd) }
+        }
+        var lljit = nullPtr::<U8>()
+        let jErr: CPointer<U8> = trust {
+            llvmOrcCreateLLJIT(addressOfMut::<CPointer<U8>>(mut lljit), nullPtr::<U8>())
+        }
+        if !isNull::<U8>(jErr) || isNull::<U8>(lljit) {
+            trust { cRawExit(123) }
+        }
+        let jd: CPointer<U8> = trust { llvmOrcLLJITGetMainJITDylib(lljit) }
+        let prefix: U8 = trust { llvmOrcLLJITGetGlobalPrefix(lljit) }
+        var gen = nullPtr::<U8>()
+        let gErr: CPointer<U8> = trust {
+            llvmOrcCreateDynamicLibrarySearchGeneratorForProcess(
+                addressOfMut::<CPointer<U8>>(mut gen),
+                prefix,
+                nullPtr::<U8>(),
+                nullPtr::<U8>(),
+            )
+        }
+        if !isNull::<U8>(gErr) || isNull::<U8>(gen) {
+            trust { cRawExit(123) }
+        }
+        trust { llvmOrcJITDylibAddGenerator(jd, gen) }
+        let memBuf: CPointer<U8> = trust {
+            llvmCreateMemoryBufferWithMemoryRangeCopy(
+                sliceAsPtr(objBytes),
+                objBytes.len(),
+                sliceAsPtr(cObjName.view()),
+            )
+        }
+        if isNull::<U8>(memBuf) {
+            trust { cRawExit(125) }
+        }
+        let addErr: CPointer<U8> = trust { llvmOrcLLJITAddObjectFile(lljit, jd, memBuf) }
+        if !isNull::<U8>(addErr) {
+            trust { cRawExit(125) }
+        }
+        var mainAddr: U64 = 0u64
+        let lookErr: CPointer<U8> = trust {
+            llvmOrcLLJITLookup(lljit, addressOfMut::<U64>(mut mainAddr), sliceAsPtr(cMainName.view()))
+        }
+        if !isNull::<U8>(lookErr) || mainAddr == 0u64 {
+            trust { cRawExit(124) }
+        }
+        let argvPtr: CConstPointer<CConstPointer<U8>> = trust {
+            sliceAsPtr::<CConstPointer<U8>>(argvPtrs.view())
+        }
+        let rc: I32 = trust {
+            var slot = JitCallbackSlot { callback: ptrFromAddr::<U8>(mainAddr as USize) }
+            let vtable = ptrCast::<JitCallbackSlot, U8>(addressOfMut::<JitCallbackSlot>(mut slot))
+            let pair = JitCallbackPair {
+                data: ptrFromAddr::<U8>(argBufs.len()),
+                vtable: vtable,
+            }
+            let invoker = pair as dyn JitMainInvoker
+            invoker.invokeJitMain(argvPtr)
+        }
+        trust { cRawExit(rc) }
+    }
+
     var rawStatus: I32 = 0
     let _ = trust { cWaitPid(pid, addressOfMut::<I32>(mut rawStatus), 0) }
     let sigBits = rawStatus & 127
