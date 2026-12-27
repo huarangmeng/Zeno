@@ -645,12 +645,21 @@ build_standalone_cli() {
         cd "$ROOT"
         ZENO_DEBUG_DEV_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
             ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+            --jobs "$SPEC_JOBS" \
             --cache-dir "$cache" -o "$output"
     )
 }
 
-echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN"
+LOGS_DIR="$STAGES_PATH/logs"
+mkdir -p "$LOGS_DIR"
+
+# Overlap runtime symbol/smoke verification with standalone CLI build since RT2_LIB is already ready.
+(bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
+PID_RT=$!
+
+echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
 if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE"; then
+    wait "$PID_RT" || true
     echo "FAIL: 独立 Zeno CLI 构建失败" >&2
     exit 1
 fi
@@ -663,11 +672,6 @@ if [[ "$BUILT_ZENO3" -eq 1 ]]; then
 fi
 check_zero_cpp_linkage "$CLI2_BIN" "cli2"
 
-LOGS_DIR="$STAGES_PATH/logs"
-mkdir -p "$LOGS_DIR"
-
-(bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
-PID_RT=$!
 (ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$CLI2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
 PID_FFI=$!
 (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG") >"$LOGS_DIR/compiler_test.log" 2>&1 &

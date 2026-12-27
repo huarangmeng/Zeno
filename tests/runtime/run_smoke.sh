@@ -117,6 +117,7 @@ EXPECTED_SYMBOLS=(
     runtime.net.socketPollSendTo
     runtime.net.socketPollUnixAccept
     runtime.net.socketPollWrite
+    runtime.net.socketPollWriteVectored
     runtime.net.socketRead
     runtime.net.socketRecvFrom
     runtime.net.socketRelease
@@ -256,14 +257,34 @@ else
     EXE_SUFFIX=""
 fi
 
-for suite in $SUITES task_fairness_bench poll_pipe_bench; do
-    echo "==> 编译并运行运行时测试: $suite"
-    "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$suite.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/$suite$EXE_SUFFIX"
+ALL_SUITES=($SUITES task_fairness_bench poll_pipe_bench)
+COMPILE_TARGETS=("${ALL_SUITES[@]}")
+if [[ "$IS_WINDOWS" -eq 0 ]]; then
+    COMPILE_TARGETS+=(clock_fault_smoke io_fault_smoke)
+fi
+
+echo "==> 并行编译 ${#COMPILE_TARGETS[@]} 个纯 Zeno 运行时烟雾/基准测试"
+COMPILE_PIDS=()
+for target in "${COMPILE_TARGETS[@]}"; do
+    "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$target.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/$target$EXE_SUFFIX" &
+    COMPILE_PIDS+=($!)
+done
+COMPILE_FAIL=0
+for idx in "${!COMPILE_PIDS[@]}"; do
+    if ! wait "${COMPILE_PIDS[$idx]}"; then
+        echo "FAIL: 编译运行时测试失败: ${COMPILE_TARGETS[$idx]}" >&2
+        COMPILE_FAIL=1
+    fi
+done
+if [[ "$COMPILE_FAIL" -ne 0 ]]; then
+    exit 1
+fi
+
+for suite in "${ALL_SUITES[@]}"; do
+    echo "==> 运行运行时测试: $suite"
     "$BUILD_DIR/$suite$EXE_SUFFIX"
     if [[ "$suite" == "host_os_smoke" ]]; then
-        "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/clock_fault_smoke.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/clock_fault_smoke"
         "$BUILD_DIR/clock_fault_smoke"
-        "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/io_fault_smoke.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/io_fault_smoke"
         "$BUILD_DIR/io_fault_smoke"
     fi
     echo "PASS: $suite"

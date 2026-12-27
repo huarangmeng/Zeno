@@ -189,6 +189,24 @@ def resolve_executable(spec: str) -> tuple[Optional[str], Optional[str]]:
     return None, f"找不到编译器: {spec}"
 
 
+def terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def run_command(
     argv: Sequence[str],
     cwd: Path,
@@ -196,33 +214,12 @@ def run_command(
 ) -> ProcessResult:
     started = time.monotonic()
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             list(argv),
             cwd=str(cwd),
             env=getattr(CASE_ENV, "env", None),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False,
-        )
-        elapsed = int((time.monotonic() - started) * 1000)
-        return ProcessResult(
-            argv=list(argv),
-            returncode=completed.returncode,
-            stdout=completed.stdout or b"",
-            stderr=completed.stderr or b"",
-            duration_ms=elapsed,
-        )
-    except subprocess.TimeoutExpired as exc:
-        elapsed = int((time.monotonic() - started) * 1000)
-        return ProcessResult(
-            argv=list(argv),
-            returncode=None,
-            stdout=exc.stdout or b"",
-            stderr=exc.stderr or b"",
-            timed_out=True,
-            error=f"超时（{timeout:g}s）",
-            duration_ms=elapsed,
         )
     except OSError as exc:
         elapsed = int((time.monotonic() - started) * 1000)
@@ -231,6 +228,32 @@ def run_command(
             returncode=None,
             timed_out=False,
             error=f"无法执行命令: {exc}",
+            duration_ms=elapsed,
+        )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        elapsed = int((time.monotonic() - started) * 1000)
+        return ProcessResult(
+            argv=list(argv),
+            returncode=proc.returncode,
+            stdout=stdout or b"",
+            stderr=stderr or b"",
+            duration_ms=elapsed,
+        )
+    except subprocess.TimeoutExpired:
+        terminate_process_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = b"", b""
+        elapsed = int((time.monotonic() - started) * 1000)
+        return ProcessResult(
+            argv=list(argv),
+            returncode=None,
+            stdout=stdout or b"",
+            stderr=stderr or b"",
+            timed_out=True,
+            error=f"超时（{timeout:g}s）",
             duration_ms=elapsed,
         )
 
@@ -1450,12 +1473,20 @@ def run_suite(
         for index, case in group:
             # Compiler generations and concurrent cases must never publish
             # into one incremental cache at the same time.
-            with tempfile.TemporaryDirectory(prefix="case-", dir=cache_root) as cache:
-                CASE_ENV.env = {**os.environ, "ZENO_CACHE_DIR": cache}
-                try:
-                    results.append((index, execute_case(compiler, case, timeout, root)))
-                finally:
-                    del CASE_ENV.env
+            cache = tempfile.mkdtemp(prefix="case-", dir=cache_root)
+            CASE_ENV.env = {**os.environ, "ZENO_CACHE_DIR": cache}
+            try:
+                results.append((index, execute_case(compiler, case, timeout, root)))
+            finally:
+                del CASE_ENV.env
+                for _ in range(3):
+                    try:
+                        shutil.rmtree(cache)
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    shutil.rmtree(cache, ignore_errors=True)
         return results
 
     # Start the expensive package suites first so smaller cases can fill
