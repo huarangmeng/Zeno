@@ -1,0 +1,1142 @@
+//! Shared POSIX socket, options, synchronous poll fallback, and DNS (`NetBackend`).
+@!Os(Darwin, Linux)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, isNullConst, nullConstPtr, nullPtr, ptrAdd, ptrAsConst, ptrByteAdd,
+    ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite, ptrWriteBytes,
+}
+
+use runtime.sys.error.{isInterruptedError, lastError}
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.NetBackend
+use runtime.sys.pal.posix.abi.pollTimeout
+use runtime.sys.pal.posix.abiTypes.PosixPollFd
+use runtime.sys.pal.posix.cpath.{encodePosixPath, freeEncodedPath, zeroPathScratch}
+use runtime.sys.pal.posix.io.{decodePosixHandle, encodePosixHandle}
+use runtime.sys.pal.posix.netContract.PosixNetAbi
+use runtime.sys.status.{
+    statusClosed, statusHostResolutionFailed, statusInvalidArgument, statusOk, statusOutOfMemory,
+    statusSystemError, statusTimedOut, statusUnsupported, statusWouldBlock,
+}
+use runtime.sys.time.monotonicNanos
+use runtime.sys.types.{
+    RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+}
+use runtime.sys.util.{cStringLength, copyToHostBuffer, zeroHostBuffer}
+
+@Os(Darwin)
+use runtime.sys.pal.darwin.net.OsPosixNet
+@Os(Linux)
+use runtime.sys.pal.linux.net.OsPosixNet
+
+@Export("close")
+trust extern "C" fun cNetClose(fd: I32) -> I32
+
+@Export("bind")
+trust extern "C" fun cBind(fd: I32, addr: CConstPointer<U8>, addrLen: U32) -> I32
+
+@Export("listen")
+trust extern "C" fun cListen(fd: I32, backlog: I32) -> I32
+
+@Export("connect")
+trust extern "C" fun cConnect(fd: I32, addr: CConstPointer<U8>, addrLen: U32) -> I32
+
+@Export("shutdown")
+trust extern "C" fun cShutdown(fd: I32, how: I32) -> I32
+
+@Export("recv")
+trust extern "C" fun cRecv(fd: I32, buf: CPointer<U8>, len: USize, flags: I32) -> ISize
+
+@Export("send")
+trust extern "C" fun cSend(fd: I32, buf: CConstPointer<U8>, len: USize, flags: I32) -> ISize
+
+@Export("writev")
+trust extern "C" fun cWritev(fd: I32, iov: CConstPointer<RuntimeIoVec>, iovcnt: I32) -> ISize
+
+@Export("recvfrom")
+trust extern "C" fun cRecvFrom(
+    fd: I32,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: I32,
+    srcAddr: CPointer<U8>,
+    addrLen: CPointer<U32>,
+) -> ISize
+
+@Export("sendto")
+trust extern "C" fun cSendTo(
+    fd: I32,
+    buf: CConstPointer<U8>,
+    len: USize,
+    flags: I32,
+    dstAddr: CConstPointer<U8>,
+    addrLen: U32,
+) -> ISize
+
+@Export("getsockname")
+trust extern "C" fun cGetsockname(fd: I32, addr: CPointer<U8>, addrLen: CPointer<U32>) -> I32
+
+@Export("getpeername")
+trust extern "C" fun cGetpeername(fd: I32, addr: CPointer<U8>, addrLen: CPointer<U32>) -> I32
+
+@Export("setsockopt")
+trust extern "C" fun cSetsockopt(
+    fd: I32,
+    level: I32,
+    optname: I32,
+    optval: CConstPointer<U8>,
+    optlen: U32,
+) -> I32
+
+@Export("getsockopt")
+trust extern "C" fun cGetsockopt(
+    fd: I32,
+    level: I32,
+    optname: I32,
+    optval: CPointer<U8>,
+    optlen: CPointer<U32>,
+) -> I32
+
+@Export("getaddrinfo")
+trust extern "C" fun cGetaddrinfo(
+    node: CConstPointer<U8>,
+    service: CConstPointer<U8>,
+    hints: CConstPointer<U8>,
+    res: CPointer<CPointer<U8>>,
+) -> I32
+
+@Export("freeaddrinfo")
+trust extern "C" fun cFreeaddrinfo(res: CPointer<U8>)
+
+@Layout(C)
+copy struct PosixLinger {
+    onoff: I32
+    linger: I32
+}
+
+fun zeroAddrStorage() -> Array<U64, 16> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fun pollMillisFromNanos(nanos: U64) -> I32 {
+    if nanos == 18446744073709551615u64 {
+        return -1
+    }
+    let millis = nanos / 1000000u64 + (if nanos % 1000000u64 == 0u64 { 0u64 } else { 1u64 })
+    if millis > 2147483647u64 {
+        return 2147483647
+    }
+    return I32.truncate(millis)
+}
+
+fun formatPortCString(port: U16, mut buf: Array<U8, 8>) {
+    var v = port as U32
+    var tmp: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    var count: USize = 0
+    loop {
+        tmp[count] = 48u8 +% U8.truncate(v % 10u32)
+        v /= 10u32
+        count +%= 1
+        if v == 0u32 {
+            break
+        }
+    }
+    var i: USize = 0
+    while i < count {
+        buf[i] = tmp[count -% 1 -% i]
+        i +%= 1
+    }
+    buf[count] = 0u8
+}
+
+/// POSIX implementation of `NetBackend`.
+pkg copy struct OsNet {}
+
+impl NetBackend for OsNet {
+    fun initNetwork() -> I32 {
+        return statusOk
+    }
+
+    fun createSocket(family: U32, kind: U32, outSocket: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outSocket) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<U64>(outSocket, 0u64) }
+        var domain: I32 = 0
+        if family == 4u32 {
+            domain = OsPosixNet.afInet()
+        } else if family == 6u32 {
+            domain = OsPosixNet.afInet6()
+        } else {
+            return statusInvalidArgument
+        }
+        var sockType: I32 = 0
+        if kind == 1u32 || kind == 2u32 {
+            sockType = OsPosixNet.sockStream()
+        } else if kind == 3u32 {
+            sockType = OsPosixNet.sockDgram()
+        } else {
+            return statusInvalidArgument
+        }
+        let fd = OsPosixNet.openNonblockingSocket(domain, sockType, 0)
+        if fd < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        trust { ptrWrite::<U64>(outSocket, encodePosixHandle(fd)) }
+        return statusOk
+    }
+
+    fun createUnixSocket(kind: U32, outSocket: CPointer<U64>) -> I32 {
+        let _ = kind
+        if isNull::<U64>(outSocket) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<U64>(outSocket, 0u64) }
+        let fd = OsPosixNet.openNonblockingSocket(OsPosixNet.afUnix(), OsPosixNet.sockStream(), 0)
+        if fd < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        trust { ptrWrite::<U64>(outSocket, encodePosixHandle(fd)) }
+        return statusOk
+    }
+
+    fun createSocketPair(outFirst: CPointer<U64>, outSecond: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outFirst) || isNull::<U64>(outSecond) {
+            return statusInvalidArgument
+        }
+        trust {
+            ptrWrite::<U64>(outFirst, 0u64)
+            ptrWrite::<U64>(outSecond, 0u64)
+        }
+        var fds: Array<I32, 2> = [-1, -1]
+        let rc = OsPosixNet.openNonblockingSocketPair(
+            OsPosixNet.afUnix(),
+            OsPosixNet.sockStream(),
+            addressOfMut::<I32>(mut fds[0]),
+        )
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        trust {
+            ptrWrite::<U64>(outFirst, encodePosixHandle(fds[0]))
+            ptrWrite::<U64>(outSecond, encodePosixHandle(fds[1]))
+        }
+        return statusOk
+    }
+
+    fun closeSocket(socket: U64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust { cNetClose(fd) }
+        if rc != 0 {
+            let err = lastError()
+            if isInterruptedError(err) {
+                return statusOk
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusOk
+    }
+
+    fun bindSocket(socket: U64, addr: CConstPointer<RuntimeNetAddr>) -> I32 {
+        if socket == 0u64 || isNullConst::<RuntimeNetAddr>(addr) {
+            return statusInvalidArgument
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = OsPosixNet.encodeSockaddr(addr, buf)
+        if len == 0u32 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust { cBind(fd, ptrAsConst(buf), len) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun listenSocket(socket: U64, backlog: U32) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var effectiveBacklog: I32 = 128
+        if backlog > 0u32 {
+            if backlog > 2147483647u32 {
+                effectiveBacklog = 2147483647
+            } else {
+                effectiveBacklog = I32.truncate(backlog)
+            }
+        }
+        let rc: I32 = trust { cListen(fd, effectiveBacklog) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun acceptSocket(
+        socket: U64,
+        outClient: CPointer<U64>,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        if isNull::<U64>(outClient) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<U64>(outClient, 0u64) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        while true {
+            var addrLen: U32 = 128u32
+            let clientFd = OsPosixNet.acceptNonblocking(fd, buf, addressOfMut::<U32>(mut addrLen))
+            if clientFd >= 0 {
+                if !isNull::<RuntimeNetAddr>(outAddr) {
+                    let dec = OsPosixNet.decodeSockaddr(ptrAsConst(buf), outAddr)
+                    if dec != statusOk {
+                        let _ = trust { cNetClose(clientFd) }
+                        return dec
+                    }
+                }
+                trust { ptrWrite::<U64>(outClient, encodePosixHandle(clientFd)) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun connectSocket(socket: U64, addr: CConstPointer<RuntimeNetAddr>) -> I32 {
+        if socket == 0u64 || isNullConst::<RuntimeNetAddr>(addr) {
+            return statusInvalidArgument
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = OsPosixNet.encodeSockaddr(addr, buf)
+        if len == 0u32 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        while true {
+            let rc: I32 = trust { cConnect(fd, ptrAsConst(buf), len) }
+            if rc == 0 {
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun checkConnectComplete(socket: U64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var errVal: I32 = 0
+        var optLen: U32 = 4u32
+        let rc: I32 = trust {
+            cGetsockopt(
+                fd,
+                OsPosixNet.solSocket(),
+                OsPosixNet.soError(),
+                ptrCast::<I32, U8>(addressOfMut::<I32>(mut errVal)),
+                addressOfMut::<U32>(mut optLen),
+            )
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        if errVal == 0 {
+            return statusOk
+        }
+        return OsPosixNet.socketStatusFromErrno(errVal)
+    }
+
+    fun shutdownSocket(socket: U64, how: I32) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if how < 0 || how > 2 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust { cShutdown(fd, how) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun recvSocket(
+        socket: U64,
+        buf: CPointer<U8>,
+        len: USize,
+        flags: U32,
+        outRead: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outRead) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outRead, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len == 0 {
+            return statusOk
+        }
+        if isNull::<U8>(buf) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let nativeFlags: I32 = if (flags & 1u32) != 0u32 { OsPosixNet.msgPeek() } else { 0 }
+        while true {
+            let n: ISize = trust { cRecv(fd, buf, len, nativeFlags) }
+            if n >= 0 {
+                trust { ptrWrite::<USize>(outRead, n as USize) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun sendSocket(
+        socket: U64,
+        data: CConstPointer<U8>,
+        len: USize,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len == 0 {
+            return statusOk
+        }
+        if isNullConst::<U8>(data) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let flags = OsPosixNet.sendFlags()
+        while true {
+            let n: ISize = trust { cSend(fd, data, len, flags) }
+            if n >= 0 {
+                trust { ptrWrite::<USize>(outWritten, n as USize) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun writeVectoredSocket(
+        socket: U64,
+        iov: CConstPointer<RuntimeIoVec>,
+        iovCount: USize,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if iovCount == 0 {
+            return statusOk
+        }
+        if isNullConst::<RuntimeIoVec>(iov) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        var cnt: I32 = 16
+        if iovCount < 16 {
+            cnt = I32.truncate(iovCount)
+        }
+        while true {
+            let n: ISize = trust { cWritev(fd, iov, cnt) }
+            if n >= 0 {
+                trust { ptrWrite::<USize>(outWritten, n as USize) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun recvFromSocket(
+        socket: U64,
+        buf: CPointer<U8>,
+        len: USize,
+        flags: U32,
+        outRead: CPointer<USize>,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        if isNull::<USize>(outRead) || isNull::<RuntimeNetAddr>(outAddr) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outRead, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len != 0 && isNull::<U8>(buf) {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let nativeFlags: I32 = if (flags & 1u32) != 0u32 { OsPosixNet.msgPeek() } else { 0 }
+        var storage = zeroAddrStorage()
+        let addrBuf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        while true {
+            var addrLen: U32 = 128u32
+            let n: ISize = trust {
+                cRecvFrom(fd, buf, len, nativeFlags, addrBuf, addressOfMut::<U32>(mut addrLen))
+            }
+            if n >= 0 {
+                let dec = OsPosixNet.decodeSockaddr(ptrAsConst(addrBuf), outAddr)
+                if dec != statusOk {
+                    return dec
+                }
+                trust { ptrWrite::<USize>(outRead, n as USize) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun sendToSocket(
+        socket: U64,
+        data: CConstPointer<U8>,
+        len: USize,
+        target: CConstPointer<RuntimeNetAddr>,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) || isNullConst::<RuntimeNetAddr>(target) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len != 0 && isNullConst::<U8>(data) {
+            return statusInvalidArgument
+        }
+        var storage = zeroAddrStorage()
+        let addrBuf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let addrLen = OsPosixNet.encodeSockaddr(target, addrBuf)
+        if addrLen == 0u32 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let flags = OsPosixNet.sendFlags()
+        while true {
+            let n: ISize = trust { cSendTo(fd, data, len, flags, ptrAsConst(addrBuf), addrLen) }
+            if n >= 0 {
+                trust { ptrWrite::<USize>(outWritten, n as USize) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun localAddrSocket(socket: U64, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        if isNull::<RuntimeNetAddr>(outAddr) {
+            return statusInvalidArgument
+        }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: U32 = 128u32
+        let rc: I32 = trust { cGetsockname(fd, buf, addressOfMut::<U32>(mut addrLen)) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return OsPosixNet.decodeSockaddr(ptrAsConst(buf), outAddr)
+    }
+
+    fun peerAddrSocket(socket: U64, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        if isNull::<RuntimeNetAddr>(outAddr) {
+            return statusInvalidArgument
+        }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: U32 = 128u32
+        let rc: I32 = trust { cGetpeername(fd, buf, addressOfMut::<U32>(mut addrLen)) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return OsPosixNet.decodeSockaddr(ptrAsConst(buf), outAddr)
+    }
+
+    fun unixBindSocket(socket: U64, path: RuntimeBytes) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        var scratch: Array<U8, 256> = zeroPathScratch
+        let encoded = encodePosixPath(path, addressOfMut::<U8>(mut scratch[0]))
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = OsPosixNet.encodeUnixSockaddr(ptrAsConst(encoded.data), path.length, buf)
+        freeEncodedPath(encoded)
+        if len == 0u32 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust { cBind(fd, ptrAsConst(buf), len) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun unixConnectSocket(socket: U64, path: RuntimeBytes) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        var scratch: Array<U8, 256> = zeroPathScratch
+        let encoded = encodePosixPath(path, addressOfMut::<U8>(mut scratch[0]))
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = OsPosixNet.encodeUnixSockaddr(ptrAsConst(encoded.data), path.length, buf)
+        freeEncodedPath(encoded)
+        if len == 0u32 {
+            return statusInvalidArgument
+        }
+        let fd = decodePosixHandle(socket)
+        while true {
+            let rc: I32 = trust { cConnect(fd, ptrAsConst(buf), len) }
+            if rc == 0 {
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun unixAcceptSocket(socket: U64, outClient: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outClient) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<U64>(outClient, 0u64) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        while true {
+            var addrLen: U32 = 128u32
+            let clientFd = OsPosixNet.acceptNonblocking(fd, buf, addressOfMut::<U32>(mut addrLen))
+            if clientFd >= 0 {
+                trust { ptrWrite::<U64>(outClient, encodePosixHandle(clientFd)) }
+                return statusOk
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun unixLocalAddr(socket: U64, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+        if isNull::<RuntimeHostBuffer>(outPath) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<RuntimeHostBuffer>(outPath, zeroHostBuffer()) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: U32 = 128u32
+        let rc: I32 = trust { cGetsockname(fd, buf, addressOfMut::<U32>(mut addrLen)) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        let offset = OsPosixNet.unixSockaddrPathOffset()
+        if (addrLen as USize) <= offset {
+            return copyToHostBuffer(nullConstPtr::<U8>(), 0, outPath)
+        }
+        let pathPtr: CConstPointer<U8> = trust { ptrAsConst(ptrByteAdd(buf, offset as ISize)) }
+        let maxLen = (addrLen as USize) -% offset
+        var len = cStringLength(pathPtr)
+        if len > maxLen {
+            len = maxLen
+        }
+        return copyToHostBuffer(pathPtr, len, outPath)
+    }
+
+    fun unixPeerAddr(socket: U64, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+        if isNull::<RuntimeHostBuffer>(outPath) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<RuntimeHostBuffer>(outPath, zeroHostBuffer()) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: U32 = 128u32
+        let rc: I32 = trust { cGetpeername(fd, buf, addressOfMut::<U32>(mut addrLen)) }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        let offset = OsPosixNet.unixSockaddrPathOffset()
+        if (addrLen as USize) <= offset {
+            return copyToHostBuffer(nullConstPtr::<U8>(), 0, outPath)
+        }
+        let pathPtr: CConstPointer<U8> = trust { ptrAsConst(ptrByteAdd(buf, offset as ISize)) }
+        let maxLen = (addrLen as USize) -% offset
+        var len = cStringLength(pathPtr)
+        if len > maxLen {
+            len = maxLen
+        }
+        return copyToHostBuffer(pathPtr, len, outPath)
+    }
+
+    fun setSocketOption(socket: U64, optionId: I32, value: I64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        if optionId == 15 {
+            var lingerVal = PosixLinger {
+                onoff: if value >= 0 { 1 } else { 0 },
+                linger: if value >= 0 { I32.truncate(value) } else { 0 },
+            }
+            let rc: I32 = trust {
+                cSetsockopt(
+                    fd,
+                    OsPosixNet.solSocket(),
+                    OsPosixNet.soLinger(),
+                    ptrAsConst(ptrCast::<PosixLinger, U8>(addressOfMut::<PosixLinger>(mut lingerVal))),
+                    8u32,
+                )
+            }
+            if rc != 0 {
+                return OsPosixNet.socketStatusFromErrno(lastError())
+            }
+            return statusOk
+        }
+        var lvl: I32 = 0
+        var name: I32 = 0
+        if !OsPosixNet.mapSocketOption(optionId, addressOfMut::<I32>(mut lvl), addressOfMut::<I32>(mut name)) {
+            return statusUnsupported
+        }
+        var intVal: I32 = I32.truncate(value)
+        let rc: I32 = trust {
+            cSetsockopt(
+                fd,
+                lvl,
+                name,
+                ptrAsConst(ptrCast::<I32, U8>(addressOfMut::<I32>(mut intVal))),
+                4u32,
+            )
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun getSocketOption(socket: U64, optionId: I32, outValue: CPointer<I64>) -> I32 {
+        if isNull::<I64>(outValue) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<I64>(outValue, 0i64) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        if optionId == 15 {
+            var lingerVal = PosixLinger { onoff: 0, linger: 0 }
+            var optLen: U32 = 8u32
+            let rc: I32 = trust {
+                cGetsockopt(
+                    fd,
+                    OsPosixNet.solSocket(),
+                    OsPosixNet.soLinger(),
+                    ptrCast::<PosixLinger, U8>(addressOfMut::<PosixLinger>(mut lingerVal)),
+                    addressOfMut::<U32>(mut optLen),
+                )
+            }
+            if rc != 0 {
+                return OsPosixNet.socketStatusFromErrno(lastError())
+            }
+            let res: I64 = if lingerVal.onoff != 0 { lingerVal.linger as I64 } else { -1i64 }
+            trust { ptrWrite::<I64>(outValue, res) }
+            return statusOk
+        }
+        var lvl: I32 = 0
+        var name: I32 = 0
+        if !OsPosixNet.mapSocketOption(optionId, addressOfMut::<I32>(mut lvl), addressOfMut::<I32>(mut name)) {
+            return statusUnsupported
+        }
+        var intVal: I32 = 0
+        var optLen: U32 = 4u32
+        let rc: I32 = trust {
+            cGetsockopt(
+                fd,
+                lvl,
+                name,
+                ptrCast::<I32, U8>(addressOfMut::<I32>(mut intVal)),
+                addressOfMut::<U32>(mut optLen),
+            )
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        trust { ptrWrite::<I64>(outValue, intVal as I64) }
+        return statusOk
+    }
+
+    fun takeSocketError(socket: U64, outErrorStatus: CPointer<I32>) -> I32 {
+        if isNull::<I32>(outErrorStatus) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<I32>(outErrorStatus, statusOk) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        var errVal: I32 = 0
+        var optLen: U32 = 4u32
+        let rc: I32 = trust {
+            cGetsockopt(
+                fd,
+                OsPosixNet.solSocket(),
+                OsPosixNet.soError(),
+                ptrCast::<I32, U8>(addressOfMut::<I32>(mut errVal)),
+                addressOfMut::<U32>(mut optLen),
+            )
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        if errVal != 0 {
+            trust { ptrWrite::<I32>(outErrorStatus, OsPosixNet.socketStatusFromErrno(errVal)) }
+        }
+        return statusOk
+    }
+
+    fun joinMulticastV4(socket: U64, multiAddr: CConstPointer<U8>, ifaceAddr: CConstPointer<U8>) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) || isNullConst::<U8>(ifaceAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        trust {
+            ptrCopyNonOverlapping::<U8>(multiAddr, addressOfMut::<U8>(mut mreq[0]), 4)
+            ptrCopyNonOverlapping::<U8>(ifaceAddr, addressOfMut::<U8>(mut mreq[4]), 4)
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust {
+            cSetsockopt(
+                fd,
+                OsPosixNet.ipprotoIp(),
+                OsPosixNet.ipAddMembership(),
+                ptrAsConst(addressOfMut::<U8>(mut mreq[0])),
+                8u32,
+            )
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun leaveMulticastV4(socket: U64, multiAddr: CConstPointer<U8>, ifaceAddr: CConstPointer<U8>) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) || isNullConst::<U8>(ifaceAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        trust {
+            ptrCopyNonOverlapping::<U8>(multiAddr, addressOfMut::<U8>(mut mreq[0]), 4)
+            ptrCopyNonOverlapping::<U8>(ifaceAddr, addressOfMut::<U8>(mut mreq[4]), 4)
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust {
+            cSetsockopt(
+                fd,
+                OsPosixNet.ipprotoIp(),
+                OsPosixNet.ipDropMembership(),
+                ptrAsConst(addressOfMut::<U8>(mut mreq[0])),
+                8u32,
+            )
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun joinMulticastV6(socket: U64, multiAddr: CConstPointer<U8>, ifaceIndex: U32) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U32, 5> = [0, 0, 0, 0, ifaceIndex]
+        let ptr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut mreq[0])) }
+        trust {
+            ptrCopyNonOverlapping::<U8>(multiAddr, ptr, 16)
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust {
+            cSetsockopt(fd, OsPosixNet.ipprotoIpv6(), OsPosixNet.ipv6JoinGroup(), ptrAsConst(ptr), 20u32)
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun leaveMulticastV6(socket: U64, multiAddr: CConstPointer<U8>, ifaceIndex: U32) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U32, 5> = [0, 0, 0, 0, ifaceIndex]
+        let ptr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut mreq[0])) }
+        trust {
+            ptrCopyNonOverlapping::<U8>(multiAddr, ptr, 16)
+        }
+        let fd = decodePosixHandle(socket)
+        let rc: I32 = trust {
+            cSetsockopt(fd, OsPosixNet.ipprotoIpv6(), OsPosixNet.ipv6LeaveGroup(), ptrAsConst(ptr), 20u32)
+        }
+        if rc != 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun waitSocketReady(socket: U64, forWrite: Bool, timeoutNanos: U64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let fd = decodePosixHandle(socket)
+        let infinite = timeoutNanos == 18446744073709551615u64
+        var start: U64 = 0u64
+        if !infinite && timeoutNanos != 0u64 {
+            let st = monotonicNanos(addressOfMut::<U64>(mut start))
+            if st != statusOk {
+                return st
+            }
+        }
+        while true {
+            var remaining = timeoutNanos
+            if !infinite && timeoutNanos != 0u64 {
+                var now: U64 = 0u64
+                let st = monotonicNanos(addressOfMut::<U64>(mut now))
+                if st != statusOk {
+                    return st
+                }
+                let elapsed = now -% start
+                if elapsed >= timeoutNanos {
+                    return statusTimedOut
+                }
+                remaining = timeoutNanos -% elapsed
+            }
+            var pfd = PosixPollFd {
+                fd: fd,
+                events: if forWrite { 4i16 } else { 1i16 },
+                revents: 0i16,
+            }
+            let rc = pollTimeout(addressOfMut::<PosixPollFd>(mut pfd), 1, pollMillisFromNanos(remaining))
+            if rc > 0 {
+                return statusOk
+            }
+            if rc == 0 {
+                return statusTimedOut
+            }
+            let err = lastError()
+            if isInterruptedError(err) {
+                continue
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusSystemError
+    }
+
+    fun resolveHost(host: RuntimeBytes, port: U16, outList: CPointer<RuntimeDnsAddrList>) -> I32 {
+        if isNull::<RuntimeDnsAddrList>(outList) {
+            return statusInvalidArgument
+        }
+        trust {
+            ptrWrite::<RuntimeDnsAddrList>(outList, RuntimeDnsAddrList {
+                addrs: nullPtr::<RuntimeNetAddr>(),
+                count: 0,
+            })
+        }
+        if host.length == 0 {
+            return statusInvalidArgument
+        }
+        var scratch: Array<U8, 256> = zeroPathScratch
+        let encoded = encodePosixPath(host, addressOfMut::<U8>(mut scratch[0]))
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        var portBuf: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        formatPortCString(port, mut portBuf)
+
+        var hints: Array<U64, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        let hintsPtr: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut hints[0])) }
+        trust {
+            ptrWriteBytes(hintsPtr, 0, OsPosixNet.addrInfoSize())
+            // ai_socktype at offset 8: SOCK_STREAM filters duplicate stream/dgram entries.
+            ptrWrite::<I32>(ptrCast::<U8, I32>(ptrByteAdd(hintsPtr, 8)), OsPosixNet.sockStream())
+        }
+        var head = nullPtr::<U8>()
+        let gai: I32 = trust {
+            cGetaddrinfo(
+                ptrAsConst(encoded.data),
+                ptrAsConst(addressOfMut::<U8>(mut portBuf[0])),
+                ptrAsConst(hintsPtr),
+                addressOfMut::<CPointer<U8>>(mut head),
+            )
+        }
+        freeEncodedPath(encoded)
+        if gai != 0 {
+            return statusHostResolutionFailed
+        }
+
+        // First pass: count IPv4/IPv6 entries.
+        var count: USize = 0
+        var cur = head
+        while !isNull::<U8>(cur) {
+            var fam: I32 = 0
+            var alen: U32 = 0
+            var ap = nullPtr::<U8>()
+            var nxt = nullPtr::<U8>()
+            OsPosixNet.readAddrInfo(
+                ptrAsConst(cur),
+                addressOfMut::<I32>(mut fam),
+                addressOfMut::<U32>(mut alen),
+                addressOfMut::<CPointer<U8>>(mut ap),
+                addressOfMut::<CPointer<U8>>(mut nxt),
+            )
+            if (fam == OsPosixNet.afInet() || fam == OsPosixNet.afInet6()) && !isNull::<U8>(ap) {
+                count +%= 1
+            }
+            cur = nxt
+        }
+        if count == 0 {
+            if !isNull::<U8>(head) {
+                trust { cFreeaddrinfo(head) }
+            }
+            return statusHostResolutionFailed
+        }
+        let arrMem = allocBytes(count *% 28)
+        if isNull::<U8>(arrMem) {
+            if !isNull::<U8>(head) {
+                trust { cFreeaddrinfo(head) }
+            }
+            return statusOutOfMemory
+        }
+        let outArr: CPointer<RuntimeNetAddr> = trust { ptrCast::<U8, RuntimeNetAddr>(arrMem) }
+        var written: USize = 0
+        cur = head
+        while !isNull::<U8>(cur) && written < count {
+            var fam: I32 = 0
+            var alen: U32 = 0
+            var ap = nullPtr::<U8>()
+            var nxt = nullPtr::<U8>()
+            OsPosixNet.readAddrInfo(
+                ptrAsConst(cur),
+                addressOfMut::<I32>(mut fam),
+                addressOfMut::<U32>(mut alen),
+                addressOfMut::<CPointer<U8>>(mut ap),
+                addressOfMut::<CPointer<U8>>(mut nxt),
+            )
+            if (fam == OsPosixNet.afInet() || fam == OsPosixNet.afInet6()) && !isNull::<U8>(ap) {
+                var parsed = RuntimeNetAddr {
+                    family: 0u16,
+                    port: 0u16,
+                    flowInfo: 0u32,
+                    scopeId: 0u32,
+                    addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                }
+                if OsPosixNet.decodeSockaddr(ptrAsConst(ap), addressOfMut::<RuntimeNetAddr>(mut parsed)) == statusOk {
+                    trust { ptrWrite::<RuntimeNetAddr>(ptrAdd(outArr, written), parsed) }
+                    written +%= 1
+                }
+            }
+            cur = nxt
+        }
+        if !isNull::<U8>(head) {
+            trust { cFreeaddrinfo(head) }
+        }
+        if written == 0 {
+            freeBytes(arrMem)
+            return statusHostResolutionFailed
+        }
+        trust {
+            ptrWrite::<RuntimeDnsAddrList>(outList, RuntimeDnsAddrList {
+                addrs: outArr,
+                count: written,
+            })
+        }
+        return statusOk
+    }
+
+    fun decodeSockaddr(storage: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        return OsPosixNet.decodeSockaddr(storage, outAddr)
+    }
+}

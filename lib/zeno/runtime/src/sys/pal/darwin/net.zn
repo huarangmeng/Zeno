@@ -1,0 +1,831 @@
+//! Darwin networking ABI and `kqueue` reactor backend (`PosixNetAbi`, `ReactorBackend`).
+@!Os(Darwin)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAddr, isNull, nullConstPtr, nullPtr, ptrAdd, ptrAddr, ptrAsConst,
+    ptrAsMut, ptrByteAdd, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut,
+    ptrWrite, ptrWriteBytes,
+}
+
+use runtime.sys.error.lastError
+use runtime.sys.pal.contract.{ReactorBackend, ReactorEvent, ReactorHandle}
+use runtime.sys.pal.posix.abi.applyCloseOnExec
+use runtime.sys.pal.posix.abiTypes.PosixTimespec
+use runtime.sys.pal.posix.netContract.PosixNetAbi
+use runtime.sys.status.{
+    statusAddrInUse, statusAddrNotAvailable, statusAlreadyExists, statusBrokenPipe, statusClosed,
+    statusConnectionAborted, statusConnectionRefused, statusConnectionReset, statusInterrupted,
+    statusInvalidArgument, statusMessageTooLarge, statusNetworkUnreachable, statusNotConnected,
+    statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied, statusSystemError,
+    statusTimedOut, statusUnsupported, statusWouldBlock,
+}
+use runtime.sys.types.RuntimeNetAddr
+
+const evfiltRead: I16 = -1
+const evfiltWrite: I16 = -2
+const evfiltUser: I16 = -10
+
+const evAdd: U16 = 0x0001
+const evDelete: U16 = 0x0002
+const evClear: U16 = 0x0020
+const evError: U16 = 0x4000
+const evEof: U16 = 0x8000
+const noteTrigger: U32 = 0x01000000
+
+const darwinFSetFl: I32 = 4
+const darwinFGetFl: I32 = 3
+const darwinONonblock: I32 = 0x4
+const darwinSoNosigpipe: I32 = 0x1022
+const darwinSolSocket: I32 = 0xFFFF
+
+@Layout(C)
+copy struct DarwinKevent {
+    ident: U64
+    filter: I16
+    flags: U16
+    fflags: U32
+    data: I64
+    udata: CPointer<U8>
+}
+
+@Export("kqueue")
+trust extern "C" fun cKqueue() -> I32
+
+@Export("kevent")
+trust extern "C" fun cKevent(
+    kq: I32,
+    changelist: CConstPointer<DarwinKevent>,
+    nchanges: I32,
+    eventlist: CPointer<DarwinKevent>,
+    nevents: I32,
+    timeout: CConstPointer<PosixTimespec>,
+) -> I32
+
+@Export("socket")
+trust extern "C" fun cSocket(domain: I32, sockType: I32, protocol: I32) -> I32
+
+@Export("socketpair")
+trust extern "C" fun cSocketpair(domain: I32, sockType: I32, protocol: I32, sv: CPointer<I32>) -> I32
+
+@Export("accept")
+trust extern "C" fun cAccept(fd: I32, addr: CPointer<U8>, addrLen: CPointer<U32>) -> I32
+
+@Export("setsockopt")
+trust extern "C" fun cDarwinSetSockOpt(
+    fd: I32,
+    level: I32,
+    optname: I32,
+    optval: CConstPointer<U8>,
+    optlen: U32,
+) -> I32
+
+@Export("close")
+trust extern "C" fun cCloseFd(fd: I32) -> I32
+
+@Export("fcntl")
+trust extern "C" fun cFcntlDarwinNet(
+    fd: I32,
+    command: I32,
+    pad0: I32, pad1: I32, pad2: I32, pad3: I32, pad4: I32, pad5: I32,
+    argument: I32,
+) -> I32
+
+fun setNonblockAndNoSigpipe(fd: I32) -> I32 {
+    if applyCloseOnExec(fd) != statusOk {
+        return statusSystemError
+    }
+    let curFlags: I32 = trust { cFcntlDarwinNet(fd, darwinFGetFl, 0, 0, 0, 0, 0, 0, 0) }
+    if curFlags < 0 {
+        return OsPosixNet.socketStatusFromErrno(lastError())
+    }
+    let setRc: I32 = trust {
+        cFcntlDarwinNet(fd, darwinFSetFl, 0, 0, 0, 0, 0, 0, curFlags | darwinONonblock)
+    }
+    if setRc < 0 {
+        return OsPosixNet.socketStatusFromErrno(lastError())
+    }
+    var one: I32 = 1
+    let _ = trust {
+        cDarwinSetSockOpt(
+            fd,
+            darwinSolSocket,
+            darwinSoNosigpipe,
+            ptrAsConst(ptrCast::<I32, U8>(addressOfMut::<I32>(mut one))),
+            4u32,
+        )
+    }
+    return statusOk
+}
+
+pkg copy struct OsPosixNet {}
+
+impl PosixNetAbi for OsPosixNet {
+    fun socketStatusFromErrno(error: I32) -> I32 {
+        match error {
+            35 => return statusWouldBlock       // EAGAIN / EWOULDBLOCK
+            36 => return statusWouldBlock       // EINPROGRESS
+            37 => return statusWouldBlock       // EALREADY
+            4 => return statusInterrupted       // EINTR
+            9 => return statusClosed            // EBADF
+            32 => return statusBrokenPipe       // EPIPE
+            2 => return statusNotFound          // ENOENT
+            13 | 1 => return statusPermissionDenied // EACCES / EPERM
+            17 | 66 => return statusAlreadyExists   // EEXIST / ENOTEMPTY
+            12 => return statusOutOfMemory      // ENOMEM
+            22 => return statusInvalidArgument  // EINVAL
+            61 => return statusConnectionRefused // ECONNREFUSED
+            54 => return statusConnectionReset  // ECONNRESET
+            53 => return statusConnectionAborted // ECONNABORTED
+            57 => return statusNotConnected     // ENOTCONN
+            48 => return statusAddrInUse        // EADDRINUSE
+            49 => return statusAddrNotAvailable // EADDRNOTAVAIL
+            51 | 65 => return statusNetworkUnreachable // ENETUNREACH / EHOSTUNREACH
+            60 => return statusTimedOut         // ETIMEDOUT
+            40 => return statusMessageTooLarge  // EMSGSIZE
+            47 | 43 | 42 | 102 => return statusUnsupported // EAFNOSUPPORT/EPROTONOSUPPORT/ENOPROTOOPT/EOPNOTSUPP
+            _ => return statusSystemError
+        }
+    }
+
+    fun afInet() -> I32 { return 2 }
+    fun afInet6() -> I32 { return 30 }
+    fun afUnix() -> I32 { return 1 }
+    fun sockStream() -> I32 { return 1 }
+    fun sockDgram() -> I32 { return 2 }
+    fun solSocket() -> I32 { return 0xFFFF }
+    fun ipprotoIp() -> I32 { return 0 }
+    fun ipprotoTcp() -> I32 { return 6 }
+    fun ipprotoIpv6() -> I32 { return 41 }
+    fun msgPeek() -> I32 { return 0x2 }
+    fun sendFlags() -> I32 { return 0 }
+
+    fun openNonblockingSocket(domain: I32, sockType: I32, protocol: I32) -> I32 {
+        let fd: I32 = trust { cSocket(domain, sockType, protocol) }
+        if fd < 0 {
+            return -1
+        }
+        if setNonblockAndNoSigpipe(fd) != statusOk {
+            let _ = trust { cCloseFd(fd) }
+            return -1
+        }
+        return fd
+    }
+
+    fun openNonblockingSocketPair(domain: I32, sockType: I32, fds: CPointer<I32>) -> I32 {
+        let rc: I32 = trust { cSocketpair(domain, sockType, 0, fds) }
+        if rc != 0 {
+            return -1
+        }
+        let fd0: I32 = ptrReadMut::<I32>(fds)
+        let fd1: I32 = ptrReadMut::<I32>(ptrAdd(fds, 1))
+        if setNonblockAndNoSigpipe(fd0) != statusOk || setNonblockAndNoSigpipe(fd1) != statusOk {
+            let _ = trust { cCloseFd(fd0) }
+            let _ = trust { cCloseFd(fd1) }
+            return -1
+        }
+        return 0
+    }
+
+    fun acceptNonblocking(
+        listenFd: I32,
+        addrBuf: CPointer<U8>,
+        addrLenPtr: CPointer<U32>,
+    ) -> I32 {
+        let fd: I32 = trust { cAccept(listenFd, addrBuf, addrLenPtr) }
+        if fd < 0 {
+            return -1
+        }
+        if setNonblockAndNoSigpipe(fd) != statusOk {
+            let _ = trust { cCloseFd(fd) }
+            return -1
+        }
+        return fd
+    }
+
+    @NoAlloc @NoPanic
+    fun encodeSockaddr(addr: CConstPointer<RuntimeNetAddr>, outBuf: CPointer<U8>) -> U32 {
+        let value = ptrRead::<RuntimeNetAddr>(addr)
+        if value.family == 4u16 {
+            trust {
+                ptrWriteBytes(outBuf, 0, 16)
+                ptrWrite::<U8>(outBuf, 16u8) // sin_len
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 1), 2u8) // AF_INET
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 2), U8.truncate(value.port >> 8))
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 3), U8.truncate(value.port))
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 4), value.addr[0])
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 5), value.addr[1])
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 6), value.addr[2])
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 7), value.addr[3])
+            }
+            return 16u32
+        }
+        if value.family == 6u16 {
+            trust {
+                ptrWriteBytes(outBuf, 0, 28)
+                ptrWrite::<U8>(outBuf, 28u8) // sin6_len
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 1), 30u8) // AF_INET6
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 2), U8.truncate(value.port >> 8))
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 3), U8.truncate(value.port))
+                ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(outBuf, 4)), value.flowInfo)
+                var i: ISize = 0
+                while i < 16 {
+                    ptrWrite::<U8>(ptrByteAdd(outBuf, 8 +% i), value.addr[i as USize])
+                    i +%= 1
+                }
+                ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(outBuf, 24)), value.scopeId)
+            }
+            return 28u32
+        }
+        return 0u32
+    }
+
+    @NoAlloc @NoPanic
+    fun decodeSockaddr(buf: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        let familyByte = ptrReadMut::<U8>(ptrFromAddr::<U8>(ptrAddr::<U8>(ptrCast::<U8, U8>(ptrAsMutCompat(buf))) +% 1))
+        let family = familyByte as I32
+        var result = RuntimeNetAddr {
+            family: 0u16,
+            port: 0u16,
+            flowInfo: 0u32,
+            scopeId: 0u32,
+            addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+        if family == 2 {
+            let base = readConstPtrAddr(buf)
+            let pHi = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 2))
+            let pLo = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 3))
+            result.family = 4u16
+            result.port = ((pHi as U16) << 8) | (pLo as U16)
+            var a: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            a[0] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 4))
+            a[1] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 5))
+            a[2] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 6))
+            a[3] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 7))
+            result.addr = a
+            trust { ptrWrite::<RuntimeNetAddr>(outAddr, result) }
+            return statusOk
+        }
+        if family == 30 {
+            let base = readConstPtrAddr(buf)
+            let pHi = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 2))
+            let pLo = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 3))
+            result.family = 6u16
+            result.port = ((pHi as U16) << 8) | (pLo as U16)
+            result.flowInfo = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 4))
+            var a: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            a[0] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 8))
+            a[1] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 9))
+            a[2] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 10))
+            a[3] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 11))
+            a[4] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 12))
+            a[5] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 13))
+            a[6] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 14))
+            a[7] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 15))
+            a[8] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 16))
+            a[9] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 17))
+            a[10] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 18))
+            a[11] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 19))
+            a[12] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 20))
+            a[13] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 21))
+            a[14] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 22))
+            a[15] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 23))
+            result.addr = a
+            result.scopeId = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 24))
+            trust { ptrWrite::<RuntimeNetAddr>(outAddr, result) }
+            return statusOk
+        }
+        return statusUnsupported
+    }
+
+    @NoAlloc @NoPanic
+    fun encodeUnixSockaddr(path: CConstPointer<U8>, pathLen: USize, outBuf: CPointer<U8>) -> U32 {
+        if pathLen == 0 || pathLen >= 104 {
+            return 0u32
+        }
+        trust {
+            ptrWriteBytes(outBuf, 0, 106)
+            ptrWrite::<U8>(outBuf, U8.truncate(2 +% pathLen +% 1)) // sun_len
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 1), 1u8) // AF_UNIX
+            ptrCopyNonOverlapping::<U8>(path, ptrByteAdd(outBuf, 2), pathLen)
+        }
+        return U32.truncate(2 +% pathLen +% 1)
+    }
+
+    @NoAlloc @NoPanic
+    fun unixSockaddrPathOffset() -> USize { return 2 }
+
+    fun unixMaxPathBytes() -> USize { return 103 }
+
+    fun mapSocketOption(
+        optionId: I32,
+        outLevel: CPointer<I32>,
+        outName: CPointer<I32>,
+    ) -> Bool {
+        var lvl: I32 = 0
+        var name: I32 = 0
+        match optionId {
+            1 => {
+                lvl = 6
+                name = 1
+            }
+            2 => {
+                lvl = 0xFFFF
+                name = 0x4
+            }
+            3 => {
+                lvl = 0xFFFF
+                name = 0x200
+            }
+            4 => {
+                lvl = 0xFFFF
+                name = 0x8
+            }
+            5 => {
+                lvl = 0xFFFF
+                name = 0x1002
+            }
+            6 => {
+                lvl = 0xFFFF
+                name = 0x1001
+            }
+            7 => {
+                lvl = 41
+                name = 27
+            }
+            8 => {
+                lvl = 0xFFFF
+                name = 0x20
+            }
+            9 => {
+                lvl = 0
+                name = 4
+            }
+            10 => {
+                lvl = 0
+                name = 11
+            }
+            11 => {
+                lvl = 0
+                name = 10
+            }
+            12 => {
+                lvl = 41
+                name = 11
+            }
+            13 => {
+                lvl = 41
+                name = 10
+            }
+            _ => return false
+        }
+        trust {
+            ptrWrite::<I32>(outLevel, lvl)
+            ptrWrite::<I32>(outName, name)
+        }
+        return true
+    }
+
+    fun soError() -> I32 { return 0x1007 }
+    fun soLinger() -> I32 { return 0x80 }
+    fun ipAddMembership() -> I32 { return 12 }
+    fun ipDropMembership() -> I32 { return 13 }
+    fun ipv6JoinGroup() -> I32 { return 12 }
+    fun ipv6LeaveGroup() -> I32 { return 13 }
+
+    @NoAlloc @NoPanic
+    fun readAddrInfo(
+        info: CConstPointer<U8>,
+        outFamily: CPointer<I32>,
+        outAddrLen: CPointer<U32>,
+        outAddr: CPointer<CPointer<U8>>,
+        outNext: CPointer<CPointer<U8>>,
+    ) {
+        let base = readConstPtrAddr(info)
+        trust {
+            ptrWrite::<I32>(outFamily, ptrReadMut::<I32>(ptrFromAddr::<I32>(base +% 4)))
+            ptrWrite::<U32>(outAddrLen, ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 16)))
+            ptrWrite::<CPointer<U8>>(outAddr, ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 32)))
+            ptrWrite::<CPointer<U8>>(outNext, ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 40)))
+        }
+    }
+
+    fun addrInfoSize() -> USize { return 48 }
+}
+
+@NoAlloc @NoPanic
+fun readConstPtrAddr(ptr: CConstPointer<U8>) -> USize {
+    return constPtrAddr::<U8>(ptr)
+}
+
+@NoAlloc @NoPanic
+fun ptrAsMutCompat(ptr: CConstPointer<U8>) -> CPointer<U8> {
+    return ptrAsMut::<U8>(ptr)
+}
+
+/// Darwin `kqueue` implementation of `ReactorBackend`.
+pkg copy struct OsPosixReactor {}
+
+impl ReactorBackend for OsPosixReactor {
+    fun isCompletionBased() -> Bool { return false }
+
+    fun createReactor(outReactor: CPointer<ReactorHandle>) -> I32 {
+        let kq: I32 = trust { cKqueue() }
+        if kq < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        if applyCloseOnExec(kq) != statusOk {
+            let _ = trust { cCloseFd(kq) }
+            return statusSystemError
+        }
+        var change = DarwinKevent {
+            ident: 1u64,
+            filter: evfiltUser,
+            flags: evAdd | evClear,
+            fflags: 0u32,
+            data: 0i64,
+            udata: nullPtr::<U8>(),
+        }
+        let rc: I32 = trust {
+            cKevent(
+                kq,
+                ptrAsConst(addressOfMut::<DarwinKevent>(mut change)),
+                1,
+                nullPtr::<DarwinKevent>(),
+                0,
+                nullConstPtr::<PosixTimespec>(),
+            )
+        }
+        if rc < 0 {
+            let err = lastError()
+            let _ = trust { cCloseFd(kq) }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        trust {
+            ptrWrite::<ReactorHandle>(outReactor, ReactorHandle { first: (kq as U64) +% 1u64, second: 0u64 })
+        }
+        return statusOk
+    }
+
+    fun destroyReactor(reactor: ReactorHandle) {
+        if reactor.first == 0u64 {
+            return
+        }
+        let kq = I32.truncate(reactor.first -% 1u64)
+        let _ = trust { cCloseFd(kq) }
+    }
+
+    fun wakeReactor(reactor: ReactorHandle) -> I32 {
+        if reactor.first == 0u64 {
+            return statusInvalidArgument
+        }
+        let kq = I32.truncate(reactor.first -% 1u64)
+        var trigger = DarwinKevent {
+            ident: 1u64,
+            filter: evfiltUser,
+            flags: 0u16,
+            fflags: noteTrigger,
+            data: 0i64,
+            udata: nullPtr::<U8>(),
+        }
+        let rc: I32 = trust {
+            cKevent(
+                kq,
+                ptrAsConst(addressOfMut::<DarwinKevent>(mut trigger)),
+                1,
+                nullPtr::<DarwinKevent>(),
+                0,
+                nullConstPtr::<PosixTimespec>(),
+            )
+        }
+        if rc < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun registerSocket(reactor: ReactorHandle, nativeSocket: U64, slotToken: U64) -> I32 {
+        if reactor.first == 0u64 || nativeSocket == 0u64 {
+            return statusInvalidArgument
+        }
+        let kq = I32.truncate(reactor.first -% 1u64)
+        let fd = I32.truncate(nativeSocket -% 1u64)
+        let udata = ptrFromAddr::<U8>(slotToken as USize)
+        var changes: Array<DarwinKevent, 2> = [
+            DarwinKevent {
+                ident: fd as U64,
+                filter: evfiltRead,
+                flags: evAdd | evClear,
+                fflags: 0u32,
+                data: 0i64,
+                udata: udata,
+            },
+            DarwinKevent {
+                ident: fd as U64,
+                filter: evfiltWrite,
+                flags: evAdd | evClear,
+                fflags: 0u32,
+                data: 0i64,
+                udata: udata,
+            },
+        ]
+        let rc: I32 = trust {
+            cKevent(
+                kq,
+                ptrAsConst(addressOfMut::<DarwinKevent>(mut changes[0])),
+                2,
+                nullPtr::<DarwinKevent>(),
+                0,
+                nullConstPtr::<PosixTimespec>(),
+            )
+        }
+        if rc < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun unregisterSocket(reactor: ReactorHandle, nativeSocket: U64) {
+        if reactor.first == 0u64 || nativeSocket == 0u64 {
+            return
+        }
+        let kq = I32.truncate(reactor.first -% 1u64)
+        let fd = I32.truncate(nativeSocket -% 1u64)
+        var changes: Array<DarwinKevent, 2> = [
+            DarwinKevent {
+                ident: fd as U64,
+                filter: evfiltRead,
+                flags: evDelete,
+                fflags: 0u32,
+                data: 0i64,
+                udata: nullPtr::<U8>(),
+            },
+            DarwinKevent {
+                ident: fd as U64,
+                filter: evfiltWrite,
+                flags: evDelete,
+                fflags: 0u32,
+                data: 0i64,
+                udata: nullPtr::<U8>(),
+            },
+        ]
+        let _ = trust {
+            cKevent(
+                kq,
+                ptrAsConst(addressOfMut::<DarwinKevent>(mut changes[0])),
+                2,
+                nullPtr::<DarwinKevent>(),
+                0,
+                nullConstPtr::<PosixTimespec>(),
+            )
+        }
+    }
+
+    fun pollReactor(
+        reactor: ReactorHandle,
+        timeoutNanos: U64,
+        events: CPointer<ReactorEvent>,
+        maxEvents: USize,
+        outCount: CPointer<USize>,
+    ) -> I32 {
+        trust { ptrWrite::<USize>(outCount, 0) }
+        if reactor.first == 0u64 || maxEvents == 0 {
+            return statusInvalidArgument
+        }
+        let kq = I32.truncate(reactor.first -% 1u64)
+        var kevBuf: Array<DarwinKevent, 64> = [
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+            DarwinKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nullPtr::<U8>() },
+        ]
+        var cap = maxEvents
+        if cap > 64 {
+            cap = 64
+        }
+        var ts = PosixTimespec { seconds: 0u64, nanos: 0u64 }
+        var tsPtr = nullConstPtr::<PosixTimespec>()
+        if timeoutNanos != 18446744073709551615u64 {
+            var secs = timeoutNanos / 1000000000u64
+            if secs > 2147483647u64 {
+                secs = 2147483647u64
+            }
+            ts = PosixTimespec { seconds: secs, nanos: timeoutNanos % 1000000000u64 }
+            tsPtr = ptrAsConst(addressOfMut::<PosixTimespec>(mut ts))
+        }
+        let n: I32 = trust {
+            cKevent(
+                kq,
+                nullConstPtr::<DarwinKevent>(),
+                0,
+                addressOfMut::<DarwinKevent>(mut kevBuf[0]),
+                I32.truncate(cap),
+                tsPtr,
+            )
+        }
+        if n < 0 {
+            let err = lastError()
+            if err == 4 {
+                return statusOk
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        var i: USize = 0
+        let count = n as USize
+        while i < count {
+            let ev = kevBuf[i]
+            var kind: U32 = 0u32
+            var token: U64 = 0u64
+            if ev.filter == evfiltUser {
+                kind = 8u32
+            } else {
+                token = ptrAddr::<U8>(ev.udata) as U64
+                if ev.filter == evfiltRead {
+                    kind |= 1u32
+                } else if ev.filter == evfiltWrite {
+                    kind |= 2u32
+                }
+                if (ev.flags & (evEof | evError)) != 0u16 {
+                    kind |= 4u32
+                }
+            }
+            trust {
+                ptrWrite::<ReactorEvent>(ptrAdd(events, i), ReactorEvent {
+                    token: token,
+                    kind: kind,
+                    ioStatus: 0,
+                    overlapped: nullPtr::<U8>(),
+                    bytesTransferred: 0u32,
+                    reserved: 0u32,
+                })
+            }
+            i +%= 1
+        }
+        trust { ptrWrite::<USize>(outCount, count) }
+        return statusOk
+    }
+
+    fun submitReadReady(nativeSocket: U64, overlapped: CPointer<U8>) -> I32 {
+        let _ = nativeSocket
+        let _ = overlapped
+        return statusOk
+    }
+
+    fun submitAccept(
+        listenSocket: U64,
+        acceptSocket: U64,
+        addrBuf: CPointer<U8>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = listenSocket
+        let _ = acceptSocket
+        let _ = addrBuf
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun finishAccept(
+        listenSocket: U64,
+        acceptSocket: U64,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        let _ = listenSocket
+        let _ = acceptSocket
+        let _ = outAddr
+        return statusUnsupported
+    }
+
+    fun submitConnect(
+        nativeSocket: U64,
+        addr: CConstPointer<RuntimeNetAddr>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = addr
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun finishConnect(nativeSocket: U64) -> I32 {
+        let _ = nativeSocket
+        return statusOk
+    }
+
+    fun submitWrite(
+        nativeSocket: U64,
+        data: CConstPointer<U8>,
+        len: U32,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = data
+        let _ = len
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun submitRecvFrom(
+        nativeSocket: U64,
+        buf: CPointer<U8>,
+        len: U32,
+        addrStorage: CPointer<U8>,
+        addrLenPtr: CPointer<I32>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = buf
+        let _ = len
+        let _ = addrStorage
+        let _ = addrLenPtr
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun submitSendTo(
+        nativeSocket: U64,
+        data: CConstPointer<U8>,
+        len: U32,
+        target: CConstPointer<RuntimeNetAddr>,
+        addrStorage: CPointer<U8>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = data
+        let _ = len
+        let _ = target
+        let _ = addrStorage
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun cancelIo(nativeSocket: U64, overlapped: CPointer<U8>) {
+        let _ = nativeSocket
+        let _ = overlapped
+    }
+
+    fun resolveOverlappedError(nativeSocket: U64, overlapped: CPointer<U8>) -> I32 {
+        let _ = nativeSocket
+        let _ = overlapped
+        return statusOk
+    }
+}

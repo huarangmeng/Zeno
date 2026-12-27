@@ -14,8 +14,8 @@ use core.raw.{
 }
 use runtime.task.{
     taskCancel, taskCurrentCancelled, taskCurrentScheduler, taskCurrentTask, taskRegisterWaiter,
-    taskRelease, taskRuntimeCreate, taskRuntimeRelease, taskSpawn, taskSpawnBlocking,
-    taskSpawnLocal, taskWait,
+    taskRelease, taskRuntimeCreateWithConfig, taskRuntimeRelease, taskSpawn, taskSpawnBlocking,
+    taskSpawnLocal, taskTimerCreate, taskTimerPoll, taskTimerRelease, taskWait,
 }
 
 struct TaskCellHeader {
@@ -55,6 +55,28 @@ impl Debug for TaskCancelStatus {
             .AlreadyCompleted => return sink.writeText("AlreadyCompleted")
         }
     }
+}
+
+/// Error returned by [timeoutNanos] when the deadline elapses before completion.
+@Derive(Eq)
+pub copy enum TimeoutError {
+    /// The timeout duration expired before the wrapped future became ready.
+    Elapsed
+}
+
+/// Reactor-backed delay future returned by [sleepNanos].
+pub struct SleepFuture {
+    delayNanos: U64
+    timer: CPointer<U8>
+    completed: Bool
+}
+
+/// Reactor-backed deadline wrapper returned by [timeoutNanos].
+pub struct TimeoutFuture<T, F> {
+    future: F
+    delayNanos: U64
+    timer: CPointer<U8>
+    finished: Bool
 }
 
 /// Error returned when spawning or awaiting a task fails.
@@ -841,19 +863,41 @@ impl Executor {
         return Executor.withWorkerCounts(count, count)
     }
 
-    /// Creates an executor with `asyncWorkers` asynchronous workers and
-    /// `blockingWorkers` blocking-pool workers. At least one pool must be non-empty.
-    pub fun withWorkerCounts(asyncWorkers: USize, blockingWorkers: USize) -> Result<Executor, TaskError> {
+    /// Creates an executor with `asyncWorkers` asynchronous workers,
+    /// `blockingWorkers` blocking-pool workers, and `ioReactors` lazy I/O reactor shards.
+    pub fun withConfig(
+        asyncWorkers: USize,
+        blockingWorkers: USize,
+        ioReactors: USize,
+    ) -> Result<Executor, TaskError> {
         if asyncWorkers == 0 && blockingWorkers == 0 {
             return Err(TaskError.SpawnFailed)
         }
-        let scheduler: CPointer<U8> = taskRuntimeCreate(asyncWorkers, blockingWorkers)
+        let scheduler: CPointer<U8> = taskRuntimeCreateWithConfig(
+            asyncWorkers,
+            blockingWorkers,
+            ioReactors,
+        )
         if isNull::<U8>(scheduler) {
             return Err(TaskError.SpawnFailed)
         }
         return Ok(Executor {
             reserved: Shared.new(ExecutorHandle { scheduler: scheduler, asyncWorkers: asyncWorkers }),
         })
+    }
+
+    /// Creates an executor with `workerCount` workers per pool and `ioReactors` reactor shards.
+    pub fun withIoReactors(workerCount: USize, ioReactors: USize) -> Result<Executor, TaskError> {
+        if workerCount == 0 {
+            return Err(TaskError.SpawnFailed)
+        }
+        return Executor.withConfig(workerCount, workerCount, ioReactors)
+    }
+
+    /// Creates an executor with `asyncWorkers` asynchronous workers and
+    /// `blockingWorkers` blocking-pool workers. At least one pool must be non-empty.
+    pub fun withWorkerCounts(asyncWorkers: USize, blockingWorkers: USize) -> Result<Executor, TaskError> {
+        return Executor.withConfig(asyncWorkers, blockingWorkers, 1)
     }
 
     /// Runs `future` to completion on this executor and returns its result synchronously.
@@ -1171,5 +1215,113 @@ impl<T: Send + Escapable> Scope<T> {
             waitIndex += 1
         }
         let _ = scopeTryReset(statePtr)
+    }
+}
+
+impl Debug for TimeoutError {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        match self {
+            .Elapsed => return sink.writeText("Elapsed")
+        }
+    }
+}
+
+impl SleepFuture {
+    destroy {
+        if !isNull::<U8>(self.timer) {
+            taskTimerRelease(self.timer)
+        }
+    }
+}
+
+impl Future<Unit> for SleepFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<Unit> {
+        if self.completed || self.delayNanos == 0u64 {
+            self.completed = true
+            return .Ready(())
+        }
+        let token = cx.waker().id()
+        if isNull::<U8>(self.timer) {
+            self.timer = taskTimerCreate(self.delayNanos, token)
+            if isNull::<U8>(self.timer) {
+                self.completed = true
+                return .Ready(())
+            }
+        }
+        if taskTimerPoll(self.timer, token) != 0 {
+            self.completed = true
+            return .Ready(())
+        }
+        return .Pending
+    }
+}
+
+impl<T, F> TimeoutFuture<T, F> {
+    destroy {
+        if !isNull::<U8>(self.timer) {
+            taskTimerRelease(self.timer)
+        }
+    }
+}
+
+impl<T, F: Future<T>> Future<Result<T, TimeoutError>> for TimeoutFuture<T, F> {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<T, TimeoutError>> {
+        if self.finished {
+            let err: Result<T, TimeoutError> = Err(TimeoutError.Elapsed)
+            return .Ready(move err)
+        }
+        match self.future.poll(mut cx) {
+            .Ready(value) => {
+                self.finished = true
+                if !isNull::<U8>(self.timer) {
+                    taskTimerRelease(self.timer)
+                    self.timer = nullPtr::<U8>()
+                }
+                let ok: Result<T, TimeoutError> = Ok(move value)
+                return .Ready(move ok)
+            }
+            .Pending => {}
+        }
+        if self.delayNanos == 0u64 {
+            self.finished = true
+            let err: Result<T, TimeoutError> = Err(TimeoutError.Elapsed)
+            return .Ready(move err)
+        }
+        let token = cx.waker().id()
+        if isNull::<U8>(self.timer) {
+            self.timer = taskTimerCreate(self.delayNanos, token)
+            if isNull::<U8>(self.timer) {
+                self.finished = true
+                let err: Result<T, TimeoutError> = Err(TimeoutError.Elapsed)
+                return .Ready(move err)
+            }
+        }
+        if taskTimerPoll(self.timer, token) != 0 {
+            self.finished = true
+            taskTimerRelease(self.timer)
+            self.timer = nullPtr::<U8>()
+            let err: Result<T, TimeoutError> = Err(TimeoutError.Elapsed)
+            return .Ready(move err)
+        }
+        return .Pending
+    }
+}
+
+/// Suspends the current task for at least `nanos` nanoseconds using the executor's reactor timer heap.
+pub fun sleepNanos(nanos: U64) -> SleepFuture {
+    return SleepFuture {
+        delayNanos: nanos,
+        timer: nullPtr::<U8>(),
+        completed: nanos == 0u64,
+    }
+}
+
+/// Wraps `future` with a reactor-backed deadline of `nanos` nanoseconds.
+pub fun timeoutNanos<T, F: Future<T>>(nanos: U64, move future: F) -> TimeoutFuture<T, F> {
+    return TimeoutFuture<T, F> {
+        future: move future,
+        delayNanos: nanos,
+        timer: nullPtr::<U8>(),
+        finished: false,
     }
 }

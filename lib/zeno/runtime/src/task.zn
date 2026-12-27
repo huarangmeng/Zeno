@@ -12,6 +12,10 @@ use core.raw.{
     ptrFromAddr, ptrReadMut, ptrWrite, ptrWriteBytes,
 }
 
+use runtime.reactor.{
+    reactorPoolCreate, reactorPoolDestroy, reactorPoolWakeAll, reactorTimerCancel,
+    reactorTimerCreate, reactorTimerPoll, reactorTimerRelease,
+}
 use runtime.sys.callback.invokeIntCallback
 use runtime.sys.mem.{allocBytes, freeBytes}
 use runtime.sys.sync.{
@@ -42,6 +46,8 @@ const schedLifeMutex: ISize = 128
 const schedWaitChunks: ISize = 192
 const schedWaitFree: ISize = 200
 const schedWaitBuckets: ISize = 208
+const schedReactorConfig: ISize = 216
+const schedReactorPool: ISize = 224
 const schedSize: USize = 320
 
 // Task node layout. State/cancel/waiter/queue link share one line; cold
@@ -597,6 +603,7 @@ fun releaseScheduler(sched: CPointer<U8>) {
     let _ = atomicFetchAddU64(slotU64(sched, schedWorkersAlive), 1)
     atomicStoreU64(slotU64(sched, schedShutdown), 1)
     wakeAllWorkers(sched)
+    reactorPoolWakeAll(pointerFromU64(readAtomicU64(sched, schedReactorPool)))
     releaseWorkerRef(sched)
 }
 
@@ -1319,6 +1326,11 @@ fun destroyScheduler(sched: CPointer<U8>) {
     if isNull::<U8>(sched) {
         return
     }
+    let poolWord = readU64(sched, schedReactorPool)
+    if poolWord != 0u64 {
+        reactorPoolDestroy(pointerFromU64(poolWord))
+        writeU64(sched, schedReactorPool, 0u64)
+    }
     let chunks = chunksArray(sched)
     if !isNull::<U8>(chunks) {
         let count = readU64(sched, schedChunkCount) as USize
@@ -1403,7 +1415,7 @@ fun initWorkerPool(sched: CPointer<U8>, kind: U64, count: USize) -> Bool {
 }
 
 /// Allocates and initializes the scheduler and its shared tables before workers are started.
-fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize) -> CPointer<U8> {
+fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize, ioReactors: USize) -> CPointer<U8> {
     let sched = allocBytes(schedSize)
     if isNull::<U8>(sched) {
         return nullPtr::<U8>()
@@ -1457,6 +1469,8 @@ fun initSchedulerStorage(asyncWorkers: USize, blockingWorkers: USize) -> CPointe
     writeU64(sched, schedWaitFree, 0)
     writeU64(sched, schedRefs, 1)
     writeU64(sched, schedShutdown, 0)
+    writeU64(sched, schedReactorConfig, ioReactors as U64)
+    writeU64(sched, schedReactorPool, 0)
     // The creator holds one setup reference until workers are fully started.
     writeU64(sched, schedWorkersAlive, 1)
     if !initWorkerPool(sched, kindAsync, asyncWorkers) {
@@ -1496,10 +1510,68 @@ fun spawnPoolWorkers(sched: CPointer<U8>, kind: U64) -> Bool {
     return true
 }
 
+fun reactorWakeCallback(tokenPtr: CPointer<U8>) {
+    wakeByToken(ptrAddr::<U8>(tokenPtr) as U64)
+}
+
+/// Retains an extra reference to `sched` for long-lived I/O or timer resources.
+pkg fun retainSchedulerHandle(sched: CPointer<U8>) {
+    if isNull::<U8>(sched) {
+        return
+    }
+    let _ = atomicFetchAddU64(slotU64(sched, schedRefs), 1u64)
+}
+
+/// Releases a reference previously acquired with `retainSchedulerHandle`.
+pkg fun releaseSchedulerHandle(sched: CPointer<U8>) {
+    releaseScheduler(sched)
+}
+
+/// Lazily initializes and returns the `ReactorPool` owned by `sched`, or null on shutdown/failure.
+pkg fun ensureSchedulerReactorPool(sched: CPointer<U8>) -> CPointer<U8> {
+    if isNull::<U8>(sched) {
+        return nullPtr::<U8>()
+    }
+    let fastWord = readAtomicU64(sched, schedReactorPool)
+    if fastWord != 0u64 {
+        return pointerFromU64(fastWord)
+    }
+    if readAtomicU64(sched, schedShutdown) != 0u64 {
+        return nullPtr::<U8>()
+    }
+    let lifeMutex = condOf(sched, schedLifeMutex)
+    if lockMutex(lifeMutex) != syncOk {
+        return nullPtr::<U8>()
+    }
+    let recheckWord = readAtomicU64(sched, schedReactorPool)
+    if recheckWord != 0u64 {
+        let _ = unlockMutex(lifeMutex)
+        return pointerFromU64(recheckWord)
+    }
+    if readAtomicU64(sched, schedShutdown) != 0u64 {
+        let _ = unlockMutex(lifeMutex)
+        return nullPtr::<U8>()
+    }
+    var cfg = readU64(sched, schedReactorConfig) as USize
+    if cfg == 0 {
+        cfg = 1
+    }
+    let pool = reactorPoolCreate(
+        cfg,
+        (reactorWakeCallback as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
+    )
+    if !isNull::<U8>(pool) {
+        atomicStoreU64(slotU64(sched, schedReactorPool), pointerToU64(pool))
+    }
+    let _ = unlockMutex(lifeMutex)
+    return pool
+}
+
 /// Shuts down a partially created scheduler, drops the setup reference, and returns null.
 fun failSchedulerCreate(sched: CPointer<U8>) -> CPointer<U8> {
     atomicStoreU64(slotU64(sched, schedShutdown), 1)
     wakeAllWorkers(sched)
+    reactorPoolWakeAll(pointerFromU64(readAtomicU64(sched, schedReactorPool)))
     releaseWorkerRef(sched)
     return nullPtr::<U8>()
 }
@@ -1508,17 +1580,20 @@ fun failSchedulerCreate(sched: CPointer<U8>) -> CPointer<U8> {
 // Exported interface
 // ============================================================================
 
-/// Creates a scheduler with `asyncWorkers` async lanes and `blockingWorkers` blocking lanes.
-///
-/// Both counts zero is rejected. Returns a scheduler handle owned by the caller, or null
-/// when initialization or worker thread creation fails. Release it with `taskRuntimeRelease`.
-@Export("runtime.task.runtimeCreate") @May(Alloc, Sync, State, Block) @NoPanic
+/// Creates a scheduler with `asyncWorkers` async lanes, `blockingWorkers` blocking lanes,
+/// and `ioReactors` lazy reactor shards (`0` defaults to `1`).
+@Export("runtime.task.runtimeCreateWithConfig") @May(Alloc, Sync, State, Block) @NoPanic
 @Abi(C)
-pub fun taskRuntimeCreate(asyncWorkers: USize, blockingWorkers: USize) -> CPointer<U8> {
+pub fun taskRuntimeCreateWithConfig(
+    asyncWorkers: USize,
+    blockingWorkers: USize,
+    ioReactors: USize,
+) -> CPointer<U8> {
     if asyncWorkers == 0 && blockingWorkers == 0 {
         return nullPtr::<U8>()
     }
-    let sched = initSchedulerStorage(asyncWorkers, blockingWorkers)
+    let effectiveReactors: USize = if ioReactors == 0 { 1 } else { ioReactors }
+    let sched = initSchedulerStorage(asyncWorkers, blockingWorkers, effectiveReactors)
     if isNull::<U8>(sched) {
         return nullPtr::<U8>()
     }
@@ -1530,6 +1605,16 @@ pub fun taskRuntimeCreate(asyncWorkers: USize, blockingWorkers: USize) -> CPoint
     }
     releaseWorkerRef(sched)
     return sched
+}
+
+/// Creates a scheduler with `asyncWorkers` async lanes and `blockingWorkers` blocking lanes.
+///
+/// Both counts zero is rejected. Returns a scheduler handle owned by the caller, or null
+/// when initialization or worker thread creation fails. Release it with `taskRuntimeRelease`.
+@Export("runtime.task.runtimeCreate") @May(Alloc, Sync, State, Block) @NoPanic
+@Abi(C)
+pub fun taskRuntimeCreate(asyncWorkers: USize, blockingWorkers: USize) -> CPointer<U8> {
+    return taskRuntimeCreateWithConfig(asyncWorkers, blockingWorkers, 1)
 }
 
 /// Releases one owned reference to `sched`; a null pointer is a no-op.
@@ -1863,4 +1948,45 @@ pub fun taskCurrentCancelled() -> I32 {
         return 1
     }
     return 0
+}
+
+/// Schedules a one-shot reactor timer on `sched` expiring after `delayNanos`.
+@Export("runtime.task.timerCreateOn") @May(Alloc, Sync, State) @NoPanic
+@Abi(C)
+pub fun taskTimerCreateOn(sched: CPointer<U8>, delayNanos: U64, wakerToken: U64) -> CPointer<U8> {
+    let pool = ensureSchedulerReactorPool(sched)
+    if isNull::<U8>(pool) {
+        return nullPtr::<U8>()
+    }
+    return reactorTimerCreate(pool, delayNanos, wakerToken)
+}
+
+/// Schedules a one-shot reactor timer on the currently executing task's scheduler.
+@Export("runtime.task.timerCreate") @May(Alloc, Sync, State) @NoPanic
+@Abi(C)
+pub fun taskTimerCreate(delayNanos: U64, wakerToken: U64) -> CPointer<U8> {
+    return taskTimerCreateOn(taskCurrentScheduler(), delayNanos, wakerToken)
+}
+
+/// Polls `timer` and updates its wake token to `wakerToken` if still pending.
+///
+/// Returns `1` when expired, or `0` when still pending or cancelled.
+@Export("runtime.task.timerPoll") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+@Abi(C)
+pub fun taskTimerPoll(timer: CPointer<U8>, wakerToken: U64) -> I32 {
+    return reactorTimerPoll(timer, wakerToken)
+}
+
+/// Cancels a pending timer handle without releasing its memory.
+@Export("runtime.task.timerCancel") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+@Abi(C)
+pub fun taskTimerCancel(timer: CPointer<U8>) {
+    reactorTimerCancel(timer)
+}
+
+/// Cancels `timer` if pending and releases the caller's handle reference.
+@Export("runtime.task.timerRelease") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+@Abi(C)
+pub fun taskTimerRelease(timer: CPointer<U8>) {
+    reactorTimerRelease(timer)
 }

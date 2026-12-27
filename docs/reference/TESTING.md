@@ -118,7 +118,7 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 ## 当前测试矩阵
 
 - **日常快速自验证**（[dev_verify.sh](../../scripts/dev_verify.sh)）：默认以 `-O0` 单趟构建独立 CLI（`packages/cli`，内含编译器内核）到 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。`--with-runtime` 按编译顺序先用种子重建当前源码的宿主归档，再构建链接新运行时的 CLI，并用新 CLI 重新生成运行时归档、执行烟雾测试和跨目标检查。
-- **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并编译运行烟雾测试（分配器与 panic/OOM、同步与任务、宿主 OS，以及扩展能力：随机数、高精度时钟、内存映射、扩展文件/IO/环境、TLS/读写锁/信号量/屏障、流式进程与信号）。
+- **运行时 ABI 烟雾测试**（[tests/runtime/run_smoke.sh](../../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并编译运行烟雾测试（分配器与 panic/OOM、同步与任务、宿主 OS、网络与 Reactor/定时器，以及扩展能力：随机数、高精度时钟、内存映射、扩展文件/IO/环境、TLS/读写锁/信号量/屏障、流式进程与信号）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
 - **规格与示例测试**（[scripts/run_spec_tests.py](../../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../../tests/spec)、原生包测试（`compiler`/`runtime`/`core`/`alloc`/`std`/`cli`/`bench`）与 [examples](../../examples)。规格及示例的数量由脚本按当前源码发现，以当次报告为准。
 - **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置白盒 `example` 为主，`packages/bench` 有完整黑盒/C 扩展适配器测试，`packages/cli` 的白盒示例位于 `src/main.zn`；`lib/zeno/std/tests/test.zn` 是 `std.test` 框架自身的黑盒测试。

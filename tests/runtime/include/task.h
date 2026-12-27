@@ -29,6 +29,12 @@ ZENO_RUNTIME_API zeno_runtime_task_scheduler *
 zeno_runtime_task_scheduler_create(size_t async_workers, size_t blocking_workers)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeCreate");
 
+ZENO_RUNTIME_API zeno_runtime_task_scheduler *
+zeno_runtime_task_scheduler_create_with_config(size_t async_workers,
+                                               size_t blocking_workers,
+                                               size_t io_reactors)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeCreateWithConfig");
+
 ZENO_RUNTIME_API void
 zeno_runtime_task_scheduler_release(zeno_runtime_task_scheduler *scheduler)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.runtimeRelease");
@@ -93,6 +99,30 @@ zeno_runtime_task_current_task(void) ZENO_RUNTIME_NOEXCEPT
 ZENO_RUNTIME_API int32_t
 zeno_runtime_task_current_cancelled(void) ZENO_RUNTIME_NOEXCEPT
     ZENO_RUNTIME_ASM("runtime.task.currentCancelled");
+
+typedef struct zeno_runtime_timer zeno_runtime_timer;
+
+ZENO_RUNTIME_API zeno_runtime_timer *
+zeno_runtime_task_timer_create_on(zeno_runtime_task_scheduler *scheduler,
+                                  uint64_t delay_nanos,
+                                  uint64_t waker_token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.timerCreateOn");
+
+ZENO_RUNTIME_API zeno_runtime_timer *
+zeno_runtime_task_timer_create(uint64_t delay_nanos, uint64_t waker_token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.timerCreate");
+
+ZENO_RUNTIME_API int32_t
+zeno_runtime_task_timer_poll(zeno_runtime_timer *timer, uint64_t waker_token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.timerPoll");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_timer_cancel(zeno_runtime_timer *timer)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.timerCancel");
+
+ZENO_RUNTIME_API void
+zeno_runtime_task_timer_release(zeno_runtime_timer *timer)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.task.timerRelease");
 
 #ifdef __cplusplus
 }

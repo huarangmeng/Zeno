@@ -1,0 +1,2015 @@
+//! Windows networking and IOCP reactor backend (`NetBackend`, `ReactorBackend`).
+//!
+//! Resolves `ws2_32.dll` entry points and `AcceptEx` / `ConnectEx` once per
+//! process via `LoadLibraryA` + `GetProcAddress` + `WSAIoctl`, keeping the
+//! runtime linkable even by bootstrap seeds without `-lws2_32`.
+@!Os(Windows)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, constPtrAdd,
+    constPtrAddr, isNull, isNullConst, nullConstPtr, nullPtr, ptrAdd, ptrAddr, ptrAsConst,
+    ptrAsMut, ptrByteAdd, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut,
+    ptrWrite, ptrWriteBytes, textAsPtr,
+}
+
+use runtime.sys.error.lastError
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.{NetBackend, ReactorBackend, ReactorEvent, ReactorHandle}
+use runtime.sys.status.{
+    statusAddrInUse, statusAddrNotAvailable, statusAlreadyExists, statusBrokenPipe, statusClosed,
+    statusConnectionAborted, statusConnectionRefused, statusConnectionReset,
+    statusHostResolutionFailed, statusInterrupted, statusInvalidArgument, statusMessageTooLarge,
+    statusNetworkUnreachable, statusNotConnected, statusNotFound, statusOk, statusOutOfMemory,
+    statusPermissionDenied, statusSystemError, statusTimedOut, statusUnsupported, statusWouldBlock,
+}
+use runtime.sys.time.monotonicNanos
+use runtime.sys.types.{
+    RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+}
+
+const winInvalidSocket: U64 = 18446744073709551615u64
+const winWakeKey: U64 = 18446744073709551615u64
+const winAfInet: I32 = 2
+const winAfInet6: I32 = 23
+const winSockStream: I32 = 1
+const winSockDgram: I32 = 2
+const winSolSocket: I32 = 0xFFFF
+const winIpprotoIp: I32 = 0
+const winIpprotoTcp: I32 = 6
+const winIpprotoIpv6: I32 = 41
+const winFionbio: I32 = -2147195266 // 0x8004667E
+const winSioGetExtFn: U32 = 0xC8000006u32
+const winWsaFlagOverlapped: U32 = 0x01u32
+const winWsaFlagNoInherit: U32 = 0x80u32
+const winSoUpdateAcceptContext: I32 = 0x700B
+const winSoUpdateConnectContext: I32 = 0x7010
+const winSoExclusiveAddrUse: I32 = -5
+const winSoError: I32 = 0x1007
+const winSoLinger: I32 = 0x0080
+
+@Export("CreateIoCompletionPort")
+trust extern "C" fun cCreateIoCompletionPort(
+    fileHandle: CPointer<U8>,
+    existingCompletionPort: CPointer<U8>,
+    completionKey: U64,
+    numberOfConcurrentThreads: U32,
+) -> CPointer<U8>
+
+@Export("GetQueuedCompletionStatusEx")
+trust extern "C" fun cGetQueuedCompletionStatusEx(
+    completionPort: CPointer<U8>,
+    completionPortEntries: CPointer<U8>,
+    count: U32,
+    numEntriesRemoved: CPointer<U32>,
+    milliseconds: U32,
+    alertable: I32,
+) -> I32
+
+@Export("PostQueuedCompletionStatus")
+trust extern "C" fun cPostQueuedCompletionStatus(
+    completionPort: CPointer<U8>,
+    dwNumberOfBytesTransferred: U32,
+    dwCompletionKey: U64,
+    lpOverlapped: CPointer<U8>,
+) -> I32
+
+@Export("CancelIoEx")
+trust extern "C" fun cCancelIoEx(fileHandle: CPointer<U8>, lpOverlapped: CPointer<U8>) -> I32
+
+@Export("CloseHandle")
+trust extern "C" fun cWinNetCloseHandle(handle: CPointer<U8>) -> I32
+
+@Export("LoadLibraryA")
+trust extern "C" fun cLoadLibraryA(libName: CConstPointer<U8>) -> CPointer<U8>
+
+@Export("GetProcAddress")
+trust extern "C" fun cGetProcAddress(module: CPointer<U8>, procName: CConstPointer<U8>) -> CPointer<U8>
+
+@Export("SetHandleInformation")
+trust extern "C" fun cSetHandleInformation(object: CPointer<U8>, mask: U32, flags: U32) -> I32
+
+// Dynamic call adapters matching runtime.sys.callback layout.
+@Layout(C)
+copy struct WinFnSlot {
+    fnPtr: CPointer<U8>
+}
+
+@Layout(C)
+copy struct WinFnPair {
+    arg0: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+interface WinCall0I32 { fun call(self) -> I32 }
+interface WinCall1Void { fun call(self) }
+interface WinCall1I32 { fun call(self) -> I32 }
+interface WinCall2I32 { fun call(self, a1: CPointer<U8>) -> I32 }
+interface WinCall3U64 { fun call(self, a1: CPointer<U8>, a2: CPointer<I32>) -> U64 }
+interface WinCall3I32Ptr { fun call(self, a1: I32, a2: CPointer<U32>) -> I32 }
+interface WinCall3Addr { fun call(self, a1: CConstPointer<U8>, a2: I32) -> I32 }
+interface WinCall3AddrMut { fun call(self, a1: CPointer<U8>, a2: CPointer<I32>) -> I32 }
+interface WinCall2I32I32 { fun call(self, a1: I32) -> I32 }
+interface WinCall4Recv { fun call(self, a1: CPointer<U8>, a2: I32, a3: I32) -> I32 }
+interface WinCall4Send { fun call(self, a1: CConstPointer<U8>, a2: I32, a3: I32) -> I32 }
+interface WinCall4Gai {
+    fun call(self, a1: CConstPointer<U8>, a2: CConstPointer<U8>, a3: CPointer<CPointer<U8>>) -> I32
+}
+interface WinCall5Select {
+    fun call(self, a1: CPointer<U8>, a2: CPointer<U8>, a3: CPointer<U8>, a4: CConstPointer<U8>) -> I32
+}
+interface WinCall5SetSockOpt {
+    fun call(self, a1: I32, a2: I32, a3: CConstPointer<U8>, a4: I32) -> I32
+}
+interface WinCall5GetSockOpt {
+    fun call(self, a1: I32, a2: I32, a3: CPointer<U8>, a4: CPointer<I32>) -> I32
+}
+interface WinCall5OvlRes {
+    fun call(self, a1: CPointer<U8>, a2: CPointer<U32>, a3: I32, a4: CPointer<U32>) -> I32
+}
+interface WinCall6WsaSock {
+    fun call(self, a1: I32, a2: I32, a3: CPointer<U8>, a4: U32, a5: U32) -> U64
+}
+interface WinCall6RecvFrom {
+    fun call(self, a1: CPointer<U8>, a2: I32, a3: I32, a4: CPointer<U8>, a5: CPointer<I32>) -> I32
+}
+interface WinCall6SendTo {
+    fun call(self, a1: CConstPointer<U8>, a2: I32, a3: I32, a4: CConstPointer<U8>, a5: I32) -> I32
+}
+interface WinCall7WsaIo {
+    fun call(
+        self, a1: CPointer<U8>, a2: U32, a3: CPointer<U32>, a4: CPointer<U32>,
+        a5: CPointer<U8>, a6: CPointer<U8>,
+    ) -> I32
+}
+interface WinCall7ConnectEx {
+    fun call(
+        self, a1: CConstPointer<U8>, a2: I32, a3: CConstPointer<U8>, a4: U32,
+        a5: CPointer<U32>, a6: CPointer<U8>,
+    ) -> I32
+}
+interface WinCall8AcceptEx {
+    fun call(
+        self, a1: U64, a2: CPointer<U8>, a3: U32, a4: U32, a5: U32,
+        a6: CPointer<U32>, a7: CPointer<U8>,
+    ) -> I32
+}
+interface WinCall9WsaIo {
+    fun call(
+        self, a1: CPointer<U8>, a2: U32, a3: CPointer<U32>, a4: CPointer<U32>,
+        a5: CPointer<U8>, a6: CPointer<I32>, a7: CPointer<U8>, a8: CPointer<U8>,
+    ) -> I32
+}
+interface WinCall9WsaSendTo {
+    fun call(
+        self, a1: CPointer<U8>, a2: U32, a3: CPointer<U32>, a4: U32,
+        a5: CConstPointer<U8>, a6: I32, a7: CPointer<U8>, a8: CPointer<U8>,
+    ) -> I32
+}
+interface WinCall9WsaIoctl {
+    fun call(
+        self, a1: U32, a2: CPointer<U8>, a3: U32, a4: CPointer<U8>, a5: U32,
+        a6: CPointer<U32>, a7: CPointer<U8>, a8: CPointer<U8>,
+    ) -> I32
+}
+
+static winInitState: U64 = 0u64
+static fnWsaStartup: U64 = 0u64
+static fnWsaGetLastError: U64 = 0u64
+static fnWsaSocketW: U64 = 0u64
+static fnCloseSocket: U64 = 0u64
+static fnIoctlSocket: U64 = 0u64
+static fnBind: U64 = 0u64
+static fnListen: U64 = 0u64
+static fnAccept: U64 = 0u64
+static fnConnect: U64 = 0u64
+static fnShutdown: U64 = 0u64
+static fnRecv: U64 = 0u64
+static fnSend: U64 = 0u64
+static fnRecvFrom: U64 = 0u64
+static fnSendTo: U64 = 0u64
+static fnSetSockOpt: U64 = 0u64
+static fnGetSockOpt: U64 = 0u64
+static fnGetSockName: U64 = 0u64
+static fnGetPeerName: U64 = 0u64
+static fnSelect: U64 = 0u64
+static fnGetAddrInfo: U64 = 0u64
+static fnFreeAddrInfo: U64 = 0u64
+static fnWsaRecv: U64 = 0u64
+static fnWsaSend: U64 = 0u64
+static fnWsaRecvFrom: U64 = 0u64
+static fnWsaSendTo: U64 = 0u64
+static fnWsaIoctl: U64 = 0u64
+static fnWsaGetOverlappedResult: U64 = 0u64
+static fnAcceptEx: U64 = 0u64
+static fnConnectEx: U64 = 0u64
+
+@Layout(C)
+copy struct WinWsaBuf {
+    len: U32
+    buf: CPointer<U8>
+}
+
+@Layout(C)
+copy struct WinLinger {
+    onoff: U16
+    linger: U16
+}
+
+@Layout(C)
+copy struct WinTimeval {
+    sec: I32
+    usec: I32
+}
+
+fun procPtr(fnWord: U64) -> CPointer<U8> {
+    return ptrFromAddr::<U8>(fnWord as USize)
+}
+
+fun sockArg(sock: U64) -> CPointer<U8> {
+    return ptrFromAddr::<U8>(sock as USize)
+}
+
+fun i32Arg(v: I32) -> CPointer<U8> {
+    return ptrFromAddr::<U8>((v as U32) as USize)
+}
+
+fun loadProc(mod: CPointer<U8>, name: Text) -> U64 {
+    let ptr: CPointer<U8> = trust { cGetProcAddress(mod, textAsPtr(name)) }
+    return ptrAddr::<U8>(ptr) as U64
+}
+
+fun storeFnPtr(slot: CPointer<U64>, value: U64) {
+    atomicStoreU64(slot, value)
+}
+
+fun callWsaGetLastError() -> I32 {
+    let fnWord = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut fnWsaGetLastError)))
+    if fnWord == 0u64 {
+        return lastError()
+    }
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnWord) }
+        let pair = WinFnPair { arg0: nullPtr::<U8>(), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall0I32).call()
+    }
+}
+
+fun callCloseSocket(sock: U64) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnCloseSocket) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall1I32).call()
+    }
+}
+
+fun callIoctlSocket(sock: U64, cmd: I32, argp: CPointer<U32>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnIoctlSocket) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall3I32Ptr).call(cmd, argp)
+    }
+}
+
+fun callWsaSocket(af: I32, st: I32, proto: I32, flags: U32) -> U64 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnWsaSocketW) }
+        let pair = WinFnPair { arg0: i32Arg(af), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall6WsaSock).call(st, proto, nullPtr::<U8>(), 0u32, flags)
+    }
+}
+
+fun callBind(sock: U64, addr: CConstPointer<U8>, len: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnBind) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall3Addr).call(addr, len)
+    }
+}
+
+fun callListen(sock: U64, backlog: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnListen) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall2I32I32).call(backlog)
+    }
+}
+
+fun callAccept(sock: U64, addr: CPointer<U8>, lenPtr: CPointer<I32>) -> U64 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnAccept) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall3U64).call(addr, lenPtr)
+    }
+}
+
+fun callConnect(sock: U64, addr: CConstPointer<U8>, len: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnConnect) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall3Addr).call(addr, len)
+    }
+}
+
+fun callShutdown(sock: U64, how: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnShutdown) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall2I32I32).call(how)
+    }
+}
+
+fun callRecv(sock: U64, buf: CPointer<U8>, len: I32, flags: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnRecv) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall4Recv).call(buf, len, flags)
+    }
+}
+
+fun callSend(sock: U64, buf: CConstPointer<U8>, len: I32, flags: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnSend) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall4Send).call(buf, len, flags)
+    }
+}
+
+fun callRecvFrom(sock: U64, buf: CPointer<U8>, len: I32, flags: I32, from: CPointer<U8>, fromLen: CPointer<I32>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnRecvFrom) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall6RecvFrom).call(buf, len, flags, from, fromLen)
+    }
+}
+
+fun callSendTo(sock: U64, buf: CConstPointer<U8>, len: I32, flags: I32, to: CConstPointer<U8>, toLen: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnSendTo) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall6SendTo).call(buf, len, flags, to, toLen)
+    }
+}
+
+fun callSetSockOpt(sock: U64, level: I32, optname: I32, optval: CConstPointer<U8>, optlen: I32) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnSetSockOpt) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall5SetSockOpt).call(level, optname, optval, optlen)
+    }
+}
+
+fun callGetSockOpt(sock: U64, level: I32, optname: I32, optval: CPointer<U8>, optlen: CPointer<I32>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnGetSockOpt) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall5GetSockOpt).call(level, optname, optval, optlen)
+    }
+}
+
+fun callGetSockName(sock: U64, addr: CPointer<U8>, lenPtr: CPointer<I32>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnGetSockName) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall3AddrMut).call(addr, lenPtr)
+    }
+}
+
+fun callGetPeerName(sock: U64, addr: CPointer<U8>, lenPtr: CPointer<I32>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnGetPeerName) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall3AddrMut).call(addr, lenPtr)
+    }
+}
+
+fun callSelect(rfds: CPointer<U8>, wfds: CPointer<U8>, efds: CPointer<U8>, tv: CConstPointer<U8>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnSelect) }
+        let pair = WinFnPair { arg0: i32Arg(0), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall5Select).call(rfds, wfds, efds, tv)
+    }
+}
+
+fun callGetAddrInfo(node: CConstPointer<U8>, service: CConstPointer<U8>, hints: CConstPointer<U8>, res: CPointer<CPointer<U8>>) -> I32 {
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnGetAddrInfo) }
+        let pair = WinFnPair { arg0: ptrAsMut::<U8>(node), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall4Gai).call(service, hints, res)
+    }
+}
+
+fun callFreeAddrInfo(res: CPointer<U8>) {
+    trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnFreeAddrInfo) }
+        let pair = WinFnPair { arg0: res, vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall1Void).call()
+    }
+}
+
+fun callWsaIoctlExt(sock: U64, guidBytes: CPointer<U8>, outFnPtr: CPointer<U64>) -> I32 {
+    var returned: U32 = 0u32
+    return trust {
+        var slot = WinFnSlot { fnPtr: procPtr(fnWsaIoctl) }
+        let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+        (pair as dyn WinCall9WsaIoctl).call(
+            winSioGetExtFn,
+            guidBytes,
+            16u32,
+            ptrCast::<U64, U8>(outFnPtr),
+            8u32,
+            addressOfMut::<U32>(mut returned),
+            nullPtr::<U8>(),
+            nullPtr::<U8>(),
+        )
+    }
+}
+
+fun ensureWinsockInit() -> I32 {
+    let stateSlot = addressOfMut::<U64>(mut winInitState)
+    while true {
+        let cur = atomicLoadU64(ptrAsConst(stateSlot))
+        if cur == 2u64 {
+            return statusOk
+        }
+        if cur == 3u64 {
+            return statusSystemError
+        }
+        if cur == 1u64 {
+            continue
+        }
+        let cas = atomicCompareExchangeU64(stateSlot, 0u64, 1u64)
+        if !cas.0 {
+            continue
+        }
+        let ws2: CPointer<U8> = trust { cLoadLibraryA(textAsPtr("ws2_32.dll\0")) }
+        if isNull::<U8>(ws2) {
+            atomicStoreU64(stateSlot, 3u64)
+            return statusSystemError
+        }
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaStartup), loadProc(ws2, "WSAStartup\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaGetLastError), loadProc(ws2, "WSAGetLastError\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaSocketW), loadProc(ws2, "WSASocketW\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnCloseSocket), loadProc(ws2, "closesocket\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnIoctlSocket), loadProc(ws2, "ioctlsocket\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnBind), loadProc(ws2, "bind\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnListen), loadProc(ws2, "listen\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnAccept), loadProc(ws2, "accept\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnConnect), loadProc(ws2, "connect\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnShutdown), loadProc(ws2, "shutdown\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnRecv), loadProc(ws2, "recv\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnSend), loadProc(ws2, "send\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnRecvFrom), loadProc(ws2, "recvfrom\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnSendTo), loadProc(ws2, "sendto\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnSetSockOpt), loadProc(ws2, "setsockopt\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnGetSockOpt), loadProc(ws2, "getsockopt\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnGetSockName), loadProc(ws2, "getsockname\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnGetPeerName), loadProc(ws2, "getpeername\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnSelect), loadProc(ws2, "select\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnGetAddrInfo), loadProc(ws2, "getaddrinfo\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnFreeAddrInfo), loadProc(ws2, "freeaddrinfo\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaRecv), loadProc(ws2, "WSARecv\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaSend), loadProc(ws2, "WSASend\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaRecvFrom), loadProc(ws2, "WSARecvFrom\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaSendTo), loadProc(ws2, "WSASendTo\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaIoctl), loadProc(ws2, "WSAIoctl\0"))
+        storeFnPtr(addressOfMut::<U64>(mut fnWsaGetOverlappedResult), loadProc(ws2, "WSAGetOverlappedResult\0"))
+
+        if fnWsaStartup == 0u64 || fnWsaSocketW == 0u64 || fnCloseSocket == 0u64 || fnWsaIoctl == 0u64 {
+            atomicStoreU64(stateSlot, 3u64)
+            return statusSystemError
+        }
+        // WSADATA is 408 bytes on Win64; reserve 512 bytes on stack.
+        var wsaData: Array<U64, 64> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let startupRc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaStartup) }
+            let pair = WinFnPair {
+                arg0: ptrFromAddr::<U8>(0x0202u64),
+                vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)),
+            }
+            (pair as dyn WinCall2I32).call(ptrCast::<U64, U8>(addressOfMut::<U64>(mut wsaData[0])))
+        }
+        if startupRc != 0 {
+            atomicStoreU64(stateSlot, 3u64)
+            return statusSystemError
+        }
+
+        // Probe AcceptEx and ConnectEx once via a temporary TCP socket.
+        let probeSock = callWsaSocket(winAfInet, winSockStream, winIpprotoTcp, winWsaFlagOverlapped)
+        if probeSock != winInvalidSocket {
+            // WSAID_ACCEPTEX: {b5367df1-cbac-11cf-95ca-00805f48a192}
+            var acceptGuid: Array<U8, 16> = [
+                0xf1u8, 0x7du8, 0x36u8, 0xb5u8, 0xacu8, 0xcbu8, 0xcfu8, 0x11u8,
+                0x95u8, 0xcau8, 0x00u8, 0x80u8, 0x5fu8, 0x48u8, 0xa1u8, 0x92u8,
+            ]
+            // WSAID_CONNECTEX: {25a207b9-ddf3-4660-8ee9-76e58c74063e}
+            var connectGuid: Array<U8, 16> = [
+                0xb9u8, 0x07u8, 0xa2u8, 0x25u8, 0xf3u8, 0xddu8, 0x60u8, 0x46u8,
+                0x8eu8, 0xe9u8, 0x76u8, 0xe5u8, 0x8cu8, 0x74u8, 0x06u8, 0x3eu8,
+            ]
+            var accFn: U64 = 0u64
+            var conFn: U64 = 0u64
+            let _ = callWsaIoctlExt(probeSock, addressOfMut::<U8>(mut acceptGuid[0]), addressOfMut::<U64>(mut accFn))
+            let _ = callWsaIoctlExt(probeSock, addressOfMut::<U8>(mut connectGuid[0]), addressOfMut::<U64>(mut conFn))
+            storeFnPtr(addressOfMut::<U64>(mut fnAcceptEx), accFn)
+            storeFnPtr(addressOfMut::<U64>(mut fnConnectEx), conFn)
+            let _ = callCloseSocket(probeSock)
+        }
+        atomicStoreU64(stateSlot, 2u64)
+        return statusOk
+    }
+    return statusSystemError
+}
+
+fun mapWsaError(err: I32) -> I32 {
+    match err {
+        10035 | 10036 | 10037 | 997 => return statusWouldBlock // WSAEWOULDBLOCK/WSAEINPROGRESS/WSAEALREADY/WSA_IO_PENDING
+        10004 | 995 => return statusInterrupted                // WSAEINTR / ERROR_OPERATION_ABORTED
+        10038 | 6 => return statusClosed                       // WSAENOTSOCK / ERROR_INVALID_HANDLE
+        10058 => return statusBrokenPipe                       // WSAESHUTDOWN
+        10013 => return statusPermissionDenied                 // WSAEACCES
+        10022 | 10014 | 87 => return statusInvalidArgument     // WSAEINVAL / WSAEFAULT / ERROR_INVALID_PARAMETER
+        10061 | 1225 => return statusConnectionRefused         // WSAECONNREFUSED / ERROR_CONNECTION_REFUSED
+        10054 | 64 => return statusConnectionReset             // WSAECONNRESET / ERROR_NETNAME_DELETED
+        10053 | 1236 => return statusConnectionAborted         // WSAECONNABORTED / ERROR_CONNECTION_ABORTED
+        10057 => return statusNotConnected                     // WSAENOTCONN
+        10048 => return statusAddrInUse                        // WSAEADDRINUSE
+        10049 => return statusAddrNotAvailable                 // WSAEADDRNOTAVAIL
+        10051 | 10065 | 1231 | 1232 => return statusNetworkUnreachable // WSAENETUNREACH/WSAEHOSTUNREACH
+        10060 | 121 => return statusTimedOut                   // WSAETIMEDOUT / ERROR_SEM_TIMEOUT
+        10040 => return statusMessageTooLarge                  // WSAEMSGSIZE
+        10047 | 10043 | 10042 | 10045 => return statusUnsupported // WSAEAFNOSUPPORT/WSAEPROTONOSUPPORT/WSAENOPROTOOPT/WSAEOPNOTSUPP
+        8 | 14 => return statusOutOfMemory
+        _ => return statusSystemError
+    }
+}
+
+fun setSocketNonblocking(sock: U64) -> I32 {
+    var mode: U32 = 1u32
+    if callIoctlSocket(sock, winFionbio, addressOfMut::<U32>(mut mode)) != 0 {
+        return mapWsaError(callWsaGetLastError())
+    }
+    return statusOk
+}
+
+fun createOverlappedSocket(af: I32, sockType: I32, proto: I32) -> (I32, U64) {
+    var sock = callWsaSocket(af, sockType, proto, winWsaFlagOverlapped | winWsaFlagNoInherit)
+    if sock == winInvalidSocket {
+        sock = callWsaSocket(af, sockType, proto, winWsaFlagOverlapped)
+        if sock == winInvalidSocket {
+            return (mapWsaError(callWsaGetLastError()), winInvalidSocket)
+        }
+        let _ = trust { cSetHandleInformation(sockArg(sock), 1u32, 0u32) }
+    }
+    let st = setSocketNonblocking(sock)
+    if st != statusOk {
+        let _ = callCloseSocket(sock)
+        return (st, winInvalidSocket)
+    }
+    return (statusOk, sock)
+}
+
+fun zeroAddrStorage() -> Array<U64, 16> {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+@NoAlloc @NoPanic
+fun encodeWinSockaddr(addr: CConstPointer<RuntimeNetAddr>, outBuf: CPointer<U8>) -> I32 {
+    let value = ptrRead::<RuntimeNetAddr>(addr)
+    if value.family == 4u16 {
+        trust {
+            ptrWriteBytes(outBuf, 0, 16)
+            ptrWrite::<U16>(ptrCast::<U8, U16>(outBuf), 2u16)
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 2), U8.truncate(value.port >> 8))
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 3), U8.truncate(value.port))
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 4), value.addr[0])
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 5), value.addr[1])
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 6), value.addr[2])
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 7), value.addr[3])
+        }
+        return 16
+    }
+    if value.family == 6u16 {
+        trust {
+            ptrWriteBytes(outBuf, 0, 28)
+            ptrWrite::<U16>(ptrCast::<U8, U16>(outBuf), 23u16)
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 2), U8.truncate(value.port >> 8))
+            ptrWrite::<U8>(ptrByteAdd(outBuf, 3), U8.truncate(value.port))
+            ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(outBuf, 4)), value.flowInfo)
+            var i: ISize = 0
+            while i < 16 {
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 8 +% i), value.addr[i as USize])
+                i +%= 1
+            }
+            ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(outBuf, 24)), value.scopeId)
+        }
+        return 28
+    }
+    return 0
+}
+
+@NoAlloc @NoPanic
+fun decodeWinSockaddr(buf: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+    let base = constPtrAddr::<U8>(buf)
+    let family = (ptrReadMut::<U16>(ptrFromAddr::<U16>(base))) as I32
+    var result = RuntimeNetAddr {
+        family: 0u16,
+        port: 0u16,
+        flowInfo: 0u32,
+        scopeId: 0u32,
+        addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    if family == 2 {
+        let pHi = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 2))
+        let pLo = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 3))
+        result.family = 4u16
+        result.port = ((pHi as U16) << 8) | (pLo as U16)
+        var a: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        a[0] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 4))
+        a[1] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 5))
+        a[2] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 6))
+        a[3] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 7))
+        result.addr = a
+        trust { ptrWrite::<RuntimeNetAddr>(outAddr, result) }
+        return statusOk
+    }
+    if family == 23 {
+        let pHi = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 2))
+        let pLo = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 3))
+        result.family = 6u16
+        result.port = ((pHi as U16) << 8) | (pLo as U16)
+        result.flowInfo = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 4))
+        var a: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        a[0] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 8))
+        a[1] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 9))
+        a[2] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 10))
+        a[3] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 11))
+        a[4] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 12))
+        a[5] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 13))
+        a[6] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 14))
+        a[7] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 15))
+        a[8] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 16))
+        a[9] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 17))
+        a[10] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 18))
+        a[11] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 19))
+        a[12] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 20))
+        a[13] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 21))
+        a[14] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 22))
+        a[15] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 23))
+        result.addr = a
+        result.scopeId = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 24))
+        trust { ptrWrite::<RuntimeNetAddr>(outAddr, result) }
+        return statusOk
+    }
+    return statusUnsupported
+}
+
+fun mapWinSocketOption(optionId: I32, outLevel: CPointer<I32>, outName: CPointer<I32>) -> Bool {
+    var lvl: I32 = 0
+    var name: I32 = 0
+    match optionId {
+        1 => {
+            lvl = winIpprotoTcp
+            name = 1
+        }
+        2 => {
+            lvl = winSolSocket
+            name = 0x0004
+        }
+        4 => {
+            lvl = winSolSocket
+            name = 0x0008
+        }
+        5 => {
+            lvl = winSolSocket
+            name = 0x1002
+        }
+        6 => {
+            lvl = winSolSocket
+            name = 0x1001
+        }
+        7 => {
+            lvl = winIpprotoIpv6
+            name = 27
+        }
+        8 => {
+            lvl = winSolSocket
+            name = 0x0020
+        }
+        9 => {
+            lvl = winIpprotoIp
+            name = 4
+        }
+        10 => {
+            lvl = winIpprotoIp
+            name = 11
+        }
+        11 => {
+            lvl = winIpprotoIp
+            name = 10
+        }
+        12 => {
+            lvl = winIpprotoIpv6
+            name = 11
+        }
+        13 => {
+            lvl = winIpprotoIpv6
+            name = 10
+        }
+        _ => return false
+    }
+    trust {
+        ptrWrite::<I32>(outLevel, lvl)
+        ptrWrite::<I32>(outName, name)
+    }
+    return true
+}
+
+fun formatPortCStringWin(port: U16, mut buf: Array<U8, 8>) {
+    var v = port as U32
+    var tmp: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    var count: USize = 0
+    loop {
+        tmp[count] = 48u8 +% U8.truncate(v % 10u32)
+        v /= 10u32
+        count +%= 1
+        if v == 0u32 {
+            break
+        }
+    }
+    var i: USize = 0
+    while i < count {
+        buf[i] = tmp[count -% 1 -% i]
+        i +%= 1
+    }
+    buf[count] = 0u8
+}
+
+/// Windows implementation of `NetBackend`.
+pkg copy struct OsNet {}
+
+impl NetBackend for OsNet {
+    fun initNetwork() -> I32 {
+        return ensureWinsockInit()
+    }
+
+    fun createSocket(family: U32, kind: U32, outSocket: CPointer<U64>) -> I32 {
+        if isNull::<U64>(outSocket) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<U64>(outSocket, 0u64) }
+        let init = ensureWinsockInit()
+        if init != statusOk {
+            return init
+        }
+        let af = if family == 4u32 { winAfInet } else if family == 6u32 { winAfInet6 } else { 0 }
+        if af == 0 {
+            return statusInvalidArgument
+        }
+        var sockType: I32 = 0
+        var proto: I32 = 0
+        if kind == 1u32 || kind == 2u32 {
+            sockType = winSockStream
+            proto = winIpprotoTcp
+        } else if kind == 3u32 {
+            sockType = winSockDgram
+            proto = 17 // IPPROTO_UDP
+        } else {
+            return statusInvalidArgument
+        }
+        let res = createOverlappedSocket(af, sockType, proto)
+        if res.0 != statusOk {
+            return res.0
+        }
+        trust { ptrWrite::<U64>(outSocket, res.1 +% 1u64) }
+        return statusOk
+    }
+
+    fun createUnixSocket(kind: U32, outSocket: CPointer<U64>) -> I32 {
+        let _ = kind
+        if !isNull::<U64>(outSocket) {
+            trust { ptrWrite::<U64>(outSocket, 0u64) }
+        }
+        return statusUnsupported
+    }
+
+    fun createSocketPair(outFirst: CPointer<U64>, outSecond: CPointer<U64>) -> I32 {
+        if !isNull::<U64>(outFirst) {
+            trust { ptrWrite::<U64>(outFirst, 0u64) }
+        }
+        if !isNull::<U64>(outSecond) {
+            trust { ptrWrite::<U64>(outSecond, 0u64) }
+        }
+        return statusUnsupported
+    }
+
+    fun closeSocket(socket: U64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let init = ensureWinsockInit()
+        if init != statusOk {
+            return init
+        }
+        let sock = socket -% 1u64
+        let rc = callCloseSocket(sock)
+        if rc != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun bindSocket(socket: U64, addr: CConstPointer<RuntimeNetAddr>) -> I32 {
+        if socket == 0u64 || isNullConst::<RuntimeNetAddr>(addr) {
+            return statusInvalidArgument
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = encodeWinSockaddr(addr, buf)
+        if len == 0 {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        if callBind(sock, ptrAsConst(buf), len) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun listenSocket(socket: U64, backlog: U32) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var effective: I32 = 128
+        if backlog > 0u32 {
+            effective = if backlog > 2147483647u32 { 2147483647 } else { I32.truncate(backlog) }
+        }
+        if callListen(sock, effective) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun acceptSocket(
+        socket: U64,
+        outClient: CPointer<U64>,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        if isNull::<U64>(outClient) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<U64>(outClient, 0u64) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: I32 = 128
+        let client = callAccept(sock, buf, addressOfMut::<I32>(mut addrLen))
+        if client == winInvalidSocket {
+            return mapWsaError(callWsaGetLastError())
+        }
+        let _ = trust { cSetHandleInformation(sockArg(client), 1u32, 0u32) }
+        let nbSt = setSocketNonblocking(client)
+        if nbSt != statusOk {
+            let _ = callCloseSocket(client)
+            return nbSt
+        }
+        if !isNull::<RuntimeNetAddr>(outAddr) {
+            let dec = decodeWinSockaddr(ptrAsConst(buf), outAddr)
+            if dec != statusOk {
+                let _ = callCloseSocket(client)
+                return dec
+            }
+        }
+        trust { ptrWrite::<U64>(outClient, client +% 1u64) }
+        return statusOk
+    }
+
+    fun connectSocket(socket: U64, addr: CConstPointer<RuntimeNetAddr>) -> I32 {
+        if socket == 0u64 || isNullConst::<RuntimeNetAddr>(addr) {
+            return statusInvalidArgument
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = encodeWinSockaddr(addr, buf)
+        if len == 0 {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        if callConnect(sock, ptrAsConst(buf), len) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun checkConnectComplete(socket: U64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var errVal: I32 = 0
+        var optLen: I32 = 4
+        let rc = callGetSockOpt(
+            sock,
+            winSolSocket,
+            winSoError,
+            ptrCast::<I32, U8>(addressOfMut::<I32>(mut errVal)),
+            addressOfMut::<I32>(mut optLen),
+        )
+        if rc != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        if errVal == 0 {
+            return statusOk
+        }
+        return mapWsaError(errVal)
+    }
+
+    fun shutdownSocket(socket: U64, how: I32) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if how < 0 || how > 2 {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        if callShutdown(sock, how) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun recvSocket(
+        socket: U64,
+        buf: CPointer<U8>,
+        len: USize,
+        flags: U32,
+        outRead: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outRead) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outRead, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len == 0 {
+            return statusOk
+        }
+        if isNull::<U8>(buf) {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        let clamped: I32 = if len > 2147483647 { 2147483647 } else { I32.truncate(len) }
+        let nativeFlags: I32 = if (flags & 1u32) != 0u32 { 2 } else { 0 }
+        let n = callRecv(sock, buf, clamped, nativeFlags)
+        if n < 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        trust { ptrWrite::<USize>(outRead, n as USize) }
+        return statusOk
+    }
+
+    fun sendSocket(
+        socket: U64,
+        data: CConstPointer<U8>,
+        len: USize,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len == 0 {
+            return statusOk
+        }
+        if isNullConst::<U8>(data) {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        let clamped: I32 = if len > 2147483647 { 2147483647 } else { I32.truncate(len) }
+        let n = callSend(sock, data, clamped, 0)
+        if n < 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        trust { ptrWrite::<USize>(outWritten, n as USize) }
+        return statusOk
+    }
+
+    fun writeVectoredSocket(
+        socket: U64,
+        iov: CConstPointer<RuntimeIoVec>,
+        iovCount: USize,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if iovCount == 0 {
+            return statusOk
+        }
+        if isNullConst::<RuntimeIoVec>(iov) {
+            return statusInvalidArgument
+        }
+        let init = ensureWinsockInit()
+        if init != statusOk {
+            return init
+        }
+        let sock = socket -% 1u64
+        var wsaBufs: Array<WinWsaBuf, 16> = [
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+            WinWsaBuf { len: 0, buf: nullPtr::<U8>() }, WinWsaBuf { len: 0, buf: nullPtr::<U8>() },
+        ]
+        var cnt: USize = iovCount
+        if cnt > 16 {
+            cnt = 16
+        }
+        var i: USize = 0
+        while i < cnt {
+            let item = ptrRead::<RuntimeIoVec>(constPtrAdd(iov, i))
+            let segLen: U32 = if item.length > 4294967295 { 4294967295u32 } else { U32.truncate(item.length) }
+            wsaBufs[i] = WinWsaBuf { len: segLen, buf: ptrAsMut::<U8>(item.data) }
+            i +%= 1
+        }
+        var sent: U32 = 0u32
+        let rc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaSend) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall7WsaSend).call(
+                ptrCast::<WinWsaBuf, U8>(addressOfMut::<WinWsaBuf>(mut wsaBufs[0])),
+                U32.truncate(cnt),
+                addressOfMut::<U32>(mut sent),
+                0u32,
+                nullPtr::<U8>(),
+                nullPtr::<U8>(),
+            )
+        }
+        if rc == 0 {
+            trust { ptrWrite::<USize>(outWritten, sent as USize) }
+            return statusOk
+        }
+        return mapWsaError(callWsaGetLastError())
+    }
+
+    fun recvFromSocket(
+        socket: U64,
+        buf: CPointer<U8>,
+        len: USize,
+        flags: U32,
+        outRead: CPointer<USize>,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        if isNull::<USize>(outRead) || isNull::<RuntimeNetAddr>(outAddr) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outRead, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len != 0 && isNull::<U8>(buf) {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        var storage = zeroAddrStorage()
+        let addrBuf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: I32 = 128
+        let clamped: I32 = if len > 2147483647 { 2147483647 } else { I32.truncate(len) }
+        let nativeFlags: I32 = if (flags & 1u32) != 0u32 { 2 } else { 0 }
+        let n = callRecvFrom(sock, buf, clamped, nativeFlags, addrBuf, addressOfMut::<I32>(mut addrLen))
+        if n < 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        let dec = decodeWinSockaddr(ptrAsConst(addrBuf), outAddr)
+        if dec != statusOk {
+            return dec
+        }
+        trust { ptrWrite::<USize>(outRead, n as USize) }
+        return statusOk
+    }
+
+    fun sendToSocket(
+        socket: U64,
+        data: CConstPointer<U8>,
+        len: USize,
+        target: CConstPointer<RuntimeNetAddr>,
+        outWritten: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<USize>(outWritten) || isNullConst::<RuntimeNetAddr>(target) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<USize>(outWritten, 0) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        if len != 0 && isNullConst::<U8>(data) {
+            return statusInvalidArgument
+        }
+        var storage = zeroAddrStorage()
+        let addrBuf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let addrLen = encodeWinSockaddr(target, addrBuf)
+        if addrLen == 0 {
+            return statusInvalidArgument
+        }
+        let sock = socket -% 1u64
+        let clamped: I32 = if len > 2147483647 { 2147483647 } else { I32.truncate(len) }
+        let n = callSendTo(sock, data, clamped, 0, ptrAsConst(addrBuf), addrLen)
+        if n < 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        trust { ptrWrite::<USize>(outWritten, n as USize) }
+        return statusOk
+    }
+
+    fun localAddrSocket(socket: U64, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        if isNull::<RuntimeNetAddr>(outAddr) {
+            return statusInvalidArgument
+        }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: I32 = 128
+        if callGetSockName(sock, buf, addressOfMut::<I32>(mut addrLen)) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return decodeWinSockaddr(ptrAsConst(buf), outAddr)
+    }
+
+    fun peerAddrSocket(socket: U64, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        if isNull::<RuntimeNetAddr>(outAddr) {
+            return statusInvalidArgument
+        }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        var addrLen: I32 = 128
+        if callGetPeerName(sock, buf, addressOfMut::<I32>(mut addrLen)) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return decodeWinSockaddr(ptrAsConst(buf), outAddr)
+    }
+
+    fun unixBindSocket(socket: U64, path: RuntimeBytes) -> I32 {
+        let _ = socket
+        let _ = path
+        return statusUnsupported
+    }
+
+    fun unixConnectSocket(socket: U64, path: RuntimeBytes) -> I32 {
+        let _ = socket
+        let _ = path
+        return statusUnsupported
+    }
+
+    fun unixAcceptSocket(socket: U64, outClient: CPointer<U64>) -> I32 {
+        let _ = socket
+        if !isNull::<U64>(outClient) {
+            trust { ptrWrite::<U64>(outClient, 0u64) }
+        }
+        return statusUnsupported
+    }
+
+    fun unixLocalAddr(socket: U64, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+        let _ = socket
+        let _ = outPath
+        return statusUnsupported
+    }
+
+    fun unixPeerAddr(socket: U64, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+        let _ = socket
+        let _ = outPath
+        return statusUnsupported
+    }
+
+    fun setSocketOption(socket: U64, optionId: I32, value: I64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        if optionId == 3 {
+            return statusUnsupported // SO_REUSEPORT unsupported on Windows
+        }
+        if optionId == 15 {
+            var lv = WinLinger {
+                onoff: if value >= 0 { 1u16 } else { 0u16 },
+                linger: if value >= 0 { U16.truncate(value) } else { 0u16 },
+            }
+            if callSetSockOpt(
+                sock,
+                winSolSocket,
+                winSoLinger,
+                ptrAsConst(ptrCast::<WinLinger, U8>(addressOfMut::<WinLinger>(mut lv))),
+                4,
+            ) != 0 {
+                return mapWsaError(callWsaGetLastError())
+            }
+            return statusOk
+        }
+        var lvl: I32 = 0
+        var name: I32 = 0
+        if !mapWinSocketOption(optionId, addressOfMut::<I32>(mut lvl), addressOfMut::<I32>(mut name)) {
+            return statusUnsupported
+        }
+        var intVal: I32 = I32.truncate(value)
+        if callSetSockOpt(
+            sock,
+            lvl,
+            name,
+            ptrAsConst(ptrCast::<I32, U8>(addressOfMut::<I32>(mut intVal))),
+            4,
+        ) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun getSocketOption(socket: U64, optionId: I32, outValue: CPointer<I64>) -> I32 {
+        if isNull::<I64>(outValue) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<I64>(outValue, 0i64) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        if optionId == 3 {
+            return statusUnsupported
+        }
+        if optionId == 15 {
+            var lv = WinLinger { onoff: 0u16, linger: 0u16 }
+            var optLen: I32 = 4
+            if callGetSockOpt(
+                sock,
+                winSolSocket,
+                winSoLinger,
+                ptrCast::<WinLinger, U8>(addressOfMut::<WinLinger>(mut lv)),
+                addressOfMut::<I32>(mut optLen),
+            ) != 0 {
+                return mapWsaError(callWsaGetLastError())
+            }
+            let res: I64 = if lv.onoff != 0u16 { lv.linger as I64 } else { -1i64 }
+            trust { ptrWrite::<I64>(outValue, res) }
+            return statusOk
+        }
+        var lvl: I32 = 0
+        var name: I32 = 0
+        if !mapWinSocketOption(optionId, addressOfMut::<I32>(mut lvl), addressOfMut::<I32>(mut name)) {
+            return statusUnsupported
+        }
+        var intVal: I32 = 0
+        var optLen: I32 = 4
+        if callGetSockOpt(
+            sock,
+            lvl,
+            name,
+            ptrCast::<I32, U8>(addressOfMut::<I32>(mut intVal)),
+            addressOfMut::<I32>(mut optLen),
+        ) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        trust { ptrWrite::<I64>(outValue, intVal as I64) }
+        return statusOk
+    }
+
+    fun takeSocketError(socket: U64, outErrorStatus: CPointer<I32>) -> I32 {
+        if isNull::<I32>(outErrorStatus) {
+            return statusInvalidArgument
+        }
+        trust { ptrWrite::<I32>(outErrorStatus, statusOk) }
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var errVal: I32 = 0
+        var optLen: I32 = 4
+        if callGetSockOpt(
+            sock,
+            winSolSocket,
+            winSoError,
+            ptrCast::<I32, U8>(addressOfMut::<I32>(mut errVal)),
+            addressOfMut::<I32>(mut optLen),
+        ) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        if errVal != 0 {
+            trust { ptrWrite::<I32>(outErrorStatus, mapWsaError(errVal)) }
+        }
+        return statusOk
+    }
+
+    fun joinMulticastV4(socket: U64, multiAddr: CConstPointer<U8>, ifaceAddr: CConstPointer<U8>) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) || isNullConst::<U8>(ifaceAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        trust {
+            ptrCopyNonOverlapping::<U8>(multiAddr, addressOfMut::<U8>(mut mreq[0]), 4)
+            ptrCopyNonOverlapping::<U8>(ifaceAddr, addressOfMut::<U8>(mut mreq[4]), 4)
+        }
+        if callSetSockOpt(socket -% 1u64, winIpprotoIp, 12, ptrAsConst(addressOfMut::<U8>(mut mreq[0])), 8) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun leaveMulticastV4(socket: U64, multiAddr: CConstPointer<U8>, ifaceAddr: CConstPointer<U8>) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) || isNullConst::<U8>(ifaceAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        trust {
+            ptrCopyNonOverlapping::<U8>(multiAddr, addressOfMut::<U8>(mut mreq[0]), 4)
+            ptrCopyNonOverlapping::<U8>(ifaceAddr, addressOfMut::<U8>(mut mreq[4]), 4)
+        }
+        if callSetSockOpt(socket -% 1u64, winIpprotoIp, 13, ptrAsConst(addressOfMut::<U8>(mut mreq[0])), 8) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun joinMulticastV6(socket: U64, multiAddr: CConstPointer<U8>, ifaceIndex: U32) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U32, 5> = [0, 0, 0, 0, ifaceIndex]
+        let ptr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut mreq[0])) }
+        trust { ptrCopyNonOverlapping::<U8>(multiAddr, ptr, 16) }
+        if callSetSockOpt(socket -% 1u64, winIpprotoIpv6, 12, ptrAsConst(ptr), 20) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun leaveMulticastV6(socket: U64, multiAddr: CConstPointer<U8>, ifaceIndex: U32) -> I32 {
+        if socket == 0u64 || isNullConst::<U8>(multiAddr) {
+            return statusInvalidArgument
+        }
+        var mreq: Array<U32, 5> = [0, 0, 0, 0, ifaceIndex]
+        let ptr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut mreq[0])) }
+        trust { ptrCopyNonOverlapping::<U8>(multiAddr, ptr, 16) }
+        if callSetSockOpt(socket -% 1u64, winIpprotoIpv6, 13, ptrAsConst(ptr), 20) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun waitSocketReady(socket: U64, forWrite: Bool, timeoutNanos: U64) -> I32 {
+        if socket == 0u64 {
+            return statusClosed
+        }
+        let sock = socket -% 1u64
+        var fds: Array<U64, 4> = [1u64, sock, 0u64, 0u64]
+        var efds: Array<U64, 4> = [1u64, sock, 0u64, 0u64]
+        let fdPtr: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut fds[0])) }
+        let efdPtr: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut efds[0])) }
+        trust {
+            ptrWrite::<U32>(ptrCast::<U8, U32>(fdPtr), 1u32)
+            ptrWrite::<U32>(ptrCast::<U8, U32>(efdPtr), 1u32)
+        }
+        var tv = WinTimeval { sec: 0, usec: 0 }
+        var tvPtr = nullConstPtr::<U8>()
+        if timeoutNanos != 18446744073709551615u64 {
+            var secs = timeoutNanos / 1000000000u64
+            if secs > 2147483647u64 {
+                secs = 2147483647u64
+            }
+            let usec = (timeoutNanos % 1000000000u64) / 1000u64
+            tv = WinTimeval { sec: I32.truncate(secs), usec: I32.truncate(usec) }
+            tvPtr = ptrAsConst(ptrCast::<WinTimeval, U8>(addressOfMut::<WinTimeval>(mut tv)))
+        }
+        let rc = if forWrite {
+            callSelect(nullPtr::<U8>(), fdPtr, efdPtr, tvPtr)
+        } else {
+            callSelect(fdPtr, nullPtr::<U8>(), nullPtr::<U8>(), tvPtr)
+        }
+        if rc > 0 {
+            return statusOk
+        }
+        if rc == 0 {
+            return statusTimedOut
+        }
+        return mapWsaError(callWsaGetLastError())
+    }
+
+    fun resolveHost(host: RuntimeBytes, port: U16, outList: CPointer<RuntimeDnsAddrList>) -> I32 {
+        if isNull::<RuntimeDnsAddrList>(outList) {
+            return statusInvalidArgument
+        }
+        trust {
+            ptrWrite::<RuntimeDnsAddrList>(outList, RuntimeDnsAddrList {
+                addrs: nullPtr::<RuntimeNetAddr>(),
+                count: 0,
+            })
+        }
+        if host.length == 0 {
+            return statusInvalidArgument
+        }
+        let init = ensureWinsockInit()
+        if init != statusOk {
+            return init
+        }
+        // Validate no embedded NUL bytes and copy into NUL-terminated ASCII/UTF-8 buffer.
+        var i: USize = 0
+        while i < host.length {
+            let b = ptrRead::<U8>(constPtrAdd(host.data, i))
+            if b == 0u8 {
+                return statusInvalidArgument
+            }
+            i +%= 1
+        }
+        let hostBuf = allocBytes(host.length +% 1)
+        if isNull::<U8>(hostBuf) {
+            return statusOutOfMemory
+        }
+        trust {
+            ptrCopyNonOverlapping::<U8>(host.data, hostBuf, host.length)
+            ptrWrite::<U8>(ptrByteAdd(hostBuf, host.length as ISize), 0u8)
+        }
+        var portBuf: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        formatPortCStringWin(port, mut portBuf)
+
+        var hints: Array<U64, 6> = [0, 0, 0, 0, 0, 0]
+        let hintsPtr: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut hints[0])) }
+        trust {
+            ptrWriteBytes(hintsPtr, 0, 48)
+            ptrWrite::<I32>(ptrCast::<U8, I32>(ptrByteAdd(hintsPtr, 8)), winSockStream)
+        }
+        var head = nullPtr::<U8>()
+        let gai = callGetAddrInfo(
+            ptrAsConst(hostBuf),
+            ptrAsConst(addressOfMut::<U8>(mut portBuf[0])),
+            ptrAsConst(hintsPtr),
+            addressOfMut::<CPointer<U8>>(mut head),
+        )
+        freeBytes(hostBuf)
+        if gai != 0 {
+            return statusHostResolutionFailed
+        }
+        var count: USize = 0
+        var cur = head
+        while !isNull::<U8>(cur) {
+            let base = ptrAddr::<U8>(cur)
+            let fam = ptrReadMut::<I32>(ptrFromAddr::<I32>(base +% 4))
+            let ap = ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 32))
+            if (fam == winAfInet || fam == winAfInet6) && !isNull::<U8>(ap) {
+                count +%= 1
+            }
+            cur = ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 40))
+        }
+        if count == 0 {
+            if !isNull::<U8>(head) {
+                callFreeAddrInfo(head)
+            }
+            return statusHostResolutionFailed
+        }
+        let arrMem = allocBytes(count *% 28)
+        if isNull::<U8>(arrMem) {
+            if !isNull::<U8>(head) {
+                callFreeAddrInfo(head)
+            }
+            return statusOutOfMemory
+        }
+        let outArr: CPointer<RuntimeNetAddr> = trust { ptrCast::<U8, RuntimeNetAddr>(arrMem) }
+        var written: USize = 0
+        cur = head
+        while !isNull::<U8>(cur) && written < count {
+            let base = ptrAddr::<U8>(cur)
+            let fam = ptrReadMut::<I32>(ptrFromAddr::<I32>(base +% 4))
+            let ap = ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 32))
+            if (fam == winAfInet || fam == winAfInet6) && !isNull::<U8>(ap) {
+                var parsed = RuntimeNetAddr {
+                    family: 0u16,
+                    port: 0u16,
+                    flowInfo: 0u32,
+                    scopeId: 0u32,
+                    addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                }
+                if decodeWinSockaddr(ptrAsConst(ap), addressOfMut::<RuntimeNetAddr>(mut parsed)) == statusOk {
+                    trust { ptrWrite::<RuntimeNetAddr>(ptrAdd(outArr, written), parsed) }
+                    written +%= 1
+                }
+            }
+            cur = ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 40))
+        }
+        if !isNull::<U8>(head) {
+            callFreeAddrInfo(head)
+        }
+        if written == 0 {
+            freeBytes(arrMem)
+            return statusHostResolutionFailed
+        }
+        trust {
+            ptrWrite::<RuntimeDnsAddrList>(outList, RuntimeDnsAddrList {
+                addrs: outArr,
+                count: written,
+            })
+        }
+        return statusOk
+    }
+
+    fun decodeSockaddr(storage: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        return decodeWinSockaddr(storage, outAddr)
+    }
+}
+
+interface WinCall7WsaSend {
+    fun call(
+        self, a1: CPointer<U8>, a2: U32, a3: CPointer<U32>, a4: U32,
+        a5: CPointer<U8>, a6: CPointer<U8>,
+    ) -> I32
+}
+
+/// Windows IOCP implementation of `ReactorBackend`.
+pkg copy struct OsReactor {}
+
+impl ReactorBackend for OsReactor {
+    fun isCompletionBased() -> Bool { return true }
+
+    fun createReactor(outReactor: CPointer<ReactorHandle>) -> I32 {
+        let init = ensureWinsockInit()
+        if init != statusOk {
+            return init
+        }
+        let iocp: CPointer<U8> = trust { cCreateIoCompletionPort(ptrFromAddr::<U8>(winInvalidSocket as USize), nullPtr::<U8>(), 0u64, 1u32) }
+        if isNull::<U8>(iocp) {
+            return mapWsaError(lastError())
+        }
+        trust {
+            ptrWrite::<ReactorHandle>(outReactor, ReactorHandle {
+                first: ptrAddr::<U8>(iocp) as U64,
+                second: 0u64,
+            })
+        }
+        return statusOk
+    }
+
+    fun destroyReactor(reactor: ReactorHandle) {
+        if reactor.first != 0u64 {
+            let _ = trust { cWinNetCloseHandle(ptrFromAddr::<U8>(reactor.first as USize)) }
+        }
+    }
+
+    fun wakeReactor(reactor: ReactorHandle) -> I32 {
+        if reactor.first == 0u64 {
+            return statusInvalidArgument
+        }
+        let ok: I32 = trust {
+            cPostQueuedCompletionStatus(ptrFromAddr::<U8>(reactor.first as USize), 0u32, winWakeKey, nullPtr::<U8>())
+        }
+        if ok == 0 {
+            return mapWsaError(lastError())
+        }
+        return statusOk
+    }
+
+    fun registerSocket(reactor: ReactorHandle, nativeSocket: U64, slotToken: U64) -> I32 {
+        if reactor.first == 0u64 || nativeSocket == 0u64 {
+            return statusInvalidArgument
+        }
+        let sock = nativeSocket -% 1u64
+        let port = ptrFromAddr::<U8>(reactor.first as USize)
+        let res: CPointer<U8> = trust { cCreateIoCompletionPort(sockArg(sock), port, slotToken, 0u32) }
+        if isNull::<U8>(res) {
+            return mapWsaError(lastError())
+        }
+        return statusOk
+    }
+
+    fun unregisterSocket(reactor: ReactorHandle, nativeSocket: U64) {
+        let _ = reactor
+        if nativeSocket != 0u64 {
+            let _ = trust { cCancelIoEx(sockArg(nativeSocket -% 1u64), nullPtr::<U8>()) }
+        }
+    }
+
+    fun pollReactor(
+        reactor: ReactorHandle,
+        timeoutNanos: U64,
+        events: CPointer<ReactorEvent>,
+        maxEvents: USize,
+        outCount: CPointer<USize>,
+    ) -> I32 {
+        trust { ptrWrite::<USize>(outCount, 0) }
+        if reactor.first == 0u64 || maxEvents == 0 {
+            return statusInvalidArgument
+        }
+        let iocp = ptrFromAddr::<U8>(reactor.first as USize)
+        // OVERLAPPED_ENTRY is 32 bytes on Win64: 64 entries = 2048 bytes (256 U64s).
+        var entries: Array<U64, 256> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        var cap = maxEvents
+        if cap > 64 {
+            cap = 64
+        }
+        var waitMs: U32 = 4294967295u32
+        if timeoutNanos != 18446744073709551615u64 {
+            let ms = timeoutNanos / 1000000u64 + (if timeoutNanos % 1000000u64 == 0u64 { 0u64 } else { 1u64 })
+            if ms >= 4294967294u64 {
+                waitMs = 4294967294u32
+            } else {
+                waitMs = U32.truncate(ms)
+            }
+        }
+        var removed: U32 = 0u32
+        let ok: I32 = trust {
+            cGetQueuedCompletionStatusEx(
+                iocp,
+                ptrCast::<U64, U8>(addressOfMut::<U64>(mut entries[0])),
+                U32.truncate(cap),
+                addressOfMut::<U32>(mut removed),
+                waitMs,
+                0,
+            )
+        }
+        if ok == 0 {
+            let err = lastError()
+            if err == 258 || err == 995 {
+                return statusOk
+            }
+            return mapWsaError(err)
+        }
+        let count = removed as USize
+        var i: USize = 0
+        while i < count {
+            let baseWord = i * 4
+            let key = entries[baseWord]
+            let ovl = ptrFromAddr::<U8>(entries[baseWord + 1] as USize)
+            let internalStatus = entries[baseWord + 2]
+            let bytesTx = U32.truncate(entries[baseWord + 3])
+            var kind: U32 = 0u32
+            var ioSt: I32 = statusOk
+            var tok = key
+            if key == winWakeKey {
+                kind = 8u32
+                tok = 0u64
+            } else {
+                kind = 16u32
+                if internalStatus != 0u64 {
+                    ioSt = statusSystemError
+                }
+            }
+            trust {
+                ptrWrite::<ReactorEvent>(ptrAdd(events, i), ReactorEvent {
+                    token: tok,
+                    kind: kind,
+                    ioStatus: ioSt,
+                    overlapped: ovl,
+                    bytesTransferred: bytesTx,
+                    reserved: 0u32,
+                })
+            }
+            i +%= 1
+        }
+        trust { ptrWrite::<USize>(outCount, count) }
+        return statusOk
+    }
+
+    fun submitReadReady(nativeSocket: U64, overlapped: CPointer<U8>) -> I32 {
+        if nativeSocket == 0u64 || isNull::<U8>(overlapped) {
+            return statusInvalidArgument
+        }
+        let sock = nativeSocket -% 1u64
+        trust { ptrWriteBytes(overlapped, 0, 32) }
+        var wsaBuf = WinWsaBuf { len: 0u32, buf: nullPtr::<U8>() }
+        var recvd: U32 = 0u32
+        var flags: U32 = 0u32
+        let rc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaRecv) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall7WsaIo).call(
+                ptrCast::<WinWsaBuf, U8>(addressOfMut::<WinWsaBuf>(mut wsaBuf)),
+                1u32,
+                addressOfMut::<U32>(mut recvd),
+                addressOfMut::<U32>(mut flags),
+                overlapped,
+                nullPtr::<U8>(),
+            )
+        }
+        if rc == 0 {
+            return statusOk
+        }
+        let err = callWsaGetLastError()
+        if err == 997 {
+            return statusOk
+        }
+        return mapWsaError(err)
+    }
+
+    fun submitAccept(
+        listenSocket: U64,
+        acceptSocket: U64,
+        addrBuf: CPointer<U8>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        if listenSocket == 0u64 || acceptSocket == 0u64 || isNull::<U8>(overlapped) {
+            return statusInvalidArgument
+        }
+        if fnAcceptEx == 0u64 {
+            return statusUnsupported
+        }
+        trust { ptrWriteBytes(overlapped, 0, 32) }
+        let lsock = listenSocket -% 1u64
+        let asock = acceptSocket -% 1u64
+        var recvd: U32 = 0u32
+        let ok: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnAcceptEx) }
+            let pair = WinFnPair { arg0: sockArg(lsock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall8AcceptEx).call(
+                asock,
+                addrBuf,
+                0u32,
+                64u32,
+                64u32,
+                addressOfMut::<U32>(mut recvd),
+                overlapped,
+            )
+        }
+        if ok != 0 {
+            return statusOk
+        }
+        let err = callWsaGetLastError()
+        if err == 997 {
+            return statusOk
+        }
+        return mapWsaError(err)
+    }
+
+    fun finishAccept(
+        listenSocket: U64,
+        acceptSocket: U64,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        if listenSocket == 0u64 || acceptSocket == 0u64 {
+            return statusInvalidArgument
+        }
+        var lsock = listenSocket -% 1u64
+        let asock = acceptSocket -% 1u64
+        if callSetSockOpt(
+            asock,
+            winSolSocket,
+            winSoUpdateAcceptContext,
+            ptrAsConst(ptrCast::<U64, U8>(addressOfMut::<U64>(mut lsock))),
+            8,
+        ) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        let nbSt = setSocketNonblocking(asock)
+        if nbSt != statusOk {
+            return nbSt
+        }
+        if !isNull::<RuntimeNetAddr>(outAddr) {
+            return OsNet.peerAddrSocket(acceptSocket, outAddr)
+        }
+        return statusOk
+    }
+
+    fun submitConnect(
+        nativeSocket: U64,
+        addr: CConstPointer<RuntimeNetAddr>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        if nativeSocket == 0u64 || isNullConst::<RuntimeNetAddr>(addr) || isNull::<U8>(overlapped) {
+            return statusInvalidArgument
+        }
+        if fnConnectEx == 0u64 {
+            return statusUnsupported
+        }
+        let sock = nativeSocket -% 1u64
+        let target = ptrRead::<RuntimeNetAddr>(addr)
+        var bindAddr = RuntimeNetAddr {
+            family: target.family,
+            port: 0u16,
+            flowInfo: 0u32,
+            scopeId: 0u32,
+            addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+        let bindSt = OsNet.bindSocket(nativeSocket, ptrAsConst(addressOfMut::<RuntimeNetAddr>(mut bindAddr)))
+        if bindSt != statusOk && bindSt != statusInvalidArgument {
+            return bindSt
+        }
+        var storage = zeroAddrStorage()
+        let buf: CPointer<U8> = trust { ptrCast::<U64, U8>(addressOfMut::<U64>(mut storage[0])) }
+        let len = encodeWinSockaddr(addr, buf)
+        if len == 0 {
+            return statusInvalidArgument
+        }
+        trust { ptrWriteBytes(overlapped, 0, 32) }
+        var sent: U32 = 0u32
+        let ok: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnConnectEx) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall7ConnectEx).call(
+                ptrAsConst(buf),
+                len,
+                nullConstPtr::<U8>(),
+                0u32,
+                addressOfMut::<U32>(mut sent),
+                overlapped,
+            )
+        }
+        if ok != 0 {
+            return statusOk
+        }
+        let err = callWsaGetLastError()
+        if err == 997 {
+            return statusOk
+        }
+        return mapWsaError(err)
+    }
+
+    fun finishConnect(nativeSocket: U64) -> I32 {
+        if nativeSocket == 0u64 {
+            return statusInvalidArgument
+        }
+        let sock = nativeSocket -% 1u64
+        if callSetSockOpt(sock, winSolSocket, winSoUpdateConnectContext, nullConstPtr::<U8>(), 0) != 0 {
+            return mapWsaError(callWsaGetLastError())
+        }
+        return statusOk
+    }
+
+    fun submitWrite(
+        nativeSocket: U64,
+        data: CConstPointer<U8>,
+        len: U32,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        if nativeSocket == 0u64 || isNull::<U8>(overlapped) {
+            return statusInvalidArgument
+        }
+        let sock = nativeSocket -% 1u64
+        trust { ptrWriteBytes(overlapped, 0, 32) }
+        var wsaBuf = WinWsaBuf { len: len, buf: ptrAsMut::<U8>(data) }
+        var sent: U32 = 0u32
+        let rc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaSend) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall7WsaSend).call(
+                ptrCast::<WinWsaBuf, U8>(addressOfMut::<WinWsaBuf>(mut wsaBuf)),
+                1u32,
+                addressOfMut::<U32>(mut sent),
+                0u32,
+                overlapped,
+                nullPtr::<U8>(),
+            )
+        }
+        if rc == 0 {
+            return statusOk
+        }
+        let err = callWsaGetLastError()
+        if err == 997 {
+            return statusOk
+        }
+        return mapWsaError(err)
+    }
+
+    fun submitRecvFrom(
+        nativeSocket: U64,
+        buf: CPointer<U8>,
+        len: U32,
+        addrStorage: CPointer<U8>,
+        addrLenPtr: CPointer<I32>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        if nativeSocket == 0u64 || isNull::<U8>(overlapped) {
+            return statusInvalidArgument
+        }
+        let sock = nativeSocket -% 1u64
+        trust { ptrWriteBytes(overlapped, 0, 32) }
+        trust { ptrWrite::<I32>(addrLenPtr, 128) }
+        var wsaBuf = WinWsaBuf { len: len, buf: buf }
+        var recvd: U32 = 0u32
+        var flags: U32 = 0u32
+        let rc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaRecvFrom) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall9WsaIo).call(
+                ptrCast::<WinWsaBuf, U8>(addressOfMut::<WinWsaBuf>(mut wsaBuf)),
+                1u32,
+                addressOfMut::<U32>(mut recvd),
+                addressOfMut::<U32>(mut flags),
+                addrStorage,
+                addrLenPtr,
+                overlapped,
+                nullPtr::<U8>(),
+            )
+        }
+        if rc == 0 {
+            return statusOk
+        }
+        let err = callWsaGetLastError()
+        if err == 997 {
+            return statusOk
+        }
+        return mapWsaError(err)
+    }
+
+    fun submitSendTo(
+        nativeSocket: U64,
+        data: CConstPointer<U8>,
+        len: U32,
+        target: CConstPointer<RuntimeNetAddr>,
+        addrStorage: CPointer<U8>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        if nativeSocket == 0u64 || isNull::<U8>(overlapped) || isNullConst::<RuntimeNetAddr>(target) {
+            return statusInvalidArgument
+        }
+        let sock = nativeSocket -% 1u64
+        let addrLen = encodeWinSockaddr(target, addrStorage)
+        if addrLen == 0 {
+            return statusInvalidArgument
+        }
+        trust { ptrWriteBytes(overlapped, 0, 32) }
+        var wsaBuf = WinWsaBuf { len: len, buf: ptrAsMut::<U8>(data) }
+        var sent: U32 = 0u32
+        let rc: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaSendTo) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall9WsaSendTo).call(
+                ptrCast::<WinWsaBuf, U8>(addressOfMut::<WinWsaBuf>(mut wsaBuf)),
+                1u32,
+                addressOfMut::<U32>(mut sent),
+                0u32,
+                ptrAsConst(addrStorage),
+                addrLen,
+                overlapped,
+                nullPtr::<U8>(),
+            )
+        }
+        if rc == 0 {
+            return statusOk
+        }
+        let err = callWsaGetLastError()
+        if err == 997 {
+            return statusOk
+        }
+        return mapWsaError(err)
+    }
+
+    fun cancelIo(nativeSocket: U64, overlapped: CPointer<U8>) {
+        if nativeSocket != 0u64 {
+            let _ = trust { cCancelIoEx(sockArg(nativeSocket -% 1u64), overlapped) }
+        }
+    }
+
+    fun resolveOverlappedError(nativeSocket: U64, overlapped: CPointer<U8>) -> I32 {
+        if nativeSocket == 0u64 || isNull::<U8>(overlapped) {
+            return statusClosed
+        }
+        let sock = nativeSocket -% 1u64
+        var tx: U32 = 0u32
+        var flags: U32 = 0u32
+        let ok: I32 = trust {
+            var slot = WinFnSlot { fnPtr: procPtr(fnWsaGetOverlappedResult) }
+            let pair = WinFnPair { arg0: sockArg(sock), vtable: ptrCast::<WinFnSlot, U8>(addressOfMut::<WinFnSlot>(mut slot)) }
+            (pair as dyn WinCall5OvlRes).call(overlapped, addressOfMut::<U32>(mut tx), 0, addressOfMut::<U32>(mut flags))
+        }
+        if ok != 0 {
+            return statusOk
+        }
+        return mapWsaError(callWsaGetLastError())
+    }
+}

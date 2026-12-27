@@ -1,0 +1,905 @@
+//! Comprehensive synchronous, asynchronous, multi-reactor, and cross-platform
+//! tests for `std.net`, `std.io.AsyncReader`/`AsyncWriter`, and `std.task` timers.
+
+use alloc.shared.Shared
+use alloc.vec.Vec
+use core.future.{Context, Future, Poll}
+use core.mem.{replace, swap}
+use core.net.{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}
+use std.buffered.BufReader
+use std.io.{AsyncReader, AsyncWriter, IoError, Reader, Writer}
+use std.net.{
+    Resolver, Shutdown, TcpListener, TcpReadHalf, TcpStream, TcpWriteHalf, UdpSocket,
+    UnixListener, UnixStream, connectHost, lookupHostBlocking, sleep, timeout,
+}
+use std.path.PathBuf
+use std.sync.{Atomic, AtomicUsize}
+use std.task.{Executor, Scope, TaskError}
+use std.temp.TempDir
+use std.test.assertEq
+use std.thread.Thread
+use std.time.{Duration, Instant}
+
+@Os(Darwin, Linux)
+fun isWindowsHost() -> Bool { return false }
+
+@Os(Windows)
+fun isWindowsHost() -> Bool { return true }
+
+fun assertTrue(cond: Bool) {
+    if !cond {
+        panic("assertion failed")
+    }
+}
+
+fun mustOk<T>(move r: Result<T, IoError>) -> T {
+    match move r {
+        Ok(v) => return move v
+        Err(e) => panic("unexpected IoError")
+    }
+}
+
+fun mustTaskOk<T>(move r: Result<T, TaskError>) -> T {
+    match move r {
+        Ok(v) => return move v
+        Err(_) => panic("unexpected TaskError")
+    }
+}
+
+fun mustSpawn<T: Send + Escapable, F: Future<T> + Send + Escapable>(
+    mut scope: Scope<T>,
+    move fut: F,
+) -> Result<Unit, IoError> {
+    match scope.spawn(move fut) {
+        Ok(_) => return Ok(())
+        Err(_) => return Err(IoError.Other)
+    }
+}
+
+fun joinAllIo<T: Send + Escapable>(mut scope: Scope<T>) -> Result<Vec<T>, IoError> {
+    // Awaited via helper wrapper below where needed; Scope.joinAll is an async fun.
+    panic("use await scope.joinAll()")
+}
+
+fun makeBufferFromText(text: Text) -> Buffer {
+    var buf = Buffer.withCapacity(text.len())
+    let bytes = text.asBytes()
+    var i: USize = 0
+    while i < bytes.len() {
+        buf.push(bytes.at(i))
+        i += 1
+    }
+    return move buf
+}
+
+fun makeZeroBuffer(size: USize) -> Buffer {
+    var buf = Buffer.withCapacity(size)
+    var i: USize = 0
+    while i < size {
+        buf.push(0u8)
+        i += 1
+    }
+    return move buf
+}
+
+fun makePatternBuffer(size: USize) -> Buffer {
+    var sbuf = Buffer.withCapacity(size)
+    var i: USize = 0
+    while i < size {
+        sbuf.push(U8.truncate((i % 251) as U64))
+        i += 1
+    }
+    return move sbuf
+}
+
+fun slicesEqual(a: Bytes, b: Bytes) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: USize = 0
+    while i < a.len() {
+        if a.at(i) != b.at(i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fun writeAllUsingWriter<W: Writer>(mut dst: W, data: Bytes) -> Result<Unit, IoError> {
+    var offset: USize = 0
+    while offset < data.len() {
+        let n = dst.write(data.slice(offset, data.len()))?
+        if n == 0 {
+            return Err(IoError.Closed)
+        }
+        offset += n
+    }
+    return dst.flush()
+}
+
+struct TraitReadOne<R> {
+    reader: Option<R>
+    tmp: Buffer
+}
+
+impl<R: AsyncReader> Future<(Result<USize, IoError>, Buffer, R)> for TraitReadOne<R> {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<USize, IoError>, Buffer, R)> {
+        let taken = replace(mut self.reader, None)
+        var r = match move taken {
+            Some(v) => move v
+            None => panic("missing reader")
+        }
+        var view = self.tmp.viewMut()
+        match r.pollRead(mut cx, mut view) {
+            .Ready(res) => {
+                var out = Buffer.empty()
+                swap(mut out, mut self.tmp)
+                return .Ready((res, move out, move r))
+            }
+            .Pending => {
+                self.reader = Some(move r)
+                return .Pending
+            }
+        }
+    }
+}
+
+struct TraitWriteOne<W> {
+    writer: Option<W>
+    data: Buffer
+    offset: USize
+}
+
+impl<W: AsyncWriter> Future<(Result<USize, IoError>, Buffer, W)> for TraitWriteOne<W> {
+    fun poll(mut self, mut cx: Context) -> Poll<(Result<USize, IoError>, Buffer, W)> {
+        let taken = replace(mut self.writer, None)
+        var w = match move taken {
+            Some(v) => move v
+            None => panic("missing writer")
+        }
+        var resOpt: Option<Result<USize, IoError>> = None
+        if true {
+            let slice = self.data.view().slice(self.offset, self.data.len())
+            match w.pollWrite(mut cx, slice) {
+                .Ready(res) => { resOpt = Some(res) }
+                .Pending => {}
+            }
+        }
+        match move resOpt {
+            Some(res) => {
+                var out = Buffer.empty()
+                swap(mut out, mut self.data)
+                return .Ready((res, move out, move w))
+            }
+            None => {
+                self.writer = Some(move w)
+                return .Pending
+            }
+        }
+    }
+}
+
+async fun pumpThroughAsyncTraits(move stream0: TcpStream, expected: USize) -> Result<USize, IoError> {
+    var stream = move stream0
+    let (rh0, wh0) = stream.intoSplit()
+    var rh = move rh0
+    var wh = move wh0
+    var sendBuf = makeBufferFromText("async-trait-msg")
+    var sent: USize = 0
+    while sent < sendBuf.len() {
+        let (res, backBuf, backWh) = await TraitWriteOne<TcpWriteHalf> {
+            writer: Some(move wh),
+            data: move sendBuf,
+            offset: sent,
+        }
+        sendBuf = move backBuf
+        wh = move backWh
+        sent += res?
+    }
+    var got = Buffer.withCapacity(expected)
+    while got.len() < expected {
+        let (res, chunk, backRh) = await TraitReadOne<TcpReadHalf> {
+            reader: Some(move rh),
+            tmp: makeZeroBuffer(expected - got.len()),
+        }
+        rh = move backRh
+        let n = res?
+        if n == 0 {
+            break
+        }
+        var i: USize = 0
+        while i < n {
+            got.push(chunk.at(i))
+            i += 1
+        }
+    }
+    wh.shutdown(.Write)?
+    return Ok(got.len())
+}
+
+// ============================================================================
+// 1. TCP synchronous + Reader/Writer + BufReader + peek + vectored + timeouts
+// ============================================================================
+
+async fun runSyncAcceptSide(move listener: TcpListener) -> Result<Unit, IoError> {
+    let (s0, _) = await listener.accept()?
+    var server = move s0
+    var peekBuf: Array<U8, 5> = [0, 0, 0, 0, 0]
+    var peekV = peekBuf.viewMut()
+    var peeked: USize = 0
+    while peeked == 0 {
+        peeked = server.peekBlocking(mut peekV)?
+    }
+    assertTrue(peeked >= 5)
+    assertTrue(peekBuf[0] == 104u8 && peekBuf[4] == 111u8)
+
+    var readBuf: Array<U8, 10> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var readV = readBuf.viewMut()
+    server.readExactBlocking(mut readV)?
+    assertTrue(readBuf[0] == 104u8 && readBuf[9] == 100u8)
+
+    var vecs: Array<Bytes, 2> = ["OK".asBytes(), "!!".asBytes()]
+    let wn = server.writeVectoredBlocking(vecs.view())?
+    assertTrue(wn > 0)
+    if wn < 4 {
+        server.writeAllBlocking("OK!!".asBytes().slice(wn, 4))?
+    }
+    server.shutdown(.Write)?
+
+    var eofBuf: Array<U8, 4> = [0, 0, 0, 0]
+    var eofV = eofBuf.viewMut()
+    assertEq(server.readBlocking(mut eofV), Ok(0))
+    return Ok(())
+}
+
+async fun runAsyncClientEchoTraits(addr: SocketAddr) -> Result<Unit, IoError> {
+    var c = await TcpStream.connect(addr)?
+    let (wres, _) = await c.writeAll(makeBufferFromText("helloWorld"))
+    wres?
+    var resp = Buffer.withCapacity(8)
+    let (rres, rbuf) = await c.read(move resp)
+    assertEq(rres?, 4)
+    assertTrue(slicesEqual(rbuf.view(), "OK!!".asBytes()))
+    return Ok(())
+}
+
+async fun runSyncAcceptAndTraitsMain(move listener: TcpListener, addr: SocketAddr) -> Result<Unit, IoError> {
+    var group = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut group, runSyncAcceptSide(move listener))?
+    mustSpawn(mut group, runAsyncClientEchoTraits(addr))?
+    let out = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    for item in out.view() {
+        item.clone()?
+    }
+    return Ok(())
+}
+
+example tcpSyncEchoPeekVectoredAndAsyncClient {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let listenAddr = mustOk(listener.localAddr())
+    expect listenAddr.port() > 0u16
+
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runSyncAcceptAndTraitsMain(move listener, listenAddr))
+    expect res is Ok(Ok(()))
+}
+
+example tcpSyncClientServerThreadsAndEof {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+
+    let serverThread = match Thread.spawn(|| [move listener] {
+        let (conn, peer) = mustOk(listener.acceptBlocking())
+        assertTrue(peer.port() > 0u16)
+        var buffered = BufReader.new(move conn)
+        var line = String.empty()
+        let gotLine = mustOk(buffered.readLine(mut line, 128))
+        assertTrue(gotLine && line.view() == "hello zeno\n")
+        var inner = buffered.intoInner()
+        mustOk(writeAllUsingWriter(mut inner, "pong\n".asBytes()))
+        mustOk(inner.shutdown(.Both))
+        0u64
+    }) {
+        Ok(t) => move t
+        Err(_) => panic("thread spawn failed")
+    }
+
+    var client = mustOk(TcpStream.connectBlocking(addr))
+    expect client.peerAddr() == Ok(addr)
+    let clientLocal = mustOk(client.localAddr())
+    expect clientLocal.port() > 0u16
+    mustOk(client.setNodelay(true))
+    assertEq(client.nodelay(), Ok(true))
+    mustOk(client.setKeepalive(false))
+    assertEq(client.keepalive(), Ok(false))
+    mustOk(client.setLinger(None))
+    assertEq(client.linger(), Ok(None))
+    mustOk(client.setTtl(64u32))
+    expect mustOk(client.ttl()) >= 1u32
+    mustOk(client.writeAllBlocking("hello zeno\n".asBytes()))
+
+    var respBuf: Array<U8, 5> = [0, 0, 0, 0, 0]
+    var rv = respBuf.viewMut()
+    mustOk(client.readExactBlocking(mut rv))
+    expect respBuf[0] == 112u8 && respBuf[4] == 10u8
+    var eofBuf: Array<U8, 4> = [0, 0, 0, 0]
+    var ev = eofBuf.viewMut()
+    assertEq(client.readBlocking(mut ev), Ok(0))
+    let _ = serverThread.join()
+}
+
+example tcpSyncReadTimeoutAndConnectionRefused {
+    let tmp = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let deadAddr = mustOk(tmp.localAddr())
+    mustOk(tmp.close())
+    match TcpStream.connectBlocking(deadAddr) {
+        Err(err) => {
+            expect err == IoError.ConnectionRefused || err == IoError.TimedOut
+        }
+        Ok(_) => panic("expected connection refusal on closed port")
+    }
+
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    var client = mustOk(TcpStream.connectBlocking(addr))
+    let (accepted, _) = mustOk(listener.acceptBlocking())
+    mustOk(client.setReadTimeout(Some(Duration.fromMillis(30))))
+    expect client.readTimeout() == Some(Duration.fromMillis(30))
+    var buf: Array<U8, 8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    var bv = buf.viewMut()
+    assertEq(client.readBlocking(mut bv), Err(IoError.TimedOut))
+    assertEq(client.tryRead(mut bv), Err(IoError.WouldBlock))
+    let _ = accepted.close()
+}
+
+// ============================================================================
+// 2. Async TCP, Buffer reuse, large backpressure, intoSplit duplex, Async traits
+// ============================================================================
+
+async fun readCountLoop(move rh0: TcpReadHalf, recRef: Shared<AtomicUsize>) -> Result<Unit, IoError> {
+    var rh = move rh0
+    var rbuf = Buffer.withCapacity(4096)
+    while true {
+        let (res, nextBuf) = await rh.read(move rbuf)
+        rbuf = move nextBuf
+        let n = res?
+        if n == 0 {
+            break
+        }
+        let _ = recRef.fetchAdd(n)
+    }
+    return Ok(())
+}
+
+async fun readTotalLoop(move rh0: TcpReadHalf) -> Result<USize, IoError> {
+    var rh = move rh0
+    var total: USize = 0
+    var buf = Buffer.withCapacity(4096)
+    while true {
+        let (res, back) = await rh.read(move buf)
+        buf = move back
+        let n = res?
+        if n == 0 {
+            break
+        }
+        total += n
+    }
+    return Ok(total)
+}
+
+async fun writePatternAndShutdown(move wh0: TcpWriteHalf, payloadSize: USize) -> Result<USize, IoError> {
+    var wh = move wh0
+    let (wres, _) = await wh.writeAll(makePatternBuffer(payloadSize))
+    wres?
+    wh.shutdown(.Write)?
+    return Ok(payloadSize)
+}
+
+async fun asyncEchoLargeServer(move listener: TcpListener, payloadBytes: USize) -> Result<USize, IoError> {
+    let (client0, _) = await listener.accept()?
+    var client = move client0
+    let (rh, wh0) = client.intoSplit()
+    var wh = move wh0
+    var scope = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    let receivedTotal = Shared.new(AtomicUsize.new(0))
+    mustSpawn(mut scope, readCountLoop(move rh, receivedTotal.clone()))?
+
+    let (wres, _) = await wh.writeAll(makePatternBuffer(payloadBytes))
+    wres?
+    wh.shutdown(.Write)?
+    let outcomes = match await scope.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    for item in outcomes.view() {
+        item.clone()?
+    }
+    return Ok(receivedTotal.load())
+}
+
+async fun asyncEchoLargeClient(addr: SocketAddr, payloadSize: USize) -> Result<USize, IoError> {
+    let stream0 = await TcpStream.connect(addr)?
+    var stream = move stream0
+    let (rh, wh) = stream.intoSplit()
+    var sub = Scope::<Result<USize, IoError>>.withCapacity(2)
+    mustSpawn(mut sub, readTotalLoop(move rh))?
+    mustSpawn(mut sub, writePatternAndShutdown(move wh, payloadSize))?
+    let parts = match await sub.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    var rx: USize = 0
+    for p in parts.view() {
+        let v = p.clone()?
+        if v > 0 { rx = v }
+    }
+    return Ok(rx)
+}
+
+async fun runLargeDuplexMain(move listener: TcpListener, addr: SocketAddr, payloadSize: USize) -> Result<Unit, IoError> {
+    var group = Scope::<Result<USize, IoError>>.withCapacity(2)
+    mustSpawn(mut group, asyncEchoLargeServer(move listener, payloadSize))?
+    mustSpawn(mut group, asyncEchoLargeClient(addr, payloadSize))?
+    let both = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertTrue(both.at(0) == Ok(payloadSize))
+    assertTrue(both.at(1) == Ok(payloadSize))
+    return Ok(())
+}
+
+example tcpAsyncLargeBackpressureAndFullDuplexSplit {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let payloadSize: USize = 131072
+
+    let executor = mustTaskOk(Executor.withWorkerCount(4))
+    let outcome = executor.run(runLargeDuplexMain(move listener, addr, payloadSize))
+    expect outcome is Ok(Ok(()))
+}
+
+async fun asyncTraitsEchoServer(move listener: TcpListener) -> Result<Unit, IoError> {
+    let (conn0, _) = await listener.accept()?
+    var conn = move conn0
+    var buf = Buffer.withCapacity(64)
+    let (r, back) = await conn.read(move buf)
+    let _ = r?
+    let (w, _) = await conn.writeAll(move back)
+    w?
+    return Ok(())
+}
+
+async fun asyncTraitsClient(addr: SocketAddr) -> Result<USize, IoError> {
+    let c = await TcpStream.connect(addr)?
+    return await pumpThroughAsyncTraits(move c, 15)
+}
+
+async fun asyncTraitsServerWrap(move listener: TcpListener) -> Result<USize, IoError> {
+    await asyncTraitsEchoServer(move listener)?
+    return Ok(15usize)
+}
+
+async fun runAsyncTraitsPair(move listener: TcpListener, addr: SocketAddr) -> Result<Unit, IoError> {
+    var group = Scope::<Result<USize, IoError>>.withCapacity(2)
+    mustSpawn(mut group, asyncTraitsServerWrap(move listener))?
+    mustSpawn(mut group, asyncTraitsClient(addr))?
+    let out = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(out.at(0), Ok(15usize))
+    assertEq(out.at(1), Ok(15usize))
+    return Ok(())
+}
+
+example tcpAsyncReaderWriterTraitsRoundTrip {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runAsyncTraitsPair(move listener, addr))
+    expect res is Ok(Ok(()))
+}
+
+example tcpSplitReuniteMatchesAndRejectsMismatch {
+    let l = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let a = mustOk(l.localAddr())
+    let s1 = mustOk(TcpStream.connectBlocking(a))
+    let (s2, _) = mustOk(l.acceptBlocking())
+    var s1m = move s1
+    var s2m = move s2
+    let (r1, w1) = s1m.intoSplit()
+    let (r2, w2) = s2m.intoSplit()
+    var r1m = move r1
+    match r1m.reunite(move w2) {
+        Err((r1Back, w2Back)) => {
+            var r1b = move r1Back
+            var r2m = move r2
+            expect r1b.reunite(move w1).isOk()
+            expect r2m.reunite(move w2Back).isOk()
+        }
+        Ok(_) => panic("mismatched halves must fail reunite")
+    }
+}
+
+// ============================================================================
+// 3. Timers, async timeout/cancellation, and concurrent close race safety
+// ============================================================================
+
+async fun acceptAndReadOne(move listener: TcpListener) -> Result<Unit, IoError> {
+    let (s0, _) = await listener.accept()?
+    var s = move s0
+    var buf = Buffer.withCapacity(16)
+    let (r, _) = await s.read(move buf)
+    let _ = r?
+    return Ok(())
+}
+
+async fun connectWriteOk(addr: SocketAddr) -> Result<Unit, IoError> {
+    var c = await TcpStream.connect(addr)?
+    let (w, _) = await c.write(makeBufferFromText("ok"))
+    let _ = w?
+    c.shutdown(.Write)?
+    return Ok(())
+}
+
+async fun runTimersAndCancelCheck() -> Result<Unit, IoError> {
+    let start = Instant.now()
+    await sleep(Duration.fromMillis(25))
+    assertTrue(start.elapsed().asMillis() >= 15u64)
+
+    let listener = TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16))?
+    let addr = listener.localAddr()?
+    let timed = await timeout(Duration.fromMillis(20), listener.accept())
+    assertEq(timed.isErr(), true)
+
+    var group = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut group, acceptAndReadOne(move listener))?
+    mustSpawn(mut group, connectWriteOk(addr))?
+    let out = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(out.at(0), Ok(()))
+    assertEq(out.at(1), Ok(()))
+    return Ok(())
+}
+
+example asyncTimersAndCancellationRaceFree {
+    let executor = mustTaskOk(Executor.withIoReactors(2, 2))
+    let res = executor.run(runTimersAndCancelCheck())
+    expect res is Ok(Ok(()))
+}
+
+async fun asyncReadUntilClosed(move s0: TcpStream) -> Result<USize, IoError> {
+    var s = move s0
+    var buf = Buffer.withCapacity(32)
+    let (r, _) = await s.read(move buf)
+    return r
+}
+
+async fun asyncCloseAfterDelay(move s0: TcpStream) -> Result<USize, IoError> {
+    await sleep(Duration.fromMillis(20))
+    s0.close()?
+    return Ok(0usize)
+}
+
+async fun runCloseRace(move s1: TcpStream, move s2: TcpStream) -> Result<Unit, IoError> {
+    var group = Scope::<Result<USize, IoError>>.withCapacity(2)
+    mustSpawn(mut group, asyncReadUntilClosed(move s1))?
+    mustSpawn(mut group, asyncCloseAfterDelay(move s2))?
+    let resList = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    match resList.at(0) {
+        Ok(n) => { assertTrue(n == 0) }
+        Err(e) => { assertTrue(e == IoError.ConnectionReset || e == IoError.Closed) }
+    }
+    return Ok(())
+}
+
+example asyncCloseWakesBlockedReaderCleanly {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let s1 = mustOk(TcpStream.connectBlocking(addr))
+    let (s2, _) = mustOk(listener.acceptBlocking())
+
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runCloseRace(move s1, move s2))
+    expect res is Ok(Ok(()))
+}
+
+// ============================================================================
+// 4. UDP loopback, peek, connected UDP, and conditional multicast
+// ============================================================================
+
+async fun runUdpRoundTrip(move a0: UdpSocket, move b0: UdpSocket, addrA: SocketAddr, addrB: SocketAddr) -> Result<Unit, IoError> {
+    var a = move a0
+    var b = move b0
+    let (_, _) = await a.sendTo(makeBufferFromText("hello-udp"), addrB)
+    var rbuf = Buffer.withCapacity(64)
+    let (rxRes, rbuf2) = await b.recvFrom(move rbuf)
+    let (n, src) = rxRes?
+    assertEq(n, 9)
+    assertEq(src.port(), addrA.port())
+    assertTrue(slicesEqual(rbuf2.view().slice(0, 9), "hello-udp".asBytes()))
+
+    a.connectBlocking(addrB)?
+    b.connectBlocking(addrA)?
+    assertEq(a.peerAddr()?, addrB)
+    let (sn, _) = await a.send(makeBufferFromText("conn-pkt"))
+    let _ = sn?
+    var peekBuf: Array<U8, 4> = [0, 0, 0, 0]
+    var pn: USize = 0
+    if true {
+        var pv = peekBuf.viewMut()
+        let (pnTmp, _) = b.peekFromBlocking(mut pv)?
+        pn = pnTmp
+    }
+    assertTrue(pn <= 4)
+    var fullBuf = Buffer.withCapacity(16)
+    let (rn, fullOut) = await b.recv(move fullBuf)
+    assertEq(rn?, 8)
+    assertTrue(slicesEqual(fullOut.view(), "conn-pkt".asBytes()))
+
+    a.setBroadcast(true)?
+    assertEq(a.broadcast()?, true)
+    a.setTtl(32u32)?
+    assertEq(a.ttl()?, 32u32)
+    return Ok(())
+}
+
+example udpSyncAsyncPeekAndMulticast {
+    let a = mustOk(UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let b = mustOk(UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addrA = mustOk(a.localAddr())
+    let addrB = mustOk(b.localAddr())
+
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runUdpRoundTrip(move a, move b, addrA, addrB))
+    expect res is Ok(Ok(()))
+
+    let mc = mustOk(UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.unspecified(), 0u16)))
+    mustOk(mc.setMulticastLoopV4(true))
+    mustOk(mc.setMulticastTtlV4(1u32))
+    let _ = mc.joinMulticastV4(Ipv4Addr.new(224u8, 0u8, 0u8, 251u8), Ipv4Addr.unspecified())
+    let _ = mc.leaveMulticastV4(Ipv4Addr.new(224u8, 0u8, 0u8, 251u8), Ipv4Addr.unspecified())
+}
+
+// ============================================================================
+// 5. Unix domain sockets (POSIX) & explicit Unsupported contract (Windows)
+// ============================================================================
+
+async fun unixEchoServer(move listener: UnixListener) -> Result<Unit, IoError> {
+    let srv0 = await listener.accept()?
+    var srv = move srv0
+    let (rh0, wh0) = srv.intoSplit()
+    var rh = move rh0
+    var wh = move wh0
+    var buf = Buffer.withCapacity(16)
+    let (r, back) = await rh.read(move buf)
+    assertEq(r?, 4)
+    let (w, _) = await wh.writeAll(move back)
+    w?
+    wh.shutdown(.Write)?
+    return Ok(())
+}
+
+async fun unixEchoClient(pathText: String) -> Result<Unit, IoError> {
+    var cli = await UnixStream.connect(pathText.view())?
+    let (w, _) = await cli.writeAll(makeBufferFromText("unix"))
+    w?
+    var buf = Buffer.withCapacity(16)
+    let (r, back) = await cli.read(move buf)
+    assertEq(r?, 4)
+    assertTrue(slicesEqual(back.view(), "unix".asBytes()))
+    return Ok(())
+}
+
+async fun runUnixRoundTrip(move listener: UnixListener, move pathText: String) -> Result<Unit, IoError> {
+    var group = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut group, unixEchoServer(move listener))?
+    mustSpawn(mut group, unixEchoClient(move pathText))?
+    let out = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(out.at(0), Ok(()))
+    assertEq(out.at(1), Ok(()))
+    return Ok(())
+}
+
+example unixSocketsAndPlatformContracts {
+    if isWindowsHost() {
+        match UnixStream.pair() {
+            Err(e) => assertEq(e, IoError.Unsupported)
+            Ok(_) => panic("expected Unsupported on Windows")
+        }
+        match UnixListener.bindBlocking("zeno_win_unsupported.sock") {
+            Err(e) => assertEq(e, IoError.Unsupported)
+            Ok(_) => panic("expected Unsupported on Windows")
+        }
+        let l = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+        assertEq(l.setReusePort(true), Err(IoError.Unsupported))
+    } else {
+        let dir = mustOk(TempDir.create("zeno-unix-net"))
+        let sockPath = PathBuf.from(dir.path()).join("echo.sock")
+        let listener = mustOk(UnixListener.bindBlocking(sockPath.asText()))
+        let localPath = mustOk(listener.localAddr())
+        expect localPath.len() > 0
+
+        let executor = mustTaskOk(Executor.withWorkerCount(2))
+        let res = executor.run(runUnixRoundTrip(move listener, String.from(sockPath.asText())))
+        expect res is Ok(Ok(()))
+
+        let (p0raw, p1raw) = mustOk(UnixStream.pair())
+        var p0 = move p0raw
+        var p1 = move p1raw
+        mustOk(p0.writeAllBlocking("pair".asBytes()))
+        var pb: Array<U8, 4> = [0, 0, 0, 0]
+        var pv = pb.viewMut()
+        assertEq(p1.readBlocking(mut pv), Ok(4))
+        expect pb[0] == 112u8 && pb[3] == 114u8
+    }
+}
+
+// ============================================================================
+// 6. IPv6 conditional loopback, DNS, Resolver TTL cache, multi-reactor stress
+// ============================================================================
+
+async fun sendByteAndClose(move lHost: TcpListener) -> Result<Unit, IoError> {
+    let (s0, _) = await lHost.accept()?
+    var s = move s0
+    let (w, _) = await s.write(makeBufferFromText("h"))
+    let _ = w?
+    return Ok(())
+}
+
+async fun connectHostAndReadOne(port: U16) -> Result<Unit, IoError> {
+    var c = await connectHost("127.0.0.1", port)?
+    var buf = Buffer.withCapacity(8)
+    let (r, _) = await c.read(move buf)
+    assertEq(r?, 1)
+    return Ok(())
+}
+
+async fun runConnectHostPair(move lHost: TcpListener, port: U16) -> Result<Unit, IoError> {
+    var group = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut group, sendByteAndClose(move lHost))?
+    mustSpawn(mut group, connectHostAndReadOne(port))?
+    let out = match await group.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(out.at(0), Ok(()))
+    assertEq(out.at(1), Ok(()))
+    return Ok(())
+}
+
+example ipv6LoopbackConditionalAndDnsResolver {
+    match TcpListener.bindBlocking(SocketAddr.v6(Ipv6Addr.localhost(), 0u16, 0u32, 0u32)) {
+        Ok(l6) => {
+            let a6 = mustOk(l6.localAddr())
+            var c6 = mustOk(TcpStream.connectBlocking(a6))
+            let (s6raw, _) = mustOk(l6.acceptBlocking())
+            var sr = move s6raw
+            mustOk(c6.writeAllBlocking("v6".asBytes()))
+            var b6: Array<U8, 2> = [0, 0]
+            var v6 = b6.viewMut()
+            mustOk(sr.readExactBlocking(mut v6))
+            expect b6[0] == 118u8 && b6[1] == 54u8
+        }
+        Err(e) => {
+            expect e == IoError.AddrNotAvailable || e == IoError.NetworkUnreachable || e == IoError.PermissionDenied
+        }
+    }
+
+    let num4 = mustOk(lookupHostBlocking("127.0.0.1", 8080u16))
+    assertEq(num4.len(), 1)
+    expect num4.at(0) == SocketAddr.v4(Ipv4Addr.localhost(), 8080u16)
+
+    let num6 = mustOk(lookupHostBlocking("::1", 8443u16))
+    assertEq(num6.len(), 1)
+    expect num6.at(0).ip() == IpAddr.fromV6(Ipv6Addr.localhost())
+
+    let resolver = Resolver.new(Duration.fromSecs(10))
+    let first = mustOk(resolver.resolveBlocking("localhost", 80u16))
+    expect first.len() >= 1
+    let second = mustOk(resolver.resolveBlocking("localhost", 80u16))
+    assertEq(second.len(), first.len())
+    resolver.clear()
+
+    let lHost = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let port = mustOk(lHost.localAddr()).port()
+    let executor = mustTaskOk(Executor.withWorkerCount(2))
+    let res = executor.run(runConnectHostPair(move lHost, port))
+    expect res is Ok(Ok(()))
+}
+
+async fun stressHandleConn(move conn: TcpStream) -> Result<Unit, IoError> {
+    var s = move conn
+    var buf = Buffer.withCapacity(64)
+    let (r, nextBuf) = await s.read(move buf)
+    let n = r?
+    var echoBuf = Buffer.withCapacity(n)
+    var k: USize = 0
+    while k < n {
+        echoBuf.push(nextBuf.at(k))
+        k += 1
+    }
+    let (w, _) = await s.writeAll(move echoBuf)
+    w?
+    return Ok(())
+}
+
+async fun stressServer(move listener: TcpListener, numConns: USize) -> Result<Unit, IoError> {
+    var workers = Scope::<Result<Unit, IoError>>.withCapacity(numConns)
+    var acceptedCount: USize = 0
+    while acceptedCount < numConns {
+        let (conn, _) = await listener.accept()?
+        mustSpawn(mut workers, stressHandleConn(move conn))?
+        acceptedCount += 1
+    }
+    let wRes = match await workers.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    for item in wRes.view() {
+        item.clone()?
+    }
+    return Ok(())
+}
+
+async fun stressClientOne(addr: SocketAddr) -> Result<Unit, IoError> {
+    var c = await TcpStream.connect(addr)?
+    let (w, _) = await c.writeAll(makeBufferFromText("stress"))
+    w?
+    var rb = Buffer.withCapacity(16)
+    let (r, outB) = await c.read(move rb)
+    assertEq(r?, 6)
+    assertTrue(slicesEqual(outB.view(), "stress".asBytes()))
+    return Ok(())
+}
+
+async fun stressClients(addr: SocketAddr, numConns: USize) -> Result<Unit, IoError> {
+    var clients = Scope::<Result<Unit, IoError>>.withCapacity(numConns)
+    var i: USize = 0
+    while i < numConns {
+        mustSpawn(mut clients, stressClientOne(addr))?
+        i += 1
+    }
+    let cRes = match await clients.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    for item in cRes.view() {
+        item.clone()?
+    }
+    return Ok(())
+}
+
+async fun runMultiReactorStress(move listener: TcpListener, addr: SocketAddr, numConns: USize) -> Result<Unit, IoError> {
+    var top = Scope::<Result<Unit, IoError>>.withCapacity(2)
+    mustSpawn(mut top, stressServer(move listener, numConns))?
+    mustSpawn(mut top, stressClients(addr, numConns))?
+    let done = match await top.joinAll() {
+        Ok(v) => move v
+        Err(_) => return Err(IoError.Other)
+    }
+    assertEq(done.at(0), Ok(()))
+    assertEq(done.at(1), Ok(()))
+    return Ok(())
+}
+
+example multiReactorConcurrentTcpStress {
+    let listener = mustOk(TcpListener.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)))
+    let addr = mustOk(listener.localAddr())
+    let executor = mustTaskOk(Executor.withIoReactors(4, 4))
+    let res = executor.run(runMultiReactorStress(move listener, addr, 16usize))
+    expect res is Ok(Ok(()))
+}

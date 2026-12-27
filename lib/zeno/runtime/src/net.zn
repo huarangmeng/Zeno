@@ -1,0 +1,1923 @@
+//! Cross-platform runtime networking ABI, opaque `NetSocket` cells, and
+//! reactor-integrated non-blocking I/O operations.
+//!
+//! Each `NetSocket` occupies a single heap allocation containing an inline
+//! `readOp` slot and `writeOp` slot, an ABA-safe `SocketSlot` token for
+//! reactor registration, and lazy binding to the owning `Executor` reactor shard.
+
+use core.ffi.{CConstPointer, CFunction, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicExchangeU64, atomicFetchAddU64, atomicFetchSubU64,
+    atomicLoadU64, atomicStoreU64, constPtrAddr, isNull, isNullConst, nullPtr, ptrAdd, ptrAddr,
+    ptrAsConst, ptrByteAdd, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut,
+    ptrWrite, ptrWriteBytes,
+}
+
+use runtime.reactor.{
+    reactorIsCompletionBased, reactorPoolNextShard, reactorPoolRegisterSocket,
+    reactorPoolUnregisterSocket, reactorSetNetDispatch,
+}
+use runtime.sys.mem.{allocBytes, freeBytes}
+use runtime.sys.net.{
+    acceptSocket, bindSocket, checkConnectComplete, closeSocket, connectSocket, createSocket,
+    createSocketPair, createUnixSocket, decodeSockaddr, getSocketOption, initNetwork,
+    joinMulticastV4, joinMulticastV6, leaveMulticastV4, leaveMulticastV6, listenSocket,
+    localAddrSocket, peerAddrSocket, recvFromSocket, recvSocket, resolveHost, sendSocket,
+    sendToSocket, setSocketOption, shutdownSocket, takeSocketError, unixAcceptSocket,
+    unixBindSocket, unixConnectSocket, unixLocalAddr, unixPeerAddr, waitSocketReady,
+    writeVectoredSocket,
+}
+use runtime.sys.pal.contract.ReactorEvent
+use runtime.sys.reactor.{
+    cancelIo, finishAccept, finishConnect, resolveOverlappedError, submitAccept, submitConnect,
+    submitReadReady, submitRecvFrom, submitSendTo, submitWrite,
+}
+use runtime.sys.status.{
+    statusBrokenPipe, statusClosed, statusInvalidArgument, statusMessageTooLarge, statusOk,
+    statusOutOfMemory, statusSystemError, statusUnsupported, statusWouldBlock,
+}
+use runtime.sys.sync.{
+    destroyMutexStorage, initMutexStorage, lockMutex, syncOk, unlockMutex,
+}
+use runtime.sys.types.{
+    RuntimeBytes, RuntimeDnsAddrList, RuntimeHostBuffer, RuntimeIoVec, RuntimeNetAddr,
+}
+use runtime.task.{
+    ensureSchedulerReactorPool, releaseSchedulerHandle, retainSchedulerHandle, taskCurrentScheduler,
+    taskWake,
+}
+
+// ============================================================================
+// Process-wide SocketSlot generation table
+// ============================================================================
+
+const sockSlotGate: ISize = 0
+const sockSlotPtr: ISize = 8
+const sockSlotNextFree: ISize = 16
+const sockSlotGen: ISize = 24
+const sockSlotSize: USize = 32
+
+const sockSlotsPerChunk: USize = 256
+const sockMaxChunks: USize = 8192
+const sockMaxSlots: U64 = 2097152u64
+const sockDirectoryBytes: USize = 65536
+const sockSlotActiveBit: U64 = 2147483648u64
+const sockSlotReadersMask: U64 = 1073741823u64
+const sockSlotIndexMask: U64 = 4294967295u64
+const sockSlotGenShift: U64 = 32u64
+const sockSlotGenMax: U64 = 4294967295u64
+
+static sockSlotDirectoryWord: U64 = 0u64
+static sockSlotChunkCount: U64 = 0u64
+static sockSlotFreeHead: U64 = 0u64
+static sockSlotTableLock: U64 = 0u64
+static netDispatchInitialized: U64 = 0u64
+
+// ============================================================================
+// Single-allocation NetSocket layout (640 bytes)
+// ============================================================================
+
+const sockRefs: ISize = 0
+const sockState: ISize = 8
+const sockHandle: ISize = 16
+const sockKind: ISize = 24
+const sockFamily: ISize = 32
+const sockPool: ISize = 40
+const sockSched: ISize = 48
+const sockShardIndex: ISize = 56
+const sockToken: ISize = 64
+const sockPendingIo: ISize = 72
+const sockReadTimeoutNanos: ISize = 80
+const sockWriteTimeoutNanos: ISize = 88
+const sockOpMutex: ISize = 128
+
+const optReadTimeoutNanos: I32 = 16
+const optWriteTimeoutNanos: I32 = 17
+const infiniteTimeoutNanosWord: U64 = 18446744073709551615u64
+
+// Embedded IoOp slots (224 bytes each).
+const sockReadOp: ISize = 192
+const sockWriteOp: ISize = 416
+const netSocketSize: USize = 640
+
+// Offsets relative to `IoOp` base.
+const opWaker: ISize = 0
+const opFlags: ISize = 8
+const opIoStatus: ISize = 16
+const opBytesTx: ISize = 24
+const opAcceptHandle: ISize = 32
+const opAuxBuf: ISize = 40
+const opAuxCap: ISize = 48
+const opAddrLen: ISize = 56
+const opOverlapped: ISize = 64
+const opSockaddrBuf: ISize = 96
+const opSize: USize = 224
+
+const sockStateOpen: U64 = 0u64
+const sockStateClosed: U64 = 1u64
+
+const opIdle: U64 = 0u64
+const opPending: U64 = 1u64
+const opCompleted: U64 = 2u64
+
+const winStreamAuxSize: USize = 8192
+const winDgramAuxSize: USize = 65536
+
+@Pure @NoAlloc @NoPanic @Total
+fun fieldSlot(base: CPointer<U8>, offset: ISize) -> CPointer<U64> {
+    return ptrCast::<U8, U64>(ptrByteAdd(base, offset))
+}
+
+@NoAlloc @NoPanic @Total
+fun readWord(base: CPointer<U8>, offset: ISize) -> U64 {
+    return ptrReadMut::<U64>(fieldSlot(base, offset))
+}
+
+@NoAlloc @NoPanic @Total
+fun writeWord(base: CPointer<U8>, offset: ISize, value: U64) {
+    ptrWrite::<U64>(fieldSlot(base, offset), value)
+}
+
+@NoAlloc @NoPanic @Total
+fun readAtomicWord(base: CPointer<U8>, offset: ISize) -> U64 {
+    return atomicLoadU64(ptrAsConst(fieldSlot(base, offset)))
+}
+
+@NoAlloc @NoPanic @Total
+fun writeAtomicWord(base: CPointer<U8>, offset: ISize, value: U64) {
+    atomicStoreU64(fieldSlot(base, offset), value)
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun readOpPtr(sock: CPointer<U8>) -> CPointer<U8> {
+    return ptrByteAdd(sock, sockReadOp)
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun writeOpPtr(sock: CPointer<U8>) -> CPointer<U8> {
+    return ptrByteAdd(sock, sockWriteOp)
+}
+
+fun ensureDispatcherRegistered() {
+    if atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut netDispatchInitialized))) != 0u64 {
+        return
+    }
+    let cas = atomicCompareExchangeU64(addressOfMut::<U64>(mut netDispatchInitialized), 0u64, 1u64)
+    if cas.0 {
+        reactorSetNetDispatch(
+            (socketEventDispatcher as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
+        )
+    }
+}
+
+// ============================================================================
+// SocketSlot generation table helpers
+// ============================================================================
+
+@NoAlloc @NoPanic
+fun sockTableLockAcquire() {
+    let lock = addressOfMut::<U64>(mut sockSlotTableLock)
+    while true {
+        let res = atomicCompareExchangeU64(lock, 0u64, 1u64)
+        if res.0 {
+            return
+        }
+    }
+}
+
+@NoAlloc @NoPanic @Total
+fun sockTableLockRelease() {
+    atomicStoreU64(addressOfMut::<U64>(mut sockSlotTableLock), 0u64)
+}
+
+@NoAlloc @NoPanic
+fun sockSlotDirectoryPtr() -> CPointer<CPointer<U8>> {
+    let word = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut sockSlotDirectoryWord)))
+    return ptrFromAddr::<CPointer<U8>>(word as USize)
+}
+
+@NoAlloc @NoPanic
+fun sockSlotForIndex(index: USize) -> CPointer<U8> {
+    let dir = sockSlotDirectoryPtr()
+    if isNull::<CPointer<U8>>(dir) {
+        return nullPtr::<U8>()
+    }
+    let chunkIndex = index / sockSlotsPerChunk
+    let maxChunks = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut sockSlotChunkCount))) as USize
+    if chunkIndex >= maxChunks {
+        return nullPtr::<U8>()
+    }
+    let chunk = ptrReadMut::<CPointer<U8>>(ptrAdd(dir, chunkIndex))
+    if isNull::<U8>(chunk) {
+        return nullPtr::<U8>()
+    }
+    let localIndex = index % sockSlotsPerChunk
+    return ptrByteAdd(chunk, (localIndex *% sockSlotSize) as ISize)
+}
+
+@NoAlloc @NoPanic
+fun pushSockFreeIndex(indexPlus: U64) {
+    let head = addressOfMut::<U64>(mut sockSlotFreeHead)
+    while true {
+        let word = atomicLoadU64(ptrAsConst(head))
+        let nextPlus = word & sockSlotIndexMask
+        let slot = sockSlotForIndex((indexPlus - 1u64) as USize)
+        writeAtomicWord(slot, sockSlotNextFree, nextPlus)
+        let tag = (word >> sockSlotGenShift) +% 1u64
+        let newWord = ((tag & sockSlotGenMax) << sockSlotGenShift) | indexPlus
+        let cas = atomicCompareExchangeU64(head, word, newWord)
+        if cas.0 {
+            return
+        }
+    }
+}
+
+@NoAlloc @NoPanic
+fun popSockFreeIndex() -> U64 {
+    let head = addressOfMut::<U64>(mut sockSlotFreeHead)
+    while true {
+        let word = atomicLoadU64(ptrAsConst(head))
+        let indexPlus = word & sockSlotIndexMask
+        if indexPlus == 0u64 || indexPlus > sockMaxSlots {
+            return 0u64
+        }
+        let slot = sockSlotForIndex((indexPlus - 1u64) as USize)
+        if isNull::<U8>(slot) {
+            return 0u64
+        }
+        let nextPlus = readAtomicWord(slot, sockSlotNextFree)
+        let tag = (word >> sockSlotGenShift) +% 1u64
+        let newWord = ((tag & sockSlotGenMax) << sockSlotGenShift) | nextPlus
+        let cas = atomicCompareExchangeU64(head, word, newWord)
+        if cas.0 {
+            return indexPlus
+        }
+    }
+    return 0u64
+}
+
+fun growSockSlotChunkLocked() -> Bool {
+    if isNull::<CPointer<U8>>(sockSlotDirectoryPtr()) {
+        let dir = allocBytes(sockDirectoryBytes)
+        if isNull::<U8>(dir) {
+            return false
+        }
+        ptrWriteBytes(dir, 0, sockDirectoryBytes)
+        atomicStoreU64(addressOfMut::<U64>(mut sockSlotDirectoryWord), ptrAddr::<U8>(dir) as U64)
+    }
+    let chunkSlot = addressOfMut::<U64>(mut sockSlotChunkCount)
+    let count = atomicLoadU64(ptrAsConst(chunkSlot)) as USize
+    if count >= sockMaxChunks {
+        return false
+    }
+    let chunk = allocBytes(sockSlotsPerChunk *% sockSlotSize)
+    if isNull::<U8>(chunk) {
+        return false
+    }
+    ptrWriteBytes(chunk, 0, sockSlotsPerChunk *% sockSlotSize)
+    let dir = sockSlotDirectoryPtr()
+    ptrWrite::<CPointer<U8>>(ptrAdd(dir, count), chunk)
+    atomicStoreU64(chunkSlot, (count +% 1) as U64)
+
+    let baseIndex = (count as U64) *% (sockSlotsPerChunk as U64)
+    var i: U64 = 0u64
+    while i < (sockSlotsPerChunk as U64) {
+        pushSockFreeIndex(baseIndex +% i +% 1u64)
+        i +%= 1u64
+    }
+    return true
+}
+
+fun allocateSocketSlot(sock: CPointer<U8>) -> U64 {
+    var indexPlus = popSockFreeIndex()
+    if indexPlus == 0u64 {
+        sockTableLockAcquire()
+        indexPlus = popSockFreeIndex()
+        if indexPlus == 0u64 {
+            if growSockSlotChunkLocked() {
+                indexPlus = popSockFreeIndex()
+            }
+        }
+        sockTableLockRelease()
+    }
+    if indexPlus == 0u64 {
+        return 0u64
+    }
+    let slot = sockSlotForIndex((indexPlus - 1u64) as USize)
+    var gen = readWord(slot, sockSlotGen) +% 1u64
+    if gen == 0u64 || gen > sockSlotGenMax {
+        gen = 1u64
+    }
+    writeAtomicWord(slot, sockSlotGen, gen)
+    writeAtomicWord(slot, sockSlotPtr, ptrAddr::<U8>(sock) as U64)
+    writeAtomicWord(slot, sockSlotGate, sockSlotActiveBit)
+    return (gen << sockSlotGenShift) | indexPlus
+}
+
+fun retireSocketSlot(token: U64) {
+    if token == 0u64 {
+        return
+    }
+    let indexPlus = token & sockSlotIndexMask
+    let gen = token >> sockSlotGenShift
+    if indexPlus == 0u64 || indexPlus > sockMaxSlots {
+        return
+    }
+    let slot = sockSlotForIndex((indexPlus - 1u64) as USize)
+    if isNull::<U8>(slot) {
+        return
+    }
+    let gateSlot = fieldSlot(slot, sockSlotGate)
+    while true {
+        let gate = atomicLoadU64(ptrAsConst(gateSlot))
+        if (gate & sockSlotActiveBit) == 0u64 {
+            return
+        }
+        if readAtomicWord(slot, sockSlotGen) != gen {
+            return
+        }
+        let nextGate = gate & sockSlotReadersMask
+        let cas = atomicCompareExchangeU64(gateSlot, gate, nextGate)
+        if cas.0 {
+            break
+        }
+    }
+    while (atomicLoadU64(ptrAsConst(gateSlot)) & sockSlotReadersMask) != 0u64 {
+        // Wait briefly for an active reactor dispatch call to finish reading this slot.
+    }
+    writeAtomicWord(slot, sockSlotPtr, 0u64)
+    pushSockFreeIndex(indexPlus)
+}
+
+// ============================================================================
+// Socket lifecycle and reactor dispatch
+// ============================================================================
+
+fun freeOpAux(op: CPointer<U8>) {
+    let acceptSock = readWord(op, opAcceptHandle)
+    if acceptSock != 0u64 {
+        let _ = closeSocket(acceptSock)
+        writeWord(op, opAcceptHandle, 0u64)
+    }
+    let auxWord = readWord(op, opAuxBuf)
+    if auxWord != 0u64 {
+        freeBytes(ptrFromAddr::<U8>(auxWord as USize))
+        writeWord(op, opAuxBuf, 0u64)
+        writeWord(op, opAuxCap, 0u64)
+    }
+}
+
+fun destroyNetSocket(sock: CPointer<U8>) {
+    let token = readAtomicWord(sock, sockToken)
+    if token != 0u64 {
+        retireSocketSlot(token)
+        writeAtomicWord(sock, sockToken, 0u64)
+    }
+    let schedWord = readAtomicWord(sock, sockSched)
+    if schedWord != 0u64 {
+        releaseSchedulerHandle(ptrFromAddr::<U8>(schedWord as USize))
+        writeAtomicWord(sock, sockSched, 0u64)
+    }
+    freeOpAux(readOpPtr(sock))
+    freeOpAux(writeOpPtr(sock))
+    let _ = destroyMutexStorage(ptrByteAdd(sock, sockOpMutex))
+    freeBytes(sock)
+}
+
+fun closeNativeHandleIfOpen(sock: CPointer<U8>) -> I32 {
+    atomicStoreU64(fieldSlot(sock, sockState), sockStateClosed)
+    let handle = atomicExchangeU64(fieldSlot(sock, sockHandle), 0u64)
+    if handle == 0u64 {
+        return statusOk
+    }
+    let poolWord = readAtomicWord(sock, sockPool)
+    if poolWord != 0u64 {
+        let shardIdx = readWord(sock, sockShardIndex) as USize
+        reactorPoolUnregisterSocket(ptrFromAddr::<U8>(poolWord as USize), shardIdx, handle)
+    }
+    // Clear wakers and wake any parked read/write futures so close never hangs them.
+    let rop = readOpPtr(sock)
+    let wop = writeOpPtr(sock)
+    if reactorIsCompletionBased() {
+        cancelIo(handle, nullPtr::<U8>())
+    }
+    let st = closeSocket(handle)
+    let rw = atomicExchangeU64(fieldSlot(rop, opWaker), 0u64)
+    let ww = atomicExchangeU64(fieldSlot(wop, opWaker), 0u64)
+    if rw != 0u64 {
+        taskWake(rw)
+    }
+    if ww != 0u64 && ww != rw {
+        taskWake(ww)
+    }
+    return st
+}
+
+fun allocateNetSocket(nativeHandle: U64, family: U32, kind: U32) -> CPointer<U8> {
+    if nativeHandle == 0u64 {
+        return nullPtr::<U8>()
+    }
+    let sock = allocBytes(netSocketSize)
+    if isNull::<U8>(sock) {
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(sock, 0, netSocketSize)
+    if initMutexStorage(ptrByteAdd(sock, sockOpMutex)) != syncOk {
+        freeBytes(sock)
+        return nullPtr::<U8>()
+    }
+    writeWord(sock, sockRefs, 1u64)
+    writeWord(sock, sockState, sockStateOpen)
+    writeWord(sock, sockHandle, nativeHandle)
+    writeWord(sock, sockKind, kind as U64)
+    writeWord(sock, sockFamily, family as U64)
+    writeAtomicWord(sock, sockReadTimeoutNanos, infiniteTimeoutNanosWord)
+    writeAtomicWord(sock, sockWriteTimeoutNanos, infiniteTimeoutNanosWord)
+    return sock
+}
+
+/// Ensures `sock` is registered on a reactor shard if executing inside an `Executor`.
+fun ensureSocketBound(sock: CPointer<U8>) -> I32 {
+    if readAtomicWord(sock, sockToken) != 0u64 {
+        return statusOk
+    }
+    let sched = taskCurrentScheduler()
+    if isNull::<U8>(sched) {
+        return statusUnsupported
+    }
+    ensureDispatcherRegistered()
+    let mutex = ptrByteAdd(sock, sockOpMutex)
+    if lockMutex(mutex) != syncOk {
+        return statusSystemError
+    }
+    if readAtomicWord(sock, sockToken) != 0u64 {
+        let _ = unlockMutex(mutex)
+        return statusOk
+    }
+    if readAtomicWord(sock, sockState) != sockStateOpen {
+        let _ = unlockMutex(mutex)
+        return statusClosed
+    }
+    let handle = readAtomicWord(sock, sockHandle)
+    if handle == 0u64 {
+        let _ = unlockMutex(mutex)
+        return statusClosed
+    }
+    let pool = ensureSchedulerReactorPool(sched)
+    if isNull::<U8>(pool) {
+        let _ = unlockMutex(mutex)
+        return statusSystemError
+    }
+    let token = allocateSocketSlot(sock)
+    if token == 0u64 {
+        let _ = unlockMutex(mutex)
+        return statusOutOfMemory
+    }
+    let shardIdx = reactorPoolNextShard(pool)
+    let regSt = reactorPoolRegisterSocket(pool, shardIdx, handle, token)
+    if regSt != statusOk {
+        retireSocketSlot(token)
+        let _ = unlockMutex(mutex)
+        return regSt
+    }
+    retainSchedulerHandle(sched)
+    writeWord(sock, sockShardIndex, shardIdx as U64)
+    writeAtomicWord(sock, sockPool, ptrAddr::<U8>(pool) as U64)
+    writeAtomicWord(sock, sockSched, ptrAddr::<U8>(sched) as U64)
+    writeAtomicWord(sock, sockToken, token)
+    let _ = unlockMutex(mutex)
+    return statusOk
+}
+
+fun wakeOp(op: CPointer<U8>) {
+    let tok = atomicExchangeU64(fieldSlot(op, opWaker), 0u64)
+    if tok != 0u64 {
+        taskWake(tok)
+    }
+}
+
+fun finishIocpCompletion(sock: CPointer<U8>, op: CPointer<U8>, ev: ReactorEvent) {
+    let handle = readAtomicWord(sock, sockHandle)
+    var st = ev.ioStatus
+    if handle != 0u64 {
+        let resolved = resolveOverlappedError(handle, ev.overlapped)
+        if resolved != statusOk {
+            st = resolved
+        }
+    }
+    writeWord(op, opIoStatus, st as U64)
+    writeWord(op, opBytesTx, ev.bytesTransferred as U64)
+    writeAtomicWord(op, opFlags, opCompleted)
+    wakeOp(op)
+
+    let rem = atomicFetchSubU64(fieldSlot(sock, sockPendingIo), 1u64)
+    if rem == 1u64 && readAtomicWord(sock, sockRefs) == 0u64 {
+        destroyNetSocket(sock)
+    }
+}
+
+fun socketEventDispatcher(evPtr: CPointer<U8>) {
+    if isNull::<U8>(evPtr) {
+        return
+    }
+    let ev = ptrReadMut::<ReactorEvent>(ptrCast::<U8, ReactorEvent>(evPtr))
+    if ev.token == 0u64 {
+        return
+    }
+    let indexPlus = ev.token & sockSlotIndexMask
+    let gen = ev.token >> sockSlotGenShift
+    if indexPlus == 0u64 || indexPlus > sockMaxSlots {
+        return
+    }
+    let slot = sockSlotForIndex((indexPlus - 1u64) as USize)
+    if isNull::<U8>(slot) {
+        return
+    }
+    let gateSlot = fieldSlot(slot, sockSlotGate)
+    var pinned = false
+    while true {
+        let gate = atomicLoadU64(ptrAsConst(gateSlot))
+        if (gate & sockSlotActiveBit) == 0u64 {
+            return
+        }
+        let cas = atomicCompareExchangeU64(gateSlot, gate, gate +% 1u64)
+        if cas.0 {
+            pinned = true
+            break
+        }
+    }
+    if !pinned {
+        return
+    }
+    if readAtomicWord(slot, sockSlotGen) == gen {
+        let sockWord = readAtomicWord(slot, sockSlotPtr)
+        if sockWord != 0u64 {
+            let sock = ptrFromAddr::<U8>(sockWord as USize)
+            let rop = readOpPtr(sock)
+            let wop = writeOpPtr(sock)
+            if (ev.kind & 16u32) != 0u32 {
+                let ovlAddr = ptrAddr::<U8>(ev.overlapped) as U64
+                let ropOvl = ptrAddr::<U8>(ptrByteAdd(rop, opOverlapped)) as U64
+                let wopOvl = ptrAddr::<U8>(ptrByteAdd(wop, opOverlapped)) as U64
+                if ovlAddr == ropOvl {
+                    finishIocpCompletion(sock, rop, ev)
+                } else if ovlAddr == wopOvl {
+                    finishIocpCompletion(sock, wop, ev)
+                }
+            } else {
+                if (ev.kind & 1u32) != 0u32 || (ev.kind & 4u32) != 0u32 {
+                    writeAtomicWord(rop, opFlags, 1u64)
+                    wakeOp(rop)
+                }
+                if (ev.kind & 2u32) != 0u32 || (ev.kind & 4u32) != 0u32 {
+                    writeAtomicWord(wop, opFlags, 1u64)
+                    wakeOp(wop)
+                }
+            }
+        }
+    }
+    let _ = atomicFetchSubU64(gateSlot, 1u64)
+}
+
+fun ensureAuxBuffer(op: CPointer<U8>, cap: USize) -> CPointer<U8> {
+    let curCap = readWord(op, opAuxCap) as USize
+    let curPtr = ptrFromAddr::<U8>(readWord(op, opAuxBuf) as USize)
+    if curCap >= cap && !isNull::<U8>(curPtr) {
+        return curPtr
+    }
+    if !isNull::<U8>(curPtr) {
+        freeBytes(curPtr)
+        writeWord(op, opAuxBuf, 0u64)
+        writeWord(op, opAuxCap, 0u64)
+    }
+    let buf = allocBytes(cap)
+    if isNull::<U8>(buf) {
+        return nullPtr::<U8>()
+    }
+    writeWord(op, opAuxBuf, ptrAddr::<U8>(buf) as U64)
+    writeWord(op, opAuxCap, cap as U64)
+    return buf
+}
+
+// ============================================================================
+// Exported C ABI lifecycle & synchronous operations
+// ============================================================================
+
+/// Creates a non-blocking TCP (`kind = 1`) or UDP (`kind = 3`) socket for IPv4 (`family = 4`)
+/// or IPv6 (`family = 6`).
+@Export("runtime.net.socketCreate") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketCreate(family: U32, kind: U32, outSocket: CPointer<CPointer<U8>>) -> I32 {
+    if isNull::<CPointer<U8>>(outSocket) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outSocket, nullPtr::<U8>())
+    var handle: U64 = 0u64
+    let st = createSocket(family, kind, addressOfMut::<U64>(mut handle))
+    if st != statusOk {
+        return st
+    }
+    let cell = allocateNetSocket(handle, family, kind)
+    if isNull::<U8>(cell) {
+        let _ = closeSocket(handle)
+        return statusOutOfMemory
+    }
+    ptrWrite::<CPointer<U8>>(outSocket, cell)
+    return statusOk
+}
+
+/// Creates a non-blocking Unix domain stream socket (`statusUnsupported` on Windows).
+@Export("runtime.net.socketCreateUnix") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketCreateUnix(kind: U32, outSocket: CPointer<CPointer<U8>>) -> I32 {
+    if isNull::<CPointer<U8>>(outSocket) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outSocket, nullPtr::<U8>())
+    var handle: U64 = 0u64
+    let st = createUnixSocket(kind, addressOfMut::<U64>(mut handle))
+    if st != statusOk {
+        return st
+    }
+    let cell = allocateNetSocket(handle, 1u32, 2u32)
+    if isNull::<U8>(cell) {
+        let _ = closeSocket(handle)
+        return statusOutOfMemory
+    }
+    ptrWrite::<CPointer<U8>>(outSocket, cell)
+    return statusOk
+}
+
+/// Creates a connected pair of Unix stream sockets (`statusUnsupported` on Windows).
+@Export("runtime.net.socketPair") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPair(outFirst: CPointer<CPointer<U8>>, outSecond: CPointer<CPointer<U8>>) -> I32 {
+    if isNull::<CPointer<U8>>(outFirst) || isNull::<CPointer<U8>>(outSecond) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outFirst, nullPtr::<U8>())
+    ptrWrite::<CPointer<U8>>(outSecond, nullPtr::<U8>())
+    var h0: U64 = 0u64
+    var h1: U64 = 0u64
+    let st = createSocketPair(addressOfMut::<U64>(mut h0), addressOfMut::<U64>(mut h1))
+    if st != statusOk {
+        return st
+    }
+    let c0 = allocateNetSocket(h0, 1u32, 2u32)
+    if isNull::<U8>(c0) {
+        let _ = closeSocket(h0)
+        let _ = closeSocket(h1)
+        return statusOutOfMemory
+    }
+    let c1 = allocateNetSocket(h1, 1u32, 2u32)
+    if isNull::<U8>(c1) {
+        let _ = closeNativeHandleIfOpen(c0)
+        destroyNetSocket(c0)
+        let _ = closeSocket(h1)
+        return statusOutOfMemory
+    }
+    ptrWrite::<CPointer<U8>>(outFirst, c0)
+    ptrWrite::<CPointer<U8>>(outSecond, c1)
+    return statusOk
+}
+
+/// Increments the strong reference count of `socket`.
+@Export("runtime.net.socketRetain") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+@Abi(C)
+pub fun netSocketRetain(socket: CPointer<U8>) {
+    if isNull::<U8>(socket) {
+        return
+    }
+    let _ = atomicFetchAddU64(fieldSlot(socket, sockRefs), 1u64)
+}
+
+/// Releases one reference to `socket`, closing the OS descriptor and freeing on last drop.
+@Export("runtime.net.socketRelease") @May(Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketRelease(socket: CPointer<U8>) {
+    if isNull::<U8>(socket) {
+        return
+    }
+    let prev = atomicFetchSubU64(fieldSlot(socket, sockRefs), 1u64)
+    if prev != 1u64 {
+        return
+    }
+    let _ = closeNativeHandleIfOpen(sockPtrOrSelf(socket))
+    if readAtomicWord(socket, sockPendingIo) == 0u64 {
+        destroyNetSocket(socket)
+    }
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun sockPtrOrSelf(p: CPointer<U8>) -> CPointer<U8> {
+    return p
+}
+
+/// Synchronously closes the OS descriptor of `socket` and wakes any pending async ops.
+@Export("runtime.net.socketClose") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketClose(socket: CPointer<U8>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    return closeNativeHandleIfOpen(socket)
+}
+
+/// Binds `socket` to `addr`.
+@Export("runtime.net.socketBind") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketBind(socket: CPointer<U8>, addr: CConstPointer<RuntimeNetAddr>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return bindSocket(handle, addr)
+}
+
+/// Marks `socket` passive for incoming TCP connections.
+@Export("runtime.net.socketListen") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketListen(socket: CPointer<U8>, backlog: U32) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return listenSocket(handle, backlog)
+}
+
+/// Attempts one non-blocking accept on `socket`.
+@Export("runtime.net.socketAccept") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketAccept(
+    socket: CPointer<U8>,
+    outClient: CPointer<CPointer<U8>>,
+    outAddr: CPointer<RuntimeNetAddr>,
+) -> I32 {
+    if isNull::<CPointer<U8>>(outClient) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outClient, nullPtr::<U8>())
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    var clientNative: U64 = 0u64
+    let st = acceptSocket(handle, addressOfMut::<U64>(mut clientNative), outAddr)
+    if st != statusOk {
+        return st
+    }
+    let fam = U32.truncate(readWord(socket, sockFamily))
+    let cell = allocateNetSocket(clientNative, fam, 1u32)
+    if isNull::<U8>(cell) {
+        let _ = closeSocket(clientNative)
+        return statusOutOfMemory
+    }
+    ptrWrite::<CPointer<U8>>(outClient, cell)
+    return statusOk
+}
+
+/// Starts or executes a non-blocking connect on `socket`.
+@Export("runtime.net.socketConnect") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketConnect(socket: CPointer<U8>, addr: CConstPointer<RuntimeNetAddr>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return connectSocket(handle, addr)
+}
+
+/// Shuts down read (`0`), write (`1`), or both (`2`) directions of `socket`.
+@Export("runtime.net.socketShutdown") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketShutdown(socket: CPointer<U8>, how: I32) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return shutdownSocket(handle, how)
+}
+
+/// Performs one non-blocking read (`flags & 1` selects `MSG_PEEK`).
+@Export("runtime.net.socketRead") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketRead(
+    socket: CPointer<U8>,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: U32,
+    outRead: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outRead) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return recvSocket(handle, buf, len, flags, outRead)
+}
+
+/// Performs one non-blocking write.
+@Export("runtime.net.socketWrite") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketWrite(
+    socket: CPointer<U8>,
+    data: CConstPointer<U8>,
+    len: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return sendSocket(handle, data, len, outWritten)
+}
+
+/// Performs one non-blocking vectored write across `iov[0..iovCount]`.
+@Export("runtime.net.socketWriteVectored") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketWriteVectored(
+    socket: CPointer<U8>,
+    iov: CConstPointer<RuntimeIoVec>,
+    iovCount: USize,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return writeVectoredSocket(handle, iov, iovCount, outWritten)
+}
+
+/// Performs one non-blocking `recvfrom` (`flags & 1` selects `MSG_PEEK`).
+@Export("runtime.net.socketRecvFrom") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketRecvFrom(
+    socket: CPointer<U8>,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: U32,
+    outRead: CPointer<USize>,
+    outAddr: CPointer<RuntimeNetAddr>,
+) -> I32 {
+    if isNull::<USize>(outRead) || isNull::<RuntimeNetAddr>(outAddr) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return recvFromSocket(handle, buf, len, flags, outRead, outAddr)
+}
+
+/// Performs one non-blocking `sendto` to `target`.
+@Export("runtime.net.socketSendTo") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketSendTo(
+    socket: CPointer<U8>,
+    data: CConstPointer<U8>,
+    len: USize,
+    target: CConstPointer<RuntimeNetAddr>,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return sendToSocket(handle, data, len, target, outWritten)
+}
+
+/// Queries the local bound IP address and port of `socket`.
+@Export("runtime.net.socketLocalAddr") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketLocalAddr(socket: CPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return localAddrSocket(handle, outAddr)
+}
+
+/// Queries the remote peer IP address and port of `socket`.
+@Export("runtime.net.socketPeerAddr") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketPeerAddr(socket: CPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return peerAddrSocket(handle, outAddr)
+}
+
+/// Binds a Unix socket to `pathPtr[0..pathLen]` (`statusUnsupported` on Windows).
+@Export("runtime.net.socketUnixBind") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixBind(
+    socket: CPointer<U8>,
+    pathPtr: CConstPointer<U8>,
+    pathLen: USize,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return unixBindSocket(handle, RuntimeBytes { data: pathPtr, length: pathLen })
+}
+
+/// Connects a Unix socket to `pathPtr[0..pathLen]` (`statusUnsupported` on Windows).
+@Export("runtime.net.socketUnixConnect") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixConnect(
+    socket: CPointer<U8>,
+    pathPtr: CConstPointer<U8>,
+    pathLen: USize,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return unixConnectSocket(handle, RuntimeBytes { data: pathPtr, length: pathLen })
+}
+
+/// Accepts one client connection on a Unix listener (`statusUnsupported` on Windows).
+@Export("runtime.net.socketUnixAccept") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixAccept(socket: CPointer<U8>, outClient: CPointer<CPointer<U8>>) -> I32 {
+    if isNull::<CPointer<U8>>(outClient) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outClient, nullPtr::<U8>())
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    var clientNative: U64 = 0u64
+    let st = unixAcceptSocket(handle, addressOfMut::<U64>(mut clientNative))
+    if st != statusOk {
+        return st
+    }
+    let cell = allocateNetSocket(clientNative, 1u32, 2u32)
+    if isNull::<U8>(cell) {
+        let _ = closeSocket(clientNative)
+        return statusOutOfMemory
+    }
+    ptrWrite::<CPointer<U8>>(outClient, cell)
+    return statusOk
+}
+
+/// Queries the local socket path of a Unix socket.
+@Export("runtime.net.socketUnixLocalAddr") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixLocalAddr(socket: CPointer<U8>, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return unixLocalAddr(handle, outPath)
+}
+
+/// Queries the peer socket path of a Unix socket.
+@Export("runtime.net.socketUnixPeerAddr") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketUnixPeerAddr(socket: CPointer<U8>, outPath: CPointer<RuntimeHostBuffer>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return unixPeerAddr(handle, outPath)
+}
+
+/// Sets socket option `optionId` (`1..17`).
+@Export("runtime.net.socketSetOption") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketSetOption(socket: CPointer<U8>, optionId: I32, value: I64) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    if optionId == optReadTimeoutNanos {
+        writeAtomicWord(socket, sockReadTimeoutNanos, value as U64)
+        return statusOk
+    }
+    if optionId == optWriteTimeoutNanos {
+        writeAtomicWord(socket, sockWriteTimeoutNanos, value as U64)
+        return statusOk
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return setSocketOption(handle, optionId, value)
+}
+
+/// Reads socket option `optionId` (`1..17`).
+@Export("runtime.net.socketGetOption") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketGetOption(socket: CPointer<U8>, optionId: I32, outValue: CPointer<I64>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    if isNull::<I64>(outValue) {
+        return statusInvalidArgument
+    }
+    if optionId == optReadTimeoutNanos {
+        ptrWrite::<I64>(outValue, readAtomicWord(socket, sockReadTimeoutNanos) as I64)
+        return statusOk
+    }
+    if optionId == optWriteTimeoutNanos {
+        ptrWrite::<I64>(outValue, readAtomicWord(socket, sockWriteTimeoutNanos) as I64)
+        return statusOk
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return getSocketOption(handle, optionId, outValue)
+}
+
+/// Reads and clears `SO_ERROR` on `socket`.
+@Export("runtime.net.socketTakeError") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketTakeError(socket: CPointer<U8>, outStatus: CPointer<I32>) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return takeSocketError(handle, outStatus)
+}
+
+/// Joins an IPv4 multicast group.
+@Export("runtime.net.socketJoinMulticastV4") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketJoinMulticastV4(
+    socket: CPointer<U8>,
+    multiAddr: CConstPointer<U8>,
+    ifaceAddr: CConstPointer<U8>,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return joinMulticastV4(handle, multiAddr, ifaceAddr)
+}
+
+/// Leaves an IPv4 multicast group.
+@Export("runtime.net.socketLeaveMulticastV4") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketLeaveMulticastV4(
+    socket: CPointer<U8>,
+    multiAddr: CConstPointer<U8>,
+    ifaceAddr: CConstPointer<U8>,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return leaveMulticastV4(handle, multiAddr, ifaceAddr)
+}
+
+/// Joins an IPv6 multicast group.
+@Export("runtime.net.socketJoinMulticastV6") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketJoinMulticastV6(
+    socket: CPointer<U8>,
+    multiAddr: CConstPointer<U8>,
+    ifaceIndex: U32,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return joinMulticastV6(handle, multiAddr, ifaceIndex)
+}
+
+/// Leaves an IPv6 multicast group.
+@Export("runtime.net.socketLeaveMulticastV6") @May(Sync, State, IO) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketLeaveMulticastV6(
+    socket: CPointer<U8>,
+    multiAddr: CConstPointer<U8>,
+    ifaceIndex: U32,
+) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return leaveMulticastV6(handle, multiAddr, ifaceIndex)
+}
+
+/// Blocks up to `timeoutNanos` (`U64::MAX` = infinite) until `socket` is readable or writable.
+@Export("runtime.net.socketWaitReady") @May(Sync, State, IO, Block) @NoAlloc @NoPanic
+@Abi(C)
+pub fun netSocketWaitReady(socket: CPointer<U8>, forWrite: I32, timeoutNanos: U64) -> I32 {
+    if isNull::<U8>(socket) {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    return waitSocketReady(handle, forWrite != 0, timeoutNanos)
+}
+
+// ============================================================================
+// Reactor-integrated asynchronous polling operations
+// ============================================================================
+
+/// Non-blocking read that registers `wakerToken` with the reactor upon `WouldBlock`.
+@Export("runtime.net.socketPollRead") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollRead(
+    socket: CPointer<U8>,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: U32,
+    wakerToken: U64,
+    outRead: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outRead) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+
+    let firstSt = recvSocket(handle, buf, len, flags, outRead)
+    if firstSt != statusWouldBlock {
+        return firstSt
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk {
+        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    }
+    let rop = readOpPtr(socket)
+    if reactorIsCompletionBased() {
+        let state = readAtomicWord(rop, opFlags)
+        if state == opPending {
+            writeAtomicWord(rop, opWaker, wakerToken)
+            if readAtomicWord(rop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+            writeAtomicWord(rop, opFlags, opIdle)
+        } else if state == opCompleted {
+            writeAtomicWord(rop, opFlags, opIdle)
+        }
+        let retrySt = recvSocket(handle, buf, len, flags, outRead)
+        if retrySt != statusWouldBlock {
+            return retrySt
+        }
+        writeAtomicWord(rop, opWaker, wakerToken)
+        writeAtomicWord(rop, opFlags, opPending)
+        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        let subSt = submitReadReady(handle, ptrByteAdd(rop, opOverlapped))
+        if subSt != statusOk {
+            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
+            writeAtomicWord(rop, opFlags, opIdle)
+            writeAtomicWord(rop, opWaker, 0u64)
+            return subSt
+        }
+        return statusWouldBlock
+    }
+
+    writeAtomicWord(rop, opWaker, wakerToken)
+    let secondSt = recvSocket(handle, buf, len, flags, outRead)
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(rop, opWaker, 0u64)
+    }
+    return secondSt
+}
+
+/// Non-blocking write that registers `wakerToken` with the reactor upon `WouldBlock`.
+@Export("runtime.net.socketPollWrite") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollWrite(
+    socket: CPointer<U8>,
+    data: CConstPointer<U8>,
+    len: USize,
+    wakerToken: U64,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    if len == 0 {
+        return statusOk
+    }
+    if isNullConst::<U8>(data) {
+        return statusInvalidArgument
+    }
+
+    let wop = writeOpPtr(socket)
+    if reactorIsCompletionBased() {
+        let state = readAtomicWord(wop, opFlags)
+        if state == opPending {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(wop, opFlags) == opCompleted {
+            writeAtomicWord(wop, opFlags, opIdle)
+            let ioSt = I32.truncate(readWord(wop, opIoStatus))
+            let tx = readWord(wop, opBytesTx) as USize
+            if ioSt != statusOk {
+                return ioSt
+            }
+            ptrWrite::<USize>(outWritten, tx)
+            return statusOk
+        }
+        let fastSt = sendSocket(handle, data, len, outWritten)
+        if fastSt != statusWouldBlock {
+            return fastSt
+        }
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        var copyLen = len
+        if copyLen > winStreamAuxSize {
+            copyLen = winStreamAuxSize
+        }
+        let aux = ensureAuxBuffer(wop, winStreamAuxSize)
+        if isNull::<U8>(aux) {
+            return statusOutOfMemory
+        }
+        ptrCopyNonOverlapping::<U8>(data, aux, copyLen)
+        writeAtomicWord(wop, opWaker, wakerToken)
+        writeAtomicWord(wop, opFlags, opPending)
+        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        let subSt = submitWrite(handle, ptrAsConst(aux), U32.truncate(copyLen), ptrByteAdd(wop, opOverlapped))
+        if subSt != statusOk {
+            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
+            writeAtomicWord(wop, opFlags, opIdle)
+            writeAtomicWord(wop, opWaker, 0u64)
+            return subSt
+        }
+        return statusWouldBlock
+    }
+
+    let firstSt = sendSocket(handle, data, len, outWritten)
+    if firstSt != statusWouldBlock {
+        return firstSt
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk {
+        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    }
+    writeAtomicWord(wop, opWaker, wakerToken)
+    let secondSt = sendSocket(handle, data, len, outWritten)
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(wop, opWaker, 0u64)
+    }
+    return secondSt
+}
+
+/// Non-blocking accept that registers `wakerToken` with the reactor upon `WouldBlock`.
+@Export("runtime.net.socketPollAccept") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollAccept(
+    socket: CPointer<U8>,
+    wakerToken: U64,
+    outClient: CPointer<CPointer<U8>>,
+    outAddr: CPointer<RuntimeNetAddr>,
+) -> I32 {
+    if isNull::<CPointer<U8>>(outClient) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outClient, nullPtr::<U8>())
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    let fam = U32.truncate(readWord(socket, sockFamily))
+    let rop = readOpPtr(socket)
+
+    if reactorIsCompletionBased() {
+        let state = readAtomicWord(rop, opFlags)
+        if state == opPending {
+            writeAtomicWord(rop, opWaker, wakerToken)
+            if readAtomicWord(rop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(rop, opFlags) == opCompleted {
+            writeAtomicWord(rop, opFlags, opIdle)
+            let ioSt = I32.truncate(readWord(rop, opIoStatus))
+            let accHandle = readWord(rop, opAcceptHandle)
+            writeWord(rop, opAcceptHandle, 0u64)
+            if ioSt != statusOk {
+                if accHandle != 0u64 {
+                    let _ = closeSocket(accHandle)
+                }
+                return ioSt
+            }
+            let finSt = finishAccept(handle, accHandle, outAddr)
+            if finSt != statusOk {
+                if accHandle != 0u64 {
+                    let _ = closeSocket(accHandle)
+                }
+                return finSt
+            }
+            let cell = allocateNetSocket(accHandle, fam, 1u32)
+            if isNull::<U8>(cell) {
+                let _ = closeSocket(accHandle)
+                return statusOutOfMemory
+            }
+            ptrWrite::<CPointer<U8>>(outClient, cell)
+            return statusOk
+        }
+        var fastClient: U64 = 0u64
+        let fastSt = acceptSocket(handle, addressOfMut::<U64>(mut fastClient), outAddr)
+        if fastSt != statusWouldBlock {
+            if fastSt != statusOk {
+                return fastSt
+            }
+            let cell = allocateNetSocket(fastClient, fam, 1u32)
+            if isNull::<U8>(cell) {
+                let _ = closeSocket(fastClient)
+                return statusOutOfMemory
+            }
+            ptrWrite::<CPointer<U8>>(outClient, cell)
+            return statusOk
+        }
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        var accNative: U64 = 0u64
+        let crtSt = createSocket(fam, 1u32, addressOfMut::<U64>(mut accNative))
+        if crtSt != statusOk {
+            return crtSt
+        }
+        writeWord(rop, opAcceptHandle, accNative)
+        writeAtomicWord(rop, opWaker, wakerToken)
+        writeAtomicWord(rop, opFlags, opPending)
+        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        let subSt = submitAccept(
+            handle,
+            accNative,
+            ptrByteAdd(rop, opSockaddrBuf),
+            ptrByteAdd(rop, opOverlapped),
+        )
+        if subSt != statusOk {
+            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
+            writeAtomicWord(rop, opFlags, opIdle)
+            writeAtomicWord(rop, opWaker, 0u64)
+            writeWord(rop, opAcceptHandle, 0u64)
+            let _ = closeSocket(accNative)
+            return subSt
+        }
+        return statusWouldBlock
+    }
+
+    var clientNative: U64 = 0u64
+    let firstSt = acceptSocket(handle, addressOfMut::<U64>(mut clientNative), outAddr)
+    if firstSt != statusWouldBlock {
+        if firstSt != statusOk {
+            return firstSt
+        }
+        let cell = allocateNetSocket(clientNative, fam, 1u32)
+        if isNull::<U8>(cell) {
+            let _ = closeSocket(clientNative)
+            return statusOutOfMemory
+        }
+        ptrWrite::<CPointer<U8>>(outClient, cell)
+        return statusOk
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk {
+        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    }
+    writeAtomicWord(rop, opWaker, wakerToken)
+    let secondSt = acceptSocket(handle, addressOfMut::<U64>(mut clientNative), outAddr)
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(rop, opWaker, 0u64)
+        if secondSt != statusOk {
+            return secondSt
+        }
+        let cell = allocateNetSocket(clientNative, fam, 1u32)
+        if isNull::<U8>(cell) {
+            let _ = closeSocket(clientNative)
+            return statusOutOfMemory
+        }
+        ptrWrite::<CPointer<U8>>(outClient, cell)
+        return statusOk
+    }
+    return statusWouldBlock
+}
+
+/// Non-blocking Unix domain accept with reactor registration on `WouldBlock`.
+@Export("runtime.net.socketPollUnixAccept") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollUnixAccept(
+    socket: CPointer<U8>,
+    wakerToken: U64,
+    outClient: CPointer<CPointer<U8>>,
+) -> I32 {
+    if isNull::<CPointer<U8>>(outClient) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<CPointer<U8>>(outClient, nullPtr::<U8>())
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    var clientNative: U64 = 0u64
+    let firstSt = unixAcceptSocket(handle, addressOfMut::<U64>(mut clientNative))
+    if firstSt != statusWouldBlock {
+        if firstSt != statusOk {
+            return firstSt
+        }
+        let cell = allocateNetSocket(clientNative, 1u32, 2u32)
+        if isNull::<U8>(cell) {
+            let _ = closeSocket(clientNative)
+            return statusOutOfMemory
+        }
+        ptrWrite::<CPointer<U8>>(outClient, cell)
+        return statusOk
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk {
+        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    }
+    let rop = readOpPtr(socket)
+    writeAtomicWord(rop, opWaker, wakerToken)
+    let secondSt = unixAcceptSocket(handle, addressOfMut::<U64>(mut clientNative))
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(rop, opWaker, 0u64)
+        if secondSt != statusOk {
+            return secondSt
+        }
+        let cell = allocateNetSocket(clientNative, 1u32, 2u32)
+        if isNull::<U8>(cell) {
+            let _ = closeSocket(clientNative)
+            return statusOutOfMemory
+        }
+        ptrWrite::<CPointer<U8>>(outClient, cell)
+        return statusOk
+    }
+    return statusWouldBlock
+}
+
+/// Non-blocking connect that tracks state across `EINPROGRESS` / `ConnectEx` IOCP completions.
+///
+/// Caller passes `phase` initialized to `0` on first call; `phase` becomes `1` while
+/// handshake is in progress.
+@Export("runtime.net.socketPollConnect") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollConnect(
+    socket: CPointer<U8>,
+    addr: CConstPointer<RuntimeNetAddr>,
+    phase: CPointer<U64>,
+    wakerToken: U64,
+) -> I32 {
+    if isNull::<U64>(phase) || isNullConst::<RuntimeNetAddr>(addr) {
+        return statusInvalidArgument
+    }
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk && bindSt != statusUnsupported {
+        return bindSt
+    }
+    let wop = writeOpPtr(socket)
+    let curPhase = ptrReadMut::<U64>(phase)
+
+    if reactorIsCompletionBased() {
+        if curPhase == 0u64 {
+            if bindSt != statusOk {
+                return statusUnsupported
+            }
+            writeAtomicWord(wop, opWaker, wakerToken)
+            writeAtomicWord(wop, opFlags, opPending)
+            let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+            let subSt = submitConnect(handle, addr, ptrByteAdd(wop, opOverlapped))
+            if subSt != statusOk {
+                let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
+                writeAtomicWord(wop, opFlags, opIdle)
+                writeAtomicWord(wop, opWaker, 0u64)
+                return subSt
+            }
+            ptrWrite::<U64>(phase, 1u64)
+            return statusWouldBlock
+        }
+        let state = readAtomicWord(wop, opFlags)
+        if state != opCompleted {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+        }
+        writeAtomicWord(wop, opFlags, opIdle)
+        let ioSt = I32.truncate(readWord(wop, opIoStatus))
+        if ioSt != statusOk {
+            return ioSt
+        }
+        return finishConnect(handle)
+    }
+
+    if curPhase == 0u64 {
+        writeAtomicWord(wop, opFlags, 0u64)
+        writeAtomicWord(wop, opWaker, wakerToken)
+        let st = connectSocket(handle, addr)
+        if st == statusOk {
+            writeAtomicWord(wop, opWaker, 0u64)
+            ptrWrite::<U64>(phase, 2u64)
+            return statusOk
+        }
+        if st != statusWouldBlock {
+            writeAtomicWord(wop, opWaker, 0u64)
+            return st
+        }
+        ptrWrite::<U64>(phase, 1u64)
+        // Check once immediately in case connect completed right before returning WouldBlock.
+        var errCheck: I32 = 0
+        if takeSocketError(handle, addressOfMut::<I32>(mut errCheck)) == statusOk && errCheck != 0 {
+            return errCheck
+        }
+        var dummy = RuntimeNetAddr {
+            family: 0u16,
+            port: 0u16,
+            flowInfo: 0u32,
+            scopeId: 0u32,
+            addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+        if peerAddrSocket(handle, addressOfMut::<RuntimeNetAddr>(mut dummy)) == statusOk {
+            return statusOk
+        }
+        return statusWouldBlock
+    }
+
+    writeAtomicWord(wop, opWaker, wakerToken)
+    let chk = checkConnectComplete(handle)
+    if chk != statusOk {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return chk
+    }
+    var dummy2 = RuntimeNetAddr {
+        family: 0u16,
+        port: 0u16,
+        flowInfo: 0u32,
+        scopeId: 0u32,
+        addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    if peerAddrSocket(handle, addressOfMut::<RuntimeNetAddr>(mut dummy2)) == statusOk {
+        writeAtomicWord(wop, opWaker, 0u64)
+        return statusOk
+    }
+    return statusWouldBlock
+}
+
+/// Non-blocking `recvfrom` with reactor registration on `WouldBlock`.
+@Export("runtime.net.socketPollRecvFrom") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollRecvFrom(
+    socket: CPointer<U8>,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: U32,
+    wakerToken: U64,
+    outRead: CPointer<USize>,
+    outAddr: CPointer<RuntimeNetAddr>,
+) -> I32 {
+    if isNull::<USize>(outRead) || isNull::<RuntimeNetAddr>(outAddr) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outRead, 0)
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    let rop = readOpPtr(socket)
+
+    if reactorIsCompletionBased() {
+        let state = readAtomicWord(rop, opFlags)
+        if state == opPending {
+            writeAtomicWord(rop, opWaker, wakerToken)
+            if readAtomicWord(rop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(rop, opFlags) == opCompleted {
+            writeAtomicWord(rop, opFlags, opIdle)
+            let ioSt = I32.truncate(readWord(rop, opIoStatus))
+            let tx = readWord(rop, opBytesTx) as USize
+            let auxWord = readWord(rop, opAuxBuf)
+            var resAddr = RuntimeNetAddr {
+                family: 0u16,
+                port: 0u16,
+                flowInfo: 0u32,
+                scopeId: 0u32,
+                addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            }
+            let dec = decodeSockaddr(ptrAsConst(ptrByteAdd(rop, opSockaddrBuf)), addressOfMut::<RuntimeNetAddr>(mut resAddr))
+            if dec == statusOk {
+                ptrWrite::<RuntimeNetAddr>(outAddr, resAddr)
+            }
+            if ioSt != statusOk && ioSt != statusMessageTooLarge {
+                return ioSt
+            }
+            var copyLen = tx
+            var finalSt = ioSt
+            if copyLen > len {
+                copyLen = len
+                finalSt = statusMessageTooLarge
+            }
+            if copyLen > 0 && auxWord != 0u64 && !isNull::<U8>(buf) {
+                ptrCopyNonOverlapping::<U8>(ptrAsConst(ptrFromAddr::<U8>(auxWord as USize)), buf, copyLen)
+            }
+            ptrWrite::<USize>(outRead, copyLen)
+            return finalSt
+        }
+        let fastSt = recvFromSocket(handle, buf, len, flags, outRead, outAddr)
+        if fastSt != statusWouldBlock {
+            return fastSt
+        }
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        let aux = ensureAuxBuffer(rop, winDgramAuxSize)
+        if isNull::<U8>(aux) {
+            return statusOutOfMemory
+        }
+        writeAtomicWord(rop, opWaker, wakerToken)
+        writeAtomicWord(rop, opFlags, opPending)
+        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        let subSt = submitRecvFrom(
+            handle,
+            aux,
+            U32.truncate(winDgramAuxSize),
+            ptrByteAdd(rop, opSockaddrBuf),
+            ptrCast::<U8, I32>(ptrByteAdd(rop, opAddrLen)),
+            ptrByteAdd(rop, opOverlapped),
+        )
+        if subSt != statusOk {
+            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
+            writeAtomicWord(rop, opFlags, opIdle)
+            writeAtomicWord(rop, opWaker, 0u64)
+            return subSt
+        }
+        return statusWouldBlock
+    }
+
+    let firstSt = recvFromSocket(handle, buf, len, flags, outRead, outAddr)
+    if firstSt != statusWouldBlock {
+        return firstSt
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk {
+        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    }
+    writeAtomicWord(rop, opWaker, wakerToken)
+    let secondSt = recvFromSocket(handle, buf, len, flags, outRead, outAddr)
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(rop, opWaker, 0u64)
+    }
+    return secondSt
+}
+
+/// Non-blocking `sendto` with reactor registration on `WouldBlock`.
+@Export("runtime.net.socketPollSendTo") @May(Alloc, Sync, State, IO) @NoPanic
+@Abi(C)
+pub fun netSocketPollSendTo(
+    socket: CPointer<U8>,
+    data: CConstPointer<U8>,
+    len: USize,
+    target: CConstPointer<RuntimeNetAddr>,
+    wakerToken: U64,
+    outWritten: CPointer<USize>,
+) -> I32 {
+    if isNull::<USize>(outWritten) || isNullConst::<RuntimeNetAddr>(target) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<USize>(outWritten, 0)
+    if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
+        return statusClosed
+    }
+    let handle = readAtomicWord(socket, sockHandle)
+    if handle == 0u64 {
+        return statusClosed
+    }
+    let wop = writeOpPtr(socket)
+    if reactorIsCompletionBased() {
+        let state = readAtomicWord(wop, opFlags)
+        if state == opPending {
+            writeAtomicWord(wop, opWaker, wakerToken)
+            if readAtomicWord(wop, opFlags) != opCompleted {
+                return statusWouldBlock
+            }
+        }
+        if readAtomicWord(wop, opFlags) == opCompleted {
+            writeAtomicWord(wop, opFlags, opIdle)
+            let ioSt = I32.truncate(readWord(wop, opIoStatus))
+            let tx = readWord(wop, opBytesTx) as USize
+            if ioSt != statusOk {
+                return ioSt
+            }
+            ptrWrite::<USize>(outWritten, tx)
+            return statusOk
+        }
+        let fastSt = sendToSocket(handle, data, len, target, outWritten)
+        if fastSt != statusWouldBlock {
+            return fastSt
+        }
+        let bindSt = ensureSocketBound(socket)
+        if bindSt != statusOk {
+            return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+        }
+        if len > winDgramAuxSize {
+            return statusMessageTooLarge
+        }
+        let aux = ensureAuxBuffer(wop, winDgramAuxSize)
+        if isNull::<U8>(aux) {
+            return statusOutOfMemory
+        }
+        if len > 0 && !isNullConst::<U8>(data) {
+            ptrCopyNonOverlapping::<U8>(data, aux, len)
+        }
+        writeAtomicWord(wop, opWaker, wakerToken)
+        writeAtomicWord(wop, opFlags, opPending)
+        let _ = atomicFetchAddU64(fieldSlot(socket, sockPendingIo), 1u64)
+        let subSt = submitSendTo(
+            handle,
+            ptrAsConst(aux),
+            U32.truncate(len),
+            target,
+            ptrByteAdd(wop, opSockaddrBuf),
+            ptrByteAdd(wop, opOverlapped),
+        )
+        if subSt != statusOk {
+            let _ = atomicFetchSubU64(fieldSlot(socket, sockPendingIo), 1u64)
+            writeAtomicWord(wop, opFlags, opIdle)
+            writeAtomicWord(wop, opWaker, 0u64)
+            return subSt
+        }
+        return statusWouldBlock
+    }
+
+    let firstSt = sendToSocket(handle, data, len, target, outWritten)
+    if firstSt != statusWouldBlock {
+        return firstSt
+    }
+    let bindSt = ensureSocketBound(socket)
+    if bindSt != statusOk {
+        return if bindSt == statusUnsupported { statusWouldBlock } else { bindSt }
+    }
+    writeAtomicWord(wop, opWaker, wakerToken)
+    let secondSt = sendToSocket(handle, data, len, target, outWritten)
+    if secondSt != statusWouldBlock {
+        writeAtomicWord(wop, opWaker, 0u64)
+    }
+    return secondSt
+}
+
+/// Clears the waiter token registered on the read (`isWrite = 0`) or write (`isWrite != 0`)
+/// operation slot when a future is dropped before completion.
+@Export("runtime.net.socketCancelOp") @May(Sync, State) @NoAlloc @NoPanic @NoBlock
+@Abi(C)
+pub fun netSocketCancelOp(socket: CPointer<U8>, isWrite: I32) {
+    if isNull::<U8>(socket) {
+        return
+    }
+    let op = if isWrite != 0 { writeOpPtr(socket) } else { readOpPtr(socket) }
+    writeAtomicWord(op, opWaker, 0u64)
+}
+
+/// Resolves `hostPtr[0..hostLen]` and `port` into a freshly allocated `RuntimeDnsAddrList`.
+///
+/// Release non-empty lists with `runtime.net.dnsListFree`.
+@Export("runtime.net.resolveHost") @May(Alloc, Sync, State, IO, Block) @NoPanic
+@Abi(C)
+pub fun netResolveHost(
+    hostPtr: CConstPointer<U8>,
+    hostLen: USize,
+    port: U16,
+    outList: CPointer<RuntimeDnsAddrList>,
+) -> I32 {
+    return resolveHost(RuntimeBytes { data: hostPtr, length: hostLen }, port, outList)
+}
+
+/// Releases the address array owned by `list` and resets it to empty.
+@Export("runtime.net.dnsListFree") @May(Alloc, Sync, State) @NoPanic
+@Abi(C)
+pub fun netDnsListFree(list: CPointer<RuntimeDnsAddrList>) {
+    if isNull::<RuntimeDnsAddrList>(list) {
+        return
+    }
+    let value = ptrReadMut::<RuntimeDnsAddrList>(list)
+    if !isNull::<RuntimeNetAddr>(value.addrs) {
+        freeBytes(ptrCast::<RuntimeNetAddr, U8>(value.addrs))
+    }
+    ptrWrite::<RuntimeDnsAddrList>(list, RuntimeDnsAddrList {
+        addrs: nullPtr::<RuntimeNetAddr>(),
+        count: 0,
+    })
+}

@@ -4,7 +4,7 @@
 
 ## 分层设计
 
-- **顶层能力模块**：按领域提供分配器、panic/OOM、线程与同步、任务调度、控制台与文件 IO、文件系统、环境变量、子进程、时钟、随机数和信号等接口；对外以 `runtime.<mod>.<name>` 导出稳定 C ABI，并声明接口效果。
+- **顶层能力模块**：按领域提供分配器、panic/OOM、线程与同步、任务调度与 Reactor/定时器、控制台与文件 IO、网络套接字与系统 DNS、文件系统、环境变量、子进程、时钟、随机数和信号等接口；对外以 `runtime.<mod>.<name>` 导出稳定 C ABI，并声明接口效果。
 - **平台门面 `sys/` 与抽象层 `sys/pal/`**：
   - `sys/<domain>.zn` 是跨平台稳定门面与共享辅助（如 `heap.zn`、`fsCommon.zn`、`procCommon.zn`、`status.zn`、`types.zn`、`util.zn`），每个领域门面只通过两条条件 `@Os(...) use` 选择后端实现，不包含平台分支和项级 `@Os(...)`。
   - `sys/pal/contract.zn` 以 `pkg interface <Domain>Backend` 静态约定各领域后端必须实现的完整方法集，防止新增平台能力时遗漏某一操作系统。

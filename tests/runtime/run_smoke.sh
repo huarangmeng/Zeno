@@ -92,6 +92,47 @@ EXPECTED_SYMBOLS=(
     runtime.io.readStdin
     runtime.io.writeStderr
     runtime.io.writeStdout
+    runtime.net.dnsListFree
+    runtime.net.resolveHost
+    runtime.net.socketAccept
+    runtime.net.socketBind
+    runtime.net.socketCancelOp
+    runtime.net.socketClose
+    runtime.net.socketConnect
+    runtime.net.socketCreate
+    runtime.net.socketCreateUnix
+    runtime.net.socketGetOption
+    runtime.net.socketJoinMulticastV4
+    runtime.net.socketJoinMulticastV6
+    runtime.net.socketLeaveMulticastV4
+    runtime.net.socketLeaveMulticastV6
+    runtime.net.socketListen
+    runtime.net.socketLocalAddr
+    runtime.net.socketPair
+    runtime.net.socketPeerAddr
+    runtime.net.socketPollAccept
+    runtime.net.socketPollConnect
+    runtime.net.socketPollRead
+    runtime.net.socketPollRecvFrom
+    runtime.net.socketPollSendTo
+    runtime.net.socketPollUnixAccept
+    runtime.net.socketPollWrite
+    runtime.net.socketRead
+    runtime.net.socketRecvFrom
+    runtime.net.socketRelease
+    runtime.net.socketRetain
+    runtime.net.socketSendTo
+    runtime.net.socketSetOption
+    runtime.net.socketShutdown
+    runtime.net.socketTakeError
+    runtime.net.socketUnixAccept
+    runtime.net.socketUnixBind
+    runtime.net.socketUnixConnect
+    runtime.net.socketUnixLocalAddr
+    runtime.net.socketUnixPeerAddr
+    runtime.net.socketWaitReady
+    runtime.net.socketWrite
+    runtime.net.socketWriteVectored
     runtime.panic.abort
     runtime.panic.captureStack
     runtime.panic.oomAbort
@@ -161,10 +202,16 @@ EXPECTED_SYMBOLS=(
     runtime.task.registerWaiter
     runtime.task.release
     runtime.task.runtimeCreate
+    runtime.task.runtimeCreateWithConfig
     runtime.task.runtimeRelease
     runtime.task.spawn
     runtime.task.spawnBlocking
     runtime.task.spawnLocal
+    runtime.task.timerCancel
+    runtime.task.timerCreate
+    runtime.task.timerCreateOn
+    runtime.task.timerPoll
+    runtime.task.timerRelease
     runtime.task.wait
     runtime.task.wake
     runtime.thread.currentId
@@ -200,12 +247,12 @@ esac
 
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -I$SCRIPT_DIR/include"
-    LINK_FLAGS="-lshell32 -lbcrypt"
-    SUITES="smoke task_sync_smoke host_os_windows_smoke host_extensions_smoke"
+    LINK_FLAGS="-lshell32 -lbcrypt -lws2_32"
+    SUITES="smoke task_sync_smoke net_smoke host_os_windows_smoke host_extensions_smoke"
     EXE_SUFFIX=".exe"
 else
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread -I$SCRIPT_DIR/include"
-    SUITES="smoke task_sync_smoke host_os_smoke host_extensions_smoke"
+    SUITES="smoke task_sync_smoke net_smoke host_os_smoke host_extensions_smoke"
     EXE_SUFFIX=""
 fi
 

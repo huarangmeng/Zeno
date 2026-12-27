@@ -97,13 +97,14 @@ pub enum Poll<T> {
 
 | 入口 | 类型 | 作用 |
 | --- | --- | --- |
-| `Executor.withWorkerCount(count)` / `withWorkerCounts(asyncWorkers, blockingWorkers)` | 创建执行器 | 配置固定 async/blocking worker 池，至少一个池非零 |
+| `Executor.withWorkerCount(count)` / `withWorkerCounts(asyncWorkers, blockingWorkers)` / `withConfig(asyncWorkers, blockingWorkers, ioReactors)` | 创建执行器 | 配置固定 async/blocking worker 池与懒启动 I/O Reactor 分片数，至少一个 worker 池非零 |
 | `Executor.run(move future)` | 同步根入口 | 在当前线程阻塞等待，直到 future 任务完成并返回 `Result<T, TaskError>`；async 池为 0 时根 future 在 blocking 池运行 |
 | `spawn(move future)` | 自由函数 | 在当前任务所属执行器的 async 池创建子任务并返回拥有型 `Task<T>` 句柄；无当前任务或池不可用返回失败句柄 |
 | `offload(move job)` | 自由函数 | 在当前执行器的 blocking 池运行 `OnceFn<fun() -> T>` 并返回 `Task<T>`；用于阻塞系统调用 |
 | `Task<T>` | 拥有型句柄 | `Future<Result<T, TaskError>>`、`cancel() -> TaskCancelStatus`；析构时若未完成则请求取消并等待/释放，不提供脱离结构化收尾的 `detach` |
 | `Scope<T>.withCapacity(capacity)` | 作用域任务组 | `spawn(future)` 绑定子任务，`joinAll()` 按启动顺序交付，`next()` 按完成顺序交付，`cancelRemaining()` 取消剩余任务；离开作用域自动取消并等待所有未交付子任务 |
 | `isCancellationRequested()` | 查询 | 读取当前任务的协作取消标记，普通线程返回 `false` |
+| `sleepNanos(nanos)` / `timeoutNanos(nanos, move future)` | 定时原语 | 基于执行器 Reactor 时间堆的零额外线程异步休眠与超时包装 |
 | `Future`/`Poll`/`Context`/`Waker` | 扩展协议 | 自定义 future 与外部线程唤醒继续可用 |
 
 同步边界只有 `Executor.run`：`spawn` / `offload` 不隐式创建线程池，所有子任务共享当前任务节点的调度器；`TaskError` 只有普通错误值 `SpawnFailed`/`Cancelled`，不按调度时序触发隐藏 fail-fast。
@@ -216,7 +217,8 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 
 | 符号 | 作用 |
 | --- | --- |
-| `runtime.task.runtimeCreate` | 创建 `(asyncWorkers, blockingWorkers)` 调度器，至少一个池非零；失败返回空 |
+| `runtime.task.runtimeCreate` / `runtimeCreateWithConfig` | 创建 `(asyncWorkers, blockingWorkers[, ioReactors])` 调度器，至少一个池非零；失败返回空 |
+| `runtime.task.timerSchedule` / `timerCancel` / `timerRelease` | 在调度器 Reactor 分片上登记、取消与释放单调时钟定时器 |
 | `runtime.task.runtimeRelease` | 释放调用方调度器引用，最后一个引用触发关闭与销毁 |
 | `runtime.task.spawn` / `spawnBlocking` | 在对应池创建任务节点并返回 handle 引用；空参数或池为 0 返回空 |
 | `runtime.task.spawnLocal` | 在 async 池创建任务节点并在调用线程上执行首次 `runNode`（`Executor.run` 快速路径）；空参数或 async 池为 0 返回空 |

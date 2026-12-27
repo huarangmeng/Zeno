@@ -1,0 +1,658 @@
+//! Linux networking ABI and `epoll` + `eventfd` reactor backend (`PosixNetAbi`, `ReactorBackend`).
+@!Os(Linux)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAddr, nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast,
+    ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite, ptrWriteBytes,
+}
+
+use runtime.sys.error.lastError
+use runtime.sys.pal.contract.{ReactorBackend, ReactorEvent, ReactorHandle}
+use runtime.sys.pal.posix.netContract.PosixNetAbi
+use runtime.sys.status.{
+    statusAddrInUse, statusAddrNotAvailable, statusAlreadyExists, statusBrokenPipe, statusClosed,
+    statusConnectionAborted, statusConnectionRefused, statusConnectionReset, statusInterrupted,
+    statusInvalidArgument, statusMessageTooLarge, statusNetworkUnreachable, statusNotConnected,
+    statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied, statusSystemError,
+    statusTimedOut, statusUnsupported, statusWouldBlock,
+}
+use runtime.sys.types.RuntimeNetAddr
+
+const linuxSockNonblock: I32 = 0x800
+const linuxSockCloexec: I32 = 0x80000
+const linuxEpollCloexec: I32 = 0x80000
+const linuxEpollCtlAdd: I32 = 1
+const linuxEpollCtlDel: I32 = 2
+const linuxEpollIn: U32 = 0x001
+const linuxEpollOut: U32 = 0x004
+const linuxEpollErr: U32 = 0x008
+const linuxEpollHup: U32 = 0x010
+const linuxEpollRdhup: U32 = 0x2000
+const linuxEpollEt: U32 = 0x80000000
+const linuxEfdNonblock: I32 = 0x800
+const linuxEfdCloexec: I32 = 0x80000
+const linuxMsgNosignal: I32 = 0x4000
+
+@Export("epoll_create1")
+trust extern "C" fun cEpollCreate1(flags: I32) -> I32
+
+@Export("epoll_ctl")
+trust extern "C" fun cEpollCtl(epfd: I32, op: I32, fd: I32, event: CPointer<U8>) -> I32
+
+@Export("epoll_wait")
+trust extern "C" fun cEpollWait(epfd: I32, events: CPointer<U8>, maxevents: I32, timeout: I32) -> I32
+
+@Export("eventfd")
+trust extern "C" fun cEventfd(initval: U32, flags: I32) -> I32
+
+@Export("socket")
+trust extern "C" fun cSocketLinux(domain: I32, sockType: I32, protocol: I32) -> I32
+
+@Export("socketpair")
+trust extern "C" fun cSocketpairLinux(domain: I32, sockType: I32, protocol: I32, sv: CPointer<I32>) -> I32
+
+@Export("accept4")
+trust extern "C" fun cAccept4(
+    fd: I32,
+    addr: CPointer<U8>,
+    addrLen: CPointer<U32>,
+    flags: I32,
+) -> I32
+
+@Export("read")
+trust extern "C" fun cReadLinux(fd: I32, buf: CPointer<U8>, count: USize) -> ISize
+
+@Export("write")
+trust extern "C" fun cWriteLinux(fd: I32, buf: CConstPointer<U8>, count: USize) -> ISize
+
+@Export("close")
+trust extern "C" fun cCloseLinux(fd: I32) -> I32
+
+/// Writes one 12-byte packed x86_64 `struct epoll_event` entry at 4-byte aligned offsets.
+@NoAlloc @NoPanic
+fun writeEpollEvent12(slot: CPointer<U8>, events: U32, data: U64) {
+    let base = ptrAddr::<U8>(slot)
+    trust {
+        ptrWrite::<U32>(ptrFromAddr::<U32>(base), events)
+        ptrWrite::<U32>(ptrFromAddr::<U32>(base +% 4), U32.truncate(data))
+        ptrWrite::<U32>(ptrFromAddr::<U32>(base +% 8), U32.truncate(data >> 32))
+    }
+}
+
+/// Reads one 12-byte packed x86_64 `struct epoll_event` entry at 4-byte aligned offsets.
+@NoAlloc @NoPanic
+fun readEpollEvent12(slot: CPointer<U8>) -> (U32, U64) {
+    let base = ptrAddr::<U8>(slot)
+    let ev = ptrReadMut::<U32>(ptrFromAddr::<U32>(base))
+    let lo = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 4))
+    let hi = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 8))
+    return (ev, ((hi as U64) << 32) | (lo as U64))
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun epollTimeoutMillis(timeoutNanos: U64) -> I32 {
+    if timeoutNanos == 18446744073709551615u64 {
+        return -1
+    }
+    let millis = timeoutNanos / 1000000u64 + (if timeoutNanos % 1000000u64 == 0u64 { 0u64 } else { 1u64 })
+    if millis > 2147483647u64 {
+        return 2147483647
+    }
+    return I32.truncate(millis)
+}
+
+pkg copy struct OsPosixNet {}
+
+impl PosixNetAbi for OsPosixNet {
+    fun socketStatusFromErrno(error: I32) -> I32 {
+        match error {
+            11 => return statusWouldBlock       // EAGAIN / EWOULDBLOCK
+            115 => return statusWouldBlock      // EINPROGRESS
+            114 => return statusWouldBlock      // EALREADY
+            4 => return statusInterrupted       // EINTR
+            9 => return statusClosed            // EBADF
+            32 | 108 => return statusBrokenPipe // EPIPE / ESHUTDOWN
+            2 => return statusNotFound          // ENOENT
+            13 | 1 => return statusPermissionDenied // EACCES / EPERM
+            17 | 39 => return statusAlreadyExists   // EEXIST / ENOTEMPTY
+            12 => return statusOutOfMemory      // ENOMEM
+            22 => return statusInvalidArgument  // EINVAL
+            111 => return statusConnectionRefused // ECONNREFUSED
+            104 => return statusConnectionReset   // ECONNRESET
+            103 => return statusConnectionAborted // ECONNABORTED
+            107 => return statusNotConnected      // ENOTCONN
+            98 => return statusAddrInUse          // EADDRINUSE
+            99 => return statusAddrNotAvailable   // EADDRNOTAVAIL
+            101 | 113 => return statusNetworkUnreachable // ENETUNREACH / EHOSTUNREACH
+            110 => return statusTimedOut          // ETIMEDOUT
+            90 => return statusMessageTooLarge    // EMSGSIZE
+            97 | 93 | 92 | 95 => return statusUnsupported // EAFNOSUPPORT/EPROTONOSUPPORT/ENOPROTOOPT/EOPNOTSUPP
+            _ => return statusSystemError
+        }
+    }
+
+    fun afInet() -> I32 { return 2 }
+    fun afInet6() -> I32 { return 10 }
+    fun afUnix() -> I32 { return 1 }
+    fun sockStream() -> I32 { return 1 }
+    fun sockDgram() -> I32 { return 2 }
+    fun solSocket() -> I32 { return 1 }
+    fun ipprotoIp() -> I32 { return 0 }
+    fun ipprotoTcp() -> I32 { return 6 }
+    fun ipprotoIpv6() -> I32 { return 41 }
+    fun msgPeek() -> I32 { return 2 }
+    fun sendFlags() -> I32 { return linuxMsgNosignal }
+
+    fun openNonblockingSocket(domain: I32, sockType: I32, protocol: I32) -> I32 {
+        return trust { cSocketLinux(domain, sockType | linuxSockNonblock | linuxSockCloexec, protocol) }
+    }
+
+    fun openNonblockingSocketPair(domain: I32, sockType: I32, fds: CPointer<I32>) -> I32 {
+        return trust { cSocketpairLinux(domain, sockType | linuxSockNonblock | linuxSockCloexec, 0, fds) }
+    }
+
+    fun acceptNonblocking(
+        listenFd: I32,
+        addrBuf: CPointer<U8>,
+        addrLenPtr: CPointer<U32>,
+    ) -> I32 {
+        return trust { cAccept4(listenFd, addrBuf, addrLenPtr, linuxSockNonblock | linuxSockCloexec) }
+    }
+
+    @NoAlloc @NoPanic
+    fun encodeSockaddr(addr: CConstPointer<RuntimeNetAddr>, outBuf: CPointer<U8>) -> U32 {
+        let value = ptrRead::<RuntimeNetAddr>(addr)
+        if value.family == 4u16 {
+            trust {
+                ptrWriteBytes(outBuf, 0, 16)
+                ptrWrite::<U16>(ptrCast::<U8, U16>(outBuf), 2u16) // AF_INET
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 2), U8.truncate(value.port >> 8))
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 3), U8.truncate(value.port))
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 4), value.addr[0])
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 5), value.addr[1])
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 6), value.addr[2])
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 7), value.addr[3])
+            }
+            return 16u32
+        }
+        if value.family == 6u16 {
+            trust {
+                ptrWriteBytes(outBuf, 0, 28)
+                ptrWrite::<U16>(ptrCast::<U8, U16>(outBuf), 10u16) // AF_INET6
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 2), U8.truncate(value.port >> 8))
+                ptrWrite::<U8>(ptrByteAdd(outBuf, 3), U8.truncate(value.port))
+                ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(outBuf, 4)), value.flowInfo)
+                var i: ISize = 0
+                while i < 16 {
+                    ptrWrite::<U8>(ptrByteAdd(outBuf, 8 +% i), value.addr[i as USize])
+                    i +%= 1
+                }
+                ptrWrite::<U32>(ptrCast::<U8, U32>(ptrByteAdd(outBuf, 24)), value.scopeId)
+            }
+            return 28u32
+        }
+        return 0u32
+    }
+
+    @NoAlloc @NoPanic
+    fun decodeSockaddr(buf: CConstPointer<U8>, outAddr: CPointer<RuntimeNetAddr>) -> I32 {
+        let base = constPtrAddr::<U8>(buf)
+        let family = (ptrReadMut::<U16>(ptrFromAddr::<U16>(base))) as I32
+        var result = RuntimeNetAddr {
+            family: 0u16,
+            port: 0u16,
+            flowInfo: 0u32,
+            scopeId: 0u32,
+            addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+        if family == 2 {
+            let pHi = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 2))
+            let pLo = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 3))
+            result.family = 4u16
+            result.port = ((pHi as U16) << 8) | (pLo as U16)
+            var a: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            a[0] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 4))
+            a[1] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 5))
+            a[2] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 6))
+            a[3] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 7))
+            result.addr = a
+            trust { ptrWrite::<RuntimeNetAddr>(outAddr, result) }
+            return statusOk
+        }
+        if family == 10 {
+            let pHi = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 2))
+            let pLo = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 3))
+            result.family = 6u16
+            result.port = ((pHi as U16) << 8) | (pLo as U16)
+            result.flowInfo = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 4))
+            var a: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            a[0] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 8))
+            a[1] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 9))
+            a[2] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 10))
+            a[3] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 11))
+            a[4] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 12))
+            a[5] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 13))
+            a[6] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 14))
+            a[7] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 15))
+            a[8] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 16))
+            a[9] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 17))
+            a[10] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 18))
+            a[11] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 19))
+            a[12] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 20))
+            a[13] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 21))
+            a[14] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 22))
+            a[15] = ptrReadMut::<U8>(ptrFromAddr::<U8>(base +% 23))
+            result.addr = a
+            result.scopeId = ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 24))
+            trust { ptrWrite::<RuntimeNetAddr>(outAddr, result) }
+            return statusOk
+        }
+        return statusUnsupported
+    }
+
+    @NoAlloc @NoPanic
+    fun encodeUnixSockaddr(path: CConstPointer<U8>, pathLen: USize, outBuf: CPointer<U8>) -> U32 {
+        if pathLen == 0 || pathLen >= 108 {
+            return 0u32
+        }
+        trust {
+            ptrWriteBytes(outBuf, 0, 110)
+            ptrWrite::<U16>(ptrCast::<U8, U16>(outBuf), 1u16) // AF_UNIX
+            ptrCopyNonOverlapping::<U8>(path, ptrByteAdd(outBuf, 2), pathLen)
+        }
+        return U32.truncate(2 +% pathLen +% 1)
+    }
+
+    @NoAlloc @NoPanic
+    fun unixSockaddrPathOffset() -> USize { return 2 }
+
+    fun unixMaxPathBytes() -> USize { return 107 }
+
+    fun mapSocketOption(
+        optionId: I32,
+        outLevel: CPointer<I32>,
+        outName: CPointer<I32>,
+    ) -> Bool {
+        var lvl: I32 = 0
+        var name: I32 = 0
+        match optionId {
+            1 => {
+                lvl = 6
+                name = 1
+            }
+            2 => {
+                lvl = 1
+                name = 2
+            }
+            3 => {
+                lvl = 1
+                name = 15
+            }
+            4 => {
+                lvl = 1
+                name = 9
+            }
+            5 => {
+                lvl = 1
+                name = 8
+            }
+            6 => {
+                lvl = 1
+                name = 7
+            }
+            7 => {
+                lvl = 41
+                name = 26
+            }
+            8 => {
+                lvl = 1
+                name = 6
+            }
+            9 => {
+                lvl = 0
+                name = 2
+            }
+            10 => {
+                lvl = 0
+                name = 34
+            }
+            11 => {
+                lvl = 0
+                name = 33
+            }
+            12 => {
+                lvl = 41
+                name = 19
+            }
+            13 => {
+                lvl = 41
+                name = 18
+            }
+            _ => return false
+        }
+        trust {
+            ptrWrite::<I32>(outLevel, lvl)
+            ptrWrite::<I32>(outName, name)
+        }
+        return true
+    }
+
+    fun soError() -> I32 { return 4 }
+    fun soLinger() -> I32 { return 13 }
+    fun ipAddMembership() -> I32 { return 35 }
+    fun ipDropMembership() -> I32 { return 36 }
+    fun ipv6JoinGroup() -> I32 { return 20 }
+    fun ipv6LeaveGroup() -> I32 { return 21 }
+
+    @NoAlloc @NoPanic
+    fun readAddrInfo(
+        info: CConstPointer<U8>,
+        outFamily: CPointer<I32>,
+        outAddrLen: CPointer<U32>,
+        outAddr: CPointer<CPointer<U8>>,
+        outNext: CPointer<CPointer<U8>>,
+    ) {
+        let base = constPtrAddr::<U8>(info)
+        trust {
+            ptrWrite::<I32>(outFamily, ptrReadMut::<I32>(ptrFromAddr::<I32>(base +% 4)))
+            ptrWrite::<U32>(outAddrLen, ptrReadMut::<U32>(ptrFromAddr::<U32>(base +% 16)))
+            // Linux struct addrinfo places ai_addr at offset 24 and ai_canonname at offset 32.
+            ptrWrite::<CPointer<U8>>(outAddr, ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 24)))
+            ptrWrite::<CPointer<U8>>(outNext, ptrReadMut::<CPointer<U8>>(ptrFromAddr::<CPointer<U8>>(base +% 40)))
+        }
+    }
+
+    fun addrInfoSize() -> USize { return 48 }
+}
+
+/// Linux `epoll` + `eventfd` implementation of `ReactorBackend`.
+pkg copy struct OsPosixReactor {}
+
+impl ReactorBackend for OsPosixReactor {
+    fun isCompletionBased() -> Bool { return false }
+
+    fun createReactor(outReactor: CPointer<ReactorHandle>) -> I32 {
+        let epfd: I32 = trust { cEpollCreate1(linuxEpollCloexec) }
+        if epfd < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        let evfd: I32 = trust { cEventfd(0u32, linuxEfdNonblock | linuxEfdCloexec) }
+        if evfd < 0 {
+            let err = lastError()
+            let _ = trust { cCloseLinux(epfd) }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        var evBuf: Array<U32, 4> = [0, 0, 0, 0]
+        let evPtr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut evBuf[0])) }
+        writeEpollEvent12(evPtr, linuxEpollIn | linuxEpollEt, 0u64)
+        let rc: I32 = trust { cEpollCtl(epfd, linuxEpollCtlAdd, evfd, evPtr) }
+        if rc < 0 {
+            let err = lastError()
+            let _ = trust { cCloseLinux(evfd) }
+            let _ = trust { cCloseLinux(epfd) }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        trust {
+            ptrWrite::<ReactorHandle>(outReactor, ReactorHandle {
+                first: (epfd as U64) +% 1u64,
+                second: (evfd as U64) +% 1u64,
+            })
+        }
+        return statusOk
+    }
+
+    fun destroyReactor(reactor: ReactorHandle) {
+        if reactor.second != 0u64 {
+            let _ = trust { cCloseLinux(I32.truncate(reactor.second -% 1u64)) }
+        }
+        if reactor.first != 0u64 {
+            let _ = trust { cCloseLinux(I32.truncate(reactor.first -% 1u64)) }
+        }
+    }
+
+    fun wakeReactor(reactor: ReactorHandle) -> I32 {
+        if reactor.second == 0u64 {
+            return statusInvalidArgument
+        }
+        let evfd = I32.truncate(reactor.second -% 1u64)
+        var one: U64 = 1u64
+        while true {
+            let rc: ISize = trust {
+                cWriteLinux(evfd, ptrAsConst(ptrCast::<U64, U8>(addressOfMut::<U64>(mut one))), 8)
+            }
+            if rc == 8 {
+                return statusOk
+            }
+            let err = lastError()
+            if err == 4 {
+                continue
+            }
+            if err == 11 {
+                return statusOk
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        return statusOk
+    }
+
+    fun registerSocket(reactor: ReactorHandle, nativeSocket: U64, slotToken: U64) -> I32 {
+        if reactor.first == 0u64 || nativeSocket == 0u64 {
+            return statusInvalidArgument
+        }
+        let epfd = I32.truncate(reactor.first -% 1u64)
+        let fd = I32.truncate(nativeSocket -% 1u64)
+        var evBuf: Array<U32, 4> = [0, 0, 0, 0]
+        let evPtr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut evBuf[0])) }
+        writeEpollEvent12(evPtr, linuxEpollIn | linuxEpollOut | linuxEpollRdhup | linuxEpollEt, slotToken)
+        let rc: I32 = trust { cEpollCtl(epfd, linuxEpollCtlAdd, fd, evPtr) }
+        if rc < 0 {
+            return OsPosixNet.socketStatusFromErrno(lastError())
+        }
+        return statusOk
+    }
+
+    fun unregisterSocket(reactor: ReactorHandle, nativeSocket: U64) {
+        if reactor.first == 0u64 || nativeSocket == 0u64 {
+            return
+        }
+        let epfd = I32.truncate(reactor.first -% 1u64)
+        let fd = I32.truncate(nativeSocket -% 1u64)
+        var evBuf: Array<U32, 4> = [0, 0, 0, 0]
+        let evPtr: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut evBuf[0])) }
+        let _ = trust { cEpollCtl(epfd, linuxEpollCtlDel, fd, evPtr) }
+    }
+
+    fun pollReactor(
+        reactor: ReactorHandle,
+        timeoutNanos: U64,
+        events: CPointer<ReactorEvent>,
+        maxEvents: USize,
+        outCount: CPointer<USize>,
+    ) -> I32 {
+        trust { ptrWrite::<USize>(outCount, 0) }
+        if reactor.first == 0u64 || maxEvents == 0 {
+            return statusInvalidArgument
+        }
+        let epfd = I32.truncate(reactor.first -% 1u64)
+        let evfd = if reactor.second != 0u64 { I32.truncate(reactor.second -% 1u64) } else { -1 }
+        // 64 * 12 bytes = 768 bytes -> 192 U32 words (4-byte aligned).
+        var rawBuf: Array<U32, 192> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        var cap = maxEvents
+        if cap > 64 {
+            cap = 64
+        }
+        let rawBase: CPointer<U8> = trust { ptrCast::<U32, U8>(addressOfMut::<U32>(mut rawBuf[0])) }
+        let n: I32 = trust { cEpollWait(epfd, rawBase, I32.truncate(cap), epollTimeoutMillis(timeoutNanos)) }
+        if n < 0 {
+            let err = lastError()
+            if err == 4 {
+                return statusOk
+            }
+            return OsPosixNet.socketStatusFromErrno(err)
+        }
+        let count = n as USize
+        var i: USize = 0
+        while i < count {
+            let slot = ptrByteAdd(rawBase, (i * 12) as ISize)
+            let pair = readEpollEvent12(slot)
+            let evMask = pair.0
+            let token = pair.1
+            var kind: U32 = 0u32
+            if token == 0u64 {
+                kind = 8u32
+                if evfd >= 0 {
+                    var drained: U64 = 0
+                    while true {
+                        let r: ISize = trust {
+                            cReadLinux(evfd, ptrCast::<U64, U8>(addressOfMut::<U64>(mut drained)), 8)
+                        }
+                        if r <= 0 {
+                            break
+                        }
+                    }
+                }
+            } else {
+                if (evMask & (linuxEpollIn | linuxEpollRdhup)) != 0u32 {
+                    kind |= 1u32
+                }
+                if (evMask & linuxEpollOut) != 0u32 {
+                    kind |= 2u32
+                }
+                if (evMask & (linuxEpollErr | linuxEpollHup)) != 0u32 {
+                    kind |= 1u32 | 2u32 | 4u32
+                }
+            }
+            trust {
+                ptrWrite::<ReactorEvent>(ptrAdd(events, i), ReactorEvent {
+                    token: token,
+                    kind: kind,
+                    ioStatus: 0,
+                    overlapped: nullPtr::<U8>(),
+                    bytesTransferred: 0u32,
+                    reserved: 0u32,
+                })
+            }
+            i +%= 1
+        }
+        trust { ptrWrite::<USize>(outCount, count) }
+        return statusOk
+    }
+
+    fun submitReadReady(nativeSocket: U64, overlapped: CPointer<U8>) -> I32 {
+        let _ = nativeSocket
+        let _ = overlapped
+        return statusOk
+    }
+
+    fun submitAccept(
+        listenSocket: U64,
+        acceptSocket: U64,
+        addrBuf: CPointer<U8>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = listenSocket
+        let _ = acceptSocket
+        let _ = addrBuf
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun finishAccept(
+        listenSocket: U64,
+        acceptSocket: U64,
+        outAddr: CPointer<RuntimeNetAddr>,
+    ) -> I32 {
+        let _ = listenSocket
+        let _ = acceptSocket
+        let _ = outAddr
+        return statusUnsupported
+    }
+
+    fun submitConnect(
+        nativeSocket: U64,
+        addr: CConstPointer<RuntimeNetAddr>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = addr
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun finishConnect(nativeSocket: U64) -> I32 {
+        let _ = nativeSocket
+        return statusOk
+    }
+
+    fun submitWrite(
+        nativeSocket: U64,
+        data: CConstPointer<U8>,
+        len: U32,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = data
+        let _ = len
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun submitRecvFrom(
+        nativeSocket: U64,
+        buf: CPointer<U8>,
+        len: U32,
+        addrStorage: CPointer<U8>,
+        addrLenPtr: CPointer<I32>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = buf
+        let _ = len
+        let _ = addrStorage
+        let _ = addrLenPtr
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun submitSendTo(
+        nativeSocket: U64,
+        data: CConstPointer<U8>,
+        len: U32,
+        target: CConstPointer<RuntimeNetAddr>,
+        addrStorage: CPointer<U8>,
+        overlapped: CPointer<U8>,
+    ) -> I32 {
+        let _ = nativeSocket
+        let _ = data
+        let _ = len
+        let _ = target
+        let _ = addrStorage
+        let _ = overlapped
+        return statusUnsupported
+    }
+
+    fun cancelIo(nativeSocket: U64, overlapped: CPointer<U8>) {
+        let _ = nativeSocket
+        let _ = overlapped
+    }
+
+    fun resolveOverlappedError(nativeSocket: U64, overlapped: CPointer<U8>) -> I32 {
+        let _ = nativeSocket
+        let _ = overlapped
+        return statusOk
+    }
+}
