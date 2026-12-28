@@ -1,0 +1,1014 @@
+//! Builtin hosted benchmarking primitives and harness runtime for `zeno benchmark`.
+//!
+//! Benchmarks are declared as first-class `benchmark name(mut b: Bencher) { ... }`
+//! blocks (typically under `<pkg>/benchmark/**/*.zn`) and executed by the
+//! compiler-synthesized harness without boilerplate `main.zn` or external path
+//! dependencies. When `--save <dir>` is passed, raw samples are written in
+//! `zeno.bench.report/1` format for `zeno benchmark compare` and `promote`.
+
+use alloc.json.JsonTextWriter
+use alloc.string.String
+use alloc.vec.Vec
+use core.char.parseU64
+use core.hash.Sha256
+use std.env
+use std.fs.{createDir, createDirAll, exists, writeAtomic}
+use std.io.{eprintln, println}
+use std.path.PathBuf
+use std.sync.{Atomic, Mutex}
+use std.time.Instant
+
+const defaultSamples: U64 = 20
+const defaultWarmupNanos: U64 = 10000000
+const defaultTargetSampleNanos: U64 = 10000000
+const defaultMaxOperations: U64 = 100000000
+const defaultSeed: U64 = 0x243f6a8885a308d3
+const defaultBatchCap: USize = 32
+
+struct BenchSample {
+    caseId: String
+    replicate: U64
+    sampleIndex: U64
+    operations: U64
+    elapsedNs: U64
+    workUnit: String
+    workAmount: U64
+    observation: U64
+}
+
+struct BenchCaseRecord {
+    caseId: String
+    timingMode: String
+    statePolicy: String
+    workUnit: String
+    workPerOp: U64
+}
+
+struct BenchFailureRecord {
+    caseId: String
+    error: String
+}
+
+/// Per-benchmark measurement handle passed into `benchmark name(mut b: Bencher)`.
+pub struct Bencher {
+    active: Bool
+    caseId: String
+    timingMode: String
+    statePolicy: String
+    workUnit: String
+    workPerOp: U64
+    seedValue: U64
+    sampleCount: U64
+    warmupNanos: U64
+    targetSampleNanos: U64
+    maxOperations: U64
+    ran: Bool
+    failed: Bool
+    errorText: String
+    samples: Vec<BenchSample>
+    sink: Atomic<U64>
+}
+
+/// Local harness state owned by the compiler-synthesized `zeno.benchmark.harness`.
+pkg struct HarnessRunner {
+    packageName: String
+    totalCount: USize
+    listOnly: Bool
+    jsonOut: Bool
+    filter: String
+    hasFilter: Bool
+    exactMatch: Bool
+    sampleCount: U64
+    warmupNanos: U64
+    targetSampleNanos: U64
+    maxOperations: U64
+    seedValue: U64
+    saveDir: String
+    hasSaveDir: Bool
+    matchedCount: USize
+    passedCount: USize
+    failedCount: USize
+    skippedCount: USize
+    cases: Vec<BenchCaseRecord>
+    samples: Vec<BenchSample>
+    failures: Vec<BenchFailureRecord>
+}
+
+fun saturatingMul(a: U64, b: U64) -> U64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > 18446744073709551615u64 / b {
+        return 18446744073709551615u64
+    }
+    return a * b
+}
+
+fun computeBatchOps(elapsedNs: U64, opsDone: U64, targetNs: U64, maxOps: U64) -> U64 {
+    if elapsedNs == 0 {
+        let doubled = saturatingMul(opsDone, 2)
+        return if doubled > maxOps { maxOps } else { doubled }
+    }
+    let scaled = saturatingMul(opsDone, targetNs) / elapsedNs
+    if scaled == 0 {
+        return 1
+    }
+    if scaled > maxOps {
+        return maxOps
+    }
+    return scaled
+}
+
+fun parseU64Arg(text: Text, fallback: U64) -> U64 {
+    match parseU64(text) {
+        Ok(v) => return if v > 0 { v } else { fallback },
+        Err(_) => return fallback,
+    }
+}
+
+fun formatScaled(value: U64, scale: U64, decimals: USize) -> String {
+    let whole = value / scale
+    let rem = value % scale
+    var out = String.empty()
+    out.pushFormat(whole)
+    if decimals == 0 {
+        return move out
+    }
+    out.push(".")
+    var div = scale / 10
+    var d: USize = 0
+    var r = rem
+    while d < decimals && div > 0 {
+        let digit = r / div
+        out.pushFormat(digit)
+        r = r % div
+        div = div / 10
+        d += 1
+    }
+    return move out
+}
+
+fun formatDurationPicoseconds(ps: U64) -> String {
+    // ps = nanoseconds * 1000
+    if ps < 1000000u64 {
+        // < 1 us -> display in ns (2 decimals if < 100ns, else 1 decimal)
+        let decimals: USize = if ps < 100000u64 { 2 } else { 1 }
+        var s = formatScaled(ps, 1000u64, decimals)
+        s.push(" ns")
+        return move s
+    }
+    if ps < 1000000000u64 {
+        // < 1 ms -> display in us
+        let decimals: USize = if ps < 100000000u64 { 2 } else { 1 }
+        var s = formatScaled(ps, 1000000u64, decimals)
+        s.push(" us")
+        return move s
+    }
+    if ps < 1000000000000u64 {
+        // < 1 s -> display in ms
+        var s = formatScaled(ps, 1000000000u64, 2)
+        s.push(" ms")
+        return move s
+    }
+    var s = formatScaled(ps, 1000000000000u64, 2)
+    s.push(" s")
+    return move s
+}
+
+fun formatRate(workAmount: U64, elapsedNs: U64, unit: Text) -> String {
+    if elapsedNs == 0 || workAmount == 0 {
+        return String.empty()
+    }
+    // rate_x100 = workAmount * 1e11 / elapsedNs (units/sec * 100)
+    let perSec: U64 = if workAmount <= 18446744u64 {
+        (workAmount * 100000000000u64) / elapsedNs
+    } else if workAmount <= 18446744073u64 {
+        ((workAmount * 100000000u64) / elapsedNs) * 1000u64
+    } else {
+        let denom = if elapsedNs >= 1000u64 { elapsedNs / 1000u64 } else { 1u64 }
+        (workAmount * 100000000u64) / denom
+    }
+    if unit == "bytes" {
+        if perSec >= 107374182400u64 {
+            var s = formatScaled(perSec, 107374182400u64, 2)
+            s.push(" GiB/s")
+            return move s
+        }
+        if perSec >= 104857600u64 {
+            var s = formatScaled(perSec, 104857600u64, 1)
+            s.push(" MiB/s")
+            return move s
+        }
+        if perSec >= 102400u64 {
+            var s = formatScaled(perSec, 102400u64, 1)
+            s.push(" KiB/s")
+            return move s
+        }
+        var s = formatScaled(perSec, 100u64, 0)
+        s.push(" B/s")
+        return move s
+    }
+    if perSec >= 100000000u64 {
+        var s = formatScaled(perSec, 100000000u64, 2)
+        s.push("M ")
+        s.push(unit)
+        s.push("/s")
+        return move s
+    }
+    if perSec >= 100000u64 {
+        var s = formatScaled(perSec, 100000u64, 1)
+        s.push("k ")
+        s.push(unit)
+        s.push("/s")
+        return move s
+    }
+    var s = formatScaled(perSec, 100u64, 1)
+    s.push(" ")
+    s.push(unit)
+    s.push("/s")
+    return move s
+}
+
+fun padRight(text: Text, width: USize) -> String {
+    var out = String.from(text)
+    while out.len() < width {
+        out.push(" ")
+    }
+    return move out
+}
+
+fun padLeft(text: Text, width: USize) -> String {
+    var out = String.empty()
+    var pad: USize = if text.len() < width { width - text.len() } else { 0 }
+    while pad > 0 {
+        out.push(" ")
+        pad -= 1
+    }
+    out.push(text)
+    return move out
+}
+
+/// Prevents the optimizer from discarding a computed `U64` observation.
+pub fun observeU64(value: U64) -> U64 {
+    let sink = Atomic::<U64>.new(0)
+    sink.store(value)
+    return sink.load()
+}
+
+impl Bencher {
+    /// Declares the logical work unit and units completed per operation (e.g. `"bytes", 65536`).
+    pub fun work(mut self, unit: Text, workPerOp: U64) {
+        if unit.len() > 0 && workPerOp > 0 {
+            self.workUnit = String.from(unit)
+            self.workPerOp = workPerOp
+        }
+    }
+
+    /// Returns the deterministic seed configured by the harness.
+    pub fun seed(self) -> U64 {
+        return self.seedValue
+    }
+
+    fun recordSample(mut self, sampleIdx: U64, ops: U64, elapsedNs: U64, obs: U64) {
+        self.sink.store(obs)
+        let workAmount = saturatingMul(ops, self.workPerOp)
+        self.samples.push(BenchSample {
+            caseId: String.from(self.caseId.view()),
+            replicate: 0,
+            sampleIndex: sampleIdx,
+            operations: ops,
+            elapsedNs: elapsedNs,
+            workUnit: String.from(self.workUnit.view()),
+            workAmount: workAmount,
+            observation: obs,
+        })
+    }
+
+    /// Runs a stateless benchmark loop. `op` returns an observable `U64` to prevent DCE.
+    pub fun iter(mut self, op: fun() -> U64) {
+        if !self.active {
+            return
+        }
+        self.timingMode = String.from("iter")
+        self.statePolicy = String.from("reset-per-iteration")
+        self.ran = true
+
+        // Warmup
+        let warmStart = Instant.now()
+        var warmAcc: U64 = 0
+        while warmStart.elapsed().nanos < self.warmupNanos {
+            warmAcc = warmAcc +% op()
+        }
+        self.sink.store(warmAcc)
+
+        // Calibrate batch size so each sample runs near targetSampleNanos.
+        var ops: U64 = 1
+        var calibrated = false
+        while ops <= self.maxOperations {
+            let t0 = Instant.now()
+            var acc: U64 = 0
+            var i: U64 = 0
+            while i < ops {
+                acc = acc +% op()
+                i += 1
+            }
+            let elapsed = t0.elapsed().nanos
+            self.sink.store(acc)
+            if elapsed >= self.targetSampleNanos / 4 || elapsed >= 500000u64 {
+                ops = computeBatchOps(elapsed, ops, self.targetSampleNanos, self.maxOperations)
+                calibrated = true
+                break
+            }
+            if ops >= self.maxOperations {
+                calibrated = elapsed > 0
+                break
+            }
+            let nextOps = saturatingMul(ops, 2)
+            ops = if nextOps > self.maxOperations { self.maxOperations } else { nextOps }
+        }
+        if !calibrated {
+            self.failed = true
+            self.errorText = String.from("clock unresolved")
+            return
+        }
+
+        // Formal sampling
+        var s: U64 = 0
+        while s < self.sampleCount {
+            let t0 = Instant.now()
+            var acc: U64 = 0
+            var i: U64 = 0
+            while i < ops {
+                acc = acc +% op()
+                i += 1
+            }
+            let elapsed = t0.elapsed().nanos
+            self.recordSample(s, ops, if elapsed > 0 { elapsed } else { 1u64 }, acc)
+            s += 1
+        }
+    }
+
+    /// Runs a stateful benchmark loop, moving persistent state into the harness so
+    /// each iteration borrows it via `Mutex<S>` without manual wrapper boilerplate.
+    pub fun iterState<S>(mut self, move stateIn: S, op: fun(Mutex<S>) -> U64) {
+        if !self.active {
+            return
+        }
+        self.timingMode = String.from("iter")
+        self.statePolicy = String.from("reset-per-sample")
+        self.ran = true
+        let state = Mutex.new(move stateIn)
+
+        // Warmup
+        let warmStart = Instant.now()
+        var warmAcc: U64 = 0
+        while warmStart.elapsed().nanos < self.warmupNanos {
+            warmAcc = warmAcc +% op(state)
+        }
+        self.sink.store(warmAcc)
+
+        // Calibrate
+        var ops: U64 = 1
+        var calibrated = false
+        while ops <= self.maxOperations {
+            let t0 = Instant.now()
+            var acc: U64 = 0
+            var i: U64 = 0
+            while i < ops {
+                acc = acc +% op(state)
+                i += 1
+            }
+            let elapsed = t0.elapsed().nanos
+            self.sink.store(acc)
+            if elapsed >= self.targetSampleNanos / 4 || elapsed >= 500000u64 {
+                ops = computeBatchOps(elapsed, ops, self.targetSampleNanos, self.maxOperations)
+                calibrated = true
+                break
+            }
+            if ops >= self.maxOperations {
+                calibrated = elapsed > 0
+                break
+            }
+            let nextOps = saturatingMul(ops, 2)
+            ops = if nextOps > self.maxOperations { self.maxOperations } else { nextOps }
+        }
+        if !calibrated {
+            self.failed = true
+            self.errorText = String.from("clock unresolved")
+            return
+        }
+
+        // Formal sampling
+        var s: U64 = 0
+        while s < self.sampleCount {
+            let t0 = Instant.now()
+            var acc: U64 = 0
+            var i: U64 = 0
+            while i < ops {
+                acc = acc +% op(state)
+                i += 1
+            }
+            let elapsed = t0.elapsed().nanos
+            self.recordSample(s, ops, if elapsed > 0 { elapsed } else { 1u64 }, acc)
+            s += 1
+        }
+    }
+
+    /// Runs a batched-fixture benchmark where `setup` and fixture drop occur strictly
+    /// outside the timed window.
+    pub fun iterBatched<S>(mut self, setup: fun() -> S, op: fun(Mutex<S>) -> U64) {
+        if !self.active {
+            return
+        }
+        self.timingMode = String.from("batched")
+        self.statePolicy = String.from("reset-per-sample")
+        self.ran = true
+
+        // Warmup
+        let warmStart = Instant.now()
+        var warmAcc: U64 = 0
+        while warmStart.elapsed().nanos < self.warmupNanos {
+            let fix = Mutex.new(setup())
+            warmAcc = warmAcc +% op(fix)
+        }
+        self.sink.store(warmAcc)
+
+        // Calibrate batches per sample (each batch prepares <= defaultBatchCap fixtures).
+        var batchCount: U64 = 1
+        var calibrated = false
+        while batchCount <= self.maxOperations {
+            var totalNs: U64 = 0
+            var acc: U64 = 0
+            var remaining = batchCount
+            while remaining > 0 {
+                let chunk: USize = if remaining > defaultBatchCap as U64 {
+                    defaultBatchCap
+                } else {
+                    remaining as USize
+                }
+                var fixtures = Vec::<Mutex<S>>.withCapacity(chunk)
+                var fi: USize = 0
+                while fi < chunk {
+                    fixtures.push(Mutex.new(setup()))
+                    fi += 1
+                }
+                let t0 = Instant.now()
+                fi = 0
+                while fi < chunk {
+                    acc = acc +% op(fixtures.at(fi))
+                    fi += 1
+                }
+                totalNs +%= t0.elapsed().nanos
+                remaining -= chunk as U64
+            }
+            self.sink.store(acc)
+            if totalNs >= self.targetSampleNanos / 4 || totalNs >= 500000u64 {
+                batchCount = computeBatchOps(totalNs, batchCount, self.targetSampleNanos, self.maxOperations)
+                calibrated = true
+                break
+            }
+            if batchCount >= self.maxOperations {
+                calibrated = totalNs > 0
+                break
+            }
+            let nextCount = saturatingMul(batchCount, 2)
+            batchCount = if nextCount > self.maxOperations { self.maxOperations } else { nextCount }
+        }
+        if !calibrated {
+            self.failed = true
+            self.errorText = String.from("clock unresolved")
+            return
+        }
+
+        // Formal sampling
+        var s: U64 = 0
+        while s < self.sampleCount {
+            var totalNs: U64 = 0
+            var acc: U64 = 0
+            var remaining = batchCount
+            while remaining > 0 {
+                let chunk: USize = if remaining > defaultBatchCap as U64 {
+                    defaultBatchCap
+                } else {
+                    remaining as USize
+                }
+                var fixtures = Vec::<Mutex<S>>.withCapacity(chunk)
+                var fi: USize = 0
+                while fi < chunk {
+                    fixtures.push(Mutex.new(setup()))
+                    fi += 1
+                }
+                let t0 = Instant.now()
+                fi = 0
+                while fi < chunk {
+                    acc = acc +% op(fixtures.at(fi))
+                    fi += 1
+                }
+                totalNs +%= t0.elapsed().nanos
+                remaining -= chunk as U64
+            }
+            self.recordSample(s, batchCount, if totalNs > 0 { totalNs } else { 1u64 }, acc)
+            s += 1
+        }
+    }
+}
+
+fun ensureSaveDir(dir: Text) -> Bool {
+    if exists(dir) {
+        return true
+    }
+    match createDirAll(dir) {
+        Ok(_) => return true
+        Err(_) => {
+            match createDir(dir) {
+                Ok(_) => return true
+                Err(_) => return false
+            }
+        }
+    }
+}
+
+fun serializeBenchSampleLine(s: BenchSample) -> String {
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putString("schema", "zeno.bench.sample/1")
+    w.putString("case", s.caseId.view())
+    w.putU64("revision", 1)
+    w.field("params")
+    w.beginObject()
+    w.endObject()
+    w.putString("replicate", String.fromFormat(s.replicate).view())
+    w.putString("sample", String.fromFormat(s.sampleIndex).view())
+    w.putString("phase", "measure")
+    w.putString("operations", String.fromFormat(s.operations).view())
+    w.putString("elapsed_ns", String.fromFormat(s.elapsedNs).view())
+    w.field("work")
+    w.beginObject()
+    w.putString(s.workUnit.view(), String.fromFormat(s.workAmount).view())
+    w.endObject()
+    w.putString("status", "ok")
+    w.putString("observation", String.fromFormat(s.observation).view())
+    w.endObject()
+    return w.finish()
+}
+
+fun putOptionalEnvOrNull(mut w: JsonTextWriter, key: Text, envKey: Text) {
+    match env.var(envKey) {
+        Some(v) => {
+            if v.len() > 0 {
+                w.putString(key, v.view())
+            } else {
+                w.putNull(key)
+            }
+        }
+        None => w.putNull(key),
+    }
+}
+
+fun writeSavedRunDirectory(runner: HarnessRunner) -> Bool {
+    let dir = runner.saveDir.view()
+    if !ensureSaveDir(dir) {
+        return false
+    }
+    var sampleText = String.withCapacity(runner.samples.len() * 192 + 64)
+    var i: USize = 0
+    while i < runner.samples.len() {
+        let line = serializeBenchSampleLine(runner.samples.at(i))
+        sampleText.push(line.view())
+        sampleText.push("\n")
+        i += 1
+    }
+    let digest = String.fromFormat(Sha256.digest(sampleText.asBytes()))
+
+    let statusText: Text = if runner.failures.len() == 0 {
+        "complete"
+    } else if runner.samples.len() > 0 {
+        "partial"
+    } else {
+        "failed"
+    }
+
+    var w = JsonTextWriter.compact(2048)
+    w.beginObject()
+    w.putString("schema", "zeno.bench.report/1")
+    w.putString("status", statusText)
+    w.field("manifest")
+    w.beginObject()
+    w.field("build")
+    w.beginObject()
+    putOptionalEnvOrNull(mut w, "toolVersion", "ZENO_BENCH_TOOL_VERSION")
+    w.putNull("targetTriple")
+    w.putNull("machine")
+    w.putNull("os")
+    putOptionalEnvOrNull(mut w, "optimize", "ZENO_BENCH_OPTIMIZE")
+    putOptionalEnvOrNull(mut w, "lto", "ZENO_BENCH_LTO")
+    w.putNull("runtimeVariant")
+    w.putNull("allocator")
+    w.putNull("sourceRevision")
+    w.endObject()
+    w.field("settings")
+    w.beginObject()
+    w.putString("seed", String.fromFormat(runner.seedValue).view())
+    w.putString("warmupNanos", String.fromFormat(runner.warmupNanos).view())
+    w.putString("targetSampleNanos", String.fromFormat(runner.targetSampleNanos).view())
+    w.putString("sampleCount", String.fromFormat(runner.sampleCount).view())
+    w.putString("maxOperations", String.fromFormat(runner.maxOperations).view())
+    w.putString("replicates", "1")
+    w.endObject()
+    w.endObject()
+
+    w.field("cases")
+    w.beginArray()
+    i = 0
+    while i < runner.cases.len() {
+        let c = runner.cases.at(i)
+        w.beginObject()
+        w.putString("case", c.caseId.view())
+        w.putU64("revision", 1)
+        w.putString("timingMode", c.timingMode.view())
+        w.putString("statePolicy", c.statePolicy.view())
+        w.putString("verifyPolicy", "once")
+        w.putString("workUnit", c.workUnit.view())
+        w.putString("workPerOp", String.fromFormat(c.workPerOp).view())
+        w.putNull("workParam")
+        w.field("params")
+        w.beginObject()
+        w.endObject()
+        w.endObject()
+        i += 1
+    }
+    w.endArray()
+
+    w.field("samples")
+    w.beginObject()
+    w.putString("file", "samples.jsonl")
+    w.putString("count", String.fromFormat(runner.samples.len()).view())
+    w.putString("digest", digest.view())
+    w.endObject()
+
+    w.field("failures")
+    w.beginArray()
+    i = 0
+    while i < runner.failures.len() {
+        let f = runner.failures.at(i)
+        w.beginObject()
+        w.putString("case", f.caseId.view())
+        w.putU64("revision", 1)
+        w.field("params")
+        w.beginObject()
+        w.endObject()
+        w.putString("error", f.error.view())
+        w.endObject()
+        i += 1
+    }
+    w.endArray()
+    w.endObject()
+    let runText = w.finish()
+
+    let samplesPath = PathBuf.from(dir).join("samples.jsonl")
+    let runPath = PathBuf.from(dir).join("run.json")
+    if writeAtomic(samplesPath.asText(), sampleText.asBytes()).isErr() {
+        return false
+    }
+    if writeAtomic(runPath.asText(), runText.asBytes()).isErr() {
+        return false
+    }
+    return true
+}
+
+/// Initializes harness execution options from process arguments.
+pkg fun harnessInit(totalCount: USize, packageName: Text) -> HarnessRunner {
+    var runner = HarnessRunner {
+        packageName: String.from(packageName),
+        totalCount: totalCount,
+        listOnly: false,
+        jsonOut: false,
+        filter: String.empty(),
+        hasFilter: false,
+        exactMatch: false,
+        sampleCount: defaultSamples,
+        warmupNanos: defaultWarmupNanos,
+        targetSampleNanos: defaultTargetSampleNanos,
+        maxOperations: defaultMaxOperations,
+        seedValue: defaultSeed,
+        saveDir: String.empty(),
+        hasSaveDir: false,
+        matchedCount: 0,
+        passedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        cases: Vec::<BenchCaseRecord>.withCapacity(totalCount),
+        samples: Vec::<BenchSample>.withCapacity(totalCount * 16),
+        failures: Vec::<BenchFailureRecord>.empty(),
+    }
+
+    let args = env.args()
+    var i: USize = 1
+    while i < args.len() {
+        let arg = args.at(i).view()
+        if arg == "--list" {
+            runner.listOnly = true
+        } else if arg == "--json" {
+            runner.jsonOut = true
+        } else if arg == "--exact" {
+            runner.exactMatch = true
+        } else if arg == "--quick" {
+            runner.sampleCount = 5
+            runner.warmupNanos = 2000000
+            runner.targetSampleNanos = 2000000
+        } else if arg == "--filter" && i + 1 < args.len() {
+            i += 1
+            runner.filter = String.from(args.at(i).view())
+            runner.hasFilter = true
+        } else if arg.startsWith("--filter=") {
+            runner.filter = String.from(arg.dropFirst(9))
+            runner.hasFilter = true
+        } else if arg == "--samples" && i + 1 < args.len() {
+            i += 1
+            runner.sampleCount = parseU64Arg(args.at(i).view(), runner.sampleCount)
+        } else if arg.startsWith("--samples=") {
+            runner.sampleCount = parseU64Arg(arg.dropFirst(10), runner.sampleCount)
+        } else if arg == "--warmup-ms" && i + 1 < args.len() {
+            i += 1
+            runner.warmupNanos = saturatingMul(parseU64Arg(args.at(i).view(), 10), 1000000)
+        } else if arg.startsWith("--warmup-ms=") {
+            runner.warmupNanos = saturatingMul(parseU64Arg(arg.dropFirst(12), 10), 1000000)
+        } else if arg == "--warmup-ns" && i + 1 < args.len() {
+            i += 1
+            runner.warmupNanos = parseU64Arg(args.at(i).view(), runner.warmupNanos)
+        } else if arg == "--target-ms" && i + 1 < args.len() {
+            i += 1
+            runner.targetSampleNanos = saturatingMul(parseU64Arg(args.at(i).view(), 10), 1000000)
+        } else if arg.startsWith("--target-ms=") {
+            runner.targetSampleNanos = saturatingMul(parseU64Arg(arg.dropFirst(12), 10), 1000000)
+        } else if arg == "--target-ns" && i + 1 < args.len() {
+            i += 1
+            runner.targetSampleNanos = parseU64Arg(args.at(i).view(), runner.targetSampleNanos)
+        } else if arg == "--max-ops" && i + 1 < args.len() {
+            i += 1
+            runner.maxOperations = parseU64Arg(args.at(i).view(), runner.maxOperations)
+        } else if arg == "--seed" && i + 1 < args.len() {
+            i += 1
+            runner.seedValue = parseU64Arg(args.at(i).view(), runner.seedValue)
+        } else if (arg == "--save" || arg == "--output-dir") && i + 1 < args.len() {
+            i += 1
+            runner.saveDir = String.from(args.at(i).view())
+            runner.hasSaveDir = true
+        } else if arg.startsWith("--save=") {
+            runner.saveDir = String.from(arg.dropFirst(7))
+            runner.hasSaveDir = true
+        } else if arg.startsWith("--output-dir=") {
+            runner.saveDir = String.from(arg.dropFirst(13))
+            runner.hasSaveDir = true
+        }
+        i += 1
+    }
+
+    if !runner.listOnly && !runner.jsonOut {
+        var header = String.from("running benchmarks in ")
+        header.push(runner.packageName.view())
+        header.push(" (samples=")
+        header.pushFormat(runner.sampleCount)
+        header.push(", target=")
+        header.pushFormat(runner.targetSampleNanos / 1000000u64)
+        header.push("ms)")
+        println(header.view())
+    }
+    return move runner
+}
+
+/// Evaluates whether benchmark `name` should run (or prints it in `--list` mode).
+pkg fun harnessBeginCase(mut runner: HarnessRunner, index: USize, name: Text) -> Bencher {
+    let _ = index
+    var matched = !runner.hasFilter || runner.filter.len() == 0
+    if !matched {
+        if runner.exactMatch {
+            matched = name == runner.filter.view()
+        } else {
+            matched = name.contains(runner.filter.view())
+        }
+    }
+    if !matched {
+        runner.skippedCount += 1
+        return Bencher {
+            active: false,
+            caseId: String.empty(),
+            timingMode: String.from("iter"),
+            statePolicy: String.from("reset-per-iteration"),
+            workUnit: String.from("ops"),
+            workPerOp: 1,
+            seedValue: runner.seedValue,
+            sampleCount: runner.sampleCount,
+            warmupNanos: runner.warmupNanos,
+            targetSampleNanos: runner.targetSampleNanos,
+            maxOperations: runner.maxOperations,
+            ran: false,
+            failed: false,
+            errorText: String.empty(),
+            samples: Vec::<BenchSample>.empty(),
+            sink: Atomic::<U64>.new(0),
+        }
+    }
+    runner.matchedCount += 1
+    if runner.listOnly {
+        println(name)
+        return Bencher {
+            active: false,
+            caseId: String.empty(),
+            timingMode: String.from("iter"),
+            statePolicy: String.from("reset-per-iteration"),
+            workUnit: String.from("ops"),
+            workPerOp: 1,
+            seedValue: runner.seedValue,
+            sampleCount: runner.sampleCount,
+            warmupNanos: runner.warmupNanos,
+            targetSampleNanos: runner.targetSampleNanos,
+            maxOperations: runner.maxOperations,
+            ran: false,
+            failed: false,
+            errorText: String.empty(),
+            samples: Vec::<BenchSample>.empty(),
+            sink: Atomic::<U64>.new(0),
+        }
+    }
+
+    var fullId = String.from(runner.packageName.view())
+    fullId.push(":")
+    fullId.push(name)
+    return Bencher {
+        active: true,
+        caseId: move fullId,
+        timingMode: String.from("iter"),
+        statePolicy: String.from("reset-per-iteration"),
+        workUnit: String.from("ops"),
+        workPerOp: 1,
+        seedValue: runner.seedValue,
+        sampleCount: runner.sampleCount,
+        warmupNanos: runner.warmupNanos,
+        targetSampleNanos: runner.targetSampleNanos,
+        maxOperations: runner.maxOperations,
+        ran: false,
+        failed: false,
+        errorText: String.empty(),
+        samples: Vec::<BenchSample>.withCapacity(runner.sampleCount as USize),
+        sink: Atomic::<U64>.new(0),
+    }
+}
+
+/// Returns whether the benchmark body should execute.
+pkg fun harnessCaseActive(b: Bencher) -> Bool {
+    return b.active
+}
+
+/// Summarizes, prints, and records the completed benchmark case.
+pkg fun harnessEndCase(mut runner: HarnessRunner, move b: Bencher) {
+    if !b.active {
+        return
+    }
+    runner.cases.push(BenchCaseRecord {
+        caseId: String.from(b.caseId.view()),
+        timingMode: String.from(b.timingMode.view()),
+        statePolicy: String.from(b.statePolicy.view()),
+        workUnit: String.from(b.workUnit.view()),
+        workPerOp: b.workPerOp,
+    })
+
+    if !b.ran {
+        runner.failedCount += 1
+        runner.failures.push(BenchFailureRecord {
+            caseId: String.from(b.caseId.view()),
+            error: String.from("benchmark did not call Bencher.iter / iterState / iterBatched"),
+        })
+        var line = String.from("  ")
+        line.push(padRight(b.caseId.view(), 44).view())
+        line.push(" FAILED (no Bencher.iter call)")
+        println(line.view())
+        return
+    }
+    if b.failed || b.samples.len() == 0 {
+        runner.failedCount += 1
+        let msg = if b.errorText.len() > 0 { b.errorText.view() } else { "no samples collected" }
+        runner.failures.push(BenchFailureRecord {
+            caseId: String.from(b.caseId.view()),
+            error: String.from(msg),
+        })
+        var line = String.from("  ")
+        line.push(padRight(b.caseId.view(), 44).view())
+        line.push(" FAILED (")
+        line.push(msg)
+        line.push(")")
+        println(line.view())
+        return
+    }
+
+    // Compute per-sample picoseconds/op and picoseconds/work-unit for median + MAD.
+    var psPerOp = Vec::<U64>.withCapacity(b.samples.len())
+    var totalWork: U64 = 0
+    var totalNs: U64 = 0
+    var i: USize = 0
+    while i < b.samples.len() {
+        let s = b.samples.at(i)
+        let denom = if s.operations > 0 { s.operations } else { 1u64 }
+        let ps = saturatingMul(s.elapsedNs, 1000u64) / denom
+        psPerOp.push(ps)
+        totalWork +%= s.workAmount
+        totalNs +%= s.elapsedNs
+        runner.samples.push(BenchSample {
+            caseId: String.from(s.caseId.view()),
+            replicate: s.replicate,
+            sampleIndex: s.sampleIndex,
+            operations: s.operations,
+            elapsedNs: s.elapsedNs,
+            workUnit: String.from(s.workUnit.view()),
+            workAmount: s.workAmount,
+            observation: s.observation,
+        })
+        i += 1
+    }
+    psPerOp.sort()
+    let medianPsOp = psPerOp.at(psPerOp.len() / 2)
+    var deviations = Vec::<U64>.withCapacity(psPerOp.len())
+    i = 0
+    while i < psPerOp.len() {
+        let v = psPerOp.at(i)
+        deviations.push(if v >= medianPsOp { v - medianPsOp } else { medianPsOp - v })
+        i += 1
+    }
+    deviations.sort()
+    let madPsOp = deviations.at(deviations.len() / 2)
+
+    runner.passedCount += 1
+    if !runner.jsonOut {
+        var line = String.from("  ")
+        line.push(padRight(b.caseId.view(), 44).view())
+        let medianStr = formatDurationPicoseconds(medianPsOp)
+        let madStr = formatDurationPicoseconds(madPsOp)
+        line.push(" ")
+        line.push(padLeft(medianStr.view(), 12).view())
+        line.push("/op  (+- ")
+        line.push(padLeft(madStr.view(), 10).view())
+        line.push(")")
+        if b.workUnit.view() != "ops" || b.workPerOp > 1 {
+            let rateStr = formatRate(totalWork, totalNs, b.workUnit.view())
+            if rateStr.len() > 0 {
+                line.push("   ")
+                line.push(rateStr.view())
+            }
+            if b.workPerOp > 1 && b.workUnit.view() != "bytes" {
+                let psPerUnit = medianPsOp / b.workPerOp
+                let unitStr = formatDurationPicoseconds(psPerUnit)
+                line.push("  [")
+                line.push(unitStr.view())
+                line.push("/")
+                line.push(b.workUnit.view())
+                line.push("]")
+            }
+        }
+        println(line.view())
+    }
+}
+
+/// Finalizes the benchmark run, writes `--save <dir>` if requested, and returns exit status.
+pkg fun harnessFinish(move runner: HarnessRunner) -> I32 {
+    if runner.listOnly {
+        return 0
+    }
+    if runner.matchedCount == 0 {
+        eprintln("benchmark error: no benchmark cases matched")
+        return 1
+    }
+    if runner.hasSaveDir {
+        if !writeSavedRunDirectory(runner) {
+            eprintln("benchmark error: cannot write saved run directory")
+            return 3
+        }
+    }
+    if runner.jsonOut {
+        var w = JsonTextWriter.compact(512)
+        w.beginObject()
+        w.putString("package", runner.packageName.view())
+        w.putString("status", if runner.failedCount == 0 { "ok" } else { "failed" })
+        w.putU64("passed", runner.passedCount as U64)
+        w.putU64("failed", runner.failedCount as U64)
+        w.putU64("skipped", runner.skippedCount as U64)
+        w.putU64("samples", runner.samples.len() as U64)
+        w.endObject()
+        println(w.finish().view())
+    } else {
+        var summary = String.from("benchmark result: ")
+        summary.push(if runner.failedCount == 0 { "ok. " } else { "FAILED. " })
+        summary.pushFormat(runner.passedCount)
+        summary.push(" passed; ")
+        summary.pushFormat(runner.failedCount)
+        summary.push(" failed; ")
+        summary.pushFormat(runner.skippedCount)
+        summary.push(" skipped")
+        if runner.hasSaveDir {
+            summary.push(" (saved to ")
+            summary.push(runner.saveDir.view())
+            summary.push(")")
+        }
+        println(summary.view())
+    }
+    return if runner.failedCount == 0 { 0 } else { 1 }
+}

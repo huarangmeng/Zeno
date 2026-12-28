@@ -94,10 +94,12 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 
 ### 2.4 `zeno benchmark`
 
-构建并运行标准 benchmark 应用，或离线比较/提升运行报告：
+构建并运行包的 `benchmark/` 基准单元（基于一等 `benchmark name(mut b: Bencher) { ... }` 与内建 `std.bench`）或独立 benchmark 应用，以及离线比较/提升运行报告：
 
 ```sh
-zeno benchmark <pkg>... [--jobs <N>] [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
+zeno benchmark <pkg>... [--list] [--filter <pattern>] [--exact] [--quick] \
+  [--samples <N>] [--warmup-ms <N>] [--target-ms <N>] [--save <dir>] [--json] \
+  [--jobs <N>] [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
   [-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]
 zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
   [--gate never|regression|non-equivalent|strict] [--threshold <ratio>] [--band <ratio>] \
@@ -107,9 +109,9 @@ zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
 zeno benchmark promote <run-dir> <baseline-dir> [--force]
 ```
 
-- `<pkg>...` 默认为 Release 构建标准 runner 应用（`--release` 预设：`-O3` + ThinLTO），`--dev` 切换为 Dev 布局与 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 单独覆盖优化级别或 LTO，`--jobs <N>` 控制编译并发度。传入多个包路径时，自动采用**并行编译 + 严格串行采样**流水线（先并发构建全部基准可执行文件，再按输入顺序逐一采样以避免多包争抢 CPU 污染测量；多包模式不接受 `--out`）。`--build-only` 仅构建并输出可执行文件路径。`--` 后的参数原样传给标准 runner。非宿主目标执行目前不支持，驱动不会静默回退到本机二进制。
+- `<pkg>...` 默认以 Release（`-O3` + ThinLTO）构建：当包存在 `benchmark/` 目录时自动走 `build-benchmark` 并由编译器合成基准 harness（无需 `main.zn` 与外部 `packages/bench` 依赖，常规 `build`/`check`/`test` 不加载 `benchmark/`）；无 `benchmark/` 目录时兼容构建独立 `application` 基准包。`--dev` 切换为 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 覆盖优化选项，`--jobs <N>` 控制编译并发度。传入多个包路径时自动采用**并行编译 + 严格串行采样**流水线（多包模式不接受 `--out`）。`--build-only` 仅构建并输出可执行文件路径。
+- 常用运行参数（`--list`、`--filter`、`--exact`、`--quick`、`--samples`、`--warmup-ms`、`--target-ms`、`--save`/`--output-dir`、`--json`）可直接传递无需 `--`；终端直接输出对齐的中位数、MAD 与吞吐表，`--save <dir>` 写出 `zeno.bench.report/1` 目录供 `compare` / `promote` 离线分析；`--` 后的额外参数仍原样透传给底层 runner。
 - 驱动将实际编译配置通过 `ZENO_BENCH_OPTIMIZE`（如 `O2`、`Oz`）与 `ZENO_BENCH_LTO`（`off`/`thin`）传给 runner，用于 `run.json` 的构建元数据与跨配置比较。
-- runner 打印 `--list` 描述行与 `--output-dir` 报告目录；`run.json` 的 `status` 必须为 `complete`，`samples.jsonl` 的条数与 SHA-256 摘要必须一致。
 - `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
 - `promote` 只接受完整且校验通过的 run；目标基线已存在时必须显式 `--force`，否则拒绝覆盖。
 

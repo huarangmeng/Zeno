@@ -117,7 +117,7 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 
 ## 当前测试矩阵
 
-- **改动面自动路由**（[classify_changes.py](../../scripts/classify_changes.py)）：统一供 CI 与本地 `scripts/dev_verify.sh --changed` 调用，把变更文件路径映射到最小且传递完备的验证闭包（未知路径安全回退全量）。纯文档改动仅在 `changes` 作业完成 L0 检查，不触发三平台编译与种子发布；**CI 不执行任何计时基准**（仅在对应包变更时执行 `zeno check <pkg> --benchmark` 编译检查），本地开发者可通过 `scripts/dev_verify.sh --changed --with-bench` 或 `zeno benchmark <pkg>` 仅对受影响子系统执行计时基准。
+- **改动面自动路由**（[classify_changes.py](../../scripts/classify_changes.py)）：直接解析工作区各包的 `Zeno.toml` 自动推导反向依赖闭包（无需手写文件级白名单，未知路径安全回退全量），统一分为 `docs-only`、`tests-only`、`pkg-scoped` 与 `full` 四档，并经 [ci_run_platform.sh](../../scripts/ci_run_platform.sh) 统一驱动 POSIX CI。纯文档改动仅跑 L0 跳过三平台；纯测试/spec/`benchmark/` 改动直接复用已校验种子；**CI 不执行任何计时基准**（仅在受影响包变更时做 `zeno check <pkg> --benchmark` 编译检查），本地开发者可通过 `zeno benchmark <pkg>` 或 `scripts/dev_verify.sh --changed --with-bench` 按需运行。
 - **日常快速自验证**（[dev_verify.sh](../../scripts/dev_verify.sh)）：支持 `--changed`（按当前工作区/分支改动面自动选测与检查受影响包的 `benchmark/` 编译，加 `--with-bench` 可在本地额外串行执行受影响的计时基准，配 `--dry-run` 可预览计划）；默认以 `-O0` 单趟构建独立 CLI（`packages/cli`，内含编译器内核）到 `out/dev/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。`--with-runtime` 按编译顺序先用种子重建当前源码的宿主归档，再构建链接新运行时的 CLI，并用新 CLI 重新生成运行时归档、执行烟雾测试和跨目标检查。
 - **运行时 ABI 烟雾与基准测试**（[tests/runtime/run_smoke.sh](../../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并行运行功能烟雾测试（支持 `--smokes all|none|csv` 按改动面过滤）；本地按需可在安静窗口串行运行运行时基准（`task_fairness_bench`、`poll_pipe_bench`、`net_bench`，经 `--bench-only --benches <csv>` 选测，CI 默认不运行计时基准）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。

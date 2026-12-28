@@ -10,7 +10,7 @@ use zeno.index.{allocIndexU32, noMirPayload}
 use zeno.lowerMir.context.MirLowerContext
 use zeno.mir.{
     MirBlockId, MirFunction, MirLocalKind, MirOperand, MirOwnershipKind, MirTerminator,
-    copyOperand, localPlaceId, noMirBlock, noMirLocal, returnTerminatorId,
+    copyOperand, localPlaceId, moveOperand, noMirBlock, noMirLocal, returnTerminatorId,
 }
 
 impl MirLowerContext {
@@ -403,6 +403,196 @@ impl MirLowerContext {
             self.emitAssignOperand(span, self.returnLocal, zero)
             self.terminateReturn(span)
         }
+        let placeholder = MirFunction.new(noHirFn, span, "", "")
+        let finished = replace(mut self.currentFn, move placeholder)
+        let mirId = self.module.addFunction(move finished)
+        self.module.hasEntryFn = true
+        self.module.entryFn = mirId
+    }
+
+    pub fun synthesizeBenchmarkHarness(mut self) {
+        let span = self.module.span
+        let fnCount = self.hir.functions.len()
+        var initFn: HirFnId = noHirFn
+        var beginCaseFn: HirFnId = noHirFn
+        var caseActiveFn: HirFnId = noHirFn
+        var endCaseFn: HirFnId = noHirFn
+        var finishFn: HirFnId = noHirFn
+        for i in 0..fnCount {
+            let fnEntry = self.hir.functions.at(i)
+            let qn = fnEntry.qualifiedName.view()
+            if qn == "std.bench.harnessInit" {
+                initFn = fnEntry.id
+            } else if qn == "std.bench.harnessBeginCase" {
+                beginCaseFn = fnEntry.id
+            } else if qn == "std.bench.harnessCaseActive" {
+                caseActiveFn = fnEntry.id
+            } else if qn == "std.bench.harnessEndCase" {
+                endCaseFn = fnEntry.id
+            } else if qn == "std.bench.harnessFinish" {
+                finishFn = fnEntry.id
+            }
+        }
+        if initFn == noHirFn || beginCaseFn == noHirFn || caseActiveFn == noHirFn ||
+            endCaseFn == noHirFn || finishFn == noHirFn {
+            return
+        }
+
+        let runnerType = self.hir.function(initFn).returnType
+        let usizeType = self.hir.function(initFn).params.at(0).typeId
+        let textType = self.hir.function(initFn).params.at(1).typeId
+        let bencherType = self.hir.function(beginCaseFn).returnType
+        let retType = self.hir.function(finishFn).returnType
+
+        var fnItem = MirFunction.new(noHirFn, span, "main", "zeno.benchmark.harness")
+        let retLocal = fnItem.addNamedLocal(span, "_0", retType, .Return, .Copy, true)
+        let entry = fnItem.addBlock(span, false)
+        fnItem.entryBlock = entry
+        self.currentFn = move fnItem
+        self.currentBlock = entry
+        self.currentTerminated = false
+        self.liveLocals.clear()
+        self.scopeStarts.clear()
+        self.loops.clear()
+        self.tempCounter = 0
+        self.returnLocal = retLocal
+        self.returnType = retType
+
+        var selected = Vec::<HirFnId>.withCapacity(self.hir.benchmarkFns.len())
+        for bi in 0..self.hir.benchmarkFns.len() {
+            selected.push(self.hir.benchmarkFns.at(bi))
+        }
+        var si: USize = 1
+        while si < selected.len() {
+            var sj = si
+            while sj > 0 {
+                let leftFn = self.hir.function(selected.at(sj - 1))
+                let rightFn = self.hir.function(selected.at(sj))
+                let leftQn = leftFn.qualifiedName.view()
+                let rightQn = rightFn.qualifiedName.view()
+                let leftName = leftFn.name.view()
+                let rightName = rightFn.name.view()
+                var leftMod = leftQn
+                if leftQn.len() > leftName.len() + 1 {
+                    leftMod = leftQn.slice(0, leftQn.len() - leftName.len() - 1)
+                }
+                var rightMod = rightQn
+                if rightQn.len() > rightName.len() + 1 {
+                    rightMod = rightQn.slice(0, rightQn.len() - rightName.len() - 1)
+                }
+                var swapPair = false
+                let modCmp = leftMod.cmp(rightMod)
+                if modCmp == Ordering.Greater {
+                    swapPair = true
+                } else if modCmp == Ordering.Equal && leftName.cmp(rightName) == Ordering.Greater {
+                    swapPair = true
+                }
+                if !swapPair {
+                    break
+                }
+                selected.swap(sj - 1, sj)
+                sj -= 1
+            }
+            si += 1
+        }
+
+        let runnerLocal = self.newTemp(span, runnerType)
+        self.disableDropFor(runnerLocal)
+        var totalConst = emptyHirConstValue()
+        totalConst.kind = .UInt
+        totalConst.uintValue = selected.len() as U64
+        totalConst.typeId = usizeType
+        var pkgConst = emptyHirConstValue()
+        pkgConst.kind = .String
+        pkgConst.stringValue = String.from(self.hir.packageName.view())
+        pkgConst.typeId = textType
+        var initArgs = Vec::<MirOperand>.withCapacity(2)
+        initArgs.push(self.currentFn.constOperand(span, totalConst))
+        initArgs.push(self.currentFn.constOperand(span, pkgConst))
+        let afterInit = self.currentFn.addBlock(span, false)
+        let initCallee = self.currentFn.fnOperand(span, initFn)
+        let runnerDest = self.localPlace(span, runnerLocal, .Write)
+        self.terminateCall(
+            span, .Call, initCallee, noHirType, noHirFn, initArgs, true, runnerDest, 0, afterInit,
+        )
+        self.enterBlock(afterInit)
+
+        for k in 0..selected.len() {
+            let benchFn = selected.at(k)
+            let callSpan = self.hir.function(benchFn).span
+            let benchQn = String.from(self.hir.function(benchFn).qualifiedName.view())
+
+            let bLocal = self.newTemp(callSpan, bencherType)
+            self.disableDropFor(bLocal)
+            var idxConst = emptyHirConstValue()
+            idxConst.kind = .UInt
+            idxConst.uintValue = k as U64
+            idxConst.typeId = usizeType
+            var nameConst = emptyHirConstValue()
+            nameConst.kind = .String
+            nameConst.stringValue = move benchQn
+            nameConst.typeId = textType
+            var beginArgs = Vec::<MirOperand>.withCapacity(3)
+            beginArgs.push(copyOperand(self.localPlace(callSpan, runnerLocal, .Read)))
+            beginArgs.push(self.currentFn.constOperand(callSpan, idxConst))
+            beginArgs.push(self.currentFn.constOperand(callSpan, nameConst))
+            let afterBegin = self.currentFn.addBlock(callSpan, false)
+            let beginCallee = self.currentFn.fnOperand(callSpan, beginCaseFn)
+            let bDest = self.localPlace(callSpan, bLocal, .Write)
+            self.terminateCall(
+                callSpan, .Call, beginCallee, noHirType, noHirFn, beginArgs, true, bDest, 0, afterBegin,
+            )
+            self.enterBlock(afterBegin)
+
+            let activeLocal = self.newTemp(callSpan, self.boolTypeId())
+            var activeArgs = Vec::<MirOperand>.withCapacity(1)
+            activeArgs.push(copyOperand(self.localPlace(callSpan, bLocal, .Read)))
+            let branchBlock = self.currentFn.addBlock(callSpan, false)
+            let activeCallee = self.currentFn.fnOperand(callSpan, caseActiveFn)
+            let activeDest = self.localPlace(callSpan, activeLocal, .Write)
+            self.terminateCall(
+                callSpan, .Call, activeCallee, noHirType, noHirFn, activeArgs, true, activeDest, 0, branchBlock,
+            )
+            self.enterBlock(branchBlock)
+
+            let callBlock = self.currentFn.addBlock(callSpan, false)
+            let endBlock = self.currentFn.addBlock(callSpan, false)
+            let nextBlock = self.currentFn.addBlock(callSpan, false)
+            let activeOp = copyOperand(self.localPlace(callSpan, activeLocal, .Read))
+            self.terminateSwitchBool(callSpan, activeOp, callBlock, endBlock)
+
+            self.enterBlock(callBlock)
+            var benchArgs = Vec::<MirOperand>.withCapacity(1)
+            benchArgs.push(copyOperand(self.localPlace(callSpan, bLocal, .Read)))
+            let benchCallee = self.currentFn.fnOperand(callSpan, benchFn)
+            let emptyDest = self.localPlace(callSpan, noMirLocal, .Write)
+            self.terminateCall(
+                callSpan, .Call, benchCallee, noHirType, noHirFn, benchArgs, false, emptyDest, 0, endBlock,
+            )
+
+            self.enterBlock(endBlock)
+            var endArgs = Vec::<MirOperand>.withCapacity(2)
+            endArgs.push(copyOperand(self.localPlace(callSpan, runnerLocal, .Read)))
+            endArgs.push(moveOperand(self.localPlace(callSpan, bLocal, .Read)))
+            let endCallee = self.currentFn.fnOperand(callSpan, endCaseFn)
+            let endEmptyDest = self.localPlace(callSpan, noMirLocal, .Write)
+            self.terminateCall(
+                callSpan, .Call, endCallee, noHirType, noHirFn, endArgs, false, endEmptyDest, 0, nextBlock,
+            )
+            self.enterBlock(nextBlock)
+        }
+
+        let doneBlock = self.currentFn.addBlock(span, false)
+        var finishArgs = Vec::<MirOperand>.withCapacity(1)
+        finishArgs.push(moveOperand(self.localPlace(span, runnerLocal, .Read)))
+        let finishCallee = self.currentFn.fnOperand(span, finishFn)
+        let retDest = self.localPlace(span, self.returnLocal, .Write)
+        self.terminateCall(
+            span, .Call, finishCallee, noHirType, noHirFn, finishArgs, true, retDest, 0, doneBlock,
+        )
+        self.enterBlock(doneBlock)
+        self.terminateReturn(span)
+
         let placeholder = MirFunction.new(noHirFn, span, "", "")
         let finished = replace(mut self.currentFn, move placeholder)
         let mirId = self.module.addFunction(move finished)

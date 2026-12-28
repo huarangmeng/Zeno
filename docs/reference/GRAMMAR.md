@@ -16,7 +16,7 @@ path      = ident ("." ident)* ;
 
 单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//`（含四个及以上 `/`）至行末为普通行注释，`///`（后不紧跟 `/`）至行末为声明文档注释，`//!` 至行末为模块文档注释，`/* ... */` 为可嵌套块注释（其中的换行仍计入行尾）。文档注释去掉三字节前缀及至多一个前导 ASCII 空格后保存为文本行。
 
-保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`dyn`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`await`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`expect`、`copy` 是上下文关键字：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`expect` 只在 `example` 块的语句开头，`copy` 只在 `struct` 或 `enum` 声明前作为修饰符。因此 `String.from(text)` 仍是普通方法调用，`fun copy(...)` 与 `std.buffered.copy` 也合法。
+保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`dyn`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`await`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`expect`、`copy`、`benchmark` 是上下文关键字：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`expect` 只在 `example` 块的语句开头，`copy` 只在 `struct` 或 `enum` 声明前作为修饰符，`benchmark` 仅在顶层声明且紧跟标识符与参数列表时开始基准声明。因此 `String.from(text)`、`benchmark.net` 与普通变量名 `benchmark` 均合法。
 
 除 `self` 与 `Self` 外，保留关键字可作为 `fun` 声明名和 `.` 后的成员名（方法、关联函数、字段或模块成员访问），例如 `fun match(...)`、`value.match(...)`、`Type.match(...)`、`env.var(...)`。变量、参数、类型、模块路径、字段名和模式绑定等普通标识符位置仍不能使用保留关键字；裸写 `match(...)` 仍按关键字表达式解析，关键字函数名须通过成员访问调用。
 
@@ -33,7 +33,7 @@ docLine     = DOC_COMMENT NEWLINE ;
 useDecl     = annotationLine* "use" path ("." "{" list(ident) "}")? ;
 item        = docLine* annotationLine* visibility? (function | record | enumeration | interface
             | implementation | typeAlias | constant | staticItem | foreign | composition)
-            | docLine* example ;
+            | docLine* annotationLine* (example | benchmark) ;
 annotationLine = annotation+ NEWLINE ;
 visibility  = "pub" | "pkg" ;
 annotation  = "@" ident ("(" list(expression) ")")? ;
@@ -67,6 +67,7 @@ typeAlias   = "type" ident generics? "=" type ;
 constant    = "const" ident (":" type)? "=" expression ;
 staticItem  = "static" ident ":" type "=" expression ;
 example     = "example" ident block ;
+benchmark   = "benchmark" ident "(" param ","? ")" block ;
 ```
 
 `self` 只能为首参，`destroy` 仅用于固有实现。接口方法可以给出默认函数体，外部声明不带函数体。编译器发行包中的内建声明还允许顶层函数及实现方法只给签名。`impl` 自身无可见性前缀。`//!` 模块文档注释只能出现在文件顶部，位于所有文件级注解、`use` 与顶层声明之前；`@!...` 文件级注解只能出现在 `//!` 之后、所有 `use` 与顶层声明之前（当前仅允许 `@!Os(...)`）；`///` 声明文档注释绑定紧随其后的顶层声明、结构体字段、枚举成员、接口成员或实现成员，且必须位于 `@Annotation` 之前，不得附着于 `use` 声明、悬空在文件尾/右花括号前或出现在代码块内部。`use` 声明之前仅允许 `@Os(...)` 注解行。多个泛型约束用 `+` 表示同时满足，效果约束（`NoAlloc`、`NoPanic`、`NoBlock`、`Pure`）可以出现在约束位置。类型实参位置的标识符按声明的类型或常量形参解析。路径来自文件或显式导入。`from` 后的字段路径必须从参数或 `self` 开始，且对调用方可见。返回位 `-> mut type` 必须带有 `from`，且只允许出现在顶层返回位。`mut view struct` 声明允许包含独占视图字段的结构体，不可与 `copy` 同时使用。

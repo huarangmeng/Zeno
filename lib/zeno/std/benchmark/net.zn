@@ -1,16 +1,17 @@
-//! Networking subsystem benchmarks for `core.net`, `std.net`,
-//! `std.task` timers/inline reactor, and UDP batching.
+//! Networking subsystem benchmarks (`zeno benchmark lib/zeno/std --filter net`).
+//!
+//! Covers `core.net` address parsing, TCP loopback sync/async RTT (inline and
+//! multi-reactor), TCP 64 KiB streaming throughput, UDP batch loopback, and
+//! single-thread inline reactor timer pool reuse.
 
 use alloc.string.String
 use alloc.vec.Vec
-use bench.measure.Bencher
-use bench.suite.{CaseSpec, Suite}
-use bench.types.{BenchError, Params, SuiteError}
 use core.mem.replace
 use core.net.{Ipv4Addr, SocketAddr}
+use std.bench.Bencher
 use std.io.IoError
 use std.net.{TcpListener, TcpStream, UdpBatchPacket, UdpSocket, networkMetrics}
-use std.sync.{Mutex, MutexGuard}
+use std.sync.MutexGuard
 use std.task.{Executor, Scope, sleepNanos}
 use std.thread.yieldNow
 
@@ -32,6 +33,13 @@ fun makeLoopbackTcpPair() -> Result<(TcpStream, TcpStream), IoError> {
     client.setNodelay(true)?
     server.setNodelay(true)?
     return Ok((move client, move server))
+}
+
+fun mustPair() -> (TcpStream, TcpStream) {
+    match makeLoopbackTcpPair() {
+        Ok(p) => return move p,
+        Err(_) => panic("failed to create loopback TCP pair"),
+    }
 }
 
 fun writeAllSync(mut stream: TcpStream, data: Bytes) -> Result<Unit, IoError> {
@@ -66,60 +74,6 @@ struct BlockingPair {
     rx: Buffer
 }
 
-fun addrParseV4Run(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let count: USize = match params.int("addrs") {
-        Some(v) => if v >= 4 { v as USize } else { 256 },
-        None => 256,
-    }
-    var samples = Vec::<String>.withCapacity(4)
-    samples.push(String.from("192.168.100.42:8443"))
-    samples.push(String.from("10.0.12.254:443"))
-    samples.push(String.from("127.0.0.1:8080"))
-    samples.push(String.from("172.16.0.99:5432"))
-    return b.iter(
-        || {
-            var acc: U64 = 0
-            var i: USize = 0
-            while i < count {
-                match SocketAddr.parse(samples.at(i & 3).view()) {
-                    Ok(addr) => { acc = acc +% (addr.port() as U64) }
-                    Err(_) => {}
-                }
-                i += 1
-            }
-            acc
-        },
-        |acc| acc,
-    )
-}
-
-fun addrParseV6Run(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let count: USize = match params.int("addrs") {
-        Some(v) => if v >= 4 { v as USize } else { 256 },
-        None => 256,
-    }
-    var samples = Vec::<String>.withCapacity(4)
-    samples.push(String.from("[2001:db8:85a3::8a2e:370:7334]:443"))
-    samples.push(String.from("[::1]:8080"))
-    samples.push(String.from("[fe80::1ff:fe23:4567:890a]:5353"))
-    samples.push(String.from("[::ffff:192.0.2.128]:8443"))
-    return b.iter(
-        || {
-            var acc: U64 = 0
-            var i: USize = 0
-            while i < count {
-                match SocketAddr.parse(samples.at(i & 3).view()) {
-                    Ok(addr) => { acc = acc +% (addr.port() as U64) }
-                    Err(_) => {}
-                }
-                i += 1
-            }
-            acc
-        },
-        |acc| acc,
-    )
-}
-
 fun blockingPingPongStep(mut pair: MutexGuard<BlockingPair>, rounds: USize) -> U64 {
     var acc: U64 = 0
     var r: USize = 0
@@ -140,30 +94,6 @@ fun blockingPingPongStep(mut pair: MutexGuard<BlockingPair>, rounds: USize) -> U
         r += 1
     }
     return acc
-}
-
-fun tcpPingPongBlockingRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let rounds: USize = match params.int("rounds") {
-        Some(v) => if v > 0 { v as USize } else { 1 },
-        None => 16,
-    }
-    let (client, server) = match makeLoopbackTcpPair() {
-        Ok(pair) => move pair,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    let state = Mutex.new(BlockingPair {
-        client: move client,
-        server: move server,
-        tx: makeFilledBuffer(64, 0x5Au8),
-        rx: makeFilledBuffer(64, 0u8),
-    })
-    return b.iter(
-        || {
-            var guard = state.lock()
-            blockingPingPongStep(mut guard, rounds)
-        },
-        |acc| acc,
-    )
 }
 
 async fun asyncEchoServerRounds(move serverIn: TcpStream, rounds: USize, payloadSize: USize) -> Result<TcpStream, IoError> {
@@ -227,64 +157,8 @@ async fun runAsyncPingPongBatch(
     return Ok((move clientBack, move serverBack, acc))
 }
 
-struct AsyncPairHolder {
+struct AsyncPairState {
     pair: Option<(TcpStream, TcpStream)>
-}
-
-fun tcpPingPongAsyncWithExecutor(
-    b: Bencher,
-    executor: Executor,
-    rounds: USize,
-    payloadSize: USize,
-) -> Result<Unit, BenchError> {
-    let pair = match makeLoopbackTcpPair() {
-        Ok(p) => move p,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    let holder = Mutex.new(AsyncPairHolder { pair: Some(move pair) })
-    return b.iter(
-        || {
-            var guard = holder.lock()
-            let taken = replace(mut guard.pair, None)
-            match move taken {
-                Some((c, s)) => {
-                    match executor.run(runAsyncPingPongBatch(move c, move s, rounds, payloadSize)) {
-                        Ok(Ok((c2, s2, acc))) => {
-                            guard.pair = Some((move c2, move s2))
-                            acc
-                        }
-                        _ => 0u64,
-                    }
-                }
-                None => 0u64,
-            }
-        },
-        |acc| acc,
-    )
-}
-
-fun tcpPingPongAsyncInlineRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let rounds: USize = match params.int("rounds") {
-        Some(v) => if v > 0 { v as USize } else { 1 },
-        None => 16,
-    }
-    let executor = match Executor.singleThread() {
-        Ok(e) => move e,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    return tcpPingPongAsyncWithExecutor(b, executor, rounds, 64)
-}
-
-fun tcpPingPongAsyncMtRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let rounds: USize = match params.int("rounds") {
-        Some(v) => if v > 0 { v as USize } else { 1 },
-        None => 16,
-    }
-    let executor = match Executor.withConfig(2, 1, 2) {
-        Ok(e) => move e,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    return tcpPingPongAsyncWithExecutor(b, executor, rounds, 64)
 }
 
 async fun asyncStreamWriter(move clientIn: TcpStream, totalBytes: USize, chunkSize: USize) -> Result<TcpStream, IoError> {
@@ -341,41 +215,6 @@ async fun runThroughputChunk(
     return Ok((move clientBack, move serverBack, acc))
 }
 
-fun tcpThroughput64kRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let bytesPerOp: USize = match params.int("bytes") {
-        Some(v) => if v >= 4096 { v as USize } else { 65536 },
-        None => 65536,
-    }
-    let executor = match Executor.singleThread() {
-        Ok(e) => move e,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    let pair = match makeLoopbackTcpPair() {
-        Ok(p) => move p,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    let holder = Mutex.new(AsyncPairHolder { pair: Some(move pair) })
-    return b.iter(
-        || {
-            var guard = holder.lock()
-            let taken = replace(mut guard.pair, None)
-            match move taken {
-                Some((c, s)) => {
-                    match executor.run(runThroughputChunk(move c, move s, bytesPerOp, 16384)) {
-                        Ok(Ok((c2, s2, acc))) => {
-                            guard.pair = Some((move c2, move s2))
-                            acc
-                        }
-                        _ => 0u64,
-                    }
-                }
-                None => 0u64,
-            }
-        },
-        |acc| acc,
-    )
-}
-
 struct UdpBatchState {
     txSock: UdpSocket
     rxSock: UdpSocket
@@ -392,63 +231,13 @@ fun udpBatchStep(mut st: MutexGuard<UdpBatchState>) -> U64 {
     var spins: USize = 0
     while got < sent && spins < 10000 {
         match st.rxSock.tryRecvBatch(mut st.rxBatch) {
-            Ok(n) => {
-                got += n
-            }
-            Err(IoError.WouldBlock) => {
-                let _ = yieldNow()
-            }
+            Ok(n) => { got += n }
+            Err(IoError.WouldBlock) => { let _ = yieldNow() }
             Err(_) => return 0u64,
         }
         spins += 1
     }
     return got as U64
-}
-
-fun udpBatchLoopbackRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let batchSize: USize = match params.int("packets") {
-        Some(v) => if v > 0 && v <= 32 { v as USize } else { 8 },
-        None => 8,
-    }
-    let txSock = match UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)) {
-        Ok(s) => move s,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    let rxSock = match UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)) {
-        Ok(s) => move s,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    let rxAddr = match rxSock.localAddr() {
-        Ok(a) => a,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    var txBatch = Vec::<UdpBatchPacket>.withCapacity(batchSize)
-    var rxBatch = Vec::<UdpBatchPacket>.withCapacity(batchSize)
-    var i: USize = 0
-    while i < batchSize {
-        txBatch.push(UdpBatchPacket {
-            buffer: makeFilledBuffer(64, U8.truncate((i + 1) as U64)),
-            addr: rxAddr,
-        })
-        rxBatch.push(UdpBatchPacket {
-            buffer: Buffer.withCapacity(128),
-            addr: SocketAddr.v4(Ipv4Addr.unspecified(), 0u16),
-        })
-        i += 1
-    }
-    let state = Mutex.new(UdpBatchState {
-        txSock: move txSock,
-        rxSock: move rxSock,
-        txBatch: move txBatch,
-        rxBatch: move rxBatch,
-    })
-    return b.iter(
-        || {
-            var guard = state.lock()
-            udpBatchStep(mut guard)
-        },
-        |got| got,
-    )
 }
 
 async fun runTimerPoolBurst(count: USize) -> U64 {
@@ -461,66 +250,196 @@ async fun runTimerPoolBurst(count: USize) -> U64 {
     return m.timerPoolHits +% m.timerPoolMisses
 }
 
-fun timerPoolCycleRun(b: Bencher, params: Params) -> Result<Unit, BenchError> {
-    let count: USize = match params.int("timers") {
-        Some(v) => if v > 0 { v as USize } else { 32 },
-        None => 32,
-    }
-    let executor = match Executor.singleThread() {
-        Ok(e) => move e,
-        Err(_) => return Err(.InvalidConfig),
-    }
-    return b.iter(
-        || {
-            match executor.run(runTimerPoolBurst(count)) {
-                Ok(v) => v,
-                Err(_) => 0u64,
+/// Zero-allocation IPv4 `SocketAddr.parse` throughput.
+benchmark addrParseV4(mut b: Bencher) {
+    b.work("addrs", 256)
+    var samples = Vec::<String>.withCapacity(4)
+    samples.push(String.from("192.168.100.42:8443"))
+    samples.push(String.from("10.0.12.254:443"))
+    samples.push(String.from("127.0.0.1:8080"))
+    samples.push(String.from("172.16.0.99:5432"))
+    b.iter(|| {
+        var acc: U64 = 0
+        var i: USize = 0
+        while i < 256 {
+            match SocketAddr.parse(samples.at(i & 3).view()) {
+                Ok(addr) => { acc = acc +% (addr.port() as U64) }
+                Err(_) => {}
             }
-        },
-        |v| v,
-    )
+            i += 1
+        }
+        acc
+    })
 }
 
-pub fun registerNetBenchmarks(mut suite: Suite) -> Result<Unit, SuiteError> {
-    var v4 = CaseSpec.iter("net/addr-parse-v4", "addrs", 256)
-    v4.workParam = Some(String.from("addrs"))
-    v4.params.setInt("addrs", 256)
-    suite.add(move v4, addrParseV4Run)?
+/// Zero-allocation RFC 5952 IPv6 `SocketAddr.parse` throughput.
+benchmark addrParseV6(mut b: Bencher) {
+    b.work("addrs", 256)
+    var samples = Vec::<String>.withCapacity(4)
+    samples.push(String.from("[2001:db8:85a3::8a2e:370:7334]:443"))
+    samples.push(String.from("[::1]:8080"))
+    samples.push(String.from("[fe80::1ff:fe23:4567:890a]:5353"))
+    samples.push(String.from("[::ffff:192.0.2.128]:8443"))
+    b.iter(|| {
+        var acc: U64 = 0
+        var i: USize = 0
+        while i < 256 {
+            match SocketAddr.parse(samples.at(i & 3).view()) {
+                Ok(addr) => { acc = acc +% (addr.port() as U64) }
+                Err(_) => {}
+            }
+            i += 1
+        }
+        acc
+    })
+}
 
-    var v6 = CaseSpec.iter("net/addr-parse-v6", "addrs", 256)
-    v6.workParam = Some(String.from("addrs"))
-    v6.params.setInt("addrs", 256)
-    suite.add(move v6, addrParseV6Run)?
+/// TCP loopback `TCP_NODELAY` blocking 64-byte ping-pong RTT.
+benchmark tcpPingPongBlocking(mut b: Bencher) {
+    b.work("roundtrips", 16)
+    let (client, server) = mustPair()
+    let state = BlockingPair {
+        client: move client,
+        server: move server,
+        tx: makeFilledBuffer(64, 0x5Au8),
+        rx: makeFilledBuffer(64, 0u8),
+    }
+    b.iterState(move state, |s| {
+        var guard = s.lock()
+        blockingPingPongStep(mut guard, 16)
+    })
+}
 
-    var tcpBlock = CaseSpec.iter("net/tcp-ping-pong-blocking", "roundtrips", 16)
-    tcpBlock.workParam = Some(String.from("rounds"))
-    tcpBlock.params.setInt("rounds", 16)
-    suite.add(move tcpBlock, tcpPingPongBlockingRun)?
+/// TCP loopback async 64-byte ping-pong RTT on single-thread inline reactor.
+benchmark tcpPingPongAsyncInline(mut b: Bencher) {
+    b.work("roundtrips", 16)
+    let executor = match Executor.singleThread() {
+        Ok(e) => move e,
+        Err(_) => panic("failed to create single-thread executor"),
+    }
+    let state = AsyncPairState { pair: Some(mustPair()) }
+    b.iterState(move state, |s| {
+        var guard = s.lock()
+        let taken = replace(mut guard.pair, None)
+        match move taken {
+            Some((c, srv)) => {
+                match executor.run(runAsyncPingPongBatch(move c, move srv, 16, 64)) {
+                    Ok(Ok((c2, srv2, acc))) => {
+                        guard.pair = Some((move c2, move srv2))
+                        acc
+                    }
+                    _ => 0u64,
+                }
+            }
+            None => 0u64,
+        }
+    })
+}
 
-    var tcpInline = CaseSpec.iter("net/tcp-ping-pong-async-inline", "roundtrips", 16)
-    tcpInline.workParam = Some(String.from("rounds"))
-    tcpInline.params.setInt("rounds", 16)
-    suite.add(move tcpInline, tcpPingPongAsyncInlineRun)?
+/// TCP loopback async 64-byte ping-pong RTT on 2-worker, 2-reactor executor.
+benchmark tcpPingPongAsyncMt(mut b: Bencher) {
+    b.work("roundtrips", 16)
+    let executor = match Executor.withConfig(2, 1, 2) {
+        Ok(e) => move e,
+        Err(_) => panic("failed to create multi-reactor executor"),
+    }
+    let state = AsyncPairState { pair: Some(mustPair()) }
+    b.iterState(move state, |s| {
+        var guard = s.lock()
+        let taken = replace(mut guard.pair, None)
+        match move taken {
+            Some((c, srv)) => {
+                match executor.run(runAsyncPingPongBatch(move c, move srv, 16, 64)) {
+                    Ok(Ok((c2, srv2, acc))) => {
+                        guard.pair = Some((move c2, move srv2))
+                        acc
+                    }
+                    _ => 0u64,
+                }
+            }
+            None => 0u64,
+        }
+    })
+}
 
-    var tcpMt = CaseSpec.iter("net/tcp-ping-pong-async-mt", "roundtrips", 16)
-    tcpMt.workParam = Some(String.from("rounds"))
-    tcpMt.params.setInt("rounds", 16)
-    suite.add(move tcpMt, tcpPingPongAsyncMtRun)?
+/// TCP loopback 64 KiB async streaming throughput with reused buffers.
+benchmark tcpThroughput64k(mut b: Bencher) {
+    b.work("bytes", 65536)
+    let executor = match Executor.singleThread() {
+        Ok(e) => move e,
+        Err(_) => panic("failed to create single-thread executor"),
+    }
+    let state = AsyncPairState { pair: Some(mustPair()) }
+    b.iterState(move state, |s| {
+        var guard = s.lock()
+        let taken = replace(mut guard.pair, None)
+        match move taken {
+            Some((c, srv)) => {
+                match executor.run(runThroughputChunk(move c, move srv, 65536, 16384)) {
+                    Ok(Ok((c2, srv2, acc))) => {
+                        guard.pair = Some((move c2, move srv2))
+                        acc
+                    }
+                    _ => 0u64,
+                }
+            }
+            None => 0u64,
+        }
+    })
+}
 
-    var tcpTput = CaseSpec.iter("net/tcp-throughput-64k", "bytes", 65536)
-    tcpTput.workParam = Some(String.from("bytes"))
-    tcpTput.params.setInt("bytes", 65536)
-    suite.add(move tcpTput, tcpThroughput64kRun)?
+/// UDP loopback 8-packet batch send/recv (`trySendBatch`/`tryRecvBatch`).
+benchmark udpBatchLoopback(mut b: Bencher) {
+    b.work("packets", 8)
+    let txSock = match UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)) {
+        Ok(s) => move s,
+        Err(_) => panic("failed to bind UDP tx socket"),
+    }
+    let rxSock = match UdpSocket.bindBlocking(SocketAddr.v4(Ipv4Addr.localhost(), 0u16)) {
+        Ok(s) => move s,
+        Err(_) => panic("failed to bind UDP rx socket"),
+    }
+    let rxAddr = match rxSock.localAddr() {
+        Ok(a) => a,
+        Err(_) => panic("failed to read UDP localAddr"),
+    }
+    var txBatch = Vec::<UdpBatchPacket>.withCapacity(8)
+    var rxBatch = Vec::<UdpBatchPacket>.withCapacity(8)
+    var i: USize = 0
+    while i < 8 {
+        txBatch.push(UdpBatchPacket {
+            buffer: makeFilledBuffer(64, U8.truncate((i + 1) as U64)),
+            addr: rxAddr,
+        })
+        rxBatch.push(UdpBatchPacket {
+            buffer: Buffer.withCapacity(128),
+            addr: SocketAddr.v4(Ipv4Addr.unspecified(), 0u16),
+        })
+        i += 1
+    }
+    let state = UdpBatchState {
+        txSock: move txSock,
+        rxSock: move rxSock,
+        txBatch: move txBatch,
+        rxBatch: move rxBatch,
+    }
+    b.iterState(move state, |s| {
+        var guard = s.lock()
+        udpBatchStep(mut guard)
+    })
+}
 
-    var udpBatch = CaseSpec.iter("net/udp-batch-loopback", "packets", 8)
-    udpBatch.workParam = Some(String.from("packets"))
-    udpBatch.params.setInt("packets", 8)
-    suite.add(move udpBatch, udpBatchLoopbackRun)?
-
-    var timerPool = CaseSpec.iter("net/timer-pool-cycle", "timers", 32)
-    timerPool.workParam = Some(String.from("timers"))
-    timerPool.params.setInt("timers", 32)
-    suite.add(move timerPool, timerPoolCycleRun)?
-
-    return Ok(())
+/// High-frequency timer pool acquire/fire/release cycle on inline reactor.
+benchmark timerPoolCycle(mut b: Bencher) {
+    b.work("timers", 32)
+    let executor = match Executor.singleThread() {
+        Ok(e) => move e,
+        Err(_) => panic("failed to create single-thread executor"),
+    }
+    b.iter(|| {
+        match executor.run(runTimerPoolBurst(32)) {
+            Ok(v) => v,
+            Err(_) => 0u64,
+        }
+    })
 }

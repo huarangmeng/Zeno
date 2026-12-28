@@ -117,15 +117,15 @@
 
 ## 5. 网络基准套件与按改动面触发
 
-网络子系统在所属包内提供两层基准套件，并由 `scripts/classify_changes.py` 与 `scripts/dev_verify.sh --changed` 绑定到网络改动面；**CI 不执行任何计时基准**（仅在网络/`std` 变更时执行零计时开销的 `zeno check lib/zeno/std --benchmark` 编译检查），避免共享 CI 机器噪声与耗时膨胀：
+网络子系统在所属包内以一等 `benchmark` 声明与内建 `std.bench.Bencher` 提供基准套件（零 `main.zn`、零外部包路径依赖、不进入生产构建与 `Zeno.api`）；**CI 不执行任何计时基准**（仅在受影响包变更时执行零计时开销的 `zeno check <pkg> --benchmark` 编译检查）：
 
-- **`std` 包内置基准套件**（`lib/zeno/std/benchmark/main.zn` 与 `lib/zeno/std/benchmark/net.zn`，经 `zeno benchmark lib/zeno/std -- --filter net/` 直接构建与运行）：
-  - `std:net/addr-parse-v4`、`std:net/addr-parse-v6`（零分配 `core.net.SocketAddr.parse`）
-  - `std:net/tcp-ping-pong-blocking`（TCP 回环 `TCP_NODELAY` 同步往返延迟）
-  - `std:net/tcp-ping-pong-async-inline`（`Executor.singleThread()` 单线程内联 Reactor 异步往返延迟与 `Buffer` 复用）
-  - `std:net/tcp-ping-pong-async-mt`（`Executor.withConfig(2, 1, 2)` 多 Reactor 异步往返延迟）
-  - `std:net/tcp-throughput-64k`（TCP 回环 64 KiB 流式吞吐）
-  - `std:net/udp-batch-loopback`（UDP 回环 8 包 `trySendBatch`/`tryRecvBatch` 批量收发）
-  - `std:net/timer-pool-cycle`（单线程内联 Reactor 高频定时器池复用周期）
-- **运行时 C ABI 基准**（`tests/runtime/net_bench.cpp`，本地按需经 `tests/runtime/run_smoke.sh --bench-only --benches net_bench` 或 `scripts/dev_verify.sh --changed --with-bench` 运行）：
+- **`std` 包内置基准套件**（`lib/zeno/std/benchmark/net.zn`，经 `zeno benchmark lib/zeno/std --filter net` 直接构建与运行，终端直接输出中位数、MAD 与吞吐；加 `--save <dir>` 可写出 `zeno.bench.report/1` 供 `zeno benchmark compare/promote` 使用）：
+  - `benchmark.net.addrParseV4`、`benchmark.net.addrParseV6`（零分配 `core.net.SocketAddr.parse`）
+  - `benchmark.net.tcpPingPongBlocking`（TCP 回环 `TCP_NODELAY` 同步往返延迟）
+  - `benchmark.net.tcpPingPongAsyncInline`（`Executor.singleThread()` 单线程内联 Reactor 异步往返延迟与 `Buffer` 复用）
+  - `benchmark.net.tcpPingPongAsyncMt`（`Executor.withConfig(2, 1, 2)` 多 Reactor 异步往返延迟）
+  - `benchmark.net.tcpThroughput64k`（TCP 回环 64 KiB 流式吞吐）
+  - `benchmark.net.udpBatchLoopback`（UDP 回环 8 包 `trySendBatch`/`tryRecvBatch` 批量收发）
+  - `benchmark.net.timerPoolCycle`（单线程内联 Reactor 高频定时器池复用周期）
+- **运行时 C ABI 基准**（`tests/runtime/net_bench.cpp`，本地按需经 `tests/runtime/run_smoke.sh --bench-only --benches net_bench` 运行）：
   - 直接测量 `runtime.net` / `runtime.task` C ABI 下的内联 Reactor RTT、多 Reactor RTT、UDP 8 包批处理以及 16 桶分片定时器池命中率（校验 `timer_pool_hits > 0`）。

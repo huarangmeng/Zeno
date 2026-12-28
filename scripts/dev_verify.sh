@@ -354,7 +354,7 @@ if [[ "$CHANGED_MODE" -eq 1 ]]; then
         WITH_RUNTIME=1
         RUNTIME_SMOKES="$ZENO_CHG_RUN_RUNTIME_SMOKES"
         if [[ "$WITH_BENCH" -eq 1 ]]; then
-            RUNTIME_BENCHES="$ZENO_CHG_LOCAL_RUNTIME_BENCHES"
+            RUNTIME_BENCHES="all"
         else
             RUNTIME_BENCHES="none"
         fi
@@ -379,37 +379,22 @@ if [[ "$CHANGED_MODE" -eq 1 ]]; then
     if [[ "$ZENO_CHG_SPEC_MODE" == "full" ]]; then
         RUN_SPEC=1
     elif [[ "$ZENO_CHG_SPEC_MODE" == "filtered" ]]; then
-        if [[ -n "$ZENO_CHG_LOCAL_STD_FILTER" && "$ZENO_CHG_SPEC_CATEGORIES" == "package-tests" ]]; then
-            # Fast L1/L2 local loop for isolated std/net or std/task changes
-            if [[ ",$ZENO_CHG_PACKAGE_TEST_TARGETS," == *",core,"* ]]; then
-                TEST_TARGETS+=("lib/zeno/core")
-            fi
-            if [[ ",$ZENO_CHG_PACKAGE_TEST_TARGETS," == *",runtime,"* ]]; then
-                TEST_TARGETS+=("lib/zeno/runtime")
-            fi
-            TEST_TARGETS+=("lib/zeno/std")
-            if [[ -z "$TEST_FILTER" ]]; then
-                TEST_FILTER="$ZENO_CHG_LOCAL_STD_FILTER"
-            fi
-        else
-            RUN_SPEC=1
-            if [[ -n "$ZENO_CHG_SPEC_CATEGORIES" ]]; then
-                SPEC_CATEGORIES+=("$ZENO_CHG_SPEC_CATEGORIES")
-            fi
-            if [[ -n "$ZENO_CHG_PACKAGE_TEST_TARGETS" ]]; then
-                SPEC_PACKAGES+=("$ZENO_CHG_PACKAGE_TEST_TARGETS")
-            fi
-            if [[ "$ZENO_CHG_SPEC_INCLUDE_EXAMPLES" -eq 0 ]]; then
-                SPEC_NO_EXAMPLES=1
-            fi
+        RUN_SPEC=1
+        if [[ -n "$ZENO_CHG_SPEC_CATEGORIES" ]]; then
+            SPEC_CATEGORIES+=("$ZENO_CHG_SPEC_CATEGORIES")
+        fi
+        if [[ -n "$ZENO_CHG_PACKAGE_TEST_TARGETS" ]]; then
+            SPEC_PACKAGES+=("$ZENO_CHG_PACKAGE_TEST_TARGETS")
+        fi
+        if [[ "$ZENO_CHG_SPEC_INCLUDE_EXAMPLES" -eq 0 ]]; then
+            SPEC_NO_EXAMPLES=1
         fi
     fi
-    if [[ "$WITH_BENCH" -eq 1 && "$ZENO_CHG_LOCAL_ZENO_BENCHES" != "none" && -n "$ZENO_CHG_LOCAL_ZENO_BENCHES" ]]; then
-        IFS=',' read -r -a CHG_BENCHES <<<"$ZENO_CHG_LOCAL_ZENO_BENCHES"
+    if [[ "$WITH_BENCH" -eq 1 && "$ZENO_CHG_CHECK_BENCHMARKS" != "none" && -n "$ZENO_CHG_CHECK_BENCHMARKS" ]]; then
+        IFS=',' read -r -a CHG_BENCHES <<<"$ZENO_CHG_CHECK_BENCHMARKS"
         for bpkg in "${CHG_BENCHES[@]}"; do
             [[ -n "$bpkg" ]] && BENCH_TARGETS+=("$bpkg")
         done
-        BENCH_FILTER="$ZENO_CHG_LOCAL_ZENO_BENCH_FILTER"
     fi
 fi
 
@@ -621,22 +606,18 @@ fi
 
 if [[ "${#BENCH_TARGETS[@]}" -gt 0 ]]; then
     echo "==> 本地串行运行受影响的基准套件: ${BENCH_TARGETS[*]}"
-    BENCH_RUNNER_ARGS=(--samples 5 --warmup-ns 5000000 --target-ns 5000000)
+    BENCH_RUNNER_ARGS=(--quick)
     if [[ -n "$BENCH_FILTER" ]]; then
         BENCH_RUNNER_ARGS+=(--filter "$BENCH_FILTER")
     fi
     (
         cd "$ROOT"
         ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" benchmark "${BENCH_TARGETS[@]}" \
-            --release --jobs "$SPEC_JOBS" -- "${BENCH_RUNNER_ARGS[@]}"
+            --release --jobs "$SPEC_JOBS" "${BENCH_RUNNER_ARGS[@]}"
     )
-elif [[ "$CHANGED_MODE" -eq 1 && "$ZENO_CHG_LOCAL_ZENO_BENCHES" != "none" && -n "$ZENO_CHG_LOCAL_ZENO_BENCHES" ]]; then
-    echo "提示: 本次改动命中基准套件 ($ZENO_CHG_LOCAL_ZENO_BENCHES)，本地可按需加 --with-bench 或手动运行:"
-    if [[ -n "$ZENO_CHG_LOCAL_ZENO_BENCH_FILTER" ]]; then
-        echo "  $ACTIVE_CLI_BIN benchmark $ZENO_CHG_LOCAL_ZENO_BENCHES --release -- --filter $ZENO_CHG_LOCAL_ZENO_BENCH_FILTER"
-    else
-        echo "  $ACTIVE_CLI_BIN benchmark $ZENO_CHG_LOCAL_ZENO_BENCHES --release"
-    fi
+elif [[ "$CHANGED_MODE" -eq 1 && "$ZENO_CHG_CHECK_BENCHMARKS" != "none" && -n "$ZENO_CHG_CHECK_BENCHMARKS" ]]; then
+    echo "提示: 受影响包含 benchmark/ ($ZENO_CHG_CHECK_BENCHMARKS)，本地可按需加 --with-bench 或运行:"
+    echo "  $ACTIVE_CLI_BIN benchmark ${ZENO_CHG_CHECK_BENCHMARKS//,/ } --quick"
 fi
 
 echo "PASS: 快速自验证完成 ($ACTIVE_CLI_BIN)"
