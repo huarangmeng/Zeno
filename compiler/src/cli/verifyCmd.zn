@@ -1,0 +1,152 @@
+//! CLI command `zeno verify`: formal verification runner, SMT backend, Trust Ledger & Ledger lockfile.
+
+use std.io.{eprintln, println}
+use zeno.cli.options.{CliOptions, DiagnosticFormat, appendDiagnostics, reportDiagnostics, usageError}
+use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
+use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.hir.defaultSemaOptions
+use zeno.resolve.resolvePackage
+use zeno.sema.checkAndLowerPackage
+use zeno.session.snapshot.loadProjectRequest
+use zeno.verify.{
+    VerifyOptions, defaultVerifyOptions, formatTrustLedgerText, runPackageVerification,
+}
+use zeno.verify.smt.parseSmtSolverChoice
+use zeno.verify.vcIr.{
+    ProofStatus, formatVerificationReportJson, obligationKindText, proofStatusText,
+}
+
+pub fun runVerifyCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError(
+            "expected verify <path> [--json] [--strict] [--audit-trust] [--solver=auto|z3|cvc5|none] [--timeout-ms=N] [--emit-ledger <file>] [--check-ledger <file>] [--filter <pat>]",
+        )
+    }
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var files = FileTable.new()
+    let requestOpt = loadProjectRequest(options, "verify", mut diagnostics, mut files)
+    let request = match move requestOpt {
+        Some(r) => move r
+        None => return reportDiagnostics(mut diagnostics, files, options.format)
+    }
+    var req = move request
+    let layout = resolveCacheLayoutForOptions(options)
+    req.cacheDir = String.from(layout.queryRoot.view())
+    req.enableSummaryCache = req.cacheDir.len() > 0
+    req.readOnlySummaryCache = true
+
+    var resolved = resolvePackage(req)
+    var allDiags = move diagnostics
+    appendDiagnostics(mut allDiags, resolved.diagnostics)
+    if !resolved.hasPackage || hasErrorDiagnostic(allDiags) {
+        if resolved.package.files.len() > 0 {
+            return reportDiagnostics(mut allDiags, resolved.package.files, options.format)
+        }
+        return reportDiagnostics(mut allDiags, files, options.format)
+    }
+
+    var semaOpts = defaultSemaOptions()
+    semaOpts.checkOnly = true
+    semaOpts.skipFormalVcErrors = true
+    semaOpts.profile = resolved.package.rootManifest.target.profile
+    let semaRes = checkAndLowerPackage(mut resolved.package, semaOpts)
+    appendDiagnostics(mut allDiags, semaRes.diagnostics)
+    if hasErrorDiagnostic(allDiags) {
+        return reportDiagnostics(mut allDiags, resolved.package.files, options.format)
+    }
+
+    let triple = resolved.package.rootManifest.target.triple.view()
+    var vOpts = defaultVerifyOptions(triple)
+    vOpts.filterPattern = String.from(options.testFilter.view())
+    vOpts.strict = options.verifyStrict
+    vOpts.auditTrust = options.verifyAuditTrust
+    vOpts.emitCounterexamples = options.verifyEmitCounterexample
+    vOpts.emitLedgerPath = String.from(options.verifyEmitLedger.view())
+    vOpts.checkLedgerPath = String.from(options.verifyCheckLedger.view())
+    if options.verifyTimeoutMs > 0 {
+        vOpts.timeoutMs = options.verifyTimeoutMs
+    }
+    if options.verifySolver.len() > 0 {
+        match parseSmtSolverChoice(options.verifySolver.view()) {
+            Some(ch) => { vOpts.solverChoice = ch }
+            None => return usageError("expected --solver auto|z3|cvc5|none")
+        }
+    }
+
+    let outcome = runPackageVerification(resolved.package, semaRes.module, move vOpts)
+    if options.format == DiagnosticFormat.Json {
+        println(formatVerificationReportJson(outcome.report, resolved.package.files).view())
+    } else {
+        var header = String.from("zeno verify: ")
+        header.push(outcome.report.packageName.view())
+        header.push(" (target=")
+        header.push(outcome.report.targetTriple.view())
+        header.push(", solver=")
+        header.push(outcome.report.solverName.view())
+        header.push(")")
+        println(header.view())
+
+        var summary = String.from("  obligations: ")
+        summary.pushFormat(outcome.report.obligations.len())
+        summary.push(" total | ")
+        summary.pushFormat(outcome.report.provedCount)
+        summary.push(" proved | ")
+        summary.pushFormat(outcome.report.refutedCount)
+        summary.push(" refuted | ")
+        summary.pushFormat(outcome.report.unknownCount)
+        summary.push(" unknown | ")
+        summary.pushFormat(outcome.report.vacuityWarnings)
+        summary.push(" vacuity | ")
+        summary.pushFormat(outcome.report.trustLedger.len())
+        summary.push(" trust")
+        println(summary.view())
+
+        for i in 0..outcome.report.obligations.len() {
+            let ob = outcome.report.obligations.at(i)
+            if ob.status != ProofStatus.Proved || options.explain {
+                var line = String.from("  [")
+                line.push(proofStatusText(ob.status))
+                line.push("] ")
+                line.push(ob.fnName.view())
+                line.push(" (")
+                line.push(obligationKindText(ob.kind))
+                line.push(" @ line ")
+                line.pushFormat(ob.span.begin.line)
+                line.push("): ")
+                line.push(ob.goalText.view())
+                if ob.rule.len() > 0 {
+                    line.push(" [")
+                    line.push(ob.rule.view())
+                    line.pushChar(']')
+                }
+                println(line.view())
+                if ob.counterexample.len() > 0 {
+                    var ceLine = String.from("    counterexample: ")
+                    ceLine.push(ob.counterexample.view())
+                    println(ceLine.view())
+                }
+                if ob.counterexampleExample.len() > 0 {
+                    var exLine = String.from("    replay: ")
+                    exLine.push(ob.counterexampleExample.view())
+                    println(exLine.view())
+                }
+            }
+        }
+        if options.verifyAuditTrust {
+            println(formatTrustLedgerText(outcome.report).view())
+        }
+        if outcome.ledgerChecked {
+            if outcome.ledgerOk {
+                println("  ledger check: ok")
+            } else {
+                eprintln("  ledger check: FAILED")
+                for mi in 0..outcome.ledgerMismatches.len() {
+                    var m = String.from("    - ")
+                    m.push(outcome.ledgerMismatches.at(mi).view())
+                    eprintln(m.view())
+                }
+            }
+        }
+    }
+    return if outcome.passed { 0 } else { 1 }
+}

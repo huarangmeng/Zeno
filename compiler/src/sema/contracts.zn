@@ -6,6 +6,8 @@ use zeno.ast.{
     AstArena,
     BinaryOperator,
     BlockId,
+    ContractClause,
+    ContractClauseKind,
     NodeId,
     StmtId,
     noBlock,
@@ -13,10 +15,13 @@ use zeno.ast.{
     noStmt,
 }
 use zeno.hir.{
+    LoadedModule,
     ModuleId,
     ResolvedPackage,
 }
 use zeno.sema.annotations.hasAnnotationKind
+use zeno.verify.mirVcGen.verifyResolvedPackage
+use zeno.verify.vcIr.{ObligationKind, ProofStatus, obligationKindText}
 use zeno.sema.contractFacts.{
     ContractConsts,
     ContractFact,
@@ -684,8 +689,10 @@ fun checkFunctionContractFromAnnotations(
     arena: AstArena,
     meta: FnMeta,
     annotations: Vec<Annotation>,
+    contracts: Vec<ContractClause>,
     bodyBlock: BlockId,
     skipImplications: Bool,
+    vcProvedAllPostconditions: Bool,
 ) {
     if !meta.hasBody || bodyBlock == noBlock {
         return
@@ -745,6 +752,48 @@ fun checkFunctionContractFromAnnotations(
             }
         }
     }
+    for ci in 0..contracts.len() {
+        let cl = contracts.at(ci)
+        if cl.kind == ContractClauseKind.Requires && cl.expr != noNode {
+            hasRequires = true
+            requiresSpan = cl.span
+            parseConditionFacts(arena, cl.expr, mut requiresFacts)
+        } else if cl.kind == ContractClauseKind.Ensures && cl.expr != noNode {
+            hasEnsures = true
+            ensuresSpan = cl.span
+            let argId = cl.expr
+            let argExpr = arena.exprs.at(argId)
+            var handledImplication = false
+            match argExpr.kind {
+                .Binary(binary) => {
+                    if binary.op == BinaryOperator.Implication {
+                        handledImplication = true
+                        var goal = EnsuresImplication {
+                            hasPatternAntecedent: false,
+                            isSomePattern: false,
+                            patternBinding: String.empty(),
+                            antecedent: Vec::<ContractFact>.withCapacity(2),
+                            consequent: Vec::<ContractFact>.withCapacity(2),
+                        }
+                        let pat = detectResultIsSomePattern(arena, binary.left)
+                        if pat.matched {
+                            goal.hasPatternAntecedent = true
+                            goal.isSomePattern = pat.isSome
+                            goal.patternBinding = String.from(pat.bindingName.view())
+                        } else {
+                            parseConditionFacts(arena, binary.left, mut goal.antecedent)
+                        }
+                        parseConditionFacts(arena, binary.right, mut goal.consequent)
+                        implications.push(move goal)
+                    }
+                }
+                _ => {}
+            }
+            if !handledImplication {
+                parseConditionFacts(arena, argId, mut ensuresFacts)
+            }
+        }
+    }
     if !hasRequires && !hasEnsures {
         return
     }
@@ -754,10 +803,13 @@ fun checkFunctionContractFromAnnotations(
         semaError(
             mut state,
             .ContractViolation,
-            "contradictory @Requires preconditions",
+            "contradictory requires preconditions",
             "contract",
             requiresSpan,
         )
+    }
+    if vcProvedAllPostconditions {
+        return
     }
     if ensuresFacts.len() == 0 && (skipImplications || implications.len() == 0) {
         return
@@ -892,7 +944,151 @@ fun checkFunctionContractFromAnnotations(
         }
     }
 }
-pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
+fun blockHasFormalSpecStmts(arena: AstArena, blockId: BlockId, depth: USize) -> Bool {
+    if blockId == noBlock || blockId >= arena.blocks.len() || depth > 12 {
+        return false
+    }
+    let blk = arena.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = arena.statement(blk.statements.at(i))
+        match st.kind {
+            .SpecAssert(_) | .TrustAssume(_) | .SpecBlock(_) => return true
+            .While(w) => {
+                if w.clauses.len() > 0 || blockHasFormalSpecStmts(arena, w.body, depth + 1) { return true }
+            }
+            .For(f) => {
+                if f.clauses.len() > 0 || blockHasFormalSpecStmts(arena, f.body, depth + 1) { return true }
+            }
+            .Expression(op) => {
+                if op.operand != noNode && op.operand < arena.exprs.len() {
+                    match arena.exprs.at(op.operand).kind {
+                        .If(ie) => {
+                            if blockHasFormalSpecStmts(arena, ie.thenBlock, depth + 1) { return true }
+                            if ie.hasElseBlock && blockHasFormalSpecStmts(arena, ie.elseBlock, depth + 1) { return true }
+                        }
+                        .Loop(le) => {
+                            if le.clauses.len() > 0 || blockHasFormalSpecStmts(arena, le.body, depth + 1) { return true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+pub fun moduleUsesFormalSpecSyntax(m: LoadedModule, rootPackage: Text) -> Bool {
+    if !m.parsed || m.osExcluded || m.arena.items.len() == 0 || m.packageName.view() != rootPackage {
+        return false
+    }
+    let arena = m.arena
+    for ii in 0..m.ast.items.len() {
+        let itemId = m.ast.items.at(ii)
+        if itemId >= arena.items.len() {
+            continue
+        }
+        let item = arena.item(itemId)
+        match item.declaration {
+            .Function(f) => {
+                if f.contracts.len() > 0 || f.isSpec || f.isLemma ||
+                    (f.hasBody && blockHasFormalSpecStmts(arena, f.body, 0)) {
+                    return true
+                }
+            }
+            .Record(r) => {
+                if r.invariants.len() > 0 { return true }
+            }
+            .Enum(e) => {
+                if e.invariants.len() > 0 { return true }
+            }
+            .Impl(imp) => {
+                for memIdx in 0..imp.members.len() {
+                    match imp.members.at(memIdx).kind {
+                        .Function(f) => {
+                            if f.contracts.len() > 0 || f.isSpec || f.isLemma ||
+                                (f.hasBody && blockHasFormalSpecStmts(arena, f.body, 0)) {
+                                return true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fun packageUsesFormalSpecSyntax(package: ResolvedPackage) -> Bool {
+    for mi in 0..package.modules.len() {
+        if moduleUsesFormalSpecSyntax(package.modules.at(mi), package.rootPackage.view()) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun checkContracts(mut state: SemaState, package: ResolvedPackage, skipFormalVcErrors: Bool) {
+    if skipFormalVcErrors {
+        return
+    }
+    let runFormalVc = packageUsesFormalSpecSyntax(package)
+    var vcProvedPostFns = Vec::<String>.withCapacity(0)
+    if runFormalVc {
+        let report = verifyResolvedPackage(
+            package,
+            state.hir,
+            package.rootManifest.target.triple.view(),
+            "",
+        )
+        // Track functions whose Postcondition obligations were ALL proved by the deterministic VC solver.
+        var fnNamesWithPost = Vec::<String>.withCapacity(8)
+        var fnNamesAllProved = Vec::<Bool>.withCapacity(8)
+        for oi in 0..report.obligations.len() {
+            let ob = report.obligations.at(oi)
+            if ob.kind == ObligationKind.Postcondition {
+                var idx: USize = 18446744073709551615
+                for k in 0..fnNamesWithPost.len() {
+                    if fnNamesWithPost.at(k).view() == ob.fnName.view() {
+                        idx = k
+                        break
+                    }
+                }
+                if idx == 18446744073709551615 {
+                    fnNamesWithPost.push(String.from(ob.fnName.view()))
+                    fnNamesAllProved.push(ob.status == ProofStatus.Proved)
+                } else if ob.status != ProofStatus.Proved {
+                    let _ = fnNamesAllProved.replaceAt(idx, false)
+                }
+            }
+            // Enforce hard formal verification obligations deterministically in `zeno check`.
+            let isHardFormal = ob.kind == .FrameWrite || ob.kind == .StaticAssert ||
+                ob.kind == .LoopInvariantInit || ob.kind == .LoopInvariantPreservation ||
+                ob.kind == .LoopDecreasesNonNeg || ob.kind == .LoopDecreasesStrict ||
+                ob.kind == .RecursionDecreases || ob.kind == .TypeInvariantExit
+            if isHardFormal && ob.status != ProofStatus.Proved {
+                var msg = String.from("formal verification failed (")
+                msg.push(obligationKindText(ob.kind))
+                msg.push("): ")
+                msg.push(ob.goalText.view())
+                if ob.rule.len() > 0 {
+                    msg.push(" [")
+                    msg.push(ob.rule.view())
+                    msg.pushChar(']')
+                }
+                semaError(mut state, .ContractViolation, msg.view(), "verify", ob.span)
+            }
+        }
+        for k in 0..fnNamesWithPost.len() {
+            if fnNamesAllProved.at(k) {
+                vcProvedPostFns.push(String.from(fnNamesWithPost.at(k).view()))
+            }
+        }
+    }
+
     var fnId: USize = 0
     while fnId < state.fnMetaCount() {
         if fnId < state.bodyReuse.len() && state.bodyReuse.at(fnId) == BodyReuse.Restored {
@@ -915,6 +1111,17 @@ pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
                 let arena = package.modules.at(moduleId).arena
                 let item = arena.item(itemId)
                 let skipImplications = package.modules.at(moduleId).builtin
+                var vcProvedPost = false
+                for pi in 0..vcProvedPostFns.len() {
+                    let provedName = vcProvedPostFns.at(pi).view()
+                    if provedName == meta.qualifiedName.view() ||
+                        (provedName.endsWith(meta.name.view()) &&
+                            provedName.len() > meta.name.len() &&
+                            provedName.byteAt(provedName.len() - meta.name.len() - 1) == 46) {
+                        vcProvedPost = true
+                        break
+                    }
+                }
                 match item.declaration {
                     .Function(function) => {
                         checkFunctionContractFromAnnotations(
@@ -922,34 +1129,50 @@ pub fun checkContracts(mut state: SemaState, package: ResolvedPackage) {
                             arena,
                             meta,
                             item.annotations,
+                            function.contracts,
                             function.body,
                             skipImplications,
+                            vcProvedPost,
                         )
                     }
                     .Impl(implementation) => {
                         if meta.astMemberIndex < implementation.members.len() {
                             let member = implementation.members.at(meta.astMemberIndex)
-                            checkFunctionContractFromAnnotations(
-                                mut state,
-                                arena,
-                                meta,
-                                member.annotations,
-                                meta.astBlockId,
-                                skipImplications,
-                            )
+                            match member.kind {
+                                .Function(mf) => {
+                                    checkFunctionContractFromAnnotations(
+                                        mut state,
+                                        arena,
+                                        meta,
+                                        member.annotations,
+                                        mf.contracts,
+                                        meta.astBlockId,
+                                        skipImplications,
+                                        vcProvedPost,
+                                    )
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     .Interface(interfaceDecl) => {
                         if meta.astMemberIndex < interfaceDecl.members.len() {
                             let member = interfaceDecl.members.at(meta.astMemberIndex)
-                            checkFunctionContractFromAnnotations(
-                                mut state,
-                                arena,
-                                meta,
-                                member.annotations,
-                                meta.astBlockId,
-                                skipImplications,
-                            )
+                            match member.kind {
+                                .Function(mf) => {
+                                    checkFunctionContractFromAnnotations(
+                                        mut state,
+                                        arena,
+                                        meta,
+                                        member.annotations,
+                                        mf.contracts,
+                                        meta.astBlockId,
+                                        skipImplications,
+                                        vcProvedPost,
+                                    )
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     .Foreign(_) => {}

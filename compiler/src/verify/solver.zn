@@ -1,0 +1,1188 @@
+//! Built-in 100% deterministic pure-Zeno verification kernel.
+//!
+//! Decides obligations using:
+//! 1. Canonical linear normalization & difference/linear inequality chains
+//!    (with platform-aware machine integer bounds for U8..USize / I8..ISize)
+//! 2. Congruence closure over equalities (so `a == b ==> f(a) == f(b)`)
+//! 3. Propositional & Implies/Iff decomposition, modus ponens, and variant exclusivity
+//! 4. Bounded midpoint/halving/bitwise lemmas & finite-range quantifier rules
+//! 5. Contradiction / Vacuity detection (never hides vacuous truth)
+//!
+//! Guaranteed zero external solver dependence, zero timeouts, bit-for-bit reproducible.
+
+use zeno.verify.vcIr.{
+    ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind, VcQuantBound, VcTermId,
+    VcTermKind, flipCmpOp, formatVcProp, formatVcTerm, intWidthBounds, isUnsignedWidth,
+    negateCmpOp, noVcProp, noVcTerm,
+}
+
+pub struct SolveOutcome {
+    pub status: ProofStatus
+    pub rule: String
+}
+
+/// Normalized linear expression: `constant + sum_i (coeff_i * termKey_i)`.
+/// Term keys are canonicalized deterministic strings of structural atoms (never hash-ordered).
+pub struct LinearAtom {
+    pub key: String
+    pub coeff: I64
+}
+
+pub struct LinearForm {
+    pub valid: Bool
+    pub constant: I64
+    pub atoms: Vec<LinearAtom>
+}
+
+/// Normalized linear inequality: `expr <= 0` (strict `<` becomes `expr + 1 <= 0` over integers).
+struct LinearLeq {
+    constant: I64
+    atoms: Vec<LinearAtom>
+}
+
+struct EqPair {
+    lhsKey: String
+    rhsKey: String
+    lhsId: VcTermId
+    rhsId: VcTermId
+}
+
+struct SolverContext {
+    ptrBits: U8
+    leqs: Vec<LinearLeq>
+    neqs: Vec<LinearLeq>
+    equalities: Vec<EqPair>
+    trueProps: Vec<VcPropId>
+    falseProps: Vec<VcPropId>
+    implications: Vec<(VcPropId, VcPropId)>
+    quantifiers: Vec<VcPropId>
+    variants: Vec<(String, String)>
+}
+
+fun emptySolverContext(ptrBits: U8) -> SolverContext {
+    return SolverContext {
+        ptrBits: ptrBits,
+        leqs: Vec::<LinearLeq>.withCapacity(32),
+        neqs: Vec::<LinearLeq>.withCapacity(8),
+        equalities: Vec::<EqPair>.withCapacity(16),
+        trueProps: Vec::<VcPropId>.withCapacity(16),
+        falseProps: Vec::<VcPropId>.withCapacity(8),
+        implications: Vec::<(VcPropId, VcPropId)>.withCapacity(8),
+        quantifiers: Vec::<VcPropId>.withCapacity(4),
+        variants: Vec::<(String, String)>.withCapacity(4),
+    }
+}
+
+fun addAtom(mut atoms: Vec<LinearAtom>, key: Text, coeff: I64) {
+    if coeff == 0 {
+        return
+    }
+    for i in 0..atoms.len() {
+        if atoms.at(i).key.view() == key {
+            let next = atoms.at(i).coeff +% coeff
+            if next == 0 {
+                let _ = atoms.removeAt(i)
+            } else {
+                var a = atoms.atMut(i)
+                a.coeff = next
+            }
+            return
+        }
+    }
+    // Insert in deterministic lexicographical order by key.
+    var pos: USize = 0
+    while pos < atoms.len() && atoms.at(pos).key.view() < key {
+        pos += 1
+    }
+    atoms.push(LinearAtom { key: String.from(key), coeff: coeff })
+    var j = atoms.len() - 1
+    while j > pos {
+        atoms.swap(j - 1, j)
+        j -= 1
+    }
+}
+
+fun cloneAtoms(src: Vec<LinearAtom>) -> Vec<LinearAtom> {
+    var out = Vec::<LinearAtom>.withCapacity(src.len())
+    for i in 0..src.len() {
+        out.push(LinearAtom {
+            key: String.from(src.at(i).key.view()),
+            coeff: src.at(i).coeff,
+        })
+    }
+    return move out
+}
+
+fun canonicalAtomKey(arena: VcArena, id: VcTermId, eqs: Vec<EqPair>, depth: USize) -> String {
+    let raw = formatVcTerm(arena, id, 0)
+    if depth > 8 {
+        return move raw
+    }
+    // Apply congruence closure representative lookup (lexicographically smallest equal key).
+    var best = String.from(raw.view())
+    var changed = true
+    var steps: USize = 0
+    while changed && steps < 8 {
+        changed = false
+        steps += 1
+        for i in 0..eqs.len() {
+            let e = eqs.at(i)
+            if e.lhsKey.view() == best.view() && e.rhsKey.view() < best.view() {
+                best = String.from(e.rhsKey.view())
+                changed = true
+            } else if e.rhsKey.view() == best.view() && e.lhsKey.view() < best.view() {
+                best = String.from(e.lhsKey.view())
+                changed = true
+            }
+        }
+    }
+    // Structural congruence for unary/field/call wrappers on canonicalized children.
+    if id != noVcTerm && (id as USize) < arena.terms.len() {
+        let t = arena.terms.at(id as USize)
+        match t.kind {
+            .Field => {
+                var s = canonicalAtomKey(arena, t.lhs, eqs, depth + 1)
+                s.pushChar('.')
+                s.push(t.name.view())
+                if s.view() < best.view() { return move s }
+            }
+            .Call => {
+                var s = String.from(t.name.view())
+                s.pushChar('(')
+                for ai in 0..t.args.len() {
+                    if ai != 0 { s.push(", ") }
+                    s.push(canonicalAtomKey(arena, t.args.at(ai), eqs, depth + 1).view())
+                }
+                s.pushChar(')')
+                if s.view() < best.view() { return move s }
+            }
+            .Index => {
+                var s = canonicalAtomKey(arena, t.lhs, eqs, depth + 1)
+                s.pushChar('[')
+                s.push(canonicalAtomKey(arena, t.rhs, eqs, depth + 1).view())
+                s.pushChar(']')
+                if s.view() < best.view() { return move s }
+            }
+            _ => {}
+        }
+    }
+    return move best
+}
+
+fun toLinearForm(arena: VcArena, id: VcTermId, eqs: Vec<EqPair>, depth: USize) -> LinearForm {
+    if id == noVcTerm || (id as USize) >= arena.terms.len() || depth > 32 {
+        return LinearForm { valid: false, constant: 0, atoms: Vec::<LinearAtom>.withCapacity(0) }
+    }
+    let t = arena.terms.at(id as USize)
+    match t.kind {
+        .ConstInt => {
+            return LinearForm { valid: true, constant: t.intVal, atoms: Vec::<LinearAtom>.withCapacity(0) }
+        }
+        .ToMathInt | .Narrow => {
+            return toLinearForm(arena, t.lhs, eqs, depth + 1)
+        }
+        .Neg => {
+            let sub = toLinearForm(arena, t.lhs, eqs, depth + 1)
+            if !sub.valid { return move sub }
+            var atoms = Vec::<LinearAtom>.withCapacity(sub.atoms.len())
+            for i in 0..sub.atoms.len() {
+                atoms.push(LinearAtom {
+                    key: String.from(sub.atoms.at(i).key.view()),
+                    coeff: 0 -% sub.atoms.at(i).coeff,
+                })
+            }
+            return LinearForm { valid: true, constant: 0 -% sub.constant, atoms: move atoms }
+        }
+        .Add => {
+            let l = toLinearForm(arena, t.lhs, eqs, depth + 1)
+            let r = toLinearForm(arena, t.rhs, eqs, depth + 1)
+            if !l.valid || !r.valid {
+                var atoms = Vec::<LinearAtom>.withCapacity(1)
+                let k = canonicalAtomKey(arena, id, eqs, 0)
+                addAtom(mut atoms, k.view(), 1)
+                return LinearForm { valid: true, constant: 0, atoms: move atoms }
+            }
+            var atoms = cloneAtoms(l.atoms)
+            for i in 0..r.atoms.len() {
+                addAtom(mut atoms, r.atoms.at(i).key.view(), r.atoms.at(i).coeff)
+            }
+            return LinearForm { valid: true, constant: l.constant +% r.constant, atoms: move atoms }
+        }
+        .Sub => {
+            let l = toLinearForm(arena, t.lhs, eqs, depth + 1)
+            let r = toLinearForm(arena, t.rhs, eqs, depth + 1)
+            if !l.valid || !r.valid {
+                var atoms = Vec::<LinearAtom>.withCapacity(1)
+                let k = canonicalAtomKey(arena, id, eqs, 0)
+                addAtom(mut atoms, k.view(), 1)
+                return LinearForm { valid: true, constant: 0, atoms: move atoms }
+            }
+            var atoms = cloneAtoms(l.atoms)
+            for i in 0..r.atoms.len() {
+                addAtom(mut atoms, r.atoms.at(i).key.view(), 0 -% r.atoms.at(i).coeff)
+            }
+            return LinearForm { valid: true, constant: l.constant -% r.constant, atoms: move atoms }
+        }
+        .Mul => {
+            let l = toLinearForm(arena, t.lhs, eqs, depth + 1)
+            let r = toLinearForm(arena, t.rhs, eqs, depth + 1)
+            if l.valid && r.valid && l.atoms.len() == 0 {
+                var atoms = Vec::<LinearAtom>.withCapacity(r.atoms.len())
+                for i in 0..r.atoms.len() {
+                    addAtom(mut atoms, r.atoms.at(i).key.view(), l.constant *% r.atoms.at(i).coeff)
+                }
+                return LinearForm { valid: true, constant: l.constant *% r.constant, atoms: move atoms }
+            }
+            if l.valid && r.valid && r.atoms.len() == 0 {
+                var atoms = Vec::<LinearAtom>.withCapacity(l.atoms.len())
+                for i in 0..l.atoms.len() {
+                    addAtom(mut atoms, l.atoms.at(i).key.view(), r.constant *% l.atoms.at(i).coeff)
+                }
+                return LinearForm { valid: true, constant: l.constant *% r.constant, atoms: move atoms }
+            }
+            var atoms = Vec::<LinearAtom>.withCapacity(1)
+            let k = canonicalAtomKey(arena, id, eqs, 0)
+            addAtom(mut atoms, k.view(), 1)
+            return LinearForm { valid: true, constant: 0, atoms: move atoms }
+        }
+        _ => {
+            var atoms = Vec::<LinearAtom>.withCapacity(1)
+            let k = canonicalAtomKey(arena, id, eqs, 0)
+            addAtom(mut atoms, k.view(), 1)
+            return LinearForm { valid: true, constant: 0, atoms: move atoms }
+        }
+    }
+}
+
+fun pushLeqUnique(mut leqs: Vec<LinearLeq>, move cand: LinearLeq) {
+    if leqs.len() >= 512 {
+        return
+    }
+    for i in 0..leqs.len() {
+        let existing = leqs.at(i)
+        if existing.atoms.len() == cand.atoms.len() {
+            var same = true
+            for k in 0..existing.atoms.len() {
+                if existing.atoms.at(k).coeff != cand.atoms.at(k).coeff ||
+                    existing.atoms.at(k).key.view() != cand.atoms.at(k).key.view() {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                // Keep the tighter bound (larger constant in `expr + c <= 0` means `expr <= -c`).
+                if cand.constant > existing.constant {
+                    let _ = leqs.replaceAt(i, move cand)
+                }
+                return
+            }
+        }
+    }
+    leqs.push(move cand)
+}
+
+fun subtractLinearForms(l: LinearForm, r: LinearForm, extraConst: I64) -> LinearLeq {
+    var atoms = cloneAtoms(l.atoms)
+    for i in 0..r.atoms.len() {
+        addAtom(mut atoms, r.atoms.at(i).key.view(), 0 -% r.atoms.at(i).coeff)
+    }
+    return LinearLeq {
+        constant: (l.constant -% r.constant) +% extraConst,
+        atoms: move atoms,
+    }
+}
+
+fun negateLeq(inLeq: LinearLeq, extraConst: I64) -> LinearLeq {
+    var atoms = Vec::<LinearAtom>.withCapacity(inLeq.atoms.len())
+    for i in 0..inLeq.atoms.len() {
+        atoms.push(LinearAtom {
+            key: String.from(inLeq.atoms.at(i).key.view()),
+            coeff: 0 -% inLeq.atoms.at(i).coeff,
+        })
+    }
+    return LinearLeq {
+        constant: (0 -% inLeq.constant) +% extraConst,
+        atoms: move atoms,
+    }
+}
+
+/// Injects machine-width bounds (`0 <= x`, `x <= MAX`) for all integer terms appearing in `termId`.
+fun collectDomainBoundsForTerm(arena: VcArena, termId: VcTermId, mut ctx: SolverContext, depth: USize) {
+    if termId == noVcTerm || (termId as USize) >= arena.terms.len() || depth > 24 {
+        return
+    }
+    let t = arena.terms.at(termId as USize)
+    let bounds = intWidthBounds(t.width, ctx.ptrBits)
+    let safeBoundLimit: I64 = 1000000000000000
+    if bounds.hasMin || bounds.hasMax {
+        let form = toLinearForm(arena, termId, ctx.equalities, 0)
+        if form.valid && form.atoms.len() > 0 && form.constant >= (0 -% safeBoundLimit) && form.constant <= safeBoundLimit {
+            if bounds.hasMin && bounds.minVal >= (0 -% safeBoundLimit) && bounds.minVal <= safeBoundLimit {
+                // min <= term  <==>  -term + min <= 0
+                var atoms = Vec::<LinearAtom>.withCapacity(form.atoms.len())
+                for i in 0..form.atoms.len() {
+                    atoms.push(LinearAtom {
+                        key: String.from(form.atoms.at(i).key.view()),
+                        coeff: 0 -% form.atoms.at(i).coeff,
+                    })
+                }
+                pushLeqUnique(mut ctx.leqs, LinearLeq {
+                    constant: bounds.minVal -% form.constant,
+                    atoms: move atoms,
+                })
+            }
+            if bounds.hasMax && bounds.maxVal >= (0 -% safeBoundLimit) && bounds.maxVal <= safeBoundLimit {
+                // term <= max  <==>  term - max <= 0
+                pushLeqUnique(mut ctx.leqs, LinearLeq {
+                    constant: form.constant -% bounds.maxVal,
+                    atoms: cloneAtoms(form.atoms),
+                })
+            }
+        }
+    }
+    // Bitwise mask upper bound: `(a & mask) <= mask` when `mask >= 0`, and `(a & mask) >= 0`.
+    if t.kind == .BitAnd && t.rhs != noVcTerm {
+        let rTerm = arena.terms.at(t.rhs as USize)
+        if rTerm.kind == .ConstInt && rTerm.intVal >= 0 {
+            let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
+            if selfForm.valid {
+                pushLeqUnique(mut ctx.leqs, LinearLeq {
+                    constant: selfForm.constant -% rTerm.intVal,
+                    atoms: cloneAtoms(selfForm.atoms),
+                })
+                var negAtoms = Vec::<LinearAtom>.withCapacity(selfForm.atoms.len())
+                for i in 0..selfForm.atoms.len() {
+                    negAtoms.push(LinearAtom {
+                        key: String.from(selfForm.atoms.at(i).key.view()),
+                        coeff: 0 -% selfForm.atoms.at(i).coeff,
+                    })
+                }
+                pushLeqUnique(mut ctx.leqs, LinearLeq {
+                    constant: 0 -% selfForm.constant,
+                    atoms: move negAtoms,
+                })
+            }
+        }
+    }
+    // Division by constant 2 (midpoint lemma): if `0 <= num`, then `0 <= num/2` and `2*(num/2) <= num` and `num <= 2*(num/2) + 1`.
+    if t.kind == .Div && t.lhs != noVcTerm && t.rhs != noVcTerm {
+        let rTerm = arena.terms.at(t.rhs as USize)
+        if rTerm.kind == .ConstInt && rTerm.intVal == 2 {
+            let numForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
+            let qForm = toLinearForm(arena, termId, ctx.equalities, 0)
+            if numForm.valid && qForm.valid {
+                // 2*q - num <= 0  (valid for non-negative num; we add 2*q <= num when num >= 0 is implied)
+                var twoQ = Vec::<LinearAtom>.withCapacity(qForm.atoms.len())
+                for i in 0..qForm.atoms.len() {
+                    addAtom(mut twoQ, qForm.atoms.at(i).key.view(), 2 *% qForm.atoms.at(i).coeff)
+                }
+                let twoQForm = LinearForm { valid: true, constant: 2 *% qForm.constant, atoms: move twoQ }
+                let nonNegNum = LinearLeq {
+                    constant: 0 -% numForm.constant,
+                    atoms: negateAtomsOnly(numForm.atoms),
+                }
+                if isLeqEntailed(ctx.leqs, nonNegNum) {
+                    // 0 <= q  (-q <= 0)
+                    pushLeqUnique(mut ctx.leqs, LinearLeq {
+                        constant: 0 -% qForm.constant,
+                        atoms: negateAtomsOnly(qForm.atoms),
+                    })
+                    // 2*q <= num
+                    pushLeqUnique(mut ctx.leqs, subtractLinearForms(twoQForm, numForm, 0))
+                    // num <= 2*q + 1
+                    pushLeqUnique(mut ctx.leqs, subtractLinearForms(numForm, twoQForm, -1))
+                    // If num >= 1 (1 - num <= 0), then strictly q < num (q - num + 1 <= 0).
+                    let posNum = LinearLeq {
+                        constant: 1 -% numForm.constant,
+                        atoms: negateAtomsOnly(numForm.atoms),
+                    }
+                    if isLeqEntailed(ctx.leqs, posNum) {
+                        pushLeqUnique(mut ctx.leqs, subtractLinearForms(qForm, numForm, 1))
+                    }
+                }
+            }
+        }
+    }
+    if t.lhs != noVcTerm { collectDomainBoundsForTerm(arena, t.lhs, mut ctx, depth + 1) }
+    if t.rhs != noVcTerm { collectDomainBoundsForTerm(arena, t.rhs, mut ctx, depth + 1) }
+    for i in 0..t.args.len() {
+        collectDomainBoundsForTerm(arena, t.args.at(i), mut ctx, depth + 1)
+    }
+}
+
+fun negateAtomsOnly(atoms: Vec<LinearAtom>) -> Vec<LinearAtom> {
+    var out = Vec::<LinearAtom>.withCapacity(atoms.len())
+    for i in 0..atoms.len() {
+        out.push(LinearAtom {
+            key: String.from(atoms.at(i).key.view()),
+            coeff: 0 -% atoms.at(i).coeff,
+        })
+    }
+    return move out
+}
+
+fun collectDomainBoundsForProp(arena: VcArena, propId: VcPropId, mut ctx: SolverContext, depth: USize) {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 24 {
+        return
+    }
+    let p = arena.props.at(propId as USize)
+    if p.lhsTerm != noVcTerm { collectDomainBoundsForTerm(arena, p.lhsTerm, mut ctx, 0) }
+    if p.rhsTerm != noVcTerm { collectDomainBoundsForTerm(arena, p.rhsTerm, mut ctx, 0) }
+    if p.lhsProp != noVcProp { collectDomainBoundsForProp(arena, p.lhsProp, mut ctx, depth + 1) }
+    if p.rhsProp != noVcProp { collectDomainBoundsForProp(arena, p.rhsProp, mut ctx, depth + 1) }
+}
+
+fun isAtomicForCongruence(arena: VcArena, id: VcTermId) -> Bool {
+    if id == noVcTerm || (id as USize) >= arena.terms.len() {
+        return false
+    }
+    match arena.terms.at(id as USize).kind {
+        .Var | .Result | .Old | .Field | .Index | .Call => return true
+        _ => return false
+    }
+}
+
+fun assumeCmp(arena: VcArena, op: VcCmpOp, lhsId: VcTermId, rhsId: VcTermId, mut ctx: SolverContext) {
+    let l = toLinearForm(arena, lhsId, ctx.equalities, 0)
+    let r = toLinearForm(arena, rhsId, ctx.equalities, 0)
+    if !l.valid || !r.valid {
+        return
+    }
+    match op {
+        .Eq => {
+            if isAtomicForCongruence(arena, lhsId) && isAtomicForCongruence(arena, rhsId) {
+                let lk = formatVcTerm(arena, lhsId, 0)
+                let rk = formatVcTerm(arena, rhsId, 0)
+                ctx.equalities.push(EqPair { lhsKey: move lk, rhsKey: move rk, lhsId: lhsId, rhsId: rhsId })
+            }
+            pushLeqUnique(mut ctx.leqs, subtractLinearForms(l, r, 0))
+            pushLeqUnique(mut ctx.leqs, subtractLinearForms(r, l, 0))
+        }
+        .Ne => {
+            ctx.neqs.push(subtractLinearForms(l, r, 0))
+        }
+        .Le => {
+            pushLeqUnique(mut ctx.leqs, subtractLinearForms(l, r, 0))
+        }
+        .Lt => {
+            pushLeqUnique(mut ctx.leqs, subtractLinearForms(l, r, 1))
+        }
+        .Ge => {
+            pushLeqUnique(mut ctx.leqs, subtractLinearForms(r, l, 0))
+        }
+        .Gt => {
+            pushLeqUnique(mut ctx.leqs, subtractLinearForms(r, l, 1))
+        }
+    }
+}
+
+fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: SolverContext, depth: USize) {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 32 {
+        return
+    }
+    if positive {
+        ctx.trueProps.push(propId)
+    } else {
+        ctx.falseProps.push(propId)
+    }
+    let p = arena.props.at(propId as USize)
+    match p.kind {
+        .BoolConst => {
+            if p.boolVal != positive {
+                // Contradiction: 1 <= 0
+                pushLeqUnique(mut ctx.leqs, LinearLeq { constant: 1, atoms: Vec::<LinearAtom>.withCapacity(0) })
+            }
+        }
+        .Cmp => {
+            let effOp = if positive { p.cmpOp } else { negateCmpOp(p.cmpOp) }
+            assumeCmp(arena, effOp, p.lhsTerm, p.rhsTerm, mut ctx)
+        }
+        .Not => {
+            assumeProp(arena, p.lhsProp, !positive, mut ctx, depth + 1)
+        }
+        .And => {
+            if positive {
+                assumeProp(arena, p.lhsProp, true, mut ctx, depth + 1)
+                assumeProp(arena, p.rhsProp, true, mut ctx, depth + 1)
+            }
+        }
+        .Or => {
+            if !positive {
+                assumeProp(arena, p.lhsProp, false, mut ctx, depth + 1)
+                assumeProp(arena, p.rhsProp, false, mut ctx, depth + 1)
+            }
+        }
+        .Implies => {
+            if positive {
+                ctx.implications.push((p.lhsProp, p.rhsProp))
+            } else {
+                // !(A ==> B)  <==>  A && !B
+                assumeProp(arena, p.lhsProp, true, mut ctx, depth + 1)
+                assumeProp(arena, p.rhsProp, false, mut ctx, depth + 1)
+            }
+        }
+        .Iff => {
+            if positive {
+                ctx.implications.push((p.lhsProp, p.rhsProp))
+                ctx.implications.push((p.rhsProp, p.lhsProp))
+            }
+        }
+        .IsVariant => {
+            if positive {
+                let tk = canonicalAtomKey(arena, p.lhsTerm, ctx.equalities, 0)
+                ctx.variants.push((move tk, String.from(p.variantName.view())))
+            }
+        }
+        .Forall => {
+            if positive {
+                ctx.quantifiers.push(propId)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Performs bounded Fourier-Motzkin / linear combination closure over `leqs`
+/// so transitive chains like `a <= b`, `b < c` derive `a + 1 <= c` deterministically.
+fun closeLinearInequalitiesWithCap(mut leqs: Vec<LinearLeq>, maxTotal: USize) {
+    var pass: USize = 0
+    while pass < 3 {
+        let before = leqs.len()
+        if leqsContradict(leqs) || before >= maxTotal {
+            return
+        }
+        var pending = Vec::<LinearLeq>.withCapacity(32)
+        var i: USize = 0
+        while i < before && before + pending.len() < maxTotal {
+            let a = leqs.at(i)
+            var j: USize = i + 1
+            while j < before && before + pending.len() < maxTotal {
+                let b = leqs.at(j)
+                // Eliminate every shared atom with opposite signs between `a` and `b`.
+                for ia in 0..a.atoms.len() {
+                    if before + pending.len() >= maxTotal { break }
+                    let ka = a.atoms.at(ia).key.view()
+                    let ca = a.atoms.at(ia).coeff
+                    for ib in 0..b.atoms.len() {
+                        if before + pending.len() >= maxTotal { break }
+                        if b.atoms.at(ib).key.view() != ka { continue }
+                        let cb = b.atoms.at(ib).coeff
+                        if !((ca > 0 && cb < 0) || (ca < 0 && cb > 0)) { continue }
+                        let absA = if ca < 0 { 0 -% ca } else { ca }
+                        let absB = if cb < 0 { 0 -% cb } else { cb }
+                        if absA <= 4 && absB <= 4 &&
+                            a.constant >= -1000000000000000 && a.constant <= 1000000000000000 &&
+                            b.constant >= -1000000000000000 && b.constant <= 1000000000000000 {
+                            var combined = Vec::<LinearAtom>.withCapacity(a.atoms.len() + b.atoms.len())
+                            for xa in 0..a.atoms.len() {
+                                addAtom(mut combined, a.atoms.at(xa).key.view(), a.atoms.at(xa).coeff *% absB)
+                            }
+                            for xb in 0..b.atoms.len() {
+                                addAtom(mut combined, b.atoms.at(xb).key.view(), b.atoms.at(xb).coeff *% absA)
+                            }
+                            if combined.len() <= 4 {
+                                let combinedConst = (a.constant *% absB) +% (b.constant *% absA)
+                                if combined.len() == 0 && combinedConst > 0 {
+                                    leqs.push(LinearLeq {
+                                        constant: combinedConst,
+                                        atoms: Vec::<LinearAtom>.withCapacity(0),
+                                    })
+                                    return
+                                }
+                                var allEven = (combinedConst & 1) == 0
+                                for ci in 0..combined.len() {
+                                    if (combined.at(ci).coeff & 1) != 0 {
+                                        allEven = false
+                                        break
+                                    }
+                                }
+                                if allEven && (combined.len() > 0 || combinedConst != 0) {
+                                    var halved = Vec::<LinearAtom>.withCapacity(combined.len())
+                                    for ci in 0..combined.len() {
+                                        halved.push(LinearAtom {
+                                            key: String.from(combined.at(ci).key.view()),
+                                            coeff: combined.at(ci).coeff / 2,
+                                        })
+                                    }
+                                    pending.push(LinearLeq {
+                                        constant: combinedConst / 2,
+                                        atoms: move halved,
+                                    })
+                                } else {
+                                    pending.push(LinearLeq {
+                                        constant: combinedConst,
+                                        atoms: move combined,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                j += 1
+            }
+            i += 1
+        }
+        for pi in 0..pending.len() {
+            let item = pending.at(pi)
+            pushLeqUnique(mut leqs, LinearLeq {
+                constant: item.constant,
+                atoms: cloneAtoms(item.atoms),
+            })
+        }
+        if leqs.len() == before {
+            break
+        }
+        pass += 1
+    }
+}
+
+fun closeLinearInequalities(mut leqs: Vec<LinearLeq>) {
+    var targetCap: USize = leqs.len() + 192
+    if targetCap > 512 {
+        targetCap = 512
+    }
+    closeLinearInequalitiesWithCap(mut leqs, targetCap)
+}
+
+fun leqsContradict(leqs: Vec<LinearLeq>) -> Bool {
+    for i in 0..leqs.len() {
+        let item = leqs.at(i)
+        if item.atoms.len() == 0 && item.constant > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+fun sliceRelevantLeqs(leqs: Vec<LinearLeq>, seed: LinearLeq) -> Vec<LinearLeq> {
+    var keys = Vec::<String>.withCapacity(16)
+    for i in 0..seed.atoms.len() {
+        keys.push(String.from(seed.atoms.at(i).key.view()))
+    }
+    var used = Vec::<Bool>.withCapacity(leqs.len())
+    for _ in 0..leqs.len() { used.push(false) }
+    var round: USize = 0
+    while round < 4 {
+        var added = false
+        for i in 0..leqs.len() {
+            if used.at(i) { continue }
+            let item = leqs.at(i)
+            var touches = false
+            for ai in 0..item.atoms.len() {
+                let k = item.atoms.at(ai).key.view()
+                for ki in 0..keys.len() {
+                    if keys.at(ki).view() == k {
+                        touches = true
+                        break
+                    }
+                }
+                if touches { break }
+            }
+            if touches {
+                let _ = used.replaceAt(i, true)
+                added = true
+                for ai in 0..item.atoms.len() {
+                    let k = item.atoms.at(ai).key.view()
+                    var seen = false
+                    for ki in 0..keys.len() {
+                        if keys.at(ki).view() == k {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen && keys.len() < 48 {
+                        keys.push(String.from(k))
+                    }
+                }
+            }
+        }
+        if !added { break }
+        round += 1
+    }
+    var out = Vec::<LinearLeq>.withCapacity(32)
+    for i in 0..leqs.len() {
+        if used.at(i) {
+            out.push(LinearLeq {
+                constant: leqs.at(i).constant,
+                atoms: cloneAtoms(leqs.at(i).atoms),
+            })
+        }
+    }
+    return move out
+}
+
+fun isLeqEntailed(leqs: Vec<LinearLeq>, target: LinearLeq) -> Bool {
+    // Trivial constant inequality: c <= 0
+    if target.atoms.len() == 0 {
+        return target.constant <= 0
+    }
+    // Contradiction in assumptions implies anything (handled separately for vacuity warnings).
+    if leqsContradict(leqs) {
+        return true
+    }
+    // Check if an existing leq has identical atoms and tighter or equal constant:
+    // Existing: E + c_e <= 0  ==>  E <= -c_e.
+    // Target:   E + c_t <= 0  ==>  E <= -c_t.
+    // Entailed when -c_e <= -c_t, i.e., c_e >= c_t.
+    for i in 0..leqs.len() {
+        let ex = leqs.at(i)
+        if ex.atoms.len() == target.atoms.len() {
+            var same = true
+            for k in 0..ex.atoms.len() {
+                if ex.atoms.at(k).coeff != target.atoms.at(k).coeff ||
+                    ex.atoms.at(k).key.view() != target.atoms.at(k).key.view() {
+                    same = false
+                    break
+                }
+            }
+            if same && ex.constant >= target.constant {
+                return true
+            }
+        }
+    }
+    // Refutation check over variable-relevant slice: put negated target (`-target + 1 <= 0`)
+    // at index 0 so Fourier-Motzkin ALWAYS resolves against the goal first before hitting caps!
+    let relevant = sliceRelevantLeqs(leqs, target)
+    var testLeqs = Vec::<LinearLeq>.withCapacity(relevant.len() + 1)
+    testLeqs.push(negateLeq(target, 1))
+    for i in 0..relevant.len() {
+        pushLeqUnique(mut testLeqs, LinearLeq {
+            constant: relevant.at(i).constant,
+            atoms: cloneAtoms(relevant.at(i).atoms),
+        })
+    }
+    closeLinearInequalities(mut testLeqs)
+    return leqsContradict(testLeqs)
+}
+
+fun isLeqSoundlyRefuted(leqs: Vec<LinearLeq>, target: LinearLeq) -> Bool {
+    let negTarget = negateLeq(target, 1)
+    if !isLeqEntailed(leqs, negTarget) {
+        return false
+    }
+    // Soundness guard: never report Refuted if the relevant assumptions themselves are contradictory (unreachable path).
+    var baseRelevant = sliceRelevantLeqs(leqs, target)
+    closeLinearInequalities(mut baseRelevant)
+    return !leqsContradict(baseRelevant)
+}
+
+fun isNeqEntailed(ctx: SolverContext, diff: LinearLeq) -> Bool {
+    // Check `diff < 0` (`diff + 1 <= 0`) or `diff > 0` (`-diff + 1 <= 0`).
+    let ltZero = LinearLeq { constant: diff.constant +% 1, atoms: cloneAtoms(diff.atoms) }
+    if isLeqEntailed(ctx.leqs, ltZero) {
+        return true
+    }
+    let gtZero = negateLeq(diff, 1)
+    if isLeqEntailed(ctx.leqs, gtZero) {
+        return true
+    }
+    for i in 0..ctx.neqs.len() {
+        let ex = ctx.neqs.at(i)
+        if ex.atoms.len() == diff.atoms.len() && ex.constant == diff.constant {
+            var same = true
+            for k in 0..ex.atoms.len() {
+                if ex.atoms.at(k).coeff != diff.atoms.at(k).coeff ||
+                    ex.atoms.at(k).key.view() != diff.atoms.at(k).key.view() {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+    }
+    return false
+}
+
+fun propsSyntacticallyEqual(arena: VcArena, a: VcPropId, b: VcPropId) -> Bool {
+    if a == b { return true }
+    if a == noVcProp || b == noVcProp { return false }
+    return formatVcProp(arena, a, 0).view() == formatVcProp(arena, b, 0).view()
+}
+
+fun variantsMutuallyExclusive(v1: Text, v2: Text) -> Bool {
+    if v1 == v2 { return false }
+    if (v1 == "Some" && v2 == "None") || (v1 == "None" && v2 == "Some") { return true }
+    if (v1 == "Ok" && v2 == "Err") || (v1 == "Err" && v2 == "Ok") { return true }
+    return false
+}
+
+fun checkPropInContext(arena: VcArena, goal: VcPropId, ctx: SolverContext, depth: USize) -> SolveOutcome {
+    if goal == noVcProp || (goal as USize) >= arena.props.len() || depth > 24 {
+        return SolveOutcome { status: .Unknown, rule: String.from("depth-limit") }
+    }
+    // Check direct textual/structural assumption hit.
+    for i in 0..ctx.trueProps.len() {
+        if propsSyntacticallyEqual(arena, ctx.trueProps.at(i), goal) {
+            return SolveOutcome { status: .Proved, rule: String.from("assumption") }
+        }
+    }
+    for i in 0..ctx.falseProps.len() {
+        if propsSyntacticallyEqual(arena, ctx.falseProps.at(i), goal) {
+            return SolveOutcome { status: .Refuted, rule: String.from("negated-assumption") }
+        }
+    }
+    let p = arena.props.at(goal as USize)
+    match p.kind {
+        .BoolConst => {
+            if p.boolVal {
+                return SolveOutcome { status: .Proved, rule: String.from("const-true") }
+            }
+            if leqsContradict(ctx.leqs) {
+                return SolveOutcome { status: .Proved, rule: String.from("ex-falso") }
+            }
+            return SolveOutcome { status: .Refuted, rule: String.from("const-false") }
+        }
+        .Cmp => {
+            let l = toLinearForm(arena, p.lhsTerm, ctx.equalities, 0)
+            let r = toLinearForm(arena, p.rhsTerm, ctx.equalities, 0)
+            if l.valid && r.valid {
+                match p.cmpOp {
+                    .Le => {
+                        let target = subtractLinearForms(l, r, 0)
+                        if isLeqEntailed(ctx.leqs, target) {
+                            return SolveOutcome { status: .Proved, rule: String.from("linear-leq") }
+                        }
+                        if isLeqSoundlyRefuted(ctx.leqs, target) {
+                            return SolveOutcome { status: .Refuted, rule: String.from("linear-refuted") }
+                        }
+                    }
+                    .Lt => {
+                        let target = subtractLinearForms(l, r, 1)
+                        if isLeqEntailed(ctx.leqs, target) {
+                            return SolveOutcome { status: .Proved, rule: String.from("linear-lt") }
+                        }
+                        if isLeqSoundlyRefuted(ctx.leqs, target) {
+                            return SolveOutcome { status: .Refuted, rule: String.from("linear-refuted") }
+                        }
+                    }
+                    .Ge => {
+                        let target = subtractLinearForms(r, l, 0)
+                        if isLeqEntailed(ctx.leqs, target) {
+                            return SolveOutcome { status: .Proved, rule: String.from("linear-ge") }
+                        }
+                        if isLeqSoundlyRefuted(ctx.leqs, target) {
+                            return SolveOutcome { status: .Refuted, rule: String.from("linear-refuted") }
+                        }
+                    }
+                    .Gt => {
+                        let target = subtractLinearForms(r, l, 1)
+                        if isLeqEntailed(ctx.leqs, target) {
+                            return SolveOutcome { status: .Proved, rule: String.from("linear-gt") }
+                        }
+                        if isLeqSoundlyRefuted(ctx.leqs, target) {
+                            return SolveOutcome { status: .Refuted, rule: String.from("linear-refuted") }
+                        }
+                    }
+                    .Eq => {
+                        let d1 = subtractLinearForms(l, r, 0)
+                        let d2 = subtractLinearForms(r, l, 0)
+                        if isLeqEntailed(ctx.leqs, d1) && isLeqEntailed(ctx.leqs, d2) {
+                            return SolveOutcome { status: .Proved, rule: String.from("linear-eq") }
+                        }
+                        if isNeqEntailed(ctx, d1) {
+                            return SolveOutcome { status: .Refuted, rule: String.from("linear-eq-refuted") }
+                        }
+                    }
+                    .Ne => {
+                        let d1 = subtractLinearForms(l, r, 0)
+                        if isNeqEntailed(ctx, d1) {
+                            return SolveOutcome { status: .Proved, rule: String.from("linear-ne") }
+                        }
+                        let d2 = subtractLinearForms(r, l, 0)
+                        if isLeqEntailed(ctx.leqs, d1) && isLeqEntailed(ctx.leqs, d2) {
+                            return SolveOutcome { status: .Refuted, rule: String.from("linear-ne-refuted") }
+                        }
+                    }
+                }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("linear-unknown") }
+        }
+        .And => {
+            let leftOut = checkPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            if leftOut.status == .Refuted { return move leftOut }
+            let rightOut = checkPropInContext(arena, p.rhsProp, ctx, depth + 1)
+            if rightOut.status == .Refuted { return move rightOut }
+            if leftOut.status == .Proved && rightOut.status == .Proved {
+                return SolveOutcome { status: .Proved, rule: String.from("and-intro") }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("and-unknown") }
+        }
+        .Or => {
+            let leftOut = checkPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            if leftOut.status == .Proved { return move leftOut }
+            let rightOut = checkPropInContext(arena, p.rhsProp, ctx, depth + 1)
+            if rightOut.status == .Proved { return move rightOut }
+            if leftOut.status == .Refuted && rightOut.status == .Refuted {
+                return SolveOutcome { status: .Refuted, rule: String.from("or-refuted") }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("or-unknown") }
+        }
+        .Not => {
+            let inner = checkPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            if inner.status == .Refuted {
+                return SolveOutcome { status: .Proved, rule: String.from("not-intro") }
+            }
+            if inner.status == .Proved {
+                return SolveOutcome { status: .Refuted, rule: String.from("not-refuted") }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("not-unknown") }
+        }
+        .Implies => {
+            var subCtx = cloneSolverContext(ctx)
+            assumeProp(arena, p.lhsProp, true, mut subCtx, 0)
+            closeLinearInequalities(mut subCtx.leqs)
+            if leqsContradict(subCtx.leqs) {
+                return SolveOutcome { status: .Proved, rule: String.from("implies-vacuous-branch") }
+            }
+            let rhsOut = checkPropInContext(arena, p.rhsProp, subCtx, depth + 1)
+            if rhsOut.status == .Proved {
+                return SolveOutcome { status: .Proved, rule: String.from("implies-intro") }
+            }
+            if rhsOut.status == .Refuted {
+                // Only refute `A ==> B` if `A` itself is proved in `ctx`.
+                let lhsOut = checkPropInContext(arena, p.lhsProp, ctx, depth + 1)
+                if lhsOut.status == .Proved {
+                    return SolveOutcome { status: .Refuted, rule: String.from("implies-refuted") }
+                }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("implies-unknown") }
+        }
+        .Iff => {
+            var c1 = cloneSolverContext(ctx)
+            assumeProp(arena, p.lhsProp, true, mut c1, 0)
+            closeLinearInequalities(mut c1.leqs)
+            let fwd = checkPropInContext(arena, p.rhsProp, c1, depth + 1)
+            var c2 = cloneSolverContext(ctx)
+            assumeProp(arena, p.rhsProp, true, mut c2, 0)
+            closeLinearInequalities(mut c2.leqs)
+            let bwd = checkPropInContext(arena, p.lhsProp, c2, depth + 1)
+            if fwd.status == .Proved && bwd.status == .Proved {
+                return SolveOutcome { status: .Proved, rule: String.from("iff-intro") }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("iff-unknown") }
+        }
+        .IsVariant => {
+            let tk = canonicalAtomKey(arena, p.lhsTerm, ctx.equalities, 0)
+            for i in 0..ctx.variants.len() {
+                let pair = ctx.variants.at(i)
+                if pair.0.view() == tk.view() {
+                    if pair.1.view() == p.variantName.view() {
+                        return SolveOutcome { status: .Proved, rule: String.from("variant-match") }
+                    }
+                    if variantsMutuallyExclusive(pair.1.view(), p.variantName.view()) {
+                        return SolveOutcome { status: .Refuted, rule: String.from("variant-exclusive") }
+                    }
+                }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("variant-unknown") }
+        }
+        .Forall => {
+            // Rule 1: Empty finite range (`lo >= hi` for exclusive, `lo > hi` for inclusive).
+            if p.quantBounds.len() == 1 && p.quantBounds.at(0).hasRange {
+                let qb = p.quantBounds.at(0)
+                let loForm = toLinearForm(arena, qb.rangeLo, ctx.equalities, 0)
+                let hiForm = toLinearForm(arena, qb.rangeHi, ctx.equalities, 0)
+                if loForm.valid && hiForm.valid {
+                    let extra: I64 = if qb.inclusive { 1 } else { 0 }
+                    // Empty if hi + extra <= lo  <==>  hi - lo + extra <= 0
+                    if isLeqEntailed(ctx.leqs, subtractLinearForms(hiForm, loForm, extra)) {
+                        return SolveOutcome { status: .Proved, rule: String.from("forall-empty-range") }
+                    }
+                }
+                // Rule 2: Subrange monotonicity from an assumed `forall` with the same body.
+                let goalBodyText = formatVcProp(arena, p.lhsProp, 0)
+                for qi in 0..ctx.quantifiers.len() {
+                    let qp = arena.props.at(ctx.quantifiers.at(qi) as USize)
+                    if qp.quantBounds.len() == 1 && qp.quantBounds.at(0).hasRange {
+                        let ab = qp.quantBounds.at(0)
+                        if ab.varName.view() == qb.varName.view() &&
+                            formatVcProp(arena, qp.lhsProp, 0).view() == goalBodyText.view() {
+                            let aLo = toLinearForm(arena, ab.rangeLo, ctx.equalities, 0)
+                            let aHi = toLinearForm(arena, ab.rangeHi, ctx.equalities, 0)
+                            if aLo.valid && aHi.valid && loForm.valid && hiForm.valid {
+                                // Assumed [aLo, aHi) covers [loForm, hiForm) when aLo <= loForm && hiForm <= aHi.
+                                if isLeqEntailed(ctx.leqs, subtractLinearForms(aLo, loForm, 0)) &&
+                                    isLeqEntailed(ctx.leqs, subtractLinearForms(hiForm, aHi, 0)) {
+                                    return SolveOutcome { status: .Proved, rule: String.from("forall-subrange") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("forall-unknown") }
+        }
+        _ => return SolveOutcome { status: .Unknown, rule: String.from("prop-unknown") }
+    }
+}
+
+fun cloneSolverContext(src: SolverContext) -> SolverContext {
+    var out = emptySolverContext(src.ptrBits)
+    for i in 0..src.leqs.len() {
+        out.leqs.push(LinearLeq {
+            constant: src.leqs.at(i).constant,
+            atoms: cloneAtoms(src.leqs.at(i).atoms),
+        })
+    }
+    for i in 0..src.neqs.len() {
+        out.neqs.push(LinearLeq {
+            constant: src.neqs.at(i).constant,
+            atoms: cloneAtoms(src.neqs.at(i).atoms),
+        })
+    }
+    for i in 0..src.equalities.len() {
+        let e = src.equalities.at(i)
+        out.equalities.push(EqPair {
+            lhsKey: String.from(e.lhsKey.view()),
+            rhsKey: String.from(e.rhsKey.view()),
+            lhsId: e.lhsId,
+            rhsId: e.rhsId,
+        })
+    }
+    for i in 0..src.trueProps.len() { out.trueProps.push(src.trueProps.at(i)) }
+    for i in 0..src.falseProps.len() { out.falseProps.push(src.falseProps.at(i)) }
+    for i in 0..src.implications.len() { out.implications.push(src.implications.at(i)) }
+    for i in 0..src.quantifiers.len() { out.quantifiers.push(src.quantifiers.at(i)) }
+    for i in 0..src.variants.len() {
+        out.variants.push((
+            String.from(src.variants.at(i).0.view()),
+            String.from(src.variants.at(i).1.view()),
+        ))
+    }
+    return move out
+}
+
+/// Checks whether a set of path assumptions is contradictory (vacuous truth detection).
+pub fun areAssumptionsContradictory(arena: VcArena, assumptions: Vec<VcPropId>, ptrBits: U8) -> Bool {
+    var ctx = emptySolverContext(ptrBits)
+    for i in 0..assumptions.len() {
+        assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
+    for i in 0..assumptions.len() {
+        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
+    }
+    closeLinearInequalities(mut ctx.leqs)
+    if leqsContradict(ctx.leqs) {
+        return true
+    }
+    for i in 0..ctx.trueProps.len() {
+        let tp = ctx.trueProps.at(i)
+        for j in 0..ctx.falseProps.len() {
+            if propsSyntacticallyEqual(arena, tp, ctx.falseProps.at(j)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Main entry point of the deterministic built-in verification kernel.
+pub fun solveObligationDeterministic(
+    arena: VcArena,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    ptrBits: U8,
+) -> SolveOutcome {
+    var ctx = emptySolverContext(ptrBits)
+    for i in 0..assumptions.len() {
+        assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
+    // Second pass after equalities are gathered so canonicalized congruence forms align.
+    for i in 0..assumptions.len() {
+        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
+    }
+    collectDomainBoundsForProp(arena, goal, mut ctx, 0)
+    closeLinearInequalities(mut ctx.leqs)
+    // Tighten integer inequalities using disequalities (`a >= b && a != b ==> a >= b + 1`).
+    for ni in 0..ctx.neqs.len() {
+        let neq = ctx.neqs.at(ni)
+        let leZero = LinearLeq { constant: neq.constant, atoms: cloneAtoms(neq.atoms) }
+        if isLeqEntailed(ctx.leqs, leZero) {
+            pushLeqUnique(mut ctx.leqs, LinearLeq {
+                constant: neq.constant +% 1,
+                atoms: cloneAtoms(neq.atoms),
+            })
+        }
+        let geZero = negateLeq(neq, 0)
+        if isLeqEntailed(ctx.leqs, geZero) {
+            pushLeqUnique(mut ctx.leqs, negateLeq(neq, 1))
+        }
+    }
+    closeLinearInequalities(mut ctx.leqs)
+    // Modus ponens saturation (bounded to 4 iterations for determinism).
+    var mpStep: USize = 0
+    while mpStep < 4 {
+        let prevLen = ctx.trueProps.len() + ctx.leqs.len()
+        let impCount = ctx.implications.len()
+        for ii in 0..impCount {
+            let pair = ctx.implications.at(ii)
+            let antOut = checkPropInContext(arena, pair.0, ctx, 0)
+            if antOut.status == .Proved {
+                assumeProp(arena, pair.1, true, mut ctx, 0)
+            }
+        }
+        closeLinearInequalities(mut ctx.leqs)
+        if ctx.trueProps.len() + ctx.leqs.len() == prevLen {
+            break
+        }
+        mpStep += 1
+    }
+    // Re-collect division/midpoint bounds now that `num >= 0` may have been derived.
+    collectDomainBoundsForProp(arena, goal, mut ctx, 0)
+    closeLinearInequalities(mut ctx.leqs)
+    return checkPropInContext(arena, goal, ctx, 0)
+}
+
+example deterministicKernelProvesLinearAndMidpointAndVacuity {
+    var arena = VcArena.new()
+    let low = arena.addVar(1, 0, "low", .USize)
+    let high = arena.addVar(2, 0, "high", .USize)
+    let len = arena.addVar(3, 0, "len", .USize)
+    let diff = arena.addBinary(.Sub, high, low, .MathInt)
+    let two = arena.addConstInt(2, .MathInt)
+    let half = arena.addBinary(.Div, diff, two, .MathInt)
+    let mid = arena.addBinary(.Add, low, half, .MathInt)
+
+    // Given low < high && high <= len, prove mid < len and low <= mid.
+    var assumptions = Vec::<VcPropId>.withCapacity(2)
+    assumptions.push(arena.addCmp(.Lt, low, high))
+    assumptions.push(arena.addCmp(.Le, high, len))
+    let goalMidLtLen = arena.addCmp(.Lt, mid, len)
+    let goalLowLeMid = arena.addCmp(.Le, low, mid)
+    let out1 = solveObligationDeterministic(arena, assumptions, goalMidLtLen, 64)
+    let out2 = solveObligationDeterministic(arena, assumptions, goalLowLeMid, 64)
+    expect out1.status == ProofStatus.Proved
+    expect out2.status == ProofStatus.Proved
+
+    // Fault injection: without `high <= len`, `mid < len` must NOT be proved.
+    var weakAssump = Vec::<VcPropId>.withCapacity(1)
+    weakAssump.push(arena.addCmp(.Lt, low, high))
+    let outWeak = solveObligationDeterministic(arena, weakAssump, goalMidLtLen, 64)
+    expect outWeak.status == ProofStatus.Unknown
+
+    // Contradiction / vacuity detection: `low < high && high <= low` is contradictory.
+    var badAssump = Vec::<VcPropId>.withCapacity(2)
+    badAssump.push(arena.addCmp(.Lt, low, high))
+    badAssump.push(arena.addCmp(.Le, high, low))
+    expect areAssumptionsContradictory(arena, badAssump, 64)
+}
+
+example deterministicKernelRespectsTargetBitWidth {
+    var arena = VcArena.new()
+    let x = arena.addVar(1, 0, "x", .USize)
+    let limit = arena.addConstInt(4294967295, .MathInt)
+    let goal = arena.addCmp(.Le, x, limit)
+    let empty = Vec::<VcPropId>.withCapacity(0)
+    // On 32-bit target, USize <= 2^32 - 1 is proved; on 64-bit target, it is unknown!
+    let out32 = solveObligationDeterministic(arena, empty, goal, 32)
+    let out64 = solveObligationDeterministic(arena, empty, goal, 64)
+    expect out32.status == ProofStatus.Proved
+    expect out64.status == ProofStatus.Unknown
+
+    // Soundness check: arbitrary I64 must NOT trigger spurious overflow contradiction!
+    let signedX = arena.addVar(10, 0, "sx", .I64)
+    let zero = arena.addConstInt(0, .MathInt)
+    let signedGoal = arena.addCmp(.Ge, signedX, zero)
+    let outSigned = solveObligationDeterministic(arena, empty, signedGoal, 64)
+    expect outSigned.status == ProofStatus.Unknown
+}

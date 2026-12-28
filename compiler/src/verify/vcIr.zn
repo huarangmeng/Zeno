@@ -1,0 +1,1025 @@
+//! Strongly-typed Verification IR (VC IR) for Zeno formal verification.
+//!
+//! Replaces string-based contract reasoning with flat, arena-indexed, SSA-versioned
+//! symbolic terms, propositions, proof obligations, and trust ledger entries.
+//! Every structure is deterministic (flat Vec arenas, no hash-order dependence) and
+//! carries explicit machine-integer bit-width vs mathematical-integer (`Int`) distinction.
+
+use alloc.json.JsonTextWriter
+use zeno.diag.{FileTable, Span}
+use zeno.manifest.zeroSpan
+use zeno.stableId.Digest256
+
+pub type VcTermId = U32
+pub type VcPropId = U32
+pub const noVcTerm: VcTermId = 4294967295
+pub const noVcProp: VcPropId = 4294967295
+pub const verifierSpecVersion: U32 = 1
+pub const verifierEngineVersion: Text = "zeno-verify-v1"
+
+@Derive(Eq, Debug)
+pub copy enum VcIntWidth {
+    MathInt
+    Bool
+    U8
+    U16
+    U32
+    U64
+    USize
+    I8
+    I16
+    I32
+    I64
+    ISize
+    Opaque
+}
+
+pub fun isUnsignedWidth(w: VcIntWidth) -> Bool {
+    return w == .U8 || w == .U16 || w == .U32 || w == .U64 || w == .USize
+}
+
+pub fun isSignedWidth(w: VcIntWidth) -> Bool {
+    return w == .I8 || w == .I16 || w == .I32 || w == .I64 || w == .ISize
+}
+
+pub fun isIntegerWidth(w: VcIntWidth) -> Bool {
+    return w == .MathInt || isUnsignedWidth(w) || isSignedWidth(w)
+}
+
+pub copy struct IntWidthBounds {
+    pub hasMin: Bool
+    pub minVal: I64
+    pub hasMax: Bool
+    pub maxVal: I64
+}
+
+/// Returns representable bounds for `w` on a target with pointer width `ptrBits` (32 or 64).
+/// `U64` / 64-bit `USize` upper bounds exceed signed `I64` max, so `hasMax` is false in `I64`
+/// arithmetic (still bounded below by `0`) and encoded accurately in SMT-LIB2.
+pub fun intWidthBounds(w: VcIntWidth, ptrBits: U8) -> IntWidthBounds {
+    match w {
+        .MathInt | .Bool | .Opaque => {
+            return IntWidthBounds { hasMin: false, minVal: 0, hasMax: false, maxVal: 0 }
+        }
+        .U8 => return IntWidthBounds { hasMin: true, minVal: 0, hasMax: true, maxVal: 255 }
+        .U16 => return IntWidthBounds { hasMin: true, minVal: 0, hasMax: true, maxVal: 65535 }
+        .U32 => return IntWidthBounds { hasMin: true, minVal: 0, hasMax: true, maxVal: 4294967295 }
+        .U64 => return IntWidthBounds { hasMin: true, minVal: 0, hasMax: false, maxVal: 0 }
+        .USize => {
+            if ptrBits <= 32 {
+                return IntWidthBounds { hasMin: true, minVal: 0, hasMax: true, maxVal: 4294967295 }
+            }
+            return IntWidthBounds { hasMin: true, minVal: 0, hasMax: false, maxVal: 0 }
+        }
+        .I8 => return IntWidthBounds { hasMin: true, minVal: -128, hasMax: true, maxVal: 127 }
+        .I16 => return IntWidthBounds { hasMin: true, minVal: -32768, hasMax: true, maxVal: 32767 }
+        .I32 => return IntWidthBounds { hasMin: true, minVal: -2147483648, hasMax: true, maxVal: 2147483647 }
+        .I64 => return IntWidthBounds {
+            hasMin: true, minVal: -9223372036854775807 - 1, hasMax: true, maxVal: 9223372036854775807,
+        }
+        .ISize => {
+            if ptrBits <= 32 {
+                return IntWidthBounds { hasMin: true, minVal: -2147483648, hasMax: true, maxVal: 2147483647 }
+            }
+            return IntWidthBounds {
+                hasMin: true, minVal: -9223372036854775807 - 1, hasMax: true, maxVal: 9223372036854775807,
+            }
+        }
+    }
+    return IntWidthBounds { hasMin: false, minVal: 0, hasMax: false, maxVal: 0 }
+}
+
+pub fun ptrBitsForTriple(triple: Text) -> U8 {
+    if triple.contains("i386") || triple.contains("i686") || triple.contains("wasm32") ||
+        triple.contains("armv7") || triple.contains("arm-") {
+        return 32
+    }
+    return 64
+}
+
+@Derive(Eq, Debug)
+pub copy enum VcTermKind {
+    ConstInt
+    ConstBool
+    Var
+    Old
+    Result
+    Field
+    Index
+    Call
+    Neg
+    BitNot
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    ToMathInt
+    Narrow
+}
+
+pub struct VcTerm {
+    pub kind: VcTermKind
+    pub width: VcIntWidth
+    pub intVal: I64
+    pub boolVal: Bool
+    pub localId: U32
+    pub ssaVersion: U32
+    pub name: String
+    pub lhs: VcTermId
+    pub rhs: VcTermId
+    pub args: Vec<VcTermId>
+}
+
+@Derive(Eq, Debug)
+pub copy enum VcCmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fun negateCmpOp(op: VcCmpOp) -> VcCmpOp {
+    match op {
+        .Eq => return .Ne
+        .Ne => return .Eq
+        .Lt => return .Ge
+        .Le => return .Gt
+        .Gt => return .Le
+        .Ge => return .Lt
+    }
+    return .Ne
+}
+
+pub fun flipCmpOp(op: VcCmpOp) -> VcCmpOp {
+    match op {
+        .Eq => return .Eq
+        .Ne => return .Ne
+        .Lt => return .Gt
+        .Le => return .Ge
+        .Gt => return .Lt
+        .Ge => return .Le
+    }
+    return .Eq
+}
+
+pub fun cmpOpText(op: VcCmpOp) -> Text {
+    match op {
+        .Eq => return "=="
+        .Ne => return "!="
+        .Lt => return "<"
+        .Le => return "<="
+        .Gt => return ">"
+        .Ge => return ">="
+    }
+    return "=="
+}
+
+@Derive(Eq, Debug)
+pub copy enum VcPropKind {
+    BoolConst
+    Cmp
+    Pred
+    And
+    Or
+    Not
+    Implies
+    Iff
+    IsVariant
+    Forall
+    Exists
+}
+
+pub struct VcQuantBound {
+    pub varName: String
+    pub hasRange: Bool
+    pub rangeLo: VcTermId
+    pub rangeHi: VcTermId
+    pub inclusive: Bool
+    pub width: VcIntWidth
+}
+
+pub struct VcProp {
+    pub kind: VcPropKind
+    pub boolVal: Bool
+    pub cmpOp: VcCmpOp
+    pub lhsTerm: VcTermId
+    pub rhsTerm: VcTermId
+    pub lhsProp: VcPropId
+    pub rhsProp: VcPropId
+    pub variantName: String
+    pub quantBounds: Vec<VcQuantBound>
+}
+
+@Derive(Eq, Debug)
+pub copy enum ObligationKind {
+    BoundsCheck
+    ArithmeticOverflow
+    DivisionByZero
+    NarrowingRange
+    Precondition
+    Postcondition
+    FrameWrite
+    TypeInvariantEntry
+    TypeInvariantExit
+    LoopInvariantInit
+    LoopInvariantPreservation
+    LoopDecreasesNonNeg
+    LoopDecreasesStrict
+    RecursionDecreases
+    StaticAssert
+    SlotValid
+    VacuityWarning
+}
+
+pub fun obligationKindText(kind: ObligationKind) -> Text {
+    match kind {
+        .BoundsCheck => return "bounds-check"
+        .ArithmeticOverflow => return "arithmetic-overflow"
+        .DivisionByZero => return "division-by-zero"
+        .NarrowingRange => return "narrowing-range"
+        .Precondition => return "precondition"
+        .Postcondition => return "postcondition"
+        .FrameWrite => return "frame-write"
+        .TypeInvariantEntry => return "type-invariant-entry"
+        .TypeInvariantExit => return "type-invariant-exit"
+        .LoopInvariantInit => return "loop-invariant-init"
+        .LoopInvariantPreservation => return "loop-invariant-preservation"
+        .LoopDecreasesNonNeg => return "loop-decreases-nonneg"
+        .LoopDecreasesStrict => return "loop-decreases-strict"
+        .RecursionDecreases => return "recursion-decreases"
+        .StaticAssert => return "static-assert"
+        .SlotValid => return "slot-valid"
+        .VacuityWarning => return "vacuity-warning"
+    }
+    return "unknown"
+}
+
+@Derive(Eq, Debug)
+pub copy enum ProofStatus {
+    Proved
+    Refuted
+    Unknown
+}
+
+pub fun proofStatusText(s: ProofStatus) -> Text {
+    match s {
+        .Proved => return "proved"
+        .Refuted => return "refuted"
+        .Unknown => return "unknown"
+    }
+    return "unknown"
+}
+
+@Derive(Eq, Debug)
+pub copy enum CompileAction {
+    Eliminated
+    RuntimeChecked
+    Rejected
+    Assumed
+}
+
+pub fun compileActionText(a: CompileAction) -> Text {
+    match a {
+        .Eliminated => return "eliminated"
+        .RuntimeChecked => return "runtime-checked"
+        .Rejected => return "rejected"
+        .Assumed => return "assumed"
+    }
+    return "runtime-checked"
+}
+
+@Derive(Eq, Debug)
+pub copy enum TrustOriginKind {
+    TrustAssume
+    TrustExtern
+    TrustBlock
+}
+
+pub fun trustOriginKindText(k: TrustOriginKind) -> Text {
+    match k {
+        .TrustAssume => return "trust-assume"
+        .TrustExtern => return "trust-extern"
+        .TrustBlock => return "trust-block"
+    }
+    return "trust-block"
+}
+
+pub struct TrustEntry {
+    pub kind: TrustOriginKind
+    pub fnDefId: String
+    pub fnName: String
+    pub detail: String
+    pub span: Span
+}
+
+pub struct Obligation {
+    pub id: U32
+    pub contentHash: String
+    pub fnDefId: String
+    pub fnName: String
+    pub kind: ObligationKind
+    pub span: Span
+    pub pathSummary: String
+    pub assumptions: Vec<VcPropId>
+    pub goal: VcPropId
+    pub goalText: String
+    pub status: ProofStatus
+    pub action: CompileAction
+    pub rule: String
+    pub targetTriple: String
+    pub ptrBits: U8
+    pub trustDeps: Vec<String>
+    pub counterexample: String
+    pub counterexampleExample: String
+}
+
+pub struct VcArena {
+    pub terms: Vec<VcTerm>
+    pub props: Vec<VcProp>
+}
+
+impl VcArena {
+    pub fun new() -> VcArena {
+        return VcArena {
+            terms: Vec::<VcTerm>.withCapacity(64),
+            props: Vec::<VcProp>.withCapacity(64),
+        }
+    }
+
+    pub fun term(self, id: VcTermId) -> VcTerm from self {
+        return self.terms.at(id as USize)
+    }
+
+    pub fun prop(self, id: VcPropId) -> VcProp from self {
+        return self.props.at(id as USize)
+    }
+
+    pub fun addConstInt(mut self, value: I64, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .ConstInt,
+            width: width,
+            intVal: value,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.empty(),
+            lhs: noVcTerm,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addConstBool(mut self, value: Bool) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .ConstBool,
+            width: .Bool,
+            intVal: if value { 1 } else { 0 },
+            boolVal: value,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.empty(),
+            lhs: noVcTerm,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addVar(mut self, localId: U32, version: U32, name: Text, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .Var,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: localId,
+            ssaVersion: version,
+            name: String.from(name),
+            lhs: noVcTerm,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addOld(mut self, inner: VcTermId) -> VcTermId {
+        let w = if inner != noVcTerm { self.terms.at(inner as USize).width } else { VcIntWidth.MathInt }
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .Old,
+            width: w,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.empty(),
+            lhs: inner,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addResult(mut self, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .Result,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.from("result"),
+            lhs: noVcTerm,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addField(mut self, base: VcTermId, fieldName: Text, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .Field,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.from(fieldName),
+            lhs: base,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addIndex(mut self, base: VcTermId, index: VcTermId, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .Index,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.empty(),
+            lhs: base,
+            rhs: index,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addCall(mut self, fnName: Text, move args: Vec<VcTermId>, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: .Call,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.from(fnName),
+            lhs: noVcTerm,
+            rhs: noVcTerm,
+            args: move args,
+        })
+        return id
+    }
+
+    pub fun addUnary(mut self, kind: VcTermKind, operand: VcTermId, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: kind,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.empty(),
+            lhs: operand,
+            rhs: noVcTerm,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addBinary(mut self, kind: VcTermKind, lhs: VcTermId, rhs: VcTermId, width: VcIntWidth) -> VcTermId {
+        let id = U32.truncate(self.terms.len() as U64)
+        self.terms.push(VcTerm {
+            kind: kind,
+            width: width,
+            intVal: 0,
+            boolVal: false,
+            localId: 0,
+            ssaVersion: 0,
+            name: String.empty(),
+            lhs: lhs,
+            rhs: rhs,
+            args: Vec::<VcTermId>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addBoolProp(mut self, value: Bool) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: .BoolConst,
+            boolVal: value,
+            cmpOp: .Eq,
+            lhsTerm: noVcTerm,
+            rhsTerm: noVcTerm,
+            lhsProp: noVcProp,
+            rhsProp: noVcProp,
+            variantName: String.empty(),
+            quantBounds: Vec::<VcQuantBound>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addCmp(mut self, op: VcCmpOp, lhs: VcTermId, rhs: VcTermId) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: .Cmp,
+            boolVal: false,
+            cmpOp: op,
+            lhsTerm: lhs,
+            rhsTerm: rhs,
+            lhsProp: noVcProp,
+            rhsProp: noVcProp,
+            variantName: String.empty(),
+            quantBounds: Vec::<VcQuantBound>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addPred(mut self, term: VcTermId) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: .Pred,
+            boolVal: false,
+            cmpOp: .Eq,
+            lhsTerm: term,
+            rhsTerm: noVcTerm,
+            lhsProp: noVcProp,
+            rhsProp: noVcProp,
+            variantName: String.empty(),
+            quantBounds: Vec::<VcQuantBound>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addPropBin(mut self, kind: VcPropKind, lhs: VcPropId, rhs: VcPropId) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: kind,
+            boolVal: false,
+            cmpOp: .Eq,
+            lhsTerm: noVcTerm,
+            rhsTerm: noVcTerm,
+            lhsProp: lhs,
+            rhsProp: rhs,
+            variantName: String.empty(),
+            quantBounds: Vec::<VcQuantBound>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addNot(mut self, inner: VcPropId) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: .Not,
+            boolVal: false,
+            cmpOp: .Eq,
+            lhsTerm: noVcTerm,
+            rhsTerm: noVcTerm,
+            lhsProp: inner,
+            rhsProp: noVcProp,
+            variantName: String.empty(),
+            quantBounds: Vec::<VcQuantBound>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addIsVariant(mut self, term: VcTermId, variant: Text) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: .IsVariant,
+            boolVal: false,
+            cmpOp: .Eq,
+            lhsTerm: term,
+            rhsTerm: noVcTerm,
+            lhsProp: noVcProp,
+            rhsProp: noVcProp,
+            variantName: String.from(variant),
+            quantBounds: Vec::<VcQuantBound>.withCapacity(0),
+        })
+        return id
+    }
+
+    pub fun addQuant(mut self, isExists: Bool, move bounds: Vec<VcQuantBound>, body: VcPropId) -> VcPropId {
+        let id = U32.truncate(self.props.len() as U64)
+        self.props.push(VcProp {
+            kind: if isExists { VcPropKind.Exists } else { VcPropKind.Forall },
+            boolVal: false,
+            cmpOp: .Eq,
+            lhsTerm: noVcTerm,
+            rhsTerm: noVcTerm,
+            lhsProp: body,
+            rhsProp: noVcProp,
+            variantName: String.empty(),
+            quantBounds: move bounds,
+        })
+        return id
+    }
+}
+
+pub fun formatVcTerm(arena: VcArena, id: VcTermId, depth: USize) -> String {
+    if id == noVcTerm || (id as USize) >= arena.terms.len() || depth > 64 {
+        return String.from("_")
+    }
+    let t = arena.terms.at(id as USize)
+    match t.kind {
+        .ConstInt => {
+            var s = String.withCapacity(16)
+            s.pushFormat(t.intVal)
+            return move s
+        }
+        .ConstBool => return String.from(if t.boolVal { "true" } else { "false" })
+        .Var => {
+            if t.ssaVersion > 0 {
+                var s = String.from(t.name.view())
+                s.push("#")
+                s.pushFormat(t.ssaVersion)
+                return move s
+            }
+            return String.from(t.name.view())
+        }
+        .Old => {
+            var s = String.from("old(")
+            s.push(formatVcTerm(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Result => return String.from("result")
+        .Field => {
+            var s = formatVcTerm(arena, t.lhs, depth + 1)
+            s.pushChar('.')
+            s.push(t.name.view())
+            return move s
+        }
+        .Index => {
+            var s = formatVcTerm(arena, t.lhs, depth + 1)
+            s.pushChar('[')
+            s.push(formatVcTerm(arena, t.rhs, depth + 1).view())
+            s.pushChar(']')
+            return move s
+        }
+        .Call => {
+            var s = String.from(t.name.view())
+            s.pushChar('(')
+            for i in 0..t.args.len() {
+                if i != 0 { s.push(", ") }
+                s.push(formatVcTerm(arena, t.args.at(i), depth + 1).view())
+            }
+            s.pushChar(')')
+            return move s
+        }
+        .Neg => {
+            var s = String.from("-(")
+            s.push(formatVcTerm(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .BitNot => {
+            var s = String.from("~(")
+            s.push(formatVcTerm(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .ToMathInt => {
+            var s = String.from("int(")
+            s.push(formatVcTerm(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Narrow => {
+            var s = String.from("narrow(")
+            s.push(formatVcTerm(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            let op: Text = match t.kind {
+                .Add => " + "
+                .Sub => " - "
+                .Mul => " * "
+                .Div => " / "
+                .Mod => " % "
+                .BitAnd => " & "
+                .BitOr => " | "
+                .BitXor => " ^ "
+                .Shl => " << "
+                .Shr => " >> "
+                _ => " ? "
+            }
+            var s = String.from("(")
+            s.push(formatVcTerm(arena, t.lhs, depth + 1).view())
+            s.push(op)
+            s.push(formatVcTerm(arena, t.rhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+    }
+    return String.from("_")
+}
+
+pub fun formatVcProp(arena: VcArena, id: VcPropId, depth: USize) -> String {
+    if id == noVcProp || (id as USize) >= arena.props.len() || depth > 64 {
+        return String.from("true")
+    }
+    let p = arena.props.at(id as USize)
+    match p.kind {
+        .BoolConst => return String.from(if p.boolVal { "true" } else { "false" })
+        .Cmp => {
+            var s = formatVcTerm(arena, p.lhsTerm, depth + 1)
+            s.pushChar(' ')
+            s.push(cmpOpText(p.cmpOp))
+            s.pushChar(' ')
+            s.push(formatVcTerm(arena, p.rhsTerm, depth + 1).view())
+            return move s
+        }
+        .Pred => return formatVcTerm(arena, p.lhsTerm, depth + 1)
+        .Not => {
+            var s = String.from("!(")
+            s.push(formatVcProp(arena, p.lhsProp, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .And => {
+            var s = String.from("(")
+            s.push(formatVcProp(arena, p.lhsProp, depth + 1).view())
+            s.push(" && ")
+            s.push(formatVcProp(arena, p.rhsProp, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Or => {
+            var s = String.from("(")
+            s.push(formatVcProp(arena, p.lhsProp, depth + 1).view())
+            s.push(" || ")
+            s.push(formatVcProp(arena, p.rhsProp, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Implies => {
+            var s = String.from("(")
+            s.push(formatVcProp(arena, p.lhsProp, depth + 1).view())
+            s.push(" ==> ")
+            s.push(formatVcProp(arena, p.rhsProp, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Iff => {
+            var s = String.from("(")
+            s.push(formatVcProp(arena, p.lhsProp, depth + 1).view())
+            s.push(" <==> ")
+            s.push(formatVcProp(arena, p.rhsProp, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .IsVariant => {
+            var s = formatVcTerm(arena, p.lhsTerm, depth + 1)
+            s.push(" is ")
+            s.push(p.variantName.view())
+            return move s
+        }
+        .Forall | .Exists => {
+            var s = String.from(if p.kind == .Exists { "exists " } else { "forall " })
+            for i in 0..p.quantBounds.len() {
+                if i != 0 { s.push(", ") }
+                let b = p.quantBounds.at(i)
+                s.push(b.varName.view())
+                if b.hasRange {
+                    s.push(" in ")
+                    s.push(formatVcTerm(arena, b.rangeLo, depth + 1).view())
+                    s.push(if b.inclusive { "..=" } else { ".." })
+                    s.push(formatVcTerm(arena, b.rangeHi, depth + 1).view())
+                } else {
+                    s.push(": Int")
+                }
+            }
+            s.push(" => ")
+            s.push(formatVcProp(arena, p.lhsProp, depth + 1).view())
+            return move s
+        }
+    }
+    return String.from("true")
+}
+
+/// Computes a deterministic 256-bit content hash for an obligation, binding
+/// spec version, verifier version, target triple, pointer width, function identity,
+/// obligation kind, assumptions, goal, and transitive trust dependencies.
+pub fun computeObligationHash(
+    arena: VcArena,
+    fnDefId: Text,
+    kind: ObligationKind,
+    targetTriple: Text,
+    ptrBits: U8,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    trustDeps: Vec<String>,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_VC_OBLIGATION_V1")
+    d.updateField(verifierEngineVersion)
+    d.updateField(targetTriple)
+    var bitsText = String.withCapacity(4)
+    bitsText.pushFormat(ptrBits)
+    d.updateField(bitsText.view())
+    d.updateField(fnDefId)
+    d.updateField(obligationKindText(kind))
+    for i in 0..assumptions.len() {
+        d.updateField(formatVcProp(arena, assumptions.at(i), 0).view())
+    }
+    d.updateField("GOAL")
+    d.updateField(formatVcProp(arena, goal, 0).view())
+    d.updateField("TRUST")
+    for i in 0..trustDeps.len() {
+        d.updateField(trustDeps.at(i).view())
+    }
+    return d.finishHex()
+}
+
+pub struct VerificationReport {
+    pub packageName: String
+    pub targetTriple: String
+    pub ptrBits: U8
+    pub solverName: String
+    pub arena: VcArena
+    pub obligations: Vec<Obligation>
+    pub trustLedger: Vec<TrustEntry>
+    pub provedCount: USize
+    pub refutedCount: USize
+    pub unknownCount: USize
+    pub eliminatedCount: USize
+    pub runtimeCheckedCount: USize
+    pub assumedCount: USize
+    pub vacuityWarnings: USize
+}
+
+pub fun emptyVerificationReport(packageName: Text, targetTriple: Text, solverName: Text) -> VerificationReport {
+    return VerificationReport {
+        packageName: String.from(packageName),
+        targetTriple: String.from(targetTriple),
+        ptrBits: ptrBitsForTriple(targetTriple),
+        solverName: String.from(solverName),
+        arena: VcArena.new(),
+        obligations: Vec::<Obligation>.withCapacity(16),
+        trustLedger: Vec::<TrustEntry>.withCapacity(8),
+        provedCount: 0,
+        refutedCount: 0,
+        unknownCount: 0,
+        eliminatedCount: 0,
+        runtimeCheckedCount: 0,
+        assumedCount: 0,
+        vacuityWarnings: 0,
+    }
+}
+
+pub fun tallyVerificationReport(mut report: VerificationReport) {
+    report.provedCount = 0
+    report.refutedCount = 0
+    report.unknownCount = 0
+    report.eliminatedCount = 0
+    report.runtimeCheckedCount = 0
+    report.assumedCount = 0
+    report.vacuityWarnings = 0
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if ob.kind == .VacuityWarning {
+            report.vacuityWarnings += 1
+        }
+        match ob.status {
+            .Proved => { report.provedCount += 1 }
+            .Refuted => { report.refutedCount += 1 }
+            .Unknown => { report.unknownCount += 1 }
+        }
+        match ob.action {
+            .Eliminated => { report.eliminatedCount += 1 }
+            .RuntimeChecked => { report.runtimeCheckedCount += 1 }
+            .Assumed => { report.assumedCount += 1 }
+            .Rejected => {}
+        }
+    }
+}
+
+pub fun formatVerificationReportJson(report: VerificationReport, files: FileTable) -> String {
+    var w = JsonTextWriter.compact(2048)
+    w.beginObject()
+    w.putU64("schemaVersion", verifierSpecVersion as U64)
+    w.putString("tool", "zeno-verify")
+    w.putString("verifierVersion", verifierEngineVersion)
+    w.putString("package", report.packageName.view())
+    w.putString("targetTriple", report.targetTriple.view())
+    w.putU64("ptrBits", report.ptrBits as U64)
+    w.putString("solver", report.solverName.view())
+
+    w.field("summary")
+    w.beginObject()
+    w.putU64("total", report.obligations.len() as U64)
+    w.putU64("proved", report.provedCount as U64)
+    w.putU64("refuted", report.refutedCount as U64)
+    w.putU64("unknown", report.unknownCount as U64)
+    w.putU64("eliminatedChecks", report.eliminatedCount as U64)
+    w.putU64("runtimeChecks", report.runtimeCheckedCount as U64)
+    w.putU64("assumed", report.assumedCount as U64)
+    w.putU64("vacuityWarnings", report.vacuityWarnings as U64)
+    w.putU64("trustEntries", report.trustLedger.len() as U64)
+    w.endObject()
+
+    w.field("obligations")
+    w.beginArray()
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        w.beginObject()
+        w.putU64("id", ob.id as U64)
+        w.putString("obligationHash", ob.contentHash.view())
+        w.putString("fnDefId", ob.fnDefId.view())
+        w.putString("function", ob.fnName.view())
+        w.putString("kind", obligationKindText(ob.kind))
+        w.putString("status", proofStatusText(ob.status))
+        w.putString("action", compileActionText(ob.action))
+        w.putString("rule", ob.rule.view())
+        w.putString("goal", ob.goalText.view())
+        if ob.pathSummary.len() > 0 {
+            w.putString("path", ob.pathSummary.view())
+        }
+        let filePath: Text = if (ob.span.file as USize) < files.len() {
+            files.path(ob.span.file)
+        } else {
+            ""
+        }
+        w.putString("file", filePath)
+        w.putU64("line", ob.span.begin.line as U64)
+        w.putU64("column", ob.span.begin.column as U64)
+        w.putStringArray("trustDeps", ob.trustDeps)
+        if ob.counterexample.len() > 0 {
+            w.putString("counterexample", ob.counterexample.view())
+        }
+        if ob.counterexampleExample.len() > 0 {
+            w.putString("counterexampleExample", ob.counterexampleExample.view())
+        }
+        w.endObject()
+    }
+    w.endArray()
+
+    w.field("trustLedger")
+    w.beginArray()
+    for i in 0..report.trustLedger.len() {
+        let te = report.trustLedger.at(i)
+        w.beginObject()
+        w.putString("kind", trustOriginKindText(te.kind))
+        w.putString("fnDefId", te.fnDefId.view())
+        w.putString("function", te.fnName.view())
+        w.putString("detail", te.detail.view())
+        let filePath: Text = if (te.span.file as USize) < files.len() {
+            files.path(te.span.file)
+        } else {
+            ""
+        }
+        w.putString("file", filePath)
+        w.putU64("line", te.span.begin.line as U64)
+        w.endObject()
+    }
+    w.endArray()
+
+    w.endObject()
+    return w.finish()
+}
+
+example vcIrHashSensitivityToTargetWidth {
+    var arena = VcArena.new()
+    let x = arena.addVar(1, 0, "x", .USize)
+    let zero = arena.addConstInt(0, .MathInt)
+    let goal = arena.addCmp(.Ge, x, zero)
+    let emptyAssump = Vec::<VcPropId>.withCapacity(0)
+    let emptyTrust = Vec::<String>.withCapacity(0)
+    let h64 = computeObligationHash(arena, "app::f", .BoundsCheck, "aarch64-apple-darwin", 64, emptyAssump, goal, emptyTrust)
+    let h32 = computeObligationHash(arena, "app::f", .BoundsCheck, "wasm32-unknown-unknown", 32, emptyAssump, goal, emptyTrust)
+    expect h64.len() == 64
+    expect h32.len() == 64
+    expect h64.view() != h32.view()
+}

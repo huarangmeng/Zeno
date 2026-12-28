@@ -9,7 +9,9 @@ use zeno.diag.{Diagnostic, FileTable}
 use zeno.driver.buildState.{discoverCheckSnapshotInputs, resolveCacheLayoutForOptions}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.hir.SourceOverlay
+use zeno.ast.{Annotation, AstArena, BlockId, noBlock}
 use zeno.parse.{ParseResult, parseSource}
+use zeno.sema.annotations.renderContractExpr
 use zeno.resolve.resolvePackage
 use zeno.session.run.{checkFixOverlays, runSourceCommand}
 use zeno.session.snapshot.loadProjectRequest
@@ -36,6 +38,137 @@ fun inFunction(parsed: ParseResult, at: USize) -> Bool {
         if item.declaration is .Function(_) && item.span.begin.byte <= at && at < item.span.end.byte { return true }
     }
     return false
+}
+
+fun planContractMigration(
+    path: Text,
+    source: String,
+    mut planned: Vec<PlannedEdit>,
+    mut overlays: Vec<SourceOverlay>,
+) -> Bool {
+    let parsed = parseSource(0, source.view())
+    if !parsed.accepted() { return false }
+    let src = source.view()
+    let hash = fingerprintText(src)
+    var localEdits = Vec::<PlannedEdit>.withCapacity(4)
+    for ii in 0..parsed.file.items.len() {
+        let itemId = parsed.file.items.at(ii)
+        if itemId >= parsed.arena.itemCount() { continue }
+        let item = parsed.arena.item(itemId)
+        match item.declaration {
+            .Function(fnDecl) => {
+                collectMigrateContractEditsForFn(
+                    path, src, hash.view(), parsed.arena, item.annotations,
+                    fnDecl.hasBody, fnDecl.body, fnDecl.span.begin.byte, mut localEdits,
+                )
+            }
+            .Impl(imp) => {
+                for mi in 0..imp.members.len() {
+                    let mem = imp.members.at(mi)
+                    match mem.kind {
+                        .Function(fnDecl) => {
+                            collectMigrateContractEditsForFn(
+                                path, src, hash.view(), parsed.arena, mem.annotations,
+                                fnDecl.hasBody, fnDecl.body, fnDecl.span.begin.byte, mut localEdits,
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if localEdits.len() == 0 { return true }
+    sortPlannedEdits(mut localEdits)
+    var candidate = String.withCapacity(src.len() + 64)
+    var cursor: USize = 0
+    for i in 0..localEdits.len() {
+        let e = localEdits.at(i)
+        if e.startByte < cursor || e.endByte > src.len() { return false }
+        candidate.push(src.slice(cursor, e.startByte))
+        candidate.push(e.replacement.view())
+        cursor = e.endByte
+        planned.push(PlannedEdit {
+            path: String.from(e.path.view()),
+            fingerprint: String.from(e.fingerprint.view()),
+            startByte: e.startByte,
+            endByte: e.endByte,
+            replacement: String.from(e.replacement.view()),
+        })
+    }
+    candidate.push(src.dropFirst(cursor))
+    overlays.push(SourceOverlay { path: String.from(path), text: move candidate })
+    return true
+}
+
+fun collectMigrateContractEditsForFn(
+    path: Text,
+    src: Text,
+    hash: Text,
+    arena: AstArena,
+    annotations: Vec<Annotation>,
+    hasBody: Bool,
+    bodyBlock: BlockId,
+    fnStartByte: USize,
+    mut out: Vec<PlannedEdit>,
+) {
+    if !hasBody || bodyBlock == noBlock || bodyBlock >= arena.blocks.len() { return }
+    let bodyStart = arena.block(bodyBlock).span.begin.byte
+    if bodyStart == 0 || bodyStart > src.len() { return }
+    // Determine line indentation of the function header.
+    var lineStart = fnStartByte
+    while lineStart > 0 && src.byteAt(lineStart - 1) != 10 { lineStart -= 1 }
+    var indent = String.withCapacity(8)
+    var pos = lineStart
+    while pos < fnStartByte && (src.byteAt(pos) == 32 || src.byteAt(pos) == 9) {
+        indent.push(src.slice(pos, pos + 1))
+        pos += 1
+    }
+    var clauses = String.withCapacity(64)
+    for ai in 0..annotations.len() {
+        let ann = annotations.at(ai)
+        let nm = ann.name.name.view()
+        if (nm != "Requires" && nm != "Ensures") || ann.arguments.len() != 1 { continue }
+        let exprText = renderContractExpr(arena, ann.arguments.at(0))
+        clauses.pushChar('\n')
+        clauses.push(indent.view())
+        clauses.push("    ")
+        clauses.push(if nm == "Requires" { "requires " } else { "ensures " })
+        clauses.push(exprText.view())
+        var delStart = ann.span.begin.byte
+        while delStart > 0 && (src.byteAt(delStart - 1) == 32 || src.byteAt(delStart - 1) == 9) {
+            delStart -= 1
+        }
+        var delEnd = ann.span.end.byte
+        while delEnd < src.len() && (src.byteAt(delEnd) == 32 || src.byteAt(delEnd) == 9) {
+            delEnd += 1
+        }
+        if delEnd < src.len() && src.byteAt(delEnd) == 13 { delEnd += 1 }
+        if delEnd < src.len() && src.byteAt(delEnd) == 10 { delEnd += 1 }
+        out.push(PlannedEdit {
+            path: String.from(path),
+            fingerprint: String.from(hash),
+            startByte: delStart,
+            endByte: delEnd,
+            replacement: String.empty(),
+        })
+    }
+    if clauses.len() == 0 { return }
+    // Insert clauses right before `{` (trimming trailing spaces before `{`).
+    var insertPos = bodyStart
+    while insertPos > 0 && (src.byteAt(insertPos - 1) == 32 || src.byteAt(insertPos - 1) == 9) {
+        insertPos -= 1
+    }
+    clauses.pushChar('\n')
+    clauses.push(indent.view())
+    out.push(PlannedEdit {
+        path: String.from(path),
+        fingerprint: String.from(hash),
+        startByte: insertPos,
+        endByte: bodyStart,
+        replacement: move clauses,
+    })
 }
 
 fun planSource(
@@ -316,7 +449,13 @@ fun collect(
             digest.updateField(source.view())
             var already = false
             for j in 0..overlays.len() { if overlays.at(j).path.view() == path { already = true } }
-            if !already && !planSource(path, source, mut planned, mut overlays) { return None }
+            if !already {
+                if options.fixMigrateContracts {
+                    if !planContractMigration(path, source, mut planned, mut overlays) { return None }
+                } else if !planSource(path, source, mut planned, mut overlays) {
+                    return None
+                }
+            }
         } else {
             let content = match readBytes(path) { Ok(value) => move value, Err(_) => return None }
             digest.updateBytesField(content.view())

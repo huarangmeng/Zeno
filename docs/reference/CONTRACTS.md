@@ -1,6 +1,6 @@
 # 注解、效果、契约与 AI 工具协议
 
-本文规定当前语言与工具的行为。面向下一阶段的两个独立设计分别是[形式化验证](FORMAL_VERIFICATION.md)（如何建立、组合和检查证明）和 [AI 友好度](AI_UNDERSTANDING.md)（如何理解任务、选择 API 与验收修改）；其中的候选语法不改变本文的接受规则。
+本文规定当前语言与工具的行为。完整的形式化验证引擎、统一验证 IR、`zeno verify`、SMT 后端与验证账本见[形式化验证](FORMAL_VERIFICATION.md)；AI 任务理解、API 发现与验收协议见 [AI 友好度](AI_UNDERSTANDING.md)。
 
 ## 1. 效果：推导事实，明示承诺
 
@@ -46,9 +46,11 @@ pub fun version(data: Bytes) -> Option<U16> {
 
 接口实现不得要求更强前置条件，不能减弱返回保证、扩大来源或增加接口禁止的效果。无法证明蕴含时要求等价的规范化条件。
 
-## 3. 行为契约
+## 3. 行为契约与形式化规格
 
-`@Requires` 和 `@Ensures` 是可终止、无副作用的布尔表达式，允许常量、已初始化参数、只读字段、比较、范围、布尔组合、`old(expr)`、`result` 与模式判断，以及：
+函数与方法优先使用签名后的裸契约子句（`requires`、`writes`、`decreases`、`ensures`），并支持结构体/枚举 `[pub] invariant`、0 字节 `spec` 幽灵字段、`while`/`for`/`loop` 上的 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、零运行时 `spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }` 与 `trust assume`（详见[形式化验证](FORMAL_VERIFICATION.md)）。历史 `@Requires` / `@Ensures` 注解在自举迁移期内仍与后置子句降级至同一统一表示，可用 `zeno check <path> --fix --migrate-contracts` 自动批量迁移。
+
+`requires`、`ensures` 与不变式是可终止、无副作用的布尔表达式，允许常量、已初始化参数、只读字段、比较、范围、布尔组合、`old(expr)`、`result`、逻辑双蕴含 `<==>`、受限量词 `forall`/`exists` 与模式判断，以及：
 
 - 调用同时标有 `@Pure`、`@NoPanic` 和 `@Total` 的函数和方法，如 `self.len()`、`text.isCharBoundary(n)`；
 - 蕴含 `a ==> b`，优先级最低且右结合；

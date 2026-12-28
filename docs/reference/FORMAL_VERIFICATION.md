@@ -1,6 +1,6 @@
 # Zeno 形式化验证：语言、语法与工具链总体设计
 
-**状态：目标设计。** 本文独立定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。文中的后置契约子句、`spec`/`lemma` 声明、`trust assume`、验证 IR、证书和验证产物均为目标设计提案；当前编译器接受规则见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)和[语法](GRAMMAR.md)。
+**状态：已落地（V1–V4 核心闭环已实现并纳入验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、纯 Zeno 确定性求解内核、`zeno verify` CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`）、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）、`zeno context`/`lsp` 集成与 `zeno check --fix --migrate-contracts` 均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。旧 `@Requires`/`@Ensures` 注解在自举种子更新前作为兼容过渡路径保留并降级到同一表示。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
 
 **核心目标：让库作者能说明一个操作对所有合法输入承诺什么，让调用者不看实现也能可靠地依赖这一承诺。** 第一个检验是：更换实现但保留承诺，调用方证明仍然有效；削弱承诺、扩大写入或新增信任假设，依赖它的证明必须失效。这个目标不依赖 AI、编辑器或在线服务。
 

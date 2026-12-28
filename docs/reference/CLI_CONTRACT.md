@@ -24,15 +24,16 @@
 检查单个 `.zn` 文件（按隔离 hosted 模块检查，适配 `tests/spec/compile-*`）或一个 Zeno 包/工作区：
 
 ```sh
-zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--json]
+zeno check <file.zn | dir> [--manifest <Zeno.toml>] [--audit-trust] [--json]
 zeno check <dir> --benchmark
 ```
 
 - 传入 `.zn` 文件时：将其视为单文件隔离模块（默认 hosted，自动挂接内建 `core`/`runtime`/`alloc`/`std`），不要求目录内存在 `Zeno.toml`。
 - 传入目录或 `--manifest` 时：按 [MANIFEST.md](MANIFEST.md) 与 [PACKAGE.md](PACKAGE.md) 加载包图，并在存在 `Zeno.api` 时执行一致性比对（不一致报 `E0312`）。
+- `--audit-trust` 在检查通过后输出该包的 Trust Ledger（汇总所有 `trust block`、`trust extern` 与 `trust assume`）。
 - `--benchmark` 递归检查包内 `benchmark/**/*.zn` 和生产源码，不加载 `tests/`，不执行用户代码。基准模块使用 `[benchmark.dependencies]`，无需入口函数。
 
-`zeno check <单文件或包> --fix [--diff] [--write] [-o <新文件>]` 对顶层函数中解析器标出的语句分隔分号提出换行替换，并在无语法阻塞时收集前端诊断中的 `machine_applicable` 编辑（如唯一可见公开声明的缺失 `use` 导入）。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。默认输出输入与原文指纹及 UTF-8 字节编辑；`--diff` 输出标准 unified diff；`--write` 在语义复核与输入指纹复核全部通过后原子写回源文件；`-o <新.zn|.json>` 发布新文件（与 `--write` 互斥）。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
+`zeno check <单文件或包> --fix [--migrate-contracts] [--diff] [--write] [-o <新文件>]` 对顶层函数中解析器标出的语句分隔分号提出换行替换，并在无语法阻塞时收集前端诊断中的 `machine_applicable` 编辑（如唯一可见公开声明的缺失 `use` 导入）；传 `--migrate-contracts` 时自动将旧 `@Requires(...)`/`@Ensures(...)` 注解批量迁移为签名后 `requires`/`ensures` 裸子句。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。默认输出输入与原文指纹及 UTF-8 字节编辑；`--diff` 输出标准 unified diff；`--write` 在语义复核与输入指纹复核全部通过后原子写回源文件；`-o <新.zn|.json>` 发布新文件（与 `--write` 互斥）。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
 
 ### 2.2 `zeno build`
 
@@ -241,7 +242,25 @@ zeno impls <path> <type-or-interface> [--deps] [--json]
 
 `zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的薄 LSP 适配层，直接复用常驻编译器前端缓存提供 `publishDiagnostics`（支持未保存覆盖层）、`hover`、`definition`、`references`、`documentSymbol` 与 `codeAction`（映射诊断 `suggestions[].edits`）。
 
-### 2.13 `zeno daemon`
+### 2.13 `zeno verify`
+
+运行统一形式化验证引擎（内置确定性纯 Zeno 线性/等价类/位掩码/中点/量词内核 + 可选外部 SMT-LIB2 求解器 + 内容寻址验证账本 + Trust Ledger）：
+
+```sh
+zeno verify <file.zn | dir> [--strict] [--audit-trust] \
+  [--solver auto|z3|cvc5|none] [--timeout-ms <N>] \
+  [--emit-ledger <file>] [--check-ledger <file>] \
+  [--emit-counterexample | --no-counterexample] \
+  [--filter <pattern>] [--manifest <Zeno.toml>] [--json]
+```
+
+- 默认 `--solver=none` 仅使用内置 100% 确定性纯 Zeno 求解内核（零外部依赖）；`--solver=auto|z3|cvc5` 仅在 `zeno verify` 中对内置内核返回 `unknown` 的义务调用外部 SMT-LIB2 求解器，绝不影响 `zeno check`/`build` 接受判定。
+- 求解超时永远保持 `unknown`，绝不误报为 `refuted`；求解器返回 `sat` 时提取具体参数反例并默认合成可重放 `example counterexample_...` 片段。
+- `--strict` 将任意剩余 `unknown` 义务视为失败（返回退出码 `1`）；默认仅当存在 `refuted` 义务或 `--check-ledger` 不匹配时返回 `1`。
+- `--emit-ledger <file>` 写出绑定目标 triple、指针位宽、验证器版本、义务内容哈希与 `trustDeps` 的验证账本 JSON；`--check-ledger <file>` 可在无外部求解器环境下离线校验账本一致性，源码/契约/目标变更导致哈希漂移时立即失败。
+- `--audit-trust` 输出该包全部 `trust-block`、`trust-extern` 与 `trust-assume` 清单；`--json` 输出 `tool: "zeno-verify"` 结构化报告。
+
+### 2.14 `zeno daemon`
 
 管理按工作区隔离的纯 Zeno 常驻编译服务 `zenod`：
 

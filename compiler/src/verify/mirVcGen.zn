@@ -1,0 +1,1674 @@
+//! Unified Verification Condition Generator (MIR/HIR/AST -> Typed VC IR).
+//!
+//! Covers V1–V3 verification obligations on a single typed `VcArena`:
+//! - V1: Bounds checks, checked arithmetic overflow, division by zero, preconditions,
+//!       postconditions, vacuity detection, separated `ProofStatus` vs `CompileAction`.
+//! - V2: Frame conditions (`writes`), cross-module summary instantiation, Trust Ledger
+//!       collection & transitive call-graph propagation.
+//! - V3: Struct/enum type invariants, loop invariants & `decreases`, recursive `spec fun`
+//!       and `@Total` SCC termination, `spec assert [by { ... }]`, `lemma fun`, ghost state.
+
+use core.char.parseI64
+use zeno.ast.{
+    Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, ContractClause, ContractClauseKind,
+    DocComment, FunctionDecl, IfExpr, LoopClause, LoopClauseKind, NodeId, PatternId, PatternKind, StatementKind, StmtId,
+    TypeId, TypeInvariant, UnaryOperator, Visibility, WriteTarget, noBlock, noNode, noPattern, noStmt, noType,
+}
+use zeno.diag.Span
+use zeno.hir.{
+    HirAnnotationKind, HirFnId, HirModule, HirPrimitiveKind, HirTrustLevel, HirTypeId,
+    HirTypeKind, ModuleId, ResolvedPackage, noHirFn, noHirType,
+}
+use zeno.manifest.zeroSpan
+use zeno.sema.annotations.{hasAnnotationKind, renderContractExpr}
+use zeno.verify.solver.{SolveOutcome, areAssumptionsContradictory, solveObligationDeterministic}
+use zeno.verify.vcIr.{
+    CompileAction, Obligation, ObligationKind, ProofStatus, TrustEntry, TrustOriginKind, VcArena,
+    VcCmpOp, VcIntWidth, VcPropId, VcQuantBound, VcTermId, VcTermKind, VerificationReport,
+    computeObligationHash, emptyVerificationReport, formatVcProp, formatVcTerm, intWidthBounds,
+    isIntegerWidth, isUnsignedWidth, noVcProp, noVcTerm, ptrBitsForTriple,
+    tallyVerificationReport,
+}
+
+struct VarBinding {
+    name: String
+    localId: U32
+    version: U32
+    width: VcIntWidth
+    termId: VcTermId
+}
+
+struct WriteRule {
+    isEmpty: Bool
+    rootName: String
+    fullPath: String
+}
+
+struct FnVerifyEnv {
+    fnDefId: String
+    fnName: String
+    isNoPanic: Bool
+    isTotal: Bool
+    isSpecOrLemma: Bool
+    targetTriple: String
+    ptrBits: U8
+    hasExplicitWrites: Bool
+    writeRules: Vec<WriteRule>
+    ensuresExprs: Vec<(NodeId, Span)>
+    decreasesExprs: Vec<(NodeId, Span)>
+    typeInvariants: Vec<(NodeId, Span)>
+    returnWidth: VcIntWidth
+    trustDeps: Vec<String>
+    nextLocalId: U32
+    nextVersion: U32
+}
+
+struct PathState {
+    bindings: Vec<VarBinding>
+    assumptions: Vec<VcPropId>
+    pathTag: String
+}
+
+fun cloneBindings(src: Vec<VarBinding>) -> Vec<VarBinding> {
+    var out = Vec::<VarBinding>.withCapacity(src.len())
+    for i in 0..src.len() {
+        let b = src.at(i)
+        out.push(VarBinding {
+            name: String.from(b.name.view()),
+            localId: b.localId,
+            version: b.version,
+            width: b.width,
+            termId: b.termId,
+        })
+    }
+    return move out
+}
+
+fun clonePropIds(src: Vec<VcPropId>) -> Vec<VcPropId> {
+    var out = Vec::<VcPropId>.withCapacity(src.len())
+    for i in 0..src.len() { out.push(src.at(i)) }
+    return move out
+}
+
+fun cloneStrings(src: Vec<String>) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(src.len())
+    for i in 0..src.len() { out.push(String.from(src.at(i).view())) }
+    return move out
+}
+
+fun clonePathState(src: PathState) -> PathState {
+    return PathState {
+        bindings: cloneBindings(src.bindings),
+        assumptions: clonePropIds(src.assumptions),
+        pathTag: String.from(src.pathTag.view()),
+    }
+}
+
+fun vcWidthForAstType(ast: AstArena, tyId: TypeId) -> VcIntWidth {
+    if tyId == noType || tyId >= ast.types.len() {
+        return .MathInt
+    }
+    match ast.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 {
+                let nm = nt.path.at(nt.path.len() - 1).name.view()
+                if nm == "Bool" { return .Bool }
+                if nm == "U8" { return .U8 }
+                if nm == "U16" { return .U16 }
+                if nm == "U32" { return .U32 }
+                if nm == "U64" { return .U64 }
+                if nm == "USize" { return .USize }
+                if nm == "I8" { return .I8 }
+                if nm == "I16" { return .I16 }
+                if nm == "I32" { return .I32 }
+                if nm == "I64" { return .I64 }
+                if nm == "ISize" { return .ISize }
+                if nm == "Int" { return .MathInt }
+            }
+        }
+        _ => {}
+    }
+    return .MathInt
+}
+
+fun vcWidthForHirType(hir: HirModule, tyId: HirTypeId) -> VcIntWidth {
+    if tyId == noHirType || (tyId as USize) >= hir.types.len() {
+        return .MathInt
+    }
+    let ty = hir.types.at(tyId as USize)
+    if ty.kind == HirTypeKind.Primitive {
+        match ty.primitive {
+            .Bool => return .Bool
+            .U8 => return .U8
+            .U16 => return .U16
+            .U32 => return .U32
+            .U64 => return .U64
+            .USize => return .USize
+            .I8 => return .I8
+            .I16 => return .I16
+            .I32 => return .I32
+            .I64 => return .I64
+            .ISize => return .ISize
+            _ => return .Opaque
+        }
+    }
+    return .Opaque
+}
+
+fun lookupBinding(bindings: Vec<VarBinding>, name: Text) -> Option<VarBinding> {
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        let b = bindings.at(i)
+        if b.name.view() == name {
+            return Some(VarBinding {
+                name: String.from(b.name.view()),
+                localId: b.localId,
+                version: b.version,
+                width: b.width,
+                termId: b.termId,
+            })
+        }
+    }
+    return None
+}
+
+fun updateBindingTerm(mut bindings: Vec<VarBinding>, name: Text, newVersion: U32, newTerm: VcTermId, width: VcIntWidth) {
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings.at(i).name.view() == name {
+            var b = bindings.atMut(i)
+            b.version = newVersion
+            b.termId = newTerm
+            return
+        }
+    }
+    let newId = U32.truncate((bindings.len() + 1) as U64)
+    bindings.push(VarBinding {
+        name: String.from(name),
+        localId: newId,
+        version: newVersion,
+        width: width,
+        termId: newTerm,
+    })
+}
+
+fun parseIntLiteralText(raw: Text) -> Option<I64> {
+    var cleaned = String.withCapacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == 95 { continue } // '_'
+        if (b >= 48 && b <= 57) || (i == 0 && b == 45) {
+            cleaned.push(raw.slice(i, i + 1))
+        } else {
+            break
+        }
+    }
+    if cleaned.len() == 0 {
+        return None
+    }
+    match parseI64(cleaned.view()) {
+        Ok(v) => return Some(v)
+        Err(_) => return None
+    }
+}
+
+fun lowerExprToVcTerm(
+    ast: AstArena,
+    nodeId: NodeId,
+    bindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 48 {
+        return noVcTerm
+    }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Literal(lit) => {
+            let raw = lit.raw.view()
+            if raw == "true" { return vc.addConstBool(true) }
+            if raw == "false" { return vc.addConstBool(false) }
+            match parseIntLiteralText(raw) {
+                Some(v) => return vc.addConstInt(v, .MathInt)
+                None => return vc.addVar(0, 0, raw, .Opaque)
+            }
+        }
+        .Name(ident) => {
+            let nm = ident.name.view()
+            if nm == "result" && resultTerm != noVcTerm {
+                return resultTerm
+            }
+            if nm == "result" {
+                return vc.addResult(.MathInt)
+            }
+            match lookupBinding(bindings, nm) {
+                Some(b) => return b.termId
+                None => return vc.addVar(0, 0, nm, .MathInt)
+            }
+        }
+        .Paren(op) => {
+            return lowerExprToVcTerm(ast, op.operand, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .Field(field) => {
+            let fullField = renderContractExpr(ast, nodeId)
+            match lookupBinding(bindings, fullField.view()) {
+                Some(b) => return b.termId
+                None => {}
+            }
+            let base = lowerExprToVcTerm(ast, field.object, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addField(base, field.name.name.view(), .MathInt)
+        }
+        .Index(idx) => {
+            let base = lowerExprToVcTerm(ast, idx.object, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let index = lowerExprToVcTerm(ast, idx.index, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addIndex(base, index, .MathInt)
+        }
+        .Call(call) => {
+            // Recognize `old(expr)` snapshot!
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Name(cIdent) => {
+                        if cIdent.name.view() == "old" && call.arguments.len() == 1 {
+                            let inner = lowerExprToVcTerm(
+                                ast, call.arguments.at(0), entryBindings, entryBindings, noVcTerm, mut vc, depth + 1,
+                            )
+                            return inner
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let calleeName = renderContractExpr(ast, call.callee)
+            var args = Vec::<VcTermId>.withCapacity(call.arguments.len())
+            for i in 0..call.arguments.len() {
+                args.push(lowerExprToVcTerm(
+                    ast, call.arguments.at(i), bindings, entryBindings, resultTerm, mut vc, depth + 1,
+                ))
+            }
+            // Methods like `.len()` and `.capacity()` return unsigned USize.
+            let width: VcIntWidth = if calleeName.view().endsWith(".len") || calleeName.view().endsWith(".capacity") {
+                .USize
+            } else {
+                .MathInt
+            }
+            // If callee is `obj.method(...)`, include lowered `obj` as first argument for congruence!
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Field(f) => {
+                        let recv = lowerExprToVcTerm(
+                            ast, f.object, bindings, entryBindings, resultTerm, mut vc, depth + 1,
+                        )
+                        var mArgs = Vec::<VcTermId>.withCapacity(args.len() + 1)
+                        mArgs.push(recv)
+                        for ai in 0..args.len() { mArgs.push(args.at(ai)) }
+                        var mName = String.from(".")
+                        mName.push(f.name.name.view())
+                        return vc.addCall(mName.view(), move mArgs, width)
+                    }
+                    _ => {}
+                }
+            }
+            return vc.addCall(calleeName.view(), move args, width)
+        }
+        .Unary(u) => {
+            let sub = lowerExprToVcTerm(ast, u.operand, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            if u.op == UnaryOperator.Negate {
+                return vc.addUnary(.Neg, sub, .MathInt)
+            }
+            return vc.addUnary(.BitNot, sub, .MathInt)
+        }
+        .Binary(b) => {
+            let l = lowerExprToVcTerm(ast, b.left, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let r = lowerExprToVcTerm(ast, b.right, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let kind: VcTermKind = match b.op {
+                .Add | .AddWrapping => .Add
+                .Subtract | .SubtractWrapping => .Sub
+                .Multiply | .MultiplyWrapping => .Mul
+                .Divide => .Div
+                .Remainder => .Mod
+                .BitAnd => .BitAnd
+                .BitOr => .BitOr
+                .BitXor => .BitXor
+                .ShiftLeft => .Shl
+                .ShiftRight => .Shr
+                _ => .Add
+            }
+            return vc.addBinary(kind, l, r, .MathInt)
+        }
+        .Cast(c) => {
+            return lowerExprToVcTerm(ast, c.operand, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .Access(a) => {
+            return lowerExprToVcTerm(ast, a.place, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        _ => {
+            let text = renderContractExpr(ast, nodeId)
+            return vc.addVar(0, 0, text.view(), .Opaque)
+        }
+    }
+}
+
+fun patternVariantName(ast: AstArena, patId: PatternId) -> String {
+    if patId == noPattern || patId >= ast.patterns.len() {
+        return String.empty()
+    }
+    match ast.patterns.at(patId).kind {
+        .Path(pp) => {
+            if pp.path.len() > 0 {
+                return String.from(pp.path.at(pp.path.len() - 1).name.view())
+            }
+        }
+        .Binding(ident) => return String.from(ident.name.view())
+        _ => {}
+    }
+    return String.empty()
+}
+
+fun lowerExprToVcProp(
+    ast: AstArena,
+    nodeId: NodeId,
+    bindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 48 {
+        return vc.addBoolProp(true)
+    }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Paren(op) => {
+            return lowerExprToVcProp(ast, op.operand, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .Literal(lit) => {
+            if lit.raw.view() == "true" { return vc.addBoolProp(true) }
+            if lit.raw.view() == "false" { return vc.addBoolProp(false) }
+            let t = lowerExprToVcTerm(ast, nodeId, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+        .Unary(u) => {
+            if u.op == UnaryOperator.LogicalNot {
+                let inner = lowerExprToVcProp(ast, u.operand, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addNot(inner)
+            }
+            let t = lowerExprToVcTerm(ast, nodeId, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+        .Binary(b) => {
+            if b.op == BinaryOperator.LogicalAnd {
+                let l = lowerExprToVcProp(ast, b.left, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcProp(ast, b.right, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.And, l, r)
+            }
+            if b.op == BinaryOperator.LogicalOr {
+                let l = lowerExprToVcProp(ast, b.left, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcProp(ast, b.right, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.Or, l, r)
+            }
+            if b.op == BinaryOperator.Implication {
+                let l = lowerExprToVcProp(ast, b.left, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcProp(ast, b.right, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.Implies, l, r)
+            }
+            if b.op == BinaryOperator.Iff {
+                let l = lowerExprToVcProp(ast, b.left, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcProp(ast, b.right, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.Iff, l, r)
+            }
+            if b.op == .Equal || b.op == .NotEqual || b.op == .Less ||
+                b.op == .LessEqual || b.op == .Greater || b.op == .GreaterEqual {
+                let l = lowerExprToVcTerm(ast, b.left, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcTerm(ast, b.right, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let cmpOp: VcCmpOp = match b.op {
+                    .Equal => .Eq
+                    .NotEqual => .Ne
+                    .Less => .Lt
+                    .LessEqual => .Le
+                    .Greater => .Gt
+                    .GreaterEqual => .Ge
+                    _ => .Eq
+                }
+                return vc.addCmp(cmpOp, l, r)
+            }
+            let t = lowerExprToVcTerm(ast, nodeId, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+        .Is(isExpr) => {
+            let t = lowerExprToVcTerm(ast, isExpr.expression, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let vName = patternVariantName(ast, isExpr.pattern)
+            return vc.addIsVariant(t, vName.view())
+        }
+        .Quantifier(q) => {
+            var qBindings = cloneBindings(bindings)
+            var bounds = Vec::<VcQuantBound>.withCapacity(q.vars.len())
+            for vi in 0..q.vars.len() {
+                let v = q.vars.at(vi)
+                let vTerm = vc.addVar(0, 0, v.name.name.view(), .MathInt)
+                updateBindingTerm(mut qBindings, v.name.name.view(), 0, vTerm, .MathInt)
+                var hasRange = false
+                var lo = noVcTerm
+                var hi = noVcTerm
+                var inclusive = false
+                if v.hasRange && v.rangeExpr != noNode && v.rangeExpr < ast.exprs.len() {
+                    match ast.exprs.at(v.rangeExpr).kind {
+                        .Binary(rb) => {
+                            if rb.op == .RangeExclusive || rb.op == .RangeInclusive {
+                                hasRange = true
+                                inclusive = rb.op == .RangeInclusive
+                                lo = lowerExprToVcTerm(ast, rb.left, qBindings, entryBindings, resultTerm, mut vc, depth + 1)
+                                hi = lowerExprToVcTerm(ast, rb.right, qBindings, entryBindings, resultTerm, mut vc, depth + 1)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                bounds.push(VcQuantBound {
+                    varName: String.from(v.name.name.view()),
+                    hasRange: hasRange,
+                    rangeLo: lo,
+                    rangeHi: hi,
+                    inclusive: inclusive,
+                    width: .MathInt,
+                })
+            }
+            let bodyProp = lowerExprToVcProp(ast, q.body, qBindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addQuant(q.isExists, move bounds, bodyProp)
+        }
+        _ => {
+            let t = lowerExprToVcTerm(ast, nodeId, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+    }
+}
+
+fun recordObligation(
+    mut report: VerificationReport,
+    env: FnVerifyEnv,
+    kind: ObligationKind,
+    span: Span,
+    pathSummary: Text,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    forceStatus: Option<ProofStatus>,
+    forceRule: Text,
+    isHard: Bool,
+) {
+    let solved = match forceStatus {
+        Some(st) => SolveOutcome { status: st, rule: String.from(forceRule) }
+        None => solveObligationDeterministic(report.arena, assumptions, goal, env.ptrBits)
+    }
+    let action: CompileAction = if solved.status == .Proved {
+        if env.trustDeps.len() > 0 && kind != .VacuityWarning { .Eliminated } else { .Eliminated }
+    } else if solved.status == .Refuted {
+        .Rejected
+    } else if isHard || env.isNoPanic {
+        .Rejected
+    } else {
+        .RuntimeChecked
+    }
+    let hash = computeObligationHash(
+        report.arena,
+        env.fnDefId.view(),
+        kind,
+        env.targetTriple.view(),
+        env.ptrBits,
+        assumptions,
+        goal,
+        env.trustDeps,
+    )
+    let goalText = formatVcProp(report.arena, goal, 0)
+    let obId = U32.truncate(report.obligations.len() as U64)
+    report.obligations.push(Obligation {
+        id: obId,
+        contentHash: move hash,
+        fnDefId: String.from(env.fnDefId.view()),
+        fnName: String.from(env.fnName.view()),
+        kind: kind,
+        span: span,
+        pathSummary: String.from(pathSummary),
+        assumptions: clonePropIds(assumptions),
+        goal: goal,
+        goalText: move goalText,
+        status: solved.status,
+        action: action,
+        rule: move solved.rule,
+        targetTriple: String.from(env.targetTriple.view()),
+        ptrBits: env.ptrBits,
+        trustDeps: cloneStrings(env.trustDeps),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+    })
+}
+
+fun rootPlaceName(ast: AstArena, nodeId: NodeId) -> String {
+    if nodeId == noNode || nodeId >= ast.exprs.len() {
+        return String.empty()
+    }
+    match ast.exprs.at(nodeId).kind {
+        .Name(id) => return String.from(id.name.view())
+        .Field(f) => return rootPlaceName(ast, f.object)
+        .Index(idx) => return rootPlaceName(ast, idx.object)
+        .Access(a) => return rootPlaceName(ast, a.place)
+        .Paren(p) => return rootPlaceName(ast, p.operand)
+        _ => return String.empty()
+    }
+}
+
+fun isLocalParamName(paramNames: Vec<String>, name: Text) -> Bool {
+    for i in 0..paramNames.len() {
+        if paramNames.at(i).view() == name {
+            return true
+        }
+    }
+    return false
+}
+
+fun writeAllowedByFrame(rules: Vec<WriteRule>, targetRoot: Text, targetFull: Text) -> Bool {
+    for i in 0..rules.len() {
+        let r = rules.at(i)
+        if r.isEmpty {
+            continue
+        }
+        if r.fullPath.view() == targetRoot || r.fullPath.view() == targetFull {
+            return true
+        }
+        if r.rootName.view() == targetRoot && targetFull.startsWith(r.fullPath.view()) {
+            return true
+        }
+        // Abstract group (e.g. `self.contents`) covers private fields of `self`.
+        if r.rootName.view() == targetRoot && r.fullPath.view().endsWith(".contents") {
+            return true
+        }
+    }
+    return false
+}
+
+fun collectAssignedVarsInBlock(ast: AstArena, blockId: BlockId, mut out: Vec<String>, depth: USize) {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 24 {
+        return
+    }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .Assignment(a) => {
+                let root = rootPlaceName(ast, a.target)
+                if root.len() > 0 {
+                    var seen = false
+                    for k in 0..out.len() {
+                        if out.at(k).view() == root.view() {
+                            seen = true
+                            break
+                        }
+                    }
+                    if !seen { out.push(move root) }
+                }
+            }
+            .While(w) => collectAssignedVarsInBlock(ast, w.body, mut out, depth + 1)
+            .For(f) => collectAssignedVarsInBlock(ast, f.body, mut out, depth + 1)
+            .Expression(op) => {
+                if op.operand != noNode && op.operand < ast.exprs.len() {
+                    match ast.exprs.at(op.operand).kind {
+                        .If(ie) => {
+                            collectAssignedVarsInBlock(ast, ie.thenBlock, mut out, depth + 1)
+                            if ie.hasElseBlock { collectAssignedVarsInBlock(ast, ie.elseBlock, mut out, depth + 1) }
+                        }
+                        .Loop(le) => collectAssignedVarsInBlock(ast, le.body, mut out, depth + 1)
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fun checkExprObligations(
+    ast: AstArena,
+    nodeId: NodeId,
+    mut env: FnVerifyEnv,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    depth: USize,
+) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 32 {
+        return
+    }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Binary(b) => {
+            checkExprObligations(ast, b.left, mut env, state, entryBindings, mut report, depth + 1)
+            checkExprObligations(ast, b.right, mut env, state, entryBindings, mut report, depth + 1)
+            // Division / remainder by zero check.
+            if b.op == .Divide || b.op == .Remainder {
+                let rhsTerm = lowerExprToVcTerm(ast, b.right, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                let zero = report.arena.addConstInt(0, .MathInt)
+                let goal = report.arena.addCmp(.Ne, rhsTerm, zero)
+                recordObligation(
+                    mut report, env, .DivisionByZero, expr.span, state.pathTag.view(),
+                    state.assumptions, goal, None, "", false,
+                )
+            }
+            // Checked integer subtraction underflow check on unsigned operands (`lhs >= rhs`).
+            if b.op == .Subtract {
+                let lhsTerm = lowerExprToVcTerm(ast, b.left, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                let rhsTerm = lowerExprToVcTerm(ast, b.right, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                if lhsTerm != noVcTerm && isUnsignedWidth(report.arena.term(lhsTerm).width) {
+                    let goal = report.arena.addCmp(.Ge, lhsTerm, rhsTerm)
+                    recordObligation(
+                        mut report, env, .ArithmeticOverflow, expr.span, state.pathTag.view(),
+                        state.assumptions, goal, None, "", false,
+                    )
+                }
+            }
+        }
+        .Index(idx) => {
+            checkExprObligations(ast, idx.object, mut env, state, entryBindings, mut report, depth + 1)
+            checkExprObligations(ast, idx.index, mut env, state, entryBindings, mut report, depth + 1)
+            let objTerm = lowerExprToVcTerm(ast, idx.object, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            let idxTerm = lowerExprToVcTerm(ast, idx.index, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            var lenArgs = Vec::<VcTermId>.withCapacity(1)
+            lenArgs.push(objTerm)
+            let lenTerm = report.arena.addCall(".len", move lenArgs, .USize)
+            let zero = report.arena.addConstInt(0, .MathInt)
+            let geZero = report.arena.addCmp(.Ge, idxTerm, zero)
+            let ltLen = report.arena.addCmp(.Lt, idxTerm, lenTerm)
+            let goal = report.arena.addPropBin(.And, geZero, ltLen)
+            recordObligation(
+                mut report, env, .BoundsCheck, expr.span, state.pathTag.view(),
+                state.assumptions, goal, None, "", false,
+            )
+        }
+        .Call(call) => {
+            for ai in 0..call.arguments.len() {
+                checkExprObligations(ast, call.arguments.at(ai), mut env, state, entryBindings, mut report, depth + 1)
+            }
+            // Check `.at(idx)` / `.atMut(idx)` bounds obligation.
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Field(f) => {
+                        let mName = f.name.name.view()
+                        if (mName == "at" || mName == "atMut") && call.arguments.len() == 1 {
+                            let argNode = call.arguments.at(0)
+                            let isNonIndexArg = if argNode < ast.exprs.len() {
+                                match ast.exprs.at(argNode).kind {
+                                    .EnumShort(_) => true
+                                    _ => renderContractExpr(ast, argNode).view().startsWith("TokenKind.")
+                                }
+                            } else {
+                                true
+                            }
+                            if !isNonIndexArg {
+                                let objTerm = lowerExprToVcTerm(
+                                    ast, f.object, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                                )
+                                let idxTerm = lowerExprToVcTerm(
+                                    ast, argNode, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                                )
+                                var lenArgs = Vec::<VcTermId>.withCapacity(1)
+                                lenArgs.push(objTerm)
+                                let lenTerm = report.arena.addCall(".len", move lenArgs, .USize)
+                                let zero = report.arena.addConstInt(0, .MathInt)
+                                let geZero = report.arena.addCmp(.Ge, idxTerm, zero)
+                                let ltLen = report.arena.addCmp(.Lt, idxTerm, lenTerm)
+                                let goal = report.arena.addPropBin(.And, geZero, ltLen)
+                                recordObligation(
+                                    mut report, env, .BoundsCheck, expr.span, state.pathTag.view(),
+                                    state.assumptions, goal, None, "", false,
+                                )
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Recursive call decreases check for functions with `decreases`.
+            if env.decreasesExprs.len() > 0 && call.callee != noNode && call.callee < ast.exprs.len() {
+                let calleeText = renderContractExpr(ast, call.callee)
+                if calleeText.view() == env.fnName.view() ||
+                    env.fnName.view().endsWith(calleeText.view()) && calleeText.len() > 0 {
+                    // Check caller's decreases expression > 0 on recursive call edge.
+                    let dExpr = env.decreasesExprs.at(0).0
+                    let dTerm = lowerExprToVcTerm(ast, dExpr, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    let zero = report.arena.addConstInt(0, .MathInt)
+                    let goal = report.arena.addCmp(.Gt, dTerm, zero)
+                    recordObligation(
+                        mut report, env, .RecursionDecreases, expr.span, state.pathTag.view(),
+                        state.assumptions, goal, None, "", true,
+                    )
+                }
+            }
+        }
+        .TrustBlock(blk) => {
+            report.trustLedger.push(TrustEntry {
+                kind: .TrustBlock,
+                fnDefId: String.from(env.fnDefId.view()),
+                fnName: String.from(env.fnName.view()),
+                detail: String.from("trust {{ ... }}"),
+                span: expr.span,
+            })
+            let _ = blk
+        }
+        .Paren(op) => checkExprObligations(ast, op.operand, mut env, state, entryBindings, mut report, depth + 1)
+        _ => {}
+    }
+}
+
+fun verifyReturnExit(
+    ast: AstArena,
+    returnExpr: NodeId,
+    retSpan: Span,
+    env: FnVerifyEnv,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+) {
+    let resTerm = if returnExpr != noNode {
+        lowerExprToVcTerm(ast, returnExpr, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+    } else {
+        report.arena.addResult(env.returnWidth)
+    }
+    var exitBindings = cloneBindings(state.bindings)
+    var exitAssumptions = clonePropIds(state.assumptions)
+    // If returning a struct literal (constructor), bind `self.<field>` to each field value
+    // so struct `invariant self.<field> ...` is verified directly against constructor outputs.
+    if returnExpr != noNode && returnExpr < ast.exprs.len() {
+        match ast.exprs.at(returnExpr).kind {
+            .StructLiteral(recLit) => {
+                for fi in 0..recLit.entries.len() {
+                    let fld = recLit.entries.at(fi)
+                    if !fld.hasValue { continue }
+                    let fTerm = lowerExprToVcTerm(
+                        ast, fld.value, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                    )
+                    if fTerm != noVcTerm {
+                        var selfField = String.from("self.")
+                        selfField.push(fld.key.name.name.view())
+                        let fw = report.arena.term(fTerm).width
+                        updateBindingTerm(mut exitBindings, selfField.view(), 0, fTerm, fw)
+                        var resField = String.from("result.")
+                        resField.push(fld.key.name.name.view())
+                        updateBindingTerm(mut exitBindings, resField.view(), 0, fTerm, fw)
+                    }
+                }
+            }
+            .Name(ident) => {
+                let n = ident.name.view()
+                if n == "None" {
+                    exitAssumptions.push(report.arena.addIsVariant(resTerm, "None"))
+                }
+            }
+            .Call(call) => {
+                let cn = renderContractExpr(ast, call.callee)
+                if cn.view() == "Some" || cn.view() == "Ok" || cn.view() == "Err" {
+                    exitAssumptions.push(report.arena.addIsVariant(resTerm, cn.view()))
+                }
+            }
+            _ => {}
+        }
+    }
+    // Check all `ensures` clauses on this exit path.
+    for ei in 0..env.ensuresExprs.len() {
+        let pair = env.ensuresExprs.at(ei)
+        let goal = lowerExprToVcProp(ast, pair.0, exitBindings, entryBindings, resTerm, mut report.arena, 0)
+        recordObligation(
+            mut report, env, .Postcondition, retSpan, state.pathTag.view(),
+            exitAssumptions, goal, None, "", true,
+        )
+    }
+    // Check type representation invariants on return exit.
+    for ti in 0..env.typeInvariants.len() {
+        let pair = env.typeInvariants.at(ti)
+        let goal = lowerExprToVcProp(ast, pair.0, exitBindings, entryBindings, resTerm, mut report.arena, 0)
+        recordObligation(
+            mut report, env, .TypeInvariantExit, retSpan, state.pathTag.view(),
+            exitAssumptions, goal, None, "", true,
+        )
+    }
+}
+
+/// Walks an `if / else if / else` chain, returning all continuing `PathState`s (bounded to 16).
+fun verifyIfExpr(
+    ast: AstArena,
+    ifExpr: IfExpr,
+    paramNames: Vec<String>,
+    mut env: FnVerifyEnv,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    mut outStates: Vec<PathState>,
+    depth: USize,
+) {
+    if depth > 24 || outStates.len() >= 16 {
+        return
+    }
+    checkExprObligations(ast, ifExpr.condition, mut env, state, entryBindings, mut report, 0)
+    let condProp = lowerExprToVcProp(ast, ifExpr.condition, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+    let notCond = report.arena.addNot(condProp)
+
+    var thenState = clonePathState(state)
+    thenState.assumptions.push(condProp)
+    var thenExits = Vec::<PathState>.withCapacity(2)
+    verifyBlockMulti(ast, ifExpr.thenBlock, paramNames, mut env, move thenState, entryBindings, mut report, mut thenExits, depth + 1)
+    for ti in 0..thenExits.len() {
+        if outStates.len() < 16 {
+            outStates.push(clonePathState(thenExits.at(ti)))
+        }
+    }
+
+    var elseState = clonePathState(state)
+    elseState.assumptions.push(notCond)
+    if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+        var elseExits = Vec::<PathState>.withCapacity(2)
+        verifyBlockMulti(ast, ifExpr.elseBlock, paramNames, mut env, move elseState, entryBindings, mut report, mut elseExits, depth + 1)
+        for ei in 0..elseExits.len() {
+            if outStates.len() < 16 {
+                outStates.push(clonePathState(elseExits.at(ei)))
+            }
+        }
+    } else if ifExpr.hasElseIf && ifExpr.elseIf != noNode && ifExpr.elseIf < ast.exprs.len() {
+        match ast.exprs.at(ifExpr.elseIf).kind {
+            .If(nestedIf) => {
+                verifyIfExpr(
+                    ast, nestedIf, paramNames, mut env, move elseState, entryBindings, mut report, mut outStates, depth + 1,
+                )
+            }
+            _ => {
+                checkExprObligations(ast, ifExpr.elseIf, mut env, elseState, entryBindings, mut report, 0)
+                if outStates.len() < 16 {
+                    outStates.push(move elseState)
+                }
+            }
+        }
+    } else {
+        if outStates.len() < 16 {
+            outStates.push(move elseState)
+        }
+    }
+}
+
+/// Multi-path block verifier: walks statements across live path states (capped at 16).
+fun verifyBlockMulti(
+    ast: AstArena,
+    blockId: BlockId,
+    paramNames: Vec<String>,
+    mut env: FnVerifyEnv,
+    initState: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    mut outStates: Vec<PathState>,
+    depth: USize,
+) {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 24 {
+        outStates.push(clonePathState(initState))
+        return
+    }
+    var active = Vec::<PathState>.withCapacity(2)
+    active.push(clonePathState(initState))
+    let blk = ast.block(blockId)
+    for si in 0..blk.statements.len() {
+        if active.len() == 0 {
+            return
+        }
+        let stId = blk.statements.at(si)
+        let st = ast.statement(stId)
+        var nextActive = Vec::<PathState>.withCapacity(active.len())
+        for ai in 0..active.len() {
+            var cur = clonePathState(active.at(ai))
+            var isIfStmt = false
+            match st.kind {
+                .Expression(op) => {
+                    if op.operand != noNode && op.operand < ast.exprs.len() {
+                        match ast.exprs.at(op.operand).kind {
+                            .If(ifExpr) => {
+                                isIfStmt = true
+                                verifyIfExpr(
+                                    ast, ifExpr, paramNames, mut env, cur, entryBindings, mut report, mut nextActive, depth + 1,
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !isIfStmt {
+                let cont = verifySingleStmt(
+                    ast, stId, paramNames, mut env, mut cur, entryBindings, mut report, depth,
+                )
+                if cont && nextActive.len() < 16 {
+                    nextActive.push(move cur)
+                }
+            }
+        }
+        active = move nextActive
+    }
+    for ai in 0..active.len() {
+        if outStates.len() < 16 {
+            outStates.push(clonePathState(active.at(ai)))
+        }
+    }
+}
+
+/// Walks a statement block generating typed VCs along all control-flow paths.
+/// Returns `true` if control can fall through past the end of the block.
+fun verifyBlock(
+    ast: AstArena,
+    blockId: BlockId,
+    paramNames: Vec<String>,
+    mut env: FnVerifyEnv,
+    mut state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    depth: USize,
+) -> Bool {
+    var exits = Vec::<PathState>.withCapacity(2)
+    verifyBlockMulti(ast, blockId, paramNames, mut env, clonePathState(state), entryBindings, mut report, mut exits, depth)
+    if exits.len() == 0 {
+        return false
+    }
+    state = clonePathState(exits.at(0))
+    return true
+}
+
+fun verifySingleStmt(
+    ast: AstArena,
+    stId: StmtId,
+    paramNames: Vec<String>,
+    mut env: FnVerifyEnv,
+    mut state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    depth: USize,
+) -> Bool {
+    let st = ast.statement(stId)
+    match st.kind {
+            .Binding(binding) => {
+                if binding.hasInitializer && binding.initializer != noNode {
+                    if !binding.isSpec {
+                        checkExprObligations(ast, binding.initializer, mut env, state, entryBindings, mut report, 0)
+                    }
+                    match ast.patterns.at(binding.pattern as USize).kind {
+                        .Binding(ident) => {
+                            let initTerm = lowerExprToVcTerm(
+                                ast, binding.initializer, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                            )
+                            var w = if binding.hasType { vcWidthForAstType(ast, binding.typeId) } else { VcIntWidth.MathInt }
+                            if w == .MathInt && initTerm != noVcTerm {
+                                w = report.arena.term(initTerm).width
+                            }
+                            env.nextVersion += 1
+                            let varTerm = report.arena.addVar(env.nextLocalId, env.nextVersion, ident.name.view(), w)
+                            env.nextLocalId += 1
+                            updateBindingTerm(mut state.bindings, ident.name.view(), env.nextVersion, varTerm, w)
+                            if initTerm != noVcTerm {
+                                state.assumptions.push(report.arena.addCmp(.Eq, varTerm, initTerm))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Assignment(assign) => {
+                checkExprObligations(ast, assign.value, mut env, state, entryBindings, mut report, 0)
+                let targetRoot = rootPlaceName(ast, assign.target)
+                let targetFull = renderContractExpr(ast, assign.target)
+                // V2 Frame check: if `writes` is declared and target is a parameter, verify it is allowed!
+                if env.hasExplicitWrites && isLocalParamName(paramNames, targetRoot.view()) {
+                    let allowed = writeAllowedByFrame(env.writeRules, targetRoot.view(), targetFull.view())
+                    let frameGoal = report.arena.addBoolProp(allowed)
+                    let forceSt: Option<ProofStatus> = if allowed { Some(.Proved) } else { Some(.Refuted) }
+                    let ruleName: Text = if allowed { "writes-frame-allowed" } else { "writes-frame-violation" }
+                    recordObligation(
+                        mut report, env, .FrameWrite, st.span, targetFull.view(),
+                        state.assumptions, frameGoal, forceSt, ruleName, true,
+                    )
+                }
+                // Update SSA binding for assigned variable or field path (`self.count`).
+                if targetFull.len() > 0 {
+                    let isFieldPath = targetFull.view() != targetRoot.view()
+                    let bindKey: Text = if isFieldPath { targetFull.view() } else { targetRoot.view() }
+                    let oldTerm: VcTermId = match lookupBinding(state.bindings, bindKey) {
+                        Some(ob) => ob.termId
+                        None => lowerExprToVcTerm(
+                            ast, assign.target, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                        )
+                    }
+                    let width: VcIntWidth = if oldTerm != noVcTerm {
+                        report.arena.term(oldTerm).width
+                    } else {
+                        .MathInt
+                    }
+                    let valTerm = lowerExprToVcTerm(
+                        ast, assign.value, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                    )
+                    let rhsTerm: VcTermId = if assign.op == AssignOperator.Assign {
+                        valTerm
+                    } else if assign.op == .Add || assign.op == .AddWrapping {
+                        if oldTerm != noVcTerm {
+                            report.arena.addBinary(.Add, oldTerm, valTerm, width)
+                        } else {
+                            valTerm
+                        }
+                    } else if assign.op == .Subtract || assign.op == .SubtractWrapping {
+                        if oldTerm != noVcTerm {
+                            report.arena.addBinary(.Sub, oldTerm, valTerm, width)
+                        } else {
+                            valTerm
+                        }
+                    } else {
+                        valTerm
+                    }
+                    env.nextVersion += 1
+                    let newVar = report.arena.addVar(0, env.nextVersion, bindKey, width)
+                    updateBindingTerm(mut state.bindings, bindKey, env.nextVersion, newVar, width)
+                    if rhsTerm != noVcTerm {
+                        state.assumptions.push(report.arena.addCmp(.Eq, newVar, rhsTerm))
+                    }
+                }
+            }
+            .Return(ret) => {
+                if ret.hasValue && ret.value != noNode {
+                    checkExprObligations(ast, ret.value, mut env, state, entryBindings, mut report, 0)
+                }
+                verifyReturnExit(
+                    ast,
+                    if ret.hasValue { ret.value } else { noNode },
+                    st.span,
+                    env,
+                    state,
+                    entryBindings,
+                    mut report,
+                )
+                return false
+            }
+            .SpecAssert(sa) => {
+                var assertState = clonePathState(state)
+                if sa.hasByBlock && sa.byBlock != noBlock {
+                    // If outer goal is `forall`, bind quantifier variables in the `by` block scope.
+                    if sa.expr != noNode && sa.expr < ast.exprs.len() {
+                        match ast.exprs.at(sa.expr).kind {
+                            .Quantifier(q) => {
+                                for qi in 0..q.vars.len() {
+                                    let qv = q.vars.at(qi)
+                                    let qTerm = report.arena.addVar(0, 0, qv.name.name.view(), .MathInt)
+                                    updateBindingTerm(mut assertState.bindings, qv.name.name.view(), 0, qTerm, .MathInt)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = verifyBlock(ast, sa.byBlock, paramNames, mut env, mut assertState, entryBindings, mut report, depth + 1)
+                }
+                let goal = lowerExprToVcProp(ast, sa.expr, assertState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                recordObligation(
+                    mut report, env, .StaticAssert, st.span, state.pathTag.view(),
+                    assertState.assumptions, goal, None, "", true,
+                )
+                // Add asserted proposition to outer path facts without leaking `by`-block internals.
+                state.assumptions.push(goal)
+            }
+            .TrustAssume(ta) => {
+                let assumedProp = lowerExprToVcProp(ast, ta.expr, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                state.assumptions.push(assumedProp)
+                let detail = renderContractExpr(ast, ta.expr)
+                report.trustLedger.push(TrustEntry {
+                    kind: .TrustAssume,
+                    fnDefId: String.from(env.fnDefId.view()),
+                    fnName: String.from(env.fnName.view()),
+                    detail: move detail,
+                    span: st.span,
+                })
+            }
+            .SpecBlock(sb) => {
+                let _ = verifyBlock(ast, sb.block, paramNames, mut env, mut state, entryBindings, mut report, depth + 1)
+            }
+            .While(w) => {
+                checkExprObligations(ast, w.condition, mut env, state, entryBindings, mut report, 0)
+                // 1) Loop invariant initialization on entry.
+                var invExprs = Vec::<(NodeId, Span)>.withCapacity(w.clauses.len())
+                var decExprs = Vec::<(NodeId, Span)>.withCapacity(1)
+                for ci in 0..w.clauses.len() {
+                    let cl = w.clauses.at(ci)
+                    if cl.kind == LoopClauseKind.Invariant {
+                        invExprs.push((cl.expr, cl.span))
+                        let initGoal = lowerExprToVcProp(ast, cl.expr, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        recordObligation(
+                            mut report, env, .LoopInvariantInit, cl.span, "while-init",
+                            state.assumptions, initGoal, None, "", true,
+                        )
+                    } else if cl.kind == LoopClauseKind.Decreases && cl.decreasesList.len() > 0 {
+                        decExprs.push((cl.decreasesList.at(0), cl.span))
+                    }
+                }
+                // 2) Havoc variables assigned in the loop body to fresh SSA versions.
+                var modified = Vec::<String>.withCapacity(4)
+                collectAssignedVarsInBlock(ast, w.body, mut modified, 0)
+                var bodyState = clonePathState(state)
+                for mi in 0..modified.len() {
+                    let mName = modified.at(mi).view()
+                    let oldW = match lookupBinding(bodyState.bindings, mName) {
+                        Some(b) => b.width
+                        None => VcIntWidth.MathInt
+                    }
+                    env.nextVersion += 1
+                    let freshV = report.arena.addVar(0, env.nextVersion, mName, oldW)
+                    updateBindingTerm(mut bodyState.bindings, mName, env.nextVersion, freshV, oldW)
+                }
+                // Assume invariants + loop condition at start of arbitrary iteration.
+                for ii in 0..invExprs.len() {
+                    let invProp = lowerExprToVcProp(ast, invExprs.at(ii).0, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    bodyState.assumptions.push(invProp)
+                }
+                let condProp = lowerExprToVcProp(ast, w.condition, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                bodyState.assumptions.push(condProp)
+                // Capture entry decreases term and verify non-negativity (`D >= 0`).
+                var entryDecTerm = noVcTerm
+                var decSpan = st.span
+                if decExprs.len() > 0 {
+                    entryDecTerm = lowerExprToVcTerm(ast, decExprs.at(0).0, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    decSpan = decExprs.at(0).1
+                    let zero = report.arena.addConstInt(0, .MathInt)
+                    let nonNegGoal = report.arena.addCmp(.Ge, entryDecTerm, zero)
+                    recordObligation(
+                        mut report, env, .LoopDecreasesNonNeg, decSpan, "while-decreases-nonneg",
+                        bodyState.assumptions, nonNegGoal, None, "", true,
+                    )
+                }
+                var bodyExits = Vec::<PathState>.withCapacity(4)
+                verifyBlockMulti(
+                    ast, w.body, paramNames, mut env, move bodyState, entryBindings, mut report, mut bodyExits, depth + 1,
+                )
+                // 3) Check invariant preservation & strict decrease on EVERY continuing loop back-edge.
+                for bi in 0..bodyExits.len() {
+                    let exitSt = bodyExits.at(bi)
+                    for ii in 0..invExprs.len() {
+                        let presGoal = lowerExprToVcProp(ast, invExprs.at(ii).0, exitSt.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        recordObligation(
+                            mut report, env, .LoopInvariantPreservation, invExprs.at(ii).1, "while-preserve",
+                            exitSt.assumptions, presGoal, None, "", true,
+                        )
+                    }
+                    if decExprs.len() > 0 && entryDecTerm != noVcTerm {
+                        let exitDecTerm = lowerExprToVcTerm(ast, decExprs.at(0).0, exitSt.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        let strictGoal = report.arena.addCmp(.Lt, exitDecTerm, entryDecTerm)
+                        recordObligation(
+                            mut report, env, .LoopDecreasesStrict, decSpan, "while-decreases-strict",
+                            exitSt.assumptions, strictGoal, None, "", true,
+                        )
+                    }
+                }
+                // 4) After loop exit: havoc modified vars + assume invariants + `!cond`.
+                for mi in 0..modified.len() {
+                    let mName = modified.at(mi).view()
+                    let oldW = match lookupBinding(state.bindings, mName) {
+                        Some(b) => b.width
+                        None => VcIntWidth.MathInt
+                    }
+                    env.nextVersion += 1
+                    let postV = report.arena.addVar(0, env.nextVersion, mName, oldW)
+                    updateBindingTerm(mut state.bindings, mName, env.nextVersion, postV, oldW)
+                }
+                for ii in 0..invExprs.len() {
+                    let postInv = lowerExprToVcProp(ast, invExprs.at(ii).0, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    state.assumptions.push(postInv)
+                }
+                let exitCond = lowerExprToVcProp(ast, w.condition, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                state.assumptions.push(report.arena.addNot(exitCond))
+            }
+            .For(f) => {
+                checkExprObligations(ast, f.iterable, mut env, state, entryBindings, mut report, 0)
+                var bodyState = clonePathState(state)
+                // Synthesize range bounds `a <= i && i < b` for `for i in a..b`.
+                if f.pattern != noPattern && (f.pattern as USize) < ast.patterns.len() {
+                    match ast.patterns.at(f.pattern as USize).kind {
+                        .Binding(ident) => {
+                            env.nextVersion += 1
+                            let iterVar = report.arena.addVar(0, env.nextVersion, ident.name.view(), .USize)
+                            updateBindingTerm(mut bodyState.bindings, ident.name.view(), env.nextVersion, iterVar, .USize)
+                            if f.iterable != noNode && f.iterable < ast.exprs.len() {
+                                match ast.exprs.at(f.iterable).kind {
+                                    .Binary(rb) => {
+                                        if rb.op == .RangeExclusive || rb.op == .RangeInclusive {
+                                            let lo = lowerExprToVcTerm(ast, rb.left, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                            let hi = lowerExprToVcTerm(ast, rb.right, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                            bodyState.assumptions.push(report.arena.addCmp(.Ge, iterVar, lo))
+                                            bodyState.assumptions.push(report.arena.addCmp(
+                                                if rb.op == .RangeInclusive { VcCmpOp.Le } else { VcCmpOp.Lt },
+                                                iterVar, hi,
+                                            ))
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for ci in 0..f.clauses.len() {
+                    let cl = f.clauses.at(ci)
+                    if cl.kind == LoopClauseKind.Invariant {
+                        let invGoal = lowerExprToVcProp(ast, cl.expr, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        recordObligation(
+                            mut report, env, .LoopInvariantInit, cl.span, "for-invariant",
+                            bodyState.assumptions, invGoal, None, "", true,
+                        )
+                        bodyState.assumptions.push(invGoal)
+                    }
+                }
+                let _ = verifyBlock(ast, f.body, paramNames, mut env, mut bodyState, entryBindings, mut report, depth + 1)
+            }
+            .Expression(op) => {
+                if op.operand != noNode && op.operand < ast.exprs.len() {
+                    checkExprObligations(ast, op.operand, mut env, state, entryBindings, mut report, 0)
+                }
+            }
+            _ => {}
+        }
+    return true
+}
+
+fun buildWriteRules(ast: AstArena, clauses: Vec<ContractClause>) -> (Bool, Vec<WriteRule>) {
+    var hasWrites = false
+    var rules = Vec::<WriteRule>.withCapacity(2)
+    for ci in 0..clauses.len() {
+        let cl = clauses.at(ci)
+        if cl.kind == ContractClauseKind.Writes {
+            hasWrites = true
+            for wi in 0..cl.writes.len() {
+                let wt = cl.writes.at(wi)
+                if wt.isEmpty {
+                    rules.push(WriteRule {
+                        isEmpty: true,
+                        rootName: String.empty(),
+                        fullPath: String.from("()"),
+                    })
+                } else {
+                    rules.push(WriteRule {
+                        isEmpty: false,
+                        rootName: rootPlaceName(ast, wt.place),
+                        fullPath: renderContractExpr(ast, wt.place),
+                    })
+                }
+            }
+        }
+    }
+    return (hasWrites, move rules)
+}
+
+fun verifySingleFunction(
+    ast: AstArena,
+    hir: HirModule,
+    fnDecl: FunctionDecl,
+    annotations: Vec<Annotation>,
+    fnDefId: Text,
+    fnName: Text,
+    ownerInvariants: Vec<TypeInvariant>,
+    mut report: VerificationReport,
+) {
+    var isNoPanic = false
+    var isTotal = false
+    var requiresExprs = Vec::<(NodeId, Span)>.withCapacity(2)
+    var ensuresExprs = Vec::<(NodeId, Span)>.withCapacity(2)
+    var decreasesExprs = Vec::<(NodeId, Span)>.withCapacity(1)
+    for ai in 0..annotations.len() {
+        let ann = annotations.at(ai)
+        let nm = ann.name.name.view()
+        if nm == "NoPanic" { isNoPanic = true }
+        else if nm == "Total" { isTotal = true }
+        else if nm == "Requires" && ann.arguments.len() == 1 {
+            requiresExprs.push((ann.arguments.at(0), ann.span))
+        } else if nm == "Ensures" && ann.arguments.len() == 1 {
+            ensuresExprs.push((ann.arguments.at(0), ann.span))
+        }
+    }
+    for ci in 0..fnDecl.contracts.len() {
+        let cl = fnDecl.contracts.at(ci)
+        if cl.kind == .Requires { requiresExprs.push((cl.expr, cl.span)) }
+        else if cl.kind == .Ensures { ensuresExprs.push((cl.expr, cl.span)) }
+        else if cl.kind == .Decreases && cl.decreasesList.len() > 0 {
+            decreasesExprs.push((cl.decreasesList.at(0), cl.span))
+        }
+    }
+    let (hasWrites, writeRules) = buildWriteRules(ast, fnDecl.contracts)
+    var invPairs = Vec::<(NodeId, Span)>.withCapacity(ownerInvariants.len())
+    for ii in 0..ownerInvariants.len() {
+        invPairs.push((ownerInvariants.at(ii).expr, ownerInvariants.at(ii).span))
+    }
+
+    // Look up matching HirFunction for parameter types & trust level.
+    var hirFnId = noHirFn
+    for fi in 0..hir.functions.len() {
+        if hir.functions.at(fi).qualifiedName.view() == fnName ||
+            hir.functions.at(fi).defId.view() == fnDefId {
+            hirFnId = U32.truncate(fi as U64)
+            break
+        }
+    }
+
+    var paramNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+    var entryBindings = Vec::<VarBinding>.withCapacity(fnDecl.signature.parameters.len())
+    var returnWidth = VcIntWidth.MathInt
+    var trustDeps = Vec::<String>.withCapacity(0)
+    if hirFnId != noHirFn {
+        let hf = hir.function(hirFnId)
+        returnWidth = vcWidthForHirType(hir, hf.returnType)
+        if hf.trustLevel != HirTrustLevel.Safe {
+            trustDeps.push(String.from(hf.qualifiedName.view()))
+        }
+    }
+    for pi in 0..fnDecl.signature.parameters.len() {
+        let p = fnDecl.signature.parameters.at(pi)
+        let pName: Text = if p.isSelf { "self" } else { p.name.name.view() }
+        paramNames.push(String.from(pName))
+        var pWidth = VcIntWidth.MathInt
+        if hirFnId != noHirFn && pi < hir.function(hirFnId).params.len() {
+            pWidth = vcWidthForHirType(hir, hir.function(hirFnId).params.at(pi).typeId)
+        }
+        if pWidth == .MathInt || pWidth == .Opaque {
+            pWidth = vcWidthForAstType(ast, p.typeId)
+        }
+        let termId = report.arena.addVar(U32.truncate((pi + 1) as U64), 0, pName, pWidth)
+        entryBindings.push(VarBinding {
+            name: String.from(pName),
+            localId: U32.truncate((pi + 1) as U64),
+            version: 0,
+            width: pWidth,
+            termId: termId,
+        })
+    }
+
+    var env = FnVerifyEnv {
+        fnDefId: String.from(fnDefId),
+        fnName: String.from(fnName),
+        isNoPanic: isNoPanic,
+        isTotal: isTotal,
+        isSpecOrLemma: fnDecl.isSpec || fnDecl.isLemma,
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        hasExplicitWrites: hasWrites,
+        writeRules: move writeRules,
+        ensuresExprs: move ensuresExprs,
+        decreasesExprs: move decreasesExprs,
+        typeInvariants: move invPairs,
+        returnWidth: returnWidth,
+        trustDeps: move trustDeps,
+        nextLocalId: U32.truncate((fnDecl.signature.parameters.len() + 1) as U64),
+        nextVersion: 1,
+    }
+
+    // Build entry assumptions from `requires` + `ownerInvariants` (on methods taking `self`).
+    var state = PathState {
+        bindings: cloneBindings(entryBindings),
+        assumptions: Vec::<VcPropId>.withCapacity(requiresExprs.len() + ownerInvariants.len()),
+        pathTag: String.from("entry"),
+    }
+    for ri in 0..requiresExprs.len() {
+        let prop = lowerExprToVcProp(ast, requiresExprs.at(ri).0, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+        state.assumptions.push(prop)
+    }
+    if fnDecl.signature.parameters.len() > 0 && fnDecl.signature.parameters.at(0).isSelf {
+        for ti in 0..ownerInvariants.len() {
+            let prop = lowerExprToVcProp(ast, ownerInvariants.at(ti).expr, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            state.assumptions.push(prop)
+        }
+    }
+
+    // V1 Vacuity detection: warn if `requires` themselves are contradictory!
+    if requiresExprs.len() >= 2 && areAssumptionsContradictory(report.arena, state.assumptions, env.ptrBits) {
+        let vacGoal = report.arena.addBoolProp(false)
+        recordObligation(
+            mut report, env, .VacuityWarning, fnDecl.span, "contradictory-requires",
+            state.assumptions, vacGoal, Some(.Refuted), "vacuous-precondition", false,
+        )
+    }
+
+    if !fnDecl.hasBody || fnDecl.body == noBlock {
+        return
+    }
+
+    // V3: Recursive `spec fun` must provide `decreases` for logical soundness!
+    if fnDecl.isSpec && env.decreasesExprs.len() == 0 && blockContainsSelfCall(ast, fnDecl.body, fnDecl.signature.name.name.view(), 0) {
+        let goal = report.arena.addBoolProp(false)
+        recordObligation(
+            mut report, env, .RecursionDecreases, fnDecl.span, "unguarded-recursive-spec",
+            state.assumptions, goal, Some(.Refuted), "recursive-spec-missing-decreases", true,
+        )
+    }
+
+    // Walk function body across all control-flow paths.
+    var fnExits = Vec::<PathState>.withCapacity(4)
+    verifyBlockMulti(
+        ast, fnDecl.body, paramNames, mut env, move state, entryBindings, mut report, mut fnExits, 0,
+    )
+    if env.ensuresExprs.len() > 0 || env.typeInvariants.len() > 0 {
+        for fi in 0..fnExits.len() {
+            verifyReturnExit(ast, noNode, fnDecl.span, env, fnExits.at(fi), entryBindings, mut report)
+        }
+    }
+}
+
+fun blockContainsSelfCall(ast: AstArena, blockId: BlockId, fnName: Text, depth: USize) -> Bool {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 16 { return false }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .Return(r) => {
+                if r.hasValue && exprContainsSelfCall(ast, r.value, fnName, depth + 1) { return true }
+            }
+            .Expression(op) => {
+                if exprContainsSelfCall(ast, op.operand, fnName, depth + 1) { return true }
+            }
+            .Binding(b) => {
+                if b.hasInitializer && exprContainsSelfCall(ast, b.initializer, fnName, depth + 1) { return true }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fun exprContainsSelfCall(ast: AstArena, nodeId: NodeId, fnName: Text, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 24 { return false }
+    match ast.exprs.at(nodeId).kind {
+        .Call(c) => {
+            if renderContractExpr(ast, c.callee).view() == fnName { return true }
+            for i in 0..c.arguments.len() {
+                if exprContainsSelfCall(ast, c.arguments.at(i), fnName, depth + 1) { return true }
+            }
+        }
+        .Binary(b) => {
+            return exprContainsSelfCall(ast, b.left, fnName, depth + 1) ||
+                exprContainsSelfCall(ast, b.right, fnName, depth + 1)
+        }
+        .If(ie) => {
+            if exprContainsSelfCall(ast, ie.condition, fnName, depth + 1) { return true }
+            if blockContainsSelfCall(ast, ie.thenBlock, fnName, depth + 1) { return true }
+            if ie.hasElseBlock && blockContainsSelfCall(ast, ie.elseBlock, fnName, depth + 1) { return true }
+            if ie.hasElseIf && exprContainsSelfCall(ast, ie.elseIf, fnName, depth + 1) { return true }
+        }
+        .Paren(op) => return exprContainsSelfCall(ast, op.operand, fnName, depth + 1)
+        _ => {}
+    }
+    return false
+}
+
+/// Runs the unified deterministic verification pass over all root-package modules in `package`.
+pub fun verifyResolvedPackage(
+    package: ResolvedPackage,
+    hir: HirModule,
+    targetTriple: Text,
+    filterPattern: Text,
+) -> VerificationReport {
+    var report = emptyVerificationReport(package.rootPackage.view(), targetTriple, "builtin-deterministic")
+    for mi in 0..package.modules.len() {
+        let module = package.modules.at(mi)
+        if !module.parsed || module.osExcluded || module.arena.items.len() == 0 ||
+            module.packageName.view() != package.rootPackage.view() {
+            continue
+        }
+        let arena = module.arena
+        // Collect struct/enum type invariants by type name in this module.
+        var recordInvNames = Vec::<String>.withCapacity(8)
+        var recordInvs = Vec::<Vec<TypeInvariant>>.withCapacity(8)
+        for ii in 0..module.ast.items.len() {
+            let item = arena.item(module.ast.items.at(ii))
+            match item.declaration {
+                .Record(rec) => {
+                    if rec.invariants.len() > 0 {
+                        recordInvNames.push(String.from(rec.name.name.view()))
+                        var cp = Vec::<TypeInvariant>.withCapacity(rec.invariants.len())
+                        for k in 0..rec.invariants.len() {
+                            let inv = rec.invariants.at(k)
+                            cp.push(TypeInvariant {
+                                docs: Vec::<DocComment>.withCapacity(0),
+                                visibility: inv.visibility,
+                                expr: inv.expr,
+                                span: inv.span,
+                            })
+                        }
+                        recordInvs.push(move cp)
+                    }
+                }
+                .Enum(en) => {
+                    if en.invariants.len() > 0 {
+                        recordInvNames.push(String.from(en.name.name.view()))
+                        var cp = Vec::<TypeInvariant>.withCapacity(en.invariants.len())
+                        for k in 0..en.invariants.len() {
+                            let inv = en.invariants.at(k)
+                            cp.push(TypeInvariant {
+                                docs: Vec::<DocComment>.withCapacity(0),
+                                visibility: inv.visibility,
+                                expr: inv.expr,
+                                span: inv.span,
+                            })
+                        }
+                        recordInvs.push(move cp)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for ii in 0..module.ast.items.len() {
+            let item = arena.item(module.ast.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    var qName = String.from(module.modulePath.view())
+                    qName.pushChar('.')
+                    qName.push(fnDecl.signature.name.name.view())
+                    if filterPattern.len() > 0 && !qName.view().contains(filterPattern) {
+                        continue
+                    }
+                    verifySingleFunction(
+                        arena, hir, fnDecl, item.annotations, qName.view(), qName.view(),
+                        Vec::<TypeInvariant>.withCapacity(0), mut report,
+                    )
+                }
+                .Foreign(foreign) => {
+                    var qName = String.from(module.modulePath.view())
+                    qName.pushChar('.')
+                    qName.push(foreign.signature.name.name.view())
+                    report.trustLedger.push(TrustEntry {
+                        kind: .TrustExtern,
+                        fnDefId: String.from(qName.view()),
+                        fnName: String.from(qName.view()),
+                        detail: String.from(foreign.symbol.view()),
+                        span: foreign.span,
+                    })
+                }
+                .Impl(imp) => {
+                    var targetName = String.empty()
+                    if imp.targetType != noType && imp.targetType < arena.types.len() {
+                        match arena.typeNode(imp.targetType).kind {
+                            .Named(nt) => {
+                                if nt.path.len() > 0 {
+                                    targetName = String.from(nt.path.at(nt.path.len() - 1).name.view())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    var matchedInvs = Vec::<TypeInvariant>.withCapacity(0)
+                    for ri in 0..recordInvNames.len() {
+                        if recordInvNames.at(ri).view() == targetName.view() {
+                            for k in 0..recordInvs.at(ri).len() {
+                                let inv = recordInvs.at(ri).at(k)
+                                matchedInvs.push(TypeInvariant {
+                                    docs: Vec::<DocComment>.withCapacity(0),
+                                    visibility: inv.visibility,
+                                    expr: inv.expr,
+                                    span: inv.span,
+                                })
+                            }
+                            break
+                        }
+                    }
+                    for memIdx in 0..imp.members.len() {
+                        let mem = imp.members.at(memIdx)
+                        match mem.kind {
+                            .Function(fnDecl) => {
+                                var qName = String.from(module.modulePath.view())
+                                qName.pushChar('.')
+                                if targetName.len() > 0 {
+                                    qName.push(targetName.view())
+                                    qName.pushChar('.')
+                                }
+                                qName.push(fnDecl.signature.name.name.view())
+                                if filterPattern.len() > 0 && !qName.view().contains(filterPattern) {
+                                    continue
+                                }
+                                var returnsSelfType = false
+                                if fnDecl.signature.hasReturnType && fnDecl.signature.returnType.hasType &&
+                                    fnDecl.signature.returnType.typeId != noType &&
+                                    fnDecl.signature.returnType.typeId < arena.types.len() {
+                                    match arena.typeNode(fnDecl.signature.returnType.typeId).kind {
+                                        .Named(retNt) => {
+                                            if retNt.path.len() > 0 {
+                                                let rn = retNt.path.at(retNt.path.len() - 1).name.view()
+                                                if rn == "Self" || rn == targetName.view() {
+                                                    returnsSelfType = true
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let takesSelf = fnDecl.signature.parameters.len() > 0 &&
+                                    fnDecl.signature.parameters.at(0).isSelf
+                                var invCopy = Vec::<TypeInvariant>.withCapacity(matchedInvs.len())
+                                if takesSelf || returnsSelfType {
+                                    for k in 0..matchedInvs.len() {
+                                        let inv = matchedInvs.at(k)
+                                        invCopy.push(TypeInvariant {
+                                            docs: Vec::<DocComment>.withCapacity(0),
+                                            visibility: inv.visibility,
+                                            expr: inv.expr,
+                                            span: inv.span,
+                                        })
+                                    }
+                                }
+                                verifySingleFunction(
+                                    arena, hir, fnDecl, mem.annotations, qName.view(), qName.view(),
+                                    move invCopy, mut report,
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tallyVerificationReport(mut report)
+    return move report
+}
