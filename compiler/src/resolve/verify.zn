@@ -12,7 +12,7 @@ use zeno.ast.{
     RecordDecl, SourceFile, StmtId, StringLiteralExpr, StructLiteralExpr, TypeAliasDecl, TypeId, Visibility,
     noBlock, noNode, noPattern, noStmt, noType,
 }
-use zeno.diag.{Diagnostic, Span, makeError}
+use zeno.diag.{Diagnostic, DiagnosticEdit, Position, Span, makeError, makeSpan}
 use zeno.hir.{
     ModuleScope, ResolvedImpl, ResolvedSymbol, ResolvedSymbolKind, ScopeBinding, SymbolId,
     noModule, noSymbol,
@@ -34,6 +34,50 @@ pub struct NamedSpan {
     pub name: String
     pub span: Span
 }
+fun asciiEditDistance(a: Text, b: Text) -> USize {
+    let alen = a.len()
+    let blen = b.len()
+    if alen == 0 { return blen }
+    if blen == 0 { return alen }
+    if alen > 48 || blen > 48 { return 99 }
+    let diff = if alen > blen { alen - blen } else { blen - alen }
+    if diff > 2 { return 99 }
+    var prev = Vec::<USize>.withCapacity(blen + 1)
+    var curr = Vec::<USize>.withCapacity(blen + 1)
+    for j in 0..(blen + 1) {
+        prev.push(j)
+        curr.push(0)
+    }
+    for i in 1..(alen + 1) {
+        let _ = curr.replaceAt(0, i)
+        let ca = a.byteAt(i - 1)
+        for j in 1..(blen + 1) {
+            let cost: USize = if ca == b.byteAt(j - 1) { 0 } else { 1 }
+            let del = prev.at(j) + 1
+            let ins = curr.at(j - 1) + 1
+            let sub = prev.at(j - 1) + cost
+            var best = del
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            let _ = curr.replaceAt(j, best)
+        }
+        for j in 0..(blen + 1) {
+            let _ = prev.replaceAt(j, curr.at(j))
+        }
+    }
+    return prev.at(blen)
+}
+
+fun computeImportInsertSpan(source: SourceFile) -> Span {
+    let pos = Position { byte: 0, line: 1, column: 1 }
+    if source.uses.len() > 0 {
+        let firstUse = source.uses.at(0).span
+        let insert = Position { byte: firstUse.begin.byte, line: firstUse.begin.line, column: firstUse.begin.column }
+        return makeSpan(source.file, insert, insert)
+    }
+    return makeSpan(source.file, pos, pos)
+}
+
 pub fun ncIsPrimitiveName(name: Text) -> Bool {
     return name == "Bool" || name == "Char" || name == "I8" || name == "I16" ||
         name == "I32" || name == "I64" || name == "ISize" || name == "U8" ||
@@ -215,13 +259,79 @@ pub fun ncNameRef(
             message.push("'")
             var diagnostic = makeError(.UndefinedName, message.view(), "frontend", "name", identifier.span)
             diagnostic.setPackageIfEmpty(state.packageName.view())
+            var matchedImports = Vec::<String>.withCapacity(4)
             for i in 0..tables.symbols.len() {
                 let candidate = tables.symbols.at(i)
-                if candidate.kind == .Function && candidate.name.view() == nameText &&
-                    candidate.packageName.view() == state.packageName.view() && candidate.visibility == .Public {
-                    var label = String.from("possible import: ")
-                    label.push(candidate.qualifiedName.view())
-                    diagnostic.addLabel(candidate.span, label.view())
+                if candidate.moduleId != state.moduleId &&
+                    candidate.name.view() == nameText &&
+                    candidate.packageName.view() == state.packageName.view() &&
+                    candidate.visibility == .Public &&
+                    !candidate.hasMemberIndex &&
+                    candidate.kind != .Module && candidate.kind != .Composition {
+                    if candidate.kind == .Function {
+                        var label = String.from("possible import: ")
+                        label.push(candidate.qualifiedName.view())
+                        diagnostic.addLabel(candidate.span, label.view())
+                    }
+                    matchedImports.push(String.from(candidate.qualifiedName.view()))
+                }
+            }
+            if matchedImports.len() == 1 {
+                let importPath = matchedImports.at(0).view()
+                var action = String.from("Import '")
+                action.push(importPath)
+                action.pushChar('\'')
+                var rep = String.from("use ")
+                rep.push(importPath)
+                rep.pushChar('\n')
+                var edits = Vec::<DiagnosticEdit>.withCapacity(1)
+                edits.push(DiagnosticEdit { span: state.importInsertSpan, replacement: move rep })
+                diagnostic.addSuggestion("machine_applicable", action.view(), message.view(), move edits)
+            } else if matchedImports.len() > 1 {
+                var action = String.from("Multiple public declarations match '")
+                action.push(nameText)
+                action.push("'; choose the intended import after checking signatures.")
+                diagnostic.addSuggestion("needs_review", action.view(), message.view(), Vec::<DiagnosticEdit>.withCapacity(0))
+            } else if nameText.len() >= 3 {
+                var bestName = String.empty()
+                var bestDist: USize = 3
+                var tieCount: USize = 0
+                for si in 0..state.scopes.len() {
+                    let scope = state.scopes.at(si)
+                    for vi in 0..scope.len() {
+                        let cand = scope.at(vi).view()
+                        let dist = asciiEditDistance(nameText, cand)
+                        if dist < bestDist {
+                            bestDist = dist
+                            bestName = String.from(cand)
+                            tieCount = 1
+                        } else if dist == bestDist && cand != bestName.view() {
+                            tieCount += 1
+                        }
+                    }
+                }
+                if state.moduleId < tables.moduleScopes.len() {
+                    let mscope = tables.moduleScopes.at(state.moduleId)
+                    for bi in 0..mscope.bindings.len() {
+                        let b = mscope.bindings.at(bi)
+                        let cand = tables.interners.resolveSymbol(b.localNameId)
+                        let dist = asciiEditDistance(nameText, cand)
+                        if dist < bestDist {
+                            bestDist = dist
+                            bestName = String.from(cand)
+                            tieCount = 1
+                        } else if dist == bestDist && cand != bestName.view() {
+                            tieCount += 1
+                        }
+                    }
+                }
+                if bestDist <= 2 && tieCount == 1 && bestName.len() > 0 {
+                    var action = String.from("Did you mean '")
+                    action.push(bestName.view())
+                    action.push("'?")
+                    var edits = Vec::<DiagnosticEdit>.withCapacity(1)
+                    edits.push(DiagnosticEdit { span: identifier.span, replacement: move bestName })
+                    diagnostic.addSuggestion("maybe_incorrect", action.view(), message.view(), move edits)
                 }
             }
             diagnostics.push(move diagnostic)
@@ -1589,15 +1699,16 @@ fun runVerifyChunkJob(job: VerifyChunkJob) -> Vec<Diagnostic> {
     var localDiags = Vec::<Diagnostic>.withCapacity(4)
     for i in 0..job.indices.len() {
         let moduleId = job.indices.at(i)
+        let arena = job.modules.value.at(moduleId).module.arena
+        let source = job.modules.value.at(moduleId).module.ast
         var state = NameState {
             moduleId: moduleId,
             modulePath: String.from(job.modules.at(moduleId).module.modulePath.view()),
             packageName: String.from(job.modules.at(moduleId).module.packageName.view()),
+            importInsertSpan: computeImportInsertSpan(source),
             genericParams: Vec::<String>.withCapacity(4),
             scopes: Vec::<Vec<String>>.withCapacity(4),
         }
-        let arena = job.modules.value.at(moduleId).module.arena
-        let source = job.modules.value.at(moduleId).module.ast
         ncModule(job.tables.value, mut localDiags, mut state, arena, source)
     }
     return move localDiags
@@ -1723,15 +1834,16 @@ pub fun validateAllModules(
             }
             for pi in spawnedEnd..pendingIds.len() {
                 let mId = pendingIds.at(pi)
+                let arena = modules.at(mId).module.arena
+                let source = modules.at(mId).module.ast
                 var state = NameState {
                     moduleId: mId,
                     modulePath: String.from(modules.at(mId).module.modulePath.view()),
                     packageName: String.from(modules.at(mId).module.packageName.view()),
+                    importInsertSpan: computeImportInsertSpan(source),
                     genericParams: Vec::<String>.withCapacity(4),
                     scopes: Vec::<Vec<String>>.withCapacity(4),
                 }
-                let arena = modules.at(mId).module.arena
-                let source = modules.at(mId).module.ast
                 ncModule(tables, mut diagnostics, mut state, arena, source)
             }
             return VerifyModulesResult {
@@ -1745,15 +1857,16 @@ pub fun validateAllModules(
     }
     for pi in 0..pendingIds.len() {
         let mId = pendingIds.at(pi)
+        let arena = modules.at(mId).module.arena
+        let source = modules.at(mId).module.ast
         var state = NameState {
             moduleId: mId,
             modulePath: String.from(modules.at(mId).module.modulePath.view()),
             packageName: String.from(modules.at(mId).module.packageName.view()),
+            importInsertSpan: computeImportInsertSpan(source),
             genericParams: Vec::<String>.withCapacity(4),
             scopes: Vec::<Vec<String>>.withCapacity(4),
         }
-        let arena = modules.at(mId).module.arena
-        let source = modules.at(mId).module.ast
         ncModule(tables, mut diagnostics, mut state, arena, source)
     }
     return VerifyModulesResult {

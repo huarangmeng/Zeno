@@ -1,7 +1,6 @@
 //! Preview CLI command orchestration and snapshot comparison.
 
 use alloc.json.JsonTextWriter
-use std.io.println
 use std.process.Command
 use std.temp.TempDir
 use zeno.behavior.{
@@ -22,6 +21,7 @@ use zeno.cli.options.{
     appendDiagnostics,
     cloneFileTable,
     cloneCliOptions,
+    emitLineCaptured,
     formatPublicApi,
     readTextFile,
     usageError,
@@ -69,6 +69,7 @@ use zeno.cli.previewRunner.{
     appendTestsJson,
     decodeOutputText,
     emitRejected,
+    emitRejectedCaptured,
     extractFailedExpectLine,
     previewArtifactOverlapsOverlays,
     previewEffectiveProfile,
@@ -90,9 +91,111 @@ fun commandLine(command: Command) -> Option<String> {
     }
 }
 
+fun moduleHashForPath(modules: Vec<ModuleSnapshotInfo>, modulePath: Text) -> Option<String> {
+    for i in 0..modules.len() {
+        if modules.at(i).modulePath.view() == modulePath {
+            return Some(String.from(modules.at(i).sourceHash.view()))
+        }
+    }
+    return None
+}
+
+struct TaskBaseInfo {
+    valid: Bool
+    snapshotId: String
+    modules: Vec<ModuleSnapshotInfo>
+}
+
+fun loadTaskBaseSnapshot(options: CliOptions) -> TaskBaseInfo {
+    var empty = TaskBaseInfo {
+        valid: false,
+        snapshotId: String.empty(),
+        modules: Vec::<ModuleSnapshotInfo>.withCapacity(0),
+    }
+    if options.taskBase.len() == 0 {
+        return move empty
+    }
+    var taskDir = String.from(options.taskBase.view())
+    var scratch: Option<TempDir> = None
+    if !pathIsDirectory(taskDir.view()) {
+        var verify = Command.new("git")
+        verify.currentDir(options.input.view())
+        verify.args(["rev-parse", "--verify", "--end-of-options"].view())
+        var rev = String.from(options.taskBase.view())
+        rev.push("^{{commit}}")
+        verify.arg(rev.view())
+        let commit = match commandLine(verify) { Some(v) => move v, None => return move empty }
+        var root = Command.new("git")
+        root.currentDir(options.input.view())
+        root.args(["rev-parse", "--show-toplevel"].view())
+        let repository = match commandLine(root) { Some(v) => move v, None => return move empty }
+        var relative = Command.new("git")
+        relative.currentDir(options.input.view())
+        relative.args(["rev-parse", "--show-prefix"].view())
+        let prefix = match commandLine(relative) { Some(v) => move v, None => return move empty }
+        let temp = match TempDir.create("zeno-task-base") { Ok(v) => move v, Err(_) => return move empty }
+        let checkout = pathJoin(temp.path(), "repo")
+        var copy = Command.new("git")
+        copy.args(["clone", "--local", "--shared", "--no-checkout", "--no-tags", "--"].view())
+        copy.arg(repository.view())
+        copy.arg(checkout.view())
+        if commandLine(copy).isNone() { return move empty }
+        var select = Command.new("git")
+        select.currentDir(checkout.view())
+        select.args(["-c", "advice.detachedHead=false", "checkout", "--detach"].view())
+        select.arg(commit.view())
+        if commandLine(select).isNone() { return move empty }
+        taskDir = pathJoin(checkout.view(), prefix.view())
+        scratch = Some(move temp)
+    }
+    if !pathIsDirectory(taskDir.view()) { return move empty }
+    var tbOpts = cloneCliOptions(options)
+    tbOpts.input = move taskDir
+    var diags = Vec::<Diagnostic>.withCapacity(2)
+    var files = FileTable.new()
+    var req = match loadProjectRequest(tbOpts, "preview", mut diags, mut files) {
+        Some(v) => move v
+        None => return move empty,
+    }
+    req.includeExamples = true
+    req.includeTests = true
+    let resolved = resolvePackage(req)
+    let _ = move scratch
+    if !resolved.hasPackage { return move empty }
+    let resolvedPkg = resolved.package
+    let snap = snapshotIdForInput(resolvedPkg, tbOpts)
+    var mods = Vec::<ModuleSnapshotInfo>.withCapacity(resolvedPkg.modules.len())
+    for i in 0..resolvedPkg.modules.len() {
+        let m = resolvedPkg.modules.at(i)
+        mods.push(ModuleSnapshotInfo {
+            modulePath: String.from(m.modulePath.view()),
+            filePath: String.from(m.filePath.view()),
+            displayPath: String.from(m.displayPath.view()),
+            sourceHash: String.from(m.sourceHash.view()),
+        })
+    }
+    return TaskBaseInfo {
+        valid: true,
+        snapshotId: move snap,
+        modules: move mods,
+    }
+}
+
 pub fun runPreviewCommand(options: CliOptions) -> I32 {
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    return runPreviewCaptured(options, false, mut unusedOut, mut unusedErr)
+}
+
+pub fun runPreviewCaptured(
+    options: CliOptions,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
+    let _ = outStderr
     if options.against.len() == 0 || pathIsDirectory(options.against.view()) {
-        return compareSnapshots(options, "")
+        return compareSnapshots(options, "", captureOutput, mut outStdout)
     }
     if options.hasEdits || !options.hasInput || !pathIsDirectory(options.input.view()) || options.hasManifest {
         return usageError("--against requires a package directory and a baseline revision or directory")
@@ -105,43 +208,43 @@ pub fun runPreviewCommand(options: CliOptions) -> I32 {
     verify.arg(revision.view())
     let commit = match commandLine(verify) {
         Some(value) => move value,
-        None => return emitRejected(options.format, "", "cannot resolve Git baseline commit"),
+        None => return emitRejectedCaptured(options.format, "", "cannot resolve Git baseline commit", captureOutput, mut outStdout),
     }
     var root = Command.new("git")
     root.currentDir(options.input.view())
     root.args(["rev-parse", "--show-toplevel"].view())
     let repository = match commandLine(root) {
         Some(value) => move value,
-        None => return emitRejected(options.format, "", "cannot resolve Git worktree"),
+        None => return emitRejectedCaptured(options.format, "", "cannot resolve Git worktree", captureOutput, mut outStdout),
     }
     var relative = Command.new("git")
     relative.currentDir(options.input.view())
     relative.args(["rev-parse", "--show-prefix"].view())
     let prefix = match commandLine(relative) {
         Some(value) => move value,
-        None => return emitRejected(options.format, "", "cannot locate package in Git worktree"),
+        None => return emitRejectedCaptured(options.format, "", "cannot locate package in Git worktree", captureOutput, mut outStdout),
     }
     let temp = match TempDir.create("zeno-against") {
         Ok(value) => move value,
-        Err(_) => return emitRejected(options.format, "", "cannot create isolated baseline directory"),
+        Err(_) => return emitRejectedCaptured(options.format, "", "cannot create isolated baseline directory", captureOutput, mut outStdout),
     }
     let checkout = pathJoin(temp.path(), "repo")
     var copy = Command.new("git")
     copy.args(["clone", "--local", "--shared", "--no-checkout", "--no-tags", "--"].view())
     copy.arg(repository.view())
     copy.arg(checkout.view())
-    if commandLine(copy).isNone() { return emitRejected(options.format, "", "cannot open local Git baseline") }
+    if commandLine(copy).isNone() { return emitRejectedCaptured(options.format, "", "cannot open local Git baseline", captureOutput, mut outStdout) }
     var select = Command.new("git")
     select.currentDir(checkout.view())
     select.args(["-c", "advice.detachedHead=false", "checkout", "--detach"].view())
     select.arg(commit.view())
-    if commandLine(select).isNone() { return emitRejected(options.format, "", "cannot materialize Git baseline") }
+    if commandLine(select).isNone() { return emitRejectedCaptured(options.format, "", "cannot materialize Git baseline", captureOutput, mut outStdout) }
     var compared = cloneCliOptions(options)
     compared.against = pathJoin(checkout.view(), prefix.view())
-    return compareSnapshots(compared, commit.view())
+    return compareSnapshots(compared, commit.view(), captureOutput, mut outStdout)
 }
 
-fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
+fun compareSnapshots(options: CliOptions, revision: Text, captureOutput: Bool, mut outStdout: String) -> I32 {
     if !options.hasInput {
         return usageError("preview requires an input path")
     }
@@ -165,7 +268,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
     }
     let doc = parseEditsDocument(editsText.view())
     if !doc.valid {
-        return emitRejected(format, "", doc.error.view())
+        return emitRejectedCaptured(format, "", doc.error.view(), captureOutput, mut outStdout)
     }
     // Base load + resolve.
     var projectDiagnostics = Vec::<Diagnostic>.withCapacity(4)
@@ -176,7 +279,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             request = move value
         }
         None => {
-            return emitRejected(format, "", "cannot load project manifest")
+            return emitRejectedCaptured(format, "", "cannot load project manifest", captureOutput, mut outStdout)
         }
     }
     request.includeExamples = true
@@ -216,13 +319,13 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
     appendDiagnostics(mut baseDiagnostics, projectDiagnostics)
     appendDiagnostics(mut baseDiagnostics, baseResolved.diagnostics)
     if !baseResolved.hasPackage {
-        return emitRejected(format, "", "cannot resolve base package")
+        return emitRejectedCaptured(format, "", "cannot resolve base package", captureOutput, mut outStdout)
     }
     var basePackage = move baseResolved.package
     let baseFiles = cloneFileTable(basePackage.files)
     let baseSnapshotId = snapshotIdForInput(basePackage, baseline)
     if doc.hasBase && doc.baseSnapshotId.view() != baseSnapshotId.view() {
-        return emitRejected(format, baseSnapshotId.view(), "stale baseSnapshotId; source changed since the edit was prepared")
+        return emitRejectedCaptured(format, baseSnapshotId.view(), "stale baseSnapshotId; source changed since the edit was prepared", captureOutput, mut outStdout)
     }
     var baseModules = Vec::<ModuleSnapshotInfo>.withCapacity(basePackage.modules.len())
     for i in 0..basePackage.modules.len() {
@@ -236,7 +339,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
     }
     var applyResult = buildOverlays(options, baseModules, doc.edits)
     if !applyResult.ok {
-        return emitRejected(format, baseSnapshotId.view(), applyResult.error.view())
+        return emitRejectedCaptured(format, baseSnapshotId.view(), applyResult.error.view(), captureOutput, mut outStdout)
     }
     // Base sema.
     var baseOptions = defaultSemaOptions()
@@ -260,7 +363,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             candRequest = move value
         }
         None => {
-            return emitRejected(format, baseSnapshotId.view(), "cannot load project manifest for candidate")
+            return emitRejectedCaptured(format, baseSnapshotId.view(), "cannot load project manifest for candidate", captureOutput, mut outStdout)
         }
     }
     candRequest.includeExamples = true
@@ -354,9 +457,9 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             out.field("diagnostics")
             appendDiagnosticsJson(mut out, candDiagnostics, candidateFiles)
             out.endObject()
-            println(out.finish().view())
+            emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
         } else {
-            println("candidate failed to resolve")
+            emitLineCaptured(captureOutput, mut outStdout, "candidate failed to resolve")
         }
         return 1
     }
@@ -644,9 +747,44 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
         out.putString("candidateSnapshotId", candSnapshotId.view())
         out.putStringArray("changedModules", changedModulePaths)
         if comparing {
+            let taskInfo = loadTaskBaseSnapshot(options)
+            var candModuleInfos = Vec::<ModuleSnapshotInfo>.withCapacity(candPackage.modules.len())
+            for ci in 0..candPackage.modules.len() {
+                let cm = candPackage.modules.at(ci)
+                candModuleInfos.push(ModuleSnapshotInfo {
+                    modulePath: String.from(cm.modulePath.view()),
+                    filePath: String.from(cm.filePath.view()),
+                    displayPath: String.from(cm.displayPath.view()),
+                    sourceHash: String.from(cm.sourceHash.view()),
+                })
+            }
+            var taskChanged = Vec::<String>.withCapacity(4)
+            var preExistingChanged = Vec::<String>.withCapacity(4)
+            var mixedChanged = Vec::<String>.withCapacity(4)
+            if taskInfo.valid {
+                for ci in 0..changedModulePaths.len() {
+                    let mp = changedModulePaths.at(ci).view()
+                    let bHash = moduleHashForPath(baseModules, mp).unwrapOr(String.empty())
+                    let tHash = moduleHashForPath(taskInfo.modules, mp).unwrapOr(String.empty())
+                    let cHash = moduleHashForPath(candModuleInfos, mp).unwrapOr(String.empty())
+                    if tHash.view() == cHash.view() && bHash.view() != tHash.view() {
+                        preExistingChanged.push(String.from(mp))
+                    } else if bHash.view() == tHash.view() && tHash.view() != cHash.view() {
+                        taskChanged.push(String.from(mp))
+                    } else {
+                        mixedChanged.push(String.from(mp))
+                    }
+                }
+            }
             out.field("workspace")
             out.beginObject()
-            out.putString("attribution", "unknown")
+            out.putString("attribution", if taskInfo.valid { "task_separated" } else { "unknown" })
+            if taskInfo.valid {
+                out.putString("taskBaseSnapshotId", taskInfo.snapshotId.view())
+                out.putStringArray("taskChangedModules", taskChanged)
+                out.putStringArray("preExistingChangedModules", preExistingChanged)
+                out.putStringArray("mixedChangedModules", mixedChanged)
+            }
             out.putString("externalCallers", "unknown")
             out.field("blackBoxTests")
             out.beginArray()
@@ -738,11 +876,11 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
         out.field("diagnostics")
         appendDiagnosticsJson(mut out, candDiagnostics, candFiles)
         out.endObject()
-        println(out.finish().view())
+        emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
     } else {
         var summaryLine = String.from("preview: ")
         summaryLine.push(if finalOk { "ok" } else { "failed" })
-        println(summaryLine.view())
+        emitLineCaptured(captureOutput, mut outStdout, summaryLine.view())
         for i in 0..apiChanges.len() {
             var line = String.from("api change: ")
             line.push(apiChanges.at(i).symbol.view())
@@ -750,7 +888,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             line.push(apiChanges.at(i).change.view())
             line.push("] ")
             line.push(apiChanges.at(i).fields.view())
-            println(line.view())
+            emitLineCaptured(captureOutput, mut outStdout, line.view())
         }
         for i in 0..impact.affected.len() {
             var line = String.from("affected: ")
@@ -758,7 +896,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             line.push(" (")
             line.push(impact.affected.at(i).reason.view())
             line.pushChar(')')
-            println(line.view())
+            emitLineCaptured(captureOutput, mut outStdout, line.view())
         }
         for i in 0..impact.tests.len() {
             var line = String.from("test: ")
@@ -768,7 +906,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             line.push(" (")
             line.push(impact.tests.at(i).reason.view())
             line.pushChar(')')
-            println(line.view())
+            emitLineCaptured(captureOutput, mut outStdout, line.view())
         }
         for i in 0..contractFindings.len() {
             var line = String.from("contracts: ")
@@ -779,10 +917,10 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             if contractFindings.at(i).blocking {
                 line.push(" blocking")
             }
-            println(line.view())
+            emitLineCaptured(captureOutput, mut outStdout, line.view())
         }
         if !behaviorDiff.ok {
-            println("behavior: baseline example assertions changed or removed")
+            emitLineCaptured(captureOutput, mut outStdout, "behavior: baseline example assertions changed or removed")
         }
         for i in 0..behaviorFailures.len() {
             var line = String.from("behavior failure: ")
@@ -791,7 +929,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             line.push(behaviorFailures.at(i).kind.view())
             line.push("] ")
             line.push(behaviorFailures.at(i).detail.view())
-            println(line.view())
+            emitLineCaptured(captureOutput, mut outStdout, line.view())
         }
         for i in 0..differentialOutput.differences.len() {
             let item = differentialOutput.differences.at(i)
@@ -806,7 +944,7 @@ fun compareSnapshots(options: CliOptions, revision: Text) -> I32 {
             line.push(" [")
             line.push(item.kind.view())
             line.pushChar(']')
-            println(line.view())
+            emitLineCaptured(captureOutput, mut outStdout, line.view())
         }
     }
     return exitCode

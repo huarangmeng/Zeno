@@ -137,7 +137,7 @@ pub fun relay(mut out: dyn Writer, data: Bytes) -> Result<USize, WriteError> {
 
 ## 6. 字符串插值
 
-直接调用自动派生的 `Debug.debug` 目前报告 `E9008`；基础类型和显式 `Debug` 实现可直接调用。
+基础类型、显式 `Debug` 实现以及 `@Derive(Debug)` 派生的结构体和枚举均可直接调用 `Debug.debug`（仅在无法解析 `FormatSink.writeText` 或无对应 `Debug` 实现时报告 `E9008`）。
 
 ```zeno
 use std.io

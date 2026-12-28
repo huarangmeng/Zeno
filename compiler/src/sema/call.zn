@@ -4,20 +4,20 @@
 
 use core.mem.replace
 use zeno.ast.{AccessMode, AstArena, NodeId, noNode}
-use zeno.diag.Span
+use zeno.diag.{DiagnosticEdit, DiagnosticLabel, Span, makeSpan}
 use zeno.hir.{
     HirAbi, HirAccessMode, HirExprKind, HirFnId, HirGenericArg, HirTypeId, HirTypeKind, HirViewKind, ResolvedPackage,
     addEffect, effectAllocates, effectAsync, effectForeignCall, effectMayBlock, effectMayPanic,
     effectNone, effectWritesMemory, noHirDecl, noHirFn, noHirLocal, noHirType
 }
 use zeno.sema.annotations.hasAnnotationKind
-use zeno.sema.borrow.{activeViewConflict, checkPackedBorrow}
+use zeno.sema.borrow.{activeViewConflict, checkPackedBorrow, collectLaterNameUseSpans}
 use zeno.sema.locals.{ctxAddDirectEffect, ctxFindLocal, ctxGetLocal}
 use zeno.sema.ownership.ctxFindLocalById
 use zeno.sema.state.{BodyContext, ExprResult, FnMeta, InferBinding, SemaState}
 use zeno.sema.support.{
     cExternCallEffects, cloneHirAccessModes, cloneInferBindings, effectBitsFromBound, externalEffectsForName, mayBoundBits, mergeEffectBits,
-    semaError
+    semaError, semaErrorWithSuggestion
 }
 use zeno.sema.typeBounds.checkGenericBoundRequirements
 use zeno.sema.typeInfer.{lookupInferBinding, unifyHirTypes}
@@ -68,13 +68,77 @@ pub fun checkCallArgument(
                 "view", argResult.span)
         }
         if isLocalNameArg(arena, ctx, argNode) && !isExplicitMoveArg(arena, argNode) {
-            semaError(
-                mut state,
-                .MissingMove,
-                "non-copy argument must be moved explicitly with 'move'",
-                "ownership",
-                argResult.span,
-            )
+            var isBorrowedParam = false
+            var hasLaterUse = false
+            var labels = Vec::<DiagnosticLabel>.withCapacity(2)
+            if argResult.placeLocal != noHirLocal {
+                match ctxFindLocalById(ctx, argResult.placeLocal) {
+                    Some(ref) => {
+                        let binding = ctxGetLocal(ctx, ref)
+                        if binding.isParam && binding.access == .Read {
+                            isBorrowedParam = true
+                            labels.push(DiagnosticLabel {
+                                span: binding.span,
+                                message: String.from("parameter is read-only borrowed here"),
+                            })
+                        } else {
+                            let later = collectLaterNameUseSpans(
+                                arena, ctx, binding.span, binding.name.view(), argResult.span, true,
+                            )
+                            if later.len() > 0 {
+                                hasLaterUse = true
+                                labels.push(DiagnosticLabel {
+                                    span: later.at(0),
+                                    message: String.from("value is used again later here"),
+                                })
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if isBorrowedParam {
+                semaErrorWithSuggestion(
+                    mut state,
+                    .MissingMove,
+                    "non-copy argument must be moved explicitly with 'move'",
+                    "ownership",
+                    argResult.span,
+                    move labels,
+                    "needs_review",
+                    "This parameter is read-only borrowed and cannot be moved directly; change parameter ownership with its callers or borrow instead.",
+                    Vec::<DiagnosticEdit>.withCapacity(0),
+                )
+            } else if hasLaterUse {
+                semaErrorWithSuggestion(
+                    mut state,
+                    .MissingMove,
+                    "non-copy argument must be moved explicitly with 'move'",
+                    "ownership",
+                    argResult.span,
+                    move labels,
+                    "needs_review",
+                    "This value is used again later; inserting 'move' here would cause a use-after-move. Reorder reads before transfer, borrow instead, or clone explicitly.",
+                    Vec::<DiagnosticEdit>.withCapacity(0),
+                )
+            } else {
+                var edits = Vec::<DiagnosticEdit>.withCapacity(1)
+                edits.push(DiagnosticEdit {
+                    span: makeSpan(argResult.span.file, argResult.span.begin, argResult.span.begin),
+                    replacement: String.from("move "),
+                })
+                semaErrorWithSuggestion(
+                    mut state,
+                    .MissingMove,
+                    "non-copy argument must be moved explicitly with 'move'",
+                    "ownership",
+                    argResult.span,
+                    move labels,
+                    "maybe_incorrect",
+                    "Insert 'move ' to transfer ownership at this last use.",
+                    move edits,
+                )
+            }
         }
     }
     if paramAccess == HirAccessMode.ReadWrite {
@@ -86,12 +150,26 @@ pub fun checkCallArgument(
                         var message = String.from("mutable parameter requires a mutable binding '")
                         message.push(binding.name.view())
                         message.push("'")
-                        semaError(
+                        var labels = Vec::<DiagnosticLabel>.withCapacity(1)
+                        labels.push(DiagnosticLabel {
+                            span: binding.span,
+                            message: String.from("declared immutable here"),
+                        })
+                        let action: Text = if binding.isParam {
+                            "Parameter is read-only; changing it to 'mut' affects callers."
+                        } else {
+                            "Change this local binding from 'let' to 'var' if mutation is intended."
+                        }
+                        semaErrorWithSuggestion(
                             mut state,
                             .MissingMutableAccess,
                             message.view(),
                             "view",
                             argResult.span,
+                            move labels,
+                            if binding.isParam { "needs_review" } else { "maybe_incorrect" },
+                            action,
+                            Vec::<DiagnosticEdit>.withCapacity(0),
                         )
                     }
                     if activeViewConflict(

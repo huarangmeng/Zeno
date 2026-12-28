@@ -1,9 +1,8 @@
 use alloc.json.JsonTextWriter
-use std.io.println
 use std.temp.TempDir
 use zeno.cache.packageArtifact.clonePackageArtifact
 use zeno.ast.Visibility
-use zeno.cli.options.{CliOptions, cloneCliOptions, usageError}
+use zeno.cli.options.{CliOptions, cloneCliOptions, emitLineCaptured, usageError}
 use zeno.cli.tomlHelpers.appendDiagnosticsJson
 use zeno.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use zeno.driver.buildState.resolveCacheLayoutForOptions
@@ -19,10 +18,36 @@ use zeno.sema.canonicalSummary.annotationSummaryText
 use zeno.sema.types.{declOfNamedType, declRoleOf}
 use zeno.sema.querySearch.queryGenericNames
 use zeno.manifest.parseManifestFile
-use zeno.resolve.resolvePackage
+use zeno.resolve.resolveEditorRequestWithCaches
+use zeno.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
+use zeno.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
 use zeno.sema.canonicalSummary.symbolKindText
 use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir}
-use zeno.resolve.types.{discoverBuiltinRoot, pathsReferToSameDirectory}
+use zeno.session.sourceStage.SourceStage
+use zeno.resolve.types.{discoverBuiltinRoot, lowerAsciiText, pathsReferToSameDirectory}
+
+fun textMatchesFilter(haystack: Text, needle: Text, ignoreCase: Bool) -> Bool {
+    if needle.len() == 0 { return true }
+    if !ignoreCase { return haystack.contains(needle) }
+    let h = lowerAsciiText(haystack)
+    let n = lowerAsciiText(needle)
+    return h.view().contains(n.view())
+}
+
+fun textEqualsOrEndsWithType(candidate: Text, filter: Text, ignoreCase: Bool) -> Bool {
+    if filter.len() == 0 { return true }
+    if !ignoreCase {
+        if candidate == filter { return true }
+        if candidate.endsWith(filter) && candidate.len() > filter.len() &&
+            candidate.byteAt(candidate.len() - filter.len() - 1) == 46 {
+            return true
+        }
+        return candidate.contains(filter)
+    }
+    let c = lowerAsciiText(candidate)
+    let f = lowerAsciiText(filter)
+    return c.view().contains(f.view())
+}
 
 fun importSpelling(qualified: Text, identity: Text, alias: Text) -> String {
     var result = String.from(alias)
@@ -33,7 +58,8 @@ fun importSpelling(qualified: Text, identity: Text, alias: Text) -> String {
 fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPackage, command: Text, query: Text,
     graph: PackageGraph, options: CliOptions, mut indexed: Vec<String>, mut missing: Vec<String>) {
     let deps = options.discoveryDeps
-    let filtered = options.returnFilter.len() + options.effectFilter.len() + options.failureFilter.len() > 0
+    let filtered = options.returnFilter.len() + options.effectFilter.len() + options.failureFilter.len() +
+        options.receiverFilter.len() + options.paramFilter.len() > 0
     // Resolve membership once per module. A transitive package may be loaded
     // for name resolution without being a declared import of the root.
     var aliases = Vec::<String>.withCapacity(package.modules.len())
@@ -96,17 +122,31 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
         if command == "outline" && query.len() > 0 && source.modulePath.view() != query {
             continue
         }
-        if command == "search" && !symbol.qualifiedName.view().contains(query) {
+        if command == "search" && !textMatchesFilter(symbol.qualifiedName.view(), query, options.ignoreCase) {
             continue
         }
         var returns = String.empty()
         var failure = String.empty()
         var effects = Vec::<String>.withCapacity(0)
+        var receiverName = String.empty()
+        var paramTypesText = String.empty()
+        if owners.at(i) != noSymbol {
+            let ownerSym = package.symbols.at(owners.at(i) as USize)
+            receiverName = String.from(ownerSym.qualifiedName.view())
+        }
         if symbol.kind == .Function || symbol.kind == .Method {
             let id = state.symbolFnAt(symbol.id)
             if (id as USize) < state.hir.functionCount() {
                 let func = state.hir.function(id)
-                appendType(mut returns, state, func.returnType, queryGenericNames(state.hir, id))
+                let gnames = queryGenericNames(state.hir, id)
+                appendType(mut returns, state, func.returnType, gnames)
+                if receiverName.len() == 0 && symbol.kind == .Method && func.params.len() > 0 {
+                    appendType(mut receiverName, state, func.params.at(0).typeId, gnames)
+                }
+                for pi in 0..func.params.len() {
+                    if pi > 0 { paramTypesText.push(", ") }
+                    appendType(mut paramTypesText, state, func.params.at(pi).typeId, gnames)
+                }
                 let role = declRoleOf(state, declOfNamedType(state, func.returnType))
                 failure = String.from(if role == .Option { "option" } else if role == .Result { "result" } else { "plain" })
                 for a in 0..func.annotations.len() {
@@ -122,6 +162,14 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
             if returns.len() == 0 { continue }
             if options.returnFilter.len() > 0 && options.returnFilter.view() != returns.view() { continue }
             if options.failureFilter.len() > 0 && options.failureFilter.view() != failure.view() { continue }
+            if options.receiverFilter.len() > 0 &&
+                !textEqualsOrEndsWithType(receiverName.view(), options.receiverFilter.view(), options.ignoreCase) {
+                continue
+            }
+            if options.paramFilter.len() > 0 &&
+                !textMatchesFilter(paramTypesText.view(), options.paramFilter.view(), options.ignoreCase) {
+                continue
+            }
             if options.effectFilter.len() > 0 {
                 var found = false
                 for a in 0..effects.len() {
@@ -162,6 +210,10 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
         out.putString("file", source.displayPath.view())
         out.putU64("startByte", symbol.span.begin.byte as U64)
         out.putU64("endByte", symbol.span.end.byte as U64)
+        out.putU64("startLine", symbol.span.begin.line as U64)
+        out.putU64("startColumn", symbol.span.begin.column as U64)
+        out.putU64("endLine", symbol.span.end.line as U64)
+        out.putU64("endColumn", symbol.span.end.column as U64)
         out.endObject()
     }
 }
@@ -213,8 +265,27 @@ pub fun appendResolvedDiscovery(mut out: JsonTextWriter, mut package: ResolvedPa
 }
 
 pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
+    var memo = emptyFileSummaryCache()
+    var modMemo = emptyModuleSummaryCache()
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    return runDiscoveryCaptured(command, options, false, mut memo, mut modMemo, false, mut unusedOut, mut unusedErr)
+}
+
+pub fun runDiscoveryCaptured(
+    command: Text,
+    options: CliOptions,
+    resident: Bool,
+    mut memo: FileSummaryCache,
+    mut modMemo: ModuleSummaryCache,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
+    let _ = outStderr
     if !options.hasInput || (command == "search" && !options.hasSecondaryInput &&
-        options.returnFilter.len() + options.effectFilter.len() + options.failureFilter.len() == 0) ||
+        options.returnFilter.len() + options.effectFilter.len() + options.failureFilter.len() +
+        options.receiverFilter.len() + options.paramFilter.len() == 0) ||
         (options.hasSecondaryInput && options.secondaryInput.len() == 0) {
         return usageError("expected outline <path> [qualified-module] or search <path> <name-fragment>")
     }
@@ -273,7 +344,7 @@ pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
                     Err(_) => { artifactOk = false }
                 }
             }
-            var resolved = resolvePackage(request)
+            var resolved = resolveEditorRequestWithCaches(request, SourceStage.new(0), resident, mut memo, mut modMemo)
             ok = artifactOk && resolved.hasPackage && !hasErrorDiagnostic(resolved.diagnostics)
             if ok {
                 let _ = appendResolvedDiscovery(mut out, mut resolved.package, command,
@@ -322,6 +393,6 @@ pub fun runDiscoveryCommand(command: Text, options: CliOptions) -> I32 {
     out.field("diagnostics")
     appendDiagnosticsJson(mut out, diagnostics, files)
     out.endObject()
-    println(out.finish().view())
+    emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
     return if ok { 0 } else { 1 }
 }

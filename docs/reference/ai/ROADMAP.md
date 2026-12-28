@@ -49,7 +49,7 @@
 
 ## M2　让日常维护更便宜
 
-**工程能力已实现，独立交付净收益仍待确认。** 已发布范围见 [CLI 契约](../CLI_CONTRACT.md)：机械修复以新文件或整组补丁发布，不覆盖已有文件；跨包比较覆盖加载到的本地依赖。按[评测方法](EVALUATION.md#复跑维护任务)复查独立交付、审查误放与主动选工具三项，分开判读结果。
+**工程能力与 12 任务校准套件已落地主干。** 已发布范围见 [CLI 契约](../CLI_CONTRACT.md)：机械修复覆盖顶层分号及唯一可见公开导入（支持 `--diff`、`--write` 与 `-o` 发布）；语义诊断按现场信息产出 `machine_applicable`/`maybe_incorrect`/`needs_review` 分级与结构化 `edits[]`（含借用参数与后续使用保护）；`context`/`outline`/`search`/`callers`/`impls`/`preview`/`diff` 全部接入 `zeno-daemon` 进程内常驻复用；`--at` 支持 `file:line:col` 与 `--compact`/`--expand`；`preview --task-base` 支持三方基线归因；`@Derive(Debug)` 已支持结构体与枚举自动调试格式化；薄 LSP 适配层 `zeno lsp` 已就绪。通过 `scripts/test_ai_maintenance.py`、`scripts/test_ai_tooling.py` 与 `scripts/eval_ai_tasks.py --calibrate` 可复查全部能力与 12 任务基线。
 
 - **机械修复。** 按[修复分级](REVIEW.md#从一条诊断决定下一步)提供显式 `check --fix`。验证整组拒绝、并发改动保护、重复运行无新增编辑。对引入分配、扩大权限或改写测试的方案只作审查提示。
 - **跨包维护。** 搜索增加返回类型、效果和失败策略过滤。`diff --api --effects` 展示接口和效果差异，复用预检的语义比较。分别列出工作区内受影响的调用者、黑盒测试和不可见的外部范围。

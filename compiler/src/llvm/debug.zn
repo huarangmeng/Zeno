@@ -1,0 +1,309 @@
+//! LLVM lowering for `@Derive(Debug)` structs, enums, and tuples.
+
+use zeno.backend.layoutAbi.AbiParamMode
+use zeno.diag.Span
+use zeno.hir.{HirDeclId, HirFnId, HirTypeId, noHirFn, noHirType}
+use zeno.llvm.state.{LlvmEmitter, llvmGlobalRef}
+
+impl LlvmEmitter {
+    /// Calls a concrete method `fnId(arg0, arg1)` where one parameter is a `ptr`
+    /// (for `mut sink: S`) and returns the LLVM result token.
+    fun emitDebugTwoArgCall(
+        mut self,
+        fnId: HirFnId,
+        returnType: HirTypeId,
+        arg0Token: Text,
+        arg0Type: HirTypeId,
+        arg0IsPtr: Bool,
+        arg1Token: Text,
+        arg1Type: HirTypeId,
+        arg1IsPtr: Bool,
+    ) -> String {
+        let directC = self.usesDirectCAbi(fnId)
+        let returnsPtr = self.hirReturnsPointer(fnId)
+        let returnMode = self.returnAbiMode(returnType, returnsPtr, directC)
+        self.noteUnitFnReference(fnId)
+        let symbol = llvmGlobalRef(self.functionSymbolOfHir(fnId).view())
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let stack = self.aggregateInstruction("call ptr @llvm.stacksave.p0()")
+        var retText = if directC { self.directCAbiReturnType(returnType) } else { self.returnTypeString(returnType) }
+        if returnsPtr { retText = String.from("ptr") }
+        var sretSlot = String.empty()
+        if returnMode == .Sret {
+            retText = String.from("void")
+            sretSlot = self.emitSretAlloca(returnType)
+        }
+        var args = String.empty()
+        if returnMode == .Sret {
+            args.push("ptr ")
+            args.push(self.sretAttributeText(returnType).view())
+            args.push(" ")
+            args.push(sretSlot.view())
+        }
+        for i in 0..(2 as USize) {
+            if args.len() > 0 { args.push(", ") }
+            let token = if i == 0 { arg0Token } else { arg1Token }
+            let actualType = if i == 0 { arg0Type } else { arg1Type }
+            let isPtr = if i == 0 { arg0IsPtr } else { arg1IsPtr }
+            if isPtr {
+                args.push("ptr ")
+                args.push(token)
+            } else {
+                var paramType = actualType
+                var mode: AbiParamMode = .Direct
+                if fnId != noHirFn && (fnId as USize) < self.readTables().hir.functions.len() &&
+                    i < self.readTables().hir.function(fnId).params.len() {
+                    let param = self.readTables().hir.function(fnId).params.at(i)
+                    paramType = param.typeId
+                    mode = self.paramAbiMode(param.access, param.typeId, directC)
+                }
+                if mode == .Direct {
+                    var value = String.from(token)
+                    if actualType != paramType {
+                        value = self.emitCastValue(value.view(), actualType, paramType)
+                    }
+                    let paramText = if directC {
+                        self.directCAbiParameterType(paramType)
+                    } else {
+                        self.typeString(paramType)
+                    }
+                    args.push(paramText.view())
+                    args.push(" ")
+                    args.push(value.view())
+                } else {
+                    var value = String.from(token)
+                    if actualType != paramType {
+                        value = self.emitCastValue(value.view(), actualType, paramType)
+                    }
+                    let slot = self.spillAbiValue(paramType, value.view())
+                    args.push("ptr ")
+                    args.push(slot.view())
+                }
+            }
+        }
+        var callText = String.from("call ")
+        callText.push(retText.view())
+        callText.push(" ")
+        callText.push(symbol.view())
+        callText.pushChar('(')
+        callText.push(args.view())
+        callText.pushChar(')')
+        var result = String.from("zeroinitializer")
+        if returnMode == .Sret {
+            self.emitIndented(callText.view())
+            result = self.loadAggregateValue(self.typeString(returnType).view(), sretSlot.view())
+        } else if retText.view() == "void" {
+            self.emitIndented(callText.view())
+        } else {
+            result = self.aggregateInstruction(callText.view())
+        }
+        var restore = String.from("call void @llvm.stackrestore.p0(ptr ")
+        restore.push(stack.view())
+        restore.pushChar(')')
+        self.emitIndented(restore.view())
+        return move result
+    }
+
+    fun emitDebugWriteLiteral(
+        mut self,
+        writeTextFn: HirFnId,
+        sinkPtr: Text,
+        sinkType: HirTypeId,
+        destType: HirTypeId,
+        text: Text,
+    ) -> String {
+        var textToken = String.from("{{ ptr null, i64 0 }}")
+        if text.len() > 0 {
+            let constantIndex = self.internString(text)
+            var out = String.withCapacity(48)
+            out.push("{{ ptr @.str.")
+            out.pushFormat(constantIndex)
+            out.push(", i64 ")
+            out.pushFormat(text.len())
+            out.push(" }}")
+            textToken = move out
+        }
+        let textParamType = if (writeTextFn as USize) < self.readTables().hir.functions.len() &&
+            self.readTables().hir.function(writeTextFn).params.len() >= 2 {
+            self.readTables().hir.function(writeTextFn).params.at(1).typeId
+        } else {
+            noHirType
+        }
+        let retType = if (writeTextFn as USize) < self.readTables().hir.functions.len() {
+            self.readTables().hir.function(writeTextFn).returnType
+        } else {
+            destType
+        }
+        return self.emitDebugTwoArgCall(
+            writeTextFn, retType,
+            sinkPtr, sinkType, true,
+            textToken.view(), textParamType, false,
+        )
+    }
+
+    fun emitDebugFieldValue(
+        mut self,
+        token: Text,
+        typeId: HirTypeId,
+        sinkPtr: Text,
+        sinkType: HirTypeId,
+        writeTextFn: HirFnId,
+        destType: HirTypeId,
+        span: Span,
+    ) -> Bool {
+        let resolved = self.resolveAliasType(typeId)
+        if (resolved as USize) >= self.readTables().hir.types.len() { return false }
+        let explicitFn = self.readTables().hir.typeDebug(resolved, sinkType)
+        if explicitFn != noHirFn {
+            let retType = if (explicitFn as USize) < self.readTables().hir.functions.len() {
+                self.readTables().hir.function(explicitFn).returnType
+            } else {
+                destType
+            }
+            let _ = self.emitDebugTwoArgCall(
+                explicitFn, retType,
+                token, resolved, false,
+                sinkPtr, sinkType, true,
+            )
+            return true
+        }
+        let node = self.readTables().hir.typeAt(resolved)
+        let ty = self.typeString(resolved)
+        if node.kind == .Tuple {
+            let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, "(")
+            for i in 0..node.elements.len() {
+                if i > 0 {
+                    let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, ", ")
+                }
+                let elemType = node.elements.at(i)
+                let elemVal = self.emitCmpField(token, ty.view(), i)
+                let _ = self.emitDebugFieldValue(elemVal.view(), elemType, sinkPtr, sinkType, writeTextFn, destType, span)
+            }
+            let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, ")")
+            return true
+        }
+        if node.kind == .Named && (node.declId as USize) < self.readTables().hir.decls.len() &&
+            self.hasStructuralComparison(resolved, "Debug") {
+            let declId = node.declId
+            let decl = self.readTables().hir.decl(declId)
+            if decl.kind == .Struct {
+                let structName = String.from(decl.name.view())
+                let fieldCount = decl.fields.len()
+                if fieldCount == 0 {
+                    let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, structName.view())
+                    return true
+                }
+                var header = String.from(structName.view())
+                header.push(" {{ ")
+                let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, header.view())
+                for i in 0..fieldCount {
+                    if i > 0 {
+                        let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, ", ")
+                    }
+                    var label = String.from(self.readTables().hir.decl(declId).fields.at(i).name.view())
+                    label.push(": ")
+                    let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, label.view())
+                    let fieldType = self.concreteFieldTypeAt(resolved, i)
+                    let fieldVal = self.emitCmpField(token, ty.view(), i)
+                    let _ = self.emitDebugFieldValue(fieldVal.view(), fieldType, sinkPtr, sinkType, writeTextFn, destType, span)
+                }
+                let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, " }}")
+                return true
+            }
+            if decl.kind == .Enum {
+                return self.emitEnumDebug(token, ty.view(), resolved, declId, sinkPtr, sinkType, writeTextFn, destType, span)
+            }
+        }
+        return false
+    }
+
+    fun emitEnumDebug(
+        mut self,
+        token: Text,
+        ty: Text,
+        typeId: HirTypeId,
+        declId: HirDeclId,
+        sinkPtr: Text,
+        sinkType: HirTypeId,
+        writeTextFn: HirFnId,
+        destType: HirTypeId,
+        span: Span,
+    ) -> Bool {
+        let variantCount = self.readTables().hir.decl(declId).variants.len()
+        if variantCount == 0 { return true }
+        let label = self.aggregateLabelBase("debug.enum.")
+        let base = label.view()
+        let tag = self.emitCmpField(token, ty, 0)
+        let alignment = self.typeAlign(typeId)
+        let (stack, source) = self.saveAggregateValue(token, ty, alignment)
+        var dispatch = String.from("switch i64 ")
+        dispatch.push(tag.view())
+        dispatch.push(", label %")
+        dispatch.push(base)
+        dispatch.push(".done [")
+        for v in 0..variantCount {
+            dispatch.push(" i64 ")
+            dispatch.pushFormat(v)
+            dispatch.push(", label %")
+            dispatch.push(base)
+            dispatch.push(".variant.")
+            dispatch.pushFormat(v)
+        }
+        dispatch.push(" ]")
+        self.emitIndented(dispatch.view())
+        for v in 0..variantCount {
+            var vlabel = String.from(".variant.")
+            vlabel.pushFormat(v)
+            self.aggregateLabel(base, vlabel.view())
+            let vname = String.from(self.readTables().hir.decl(declId).variants.at(v).name.view())
+            let fcount = self.readTables().hir.decl(declId).variants.at(v).fields.len()
+            let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, vname.view())
+            if fcount > 0 {
+                let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, "(")
+                for j in 0..fcount {
+                    if j > 0 {
+                        let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, ", ")
+                    }
+                    let fieldType = self.variantFieldTypeConcrete(typeId, v, j)
+                    let fieldTy = self.typeString(fieldType)
+                    let offset = self.enumPayloadFieldOffset(typeId, v, j)
+                    var gep = String.from("getelementptr inbounds i8, ptr ")
+                    gep.push(source.view())
+                    gep.push(", i64 ")
+                    gep.pushFormat(offset)
+                    let ptrVal = self.aggregateInstruction(gep.view())
+                    var ld = String.from("load ")
+                    ld.push(fieldTy.view())
+                    ld.push(", ptr ")
+                    ld.push(ptrVal.view())
+                    ld.push(", align 1")
+                    let loaded = self.aggregateInstruction(ld.view())
+                    let _ = self.emitDebugFieldValue(loaded.view(), fieldType, sinkPtr, sinkType, writeTextFn, destType, span)
+                }
+                let _ = self.emitDebugWriteLiteral(writeTextFn, sinkPtr, sinkType, destType, ")")
+            }
+            self.aggregateBranch(base, ".done")
+        }
+        self.aggregateLabel(base, ".done")
+        self.restoreAggregateStack(stack.view())
+        return true
+    }
+
+    pkg fun emitDerivedDebugCall(
+        mut self,
+        valueToken: Text,
+        valueType: HirTypeId,
+        sinkPtr: Text,
+        sinkType: HirTypeId,
+        destType: HirTypeId,
+        span: Span,
+    ) -> Bool {
+        let resolvedSink = self.resolveAliasType(sinkType)
+        let writeTextFn = self.readTables().hir.typeDebug(resolvedSink, noHirType)
+        if writeTextFn == noHirFn {
+            return false
+        }
+        return self.emitDebugFieldValue(valueToken, valueType, sinkPtr, resolvedSink, writeTextFn, destType, span)
+    }
+}

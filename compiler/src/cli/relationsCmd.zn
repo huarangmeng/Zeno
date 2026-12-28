@@ -1,0 +1,628 @@
+//! Semantic relationship queries: `zeno callers` and `zeno impls`.
+//!
+//! Both commands share the compiler's resolved symbol/impl tables and read-only
+//! query analysis, reuse resident daemon caches when invoked inside `zeno-daemon`,
+//! and explicitly report visibility boundaries (`externalCallers: "unknown"`).
+
+use alloc.json.JsonTextWriter
+use core.traits.Ordering
+use zeno.ast.Visibility
+use zeno.cache.packageArtifact.clonePackageArtifact
+use zeno.cli.options.{CliOptions, cloneFileTable, emitLineCaptured, usageError}
+use zeno.cli.tomlHelpers.appendDiagnosticsJson
+use zeno.diag.{Diagnostic, FileTable, Span, hasErrorDiagnostic}
+use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.driver.packageAnalysis.{PackageRole, analyzePackage, defaultPackageAnalysisRequest}
+use zeno.driver.packageBuild.prepareUpstreamPackageArtifacts
+use zeno.hir.{
+    HirFnId, ResolvedPackage, ResolvedSymbolKind, SymbolId, defaultSemaOptions, noSymbol,
+}
+use zeno.manifest.TargetProfile
+use zeno.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
+use zeno.resolve.loader.prepareSingleFileManifest
+use zeno.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
+use zeno.resolve.resolveEditorRequestWithCaches
+use zeno.resolve.types.{cloneManifest, pathIsDirectory}
+use zeno.scheduler.BuildScheduler
+use zeno.sema.canonicalSummary.{annotationSummaryText, symbolKindText}
+use zeno.sema.prepareDeclarations
+use zeno.sema.querySearch.queryGenericNames
+use zeno.sema.signatures.{appendType, functionSignatureUsing}
+use zeno.sema.state.SemaState
+use zeno.sema.types.{declOfNamedType, declRoleOf}
+use zeno.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir}
+use zeno.session.sourceStage.SourceStage
+
+fun symbolMatchesQuery(qualified: Text, simple: Text, query: Text) -> Bool {
+    if query.len() == 0 { return false }
+    if qualified == query || simple == query { return true }
+    if qualified.len() > query.len() && qualified.endsWith(query) &&
+        qualified.byteAt(qualified.len() - query.len() - 1) == 46 {
+        return true
+    }
+    return false
+}
+
+struct CallerEntry {
+    symbol: String
+    callee: String
+    kind: String
+    module: String
+    isTest: Bool
+    file: String
+    span: Span
+}
+
+fun compareCallerEntries(a: CallerEntry, b: CallerEntry) -> Ordering {
+    let f = a.file.view().cmp(b.file.view())
+    if f != Ordering.Equal { return f }
+    if a.span.begin.byte < b.span.begin.byte { return Ordering.Less }
+    if a.span.begin.byte > b.span.begin.byte { return Ordering.Greater }
+    let s = a.symbol.view().cmp(b.symbol.view())
+    if s != Ordering.Equal { return s }
+    return a.callee.view().cmp(b.callee.view())
+}
+
+fun sortCallerEntries(mut entries: Vec<CallerEntry>) {
+    var i: USize = 1
+    while i < entries.len() {
+        var j = i
+        while j > 0 {
+            if compareCallerEntries(entries.at(j - 1), entries.at(j)) != Ordering.Greater {
+                break
+            }
+            entries.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun effectiveRelationsProfile(package: ResolvedPackage) -> TargetProfile {
+    for i in 0..package.modules.len() {
+        if package.modules.at(i).isTest {
+            return TargetProfile.Hosted
+        }
+    }
+    return package.rootManifest.target.profile
+}
+
+fun appendCallerListJson(mut out: JsonTextWriter, items: Vec<CallerEntry>) {
+    out.beginArray()
+    for i in 0..items.len() {
+        let e = items.at(i)
+        out.beginObject()
+        out.putString("symbol", e.symbol.view())
+        out.putString("callee", e.callee.view())
+        out.putString("kind", e.kind.view())
+        out.putString("module", e.module.view())
+        out.putString("file", e.file.view())
+        out.putU64("startByte", e.span.begin.byte as U64)
+        out.putU64("endByte", e.span.end.byte as U64)
+        out.putU64("startLine", e.span.begin.line as U64)
+        out.putU64("startColumn", e.span.begin.column as U64)
+        out.putU64("endLine", e.span.end.line as U64)
+        out.putU64("endColumn", e.span.end.column as U64)
+        out.endObject()
+    }
+    out.endArray()
+}
+
+fun runCallersCaptured(
+    options: CliOptions,
+    resident: Bool,
+    mut memo: FileSummaryCache,
+    mut modMemo: ModuleSummaryCache,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
+    let _ = outStderr
+    if !options.hasInput || !options.hasSecondaryInput || options.secondaryInput.len() == 0 {
+        return usageError("expected callers <path> <symbol> [--deps] [--json]")
+    }
+    let query = options.secondaryInput.view()
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var files = FileTable.new()
+    var out = JsonTextWriter.compact(1024)
+    out.beginObject()
+    out.putU64("schemaVersion", 1)
+    out.putString("tool", "zeno-callers")
+    out.putString("query", query)
+    match loadProjectRequest(options, "callers", mut diagnostics, mut files) {
+        Some(loaded) => {
+            var request = move loaded
+            request.includeExamples = true
+            request.includeTests = true
+            let layout = resolveCacheLayoutForOptions(options)
+            if layout.queryRoot.len() > 0 {
+                request.cacheDir = String.from(layout.queryRoot.view())
+                request.enableSummaryCache = true
+                request.readOnlySummaryCache = true
+            }
+            let scheduler = BuildScheduler.new(options.jobs)
+            var effectiveManifest = if request.singleFile {
+                prepareSingleFileManifest(request.manifest, request)
+            } else {
+                cloneManifest(request.manifest)
+            }
+            if !request.singleFile {
+                let rootDir = projectRootDir(options)
+                let testsDir = pathJoin(rootDir.view(), "tests")
+                if pathIsDirectory(testsDir.view()) {
+                    effectiveManifest.target.profile = .Hosted
+                }
+            }
+            let upstream = prepareUpstreamPackageArtifacts(
+                scheduler.share(), "callers", options, request, effectiveManifest, false, layout,
+            )
+            if upstream.ok && upstream.artifacts.len() > 0 {
+                for ai in 0..upstream.artifacts.len() {
+                    request.preloadedArtifacts.push(clonePackageArtifact(upstream.artifacts.at(ai)))
+                }
+            }
+            var resolved = resolveEditorRequestWithCaches(request, SourceStage.new(0), resident, mut memo, mut modMemo)
+            diagnostics.append(move resolved.diagnostics)
+            if !resolved.hasPackage {
+                out.putString("queryStatus", "error")
+                out.field("targets")
+                out.beginArray()
+                out.endArray()
+                out.field("callers")
+                out.beginArray()
+                out.endArray()
+                out.field("tests")
+                out.beginArray()
+                out.endArray()
+                out.putString("externalCallers", "unknown")
+                out.field("diagnostics")
+                appendDiagnosticsJson(mut out, diagnostics, files)
+                out.endObject()
+                emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
+                return 1
+            }
+            var package = move resolved.package
+            files = cloneFileTable(package.files)
+            var semaOptions = defaultSemaOptions()
+            semaOptions.checkOnly = true
+            semaOptions.buildTestHarness = true
+            semaOptions.profile = effectiveRelationsProfile(package)
+            var req = defaultPackageAnalysisRequest(.ReadOnlyQuery)
+            req.enableQueryReuse = layout.queryRoot.len() > 0 && !request.singleFile
+            let analysis = analyzePackage(scheduler.share(), options, request, mut package, semaOptions, move req)
+            let state = move analysis.state
+            for di in 0..state.diagnostics.len() {
+                diagnostics.push(state.diagnostics.at(di))
+            }
+
+            // 1. Identify matching target functions (exact/suffix on qualifiedName or simple name).
+            var matchedFnIds = Vec::<HirFnId>.withCapacity(8)
+            var matchedDefIds = Vec::<String>.withCapacity(8)
+            out.field("targets")
+            out.beginArray()
+            for fi in 0..state.fnMetas.len() {
+                let meta = state.fnMetas.at(fi)
+                if meta.isExample { continue }
+                if !options.discoveryDeps && meta.packageName.view() != package.rootPackage.view() {
+                    if !symbolMatchesQuery(meta.qualifiedName.view(), meta.name.view(), query) {
+                        continue
+                    }
+                    // Allow matching direct-dependency/builtin callee by qualified name if user named it.
+                    if !query.contains(".") { continue }
+                }
+                if symbolMatchesQuery(meta.qualifiedName.view(), meta.name.view(), query) {
+                    matchedFnIds.push(meta.fnId)
+                    if meta.baseDefId.len() > 0 {
+                        matchedDefIds.push(String.from(meta.baseDefId.view()))
+                    } else if meta.defId.len() > 0 {
+                        matchedDefIds.push(String.from(meta.defId.view()))
+                    }
+                    out.beginObject()
+                    out.putString("symbol", meta.qualifiedName.view())
+                    out.putString("kind", if meta.isMethod { "method" } else { "function" })
+                    out.putString("module", meta.modulePath.view())
+                    out.putString("file", files.path(meta.span.file))
+                    out.putU64("startByte", meta.span.begin.byte as U64)
+                    out.putU64("endByte", meta.span.end.byte as U64)
+                    out.putU64("startLine", meta.span.begin.line as U64)
+                    out.putU64("startColumn", meta.span.begin.column as U64)
+                    out.endObject()
+                }
+            }
+            out.endArray()
+
+            // 2. Scan all workspace functions and examples for call sites & func refs.
+            var callers = Vec::<CallerEntry>.withCapacity(16)
+            var testCallers = Vec::<CallerEntry>.withCapacity(16)
+            for fi in 0..state.fnMetas.len() {
+                let callerMeta = state.fnMetas.at(fi)
+                if callerMeta.moduleId >= package.modules.len() { continue }
+                let modInfo = package.modules.at(callerMeta.moduleId)
+                if modInfo.builtin || modInfo.osExcluded { continue }
+                if !options.discoveryDeps && modInfo.packageName.view() != package.rootPackage.view() && !modInfo.isTest {
+                    continue
+                }
+                let isTestCaller = callerMeta.isExample || modInfo.isTest
+                let callerKind = if callerMeta.isExample { "example" } else if callerMeta.isMethod { "method" } else { "function" }
+                for ci in 0..callerMeta.calls.len() {
+                    let calleeId = callerMeta.calls.at(ci)
+                    if (calleeId as USize) >= state.fnMetas.len() { continue }
+                    let calleeMeta = state.fnMetas.at(calleeId as USize)
+                    var hit = false
+                    for mi in 0..matchedFnIds.len() {
+                        if matchedFnIds.at(mi) == calleeId {
+                            hit = true
+                            break
+                        }
+                    }
+                    if !hit && calleeMeta.baseDefId.len() > 0 {
+                        for di in 0..matchedDefIds.len() {
+                            if matchedDefIds.at(di).view() == calleeMeta.baseDefId.view() {
+                                hit = true
+                                break
+                            }
+                        }
+                    }
+                    if !hit { continue }
+                    let span = if ci < callerMeta.callSpans.len() {
+                        callerMeta.callSpans.at(ci)
+                    } else {
+                        callerMeta.span
+                    }
+                    let entry = CallerEntry {
+                        symbol: String.from(callerMeta.qualifiedName.view()),
+                        callee: String.from(calleeMeta.qualifiedName.view()),
+                        kind: String.from(callerKind),
+                        module: String.from(callerMeta.modulePath.view()),
+                        isTest: isTestCaller,
+                        file: String.from(files.path(span.file)),
+                        span: span,
+                    }
+                    if isTestCaller {
+                        testCallers.push(move entry)
+                    } else {
+                        callers.push(move entry)
+                    }
+                }
+            }
+            sortCallerEntries(mut callers)
+            sortCallerEntries(mut testCallers)
+            out.putString("queryStatus", if matchedFnIds.len() > 0 { "ok" } else { "noTarget" })
+            out.field("callers")
+            appendCallerListJson(mut out, callers)
+            out.field("tests")
+            appendCallerListJson(mut out, testCallers)
+            out.putString("externalCallers", "unknown")
+            out.field("coverage")
+            out.beginObject()
+            out.putString("workspace", if options.discoveryDeps { "root-and-deps" } else { "root-and-tests" })
+            out.putString("externalCallers", "unknown")
+            out.endObject()
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, diagnostics, files)
+            out.endObject()
+            emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
+            return if matchedFnIds.len() > 0 { 0 } else { 1 }
+        }
+        None => {
+            out.putString("queryStatus", "error")
+            out.field("targets")
+            out.beginArray()
+            out.endArray()
+            out.field("callers")
+            out.beginArray()
+            out.endArray()
+            out.field("tests")
+            out.beginArray()
+            out.endArray()
+            out.putString("externalCallers", "unknown")
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, diagnostics, files)
+            out.endObject()
+            emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
+            return 1
+        }
+    }
+}
+
+fun appendMethodEntryJson(
+    mut out: JsonTextWriter,
+    state: SemaState,
+    package: ResolvedPackage,
+    methodSymId: SymbolId,
+) {
+    if (methodSymId as USize) >= package.symbols.len() { return }
+    let sym = package.symbols.at(methodSymId as USize)
+    if sym.moduleId >= package.modules.len() { return }
+    let modInfo = package.modules.at(sym.moduleId)
+    out.beginObject()
+    out.putString("symbol", sym.qualifiedName.view())
+    out.putString("name", sym.name.view())
+    out.putString("visibility", if sym.visibility == .Public { "pub" } else if sym.visibility == .Package { "pkg" } else { "private" })
+    out.putString("module", modInfo.modulePath.view())
+    let fnId = state.symbolFnAt(sym.id)
+    if (fnId as USize) < state.hir.functionCount() {
+        let func = state.hir.function(fnId)
+        let gnames = queryGenericNames(state.hir, fnId)
+        out.putString("signature", functionSignatureUsing(state, func, gnames).view())
+        var ret = String.empty()
+        appendType(mut ret, state, func.returnType, gnames)
+        out.putString("returnType", ret.view())
+        let role = declRoleOf(state, declOfNamedType(state, func.returnType))
+        out.putString("failure", if role == .Option { "option" } else if role == .Result { "result" } else { "plain" })
+        var effects = Vec::<String>.withCapacity(0)
+        for a in 0..func.annotations.len() {
+            let ann = func.annotations.at(a)
+            if ann.kind == .Pure || ann.kind == .NoAlloc || ann.kind == .NoBlock ||
+                ann.kind == .NoPanic || ann.kind == .Total || ann.kind == .May {
+                effects.push(annotationSummaryText(ann))
+            }
+        }
+        out.putStringArray("declaredEffects", effects)
+    }
+    out.putString("file", modInfo.displayPath.view())
+    out.putU64("startByte", sym.span.begin.byte as U64)
+    out.putU64("endByte", sym.span.end.byte as U64)
+    out.putU64("startLine", sym.span.begin.line as U64)
+    out.putU64("startColumn", sym.span.begin.column as U64)
+    out.endObject()
+}
+
+fun runImplsCaptured(
+    options: CliOptions,
+    resident: Bool,
+    mut memo: FileSummaryCache,
+    mut modMemo: ModuleSummaryCache,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
+    let _ = outStderr
+    if !options.hasInput || !options.hasSecondaryInput || options.secondaryInput.len() == 0 {
+        return usageError("expected impls <path> <type-or-interface> [--deps] [--json]")
+    }
+    let query = options.secondaryInput.view()
+    var diagnostics = Vec::<Diagnostic>.withCapacity(4)
+    var files = FileTable.new()
+    var out = JsonTextWriter.compact(1024)
+    out.beginObject()
+    out.putU64("schemaVersion", 1)
+    out.putString("tool", "zeno-impls")
+    out.putString("query", query)
+    match loadProjectRequest(options, "impls", mut diagnostics, mut files) {
+        Some(loaded) => {
+            var request = move loaded
+            let layout = resolveCacheLayoutForOptions(options)
+            if layout.queryRoot.len() > 0 {
+                request.cacheDir = String.from(layout.queryRoot.view())
+                request.enableSummaryCache = true
+                request.readOnlySummaryCache = true
+            }
+            var resolved = resolveEditorRequestWithCaches(request, SourceStage.new(0), resident, mut memo, mut modMemo)
+            diagnostics.append(move resolved.diagnostics)
+            if !resolved.hasPackage || hasErrorDiagnostic(diagnostics) {
+                out.putString("queryStatus", "error")
+                out.field("matches")
+                out.beginArray()
+                out.endArray()
+                out.field("inherentMethods")
+                out.beginArray()
+                out.endArray()
+                out.field("implementedInterfaces")
+                out.beginArray()
+                out.endArray()
+                out.field("implementingTypes")
+                out.beginArray()
+                out.endArray()
+                out.putString("externalImpls", "unknown")
+                out.field("diagnostics")
+                appendDiagnosticsJson(mut out, diagnostics, files)
+                out.endObject()
+                emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
+                return 1
+            }
+            var package = move resolved.package
+            files = cloneFileTable(package.files)
+            var semaOptions = defaultSemaOptions()
+            semaOptions.checkOnly = true
+            semaOptions.profile = package.rootManifest.target.profile
+            let state = prepareDeclarations(mut package, semaOptions)
+
+            // Match target types and interfaces.
+            var matchedTypeSyms = Vec::<SymbolId>.withCapacity(4)
+            var matchedIfaceSyms = Vec::<SymbolId>.withCapacity(4)
+            out.field("matches")
+            out.beginArray()
+            for si in 0..package.symbols.len() {
+                let sym = package.symbols.at(si)
+                if sym.moduleId >= package.modules.len() { continue }
+                let modInfo = package.modules.at(sym.moduleId)
+                if modInfo.osExcluded { continue }
+                let isRoot = modInfo.packageName.view() == package.rootPackage.view()
+                if !isRoot && !options.discoveryDeps && sym.visibility != .Public { continue }
+                if !isRoot && !options.discoveryDeps && !query.contains(".") { continue }
+                if sym.kind != .Record && sym.kind != .Enum && sym.kind != .Interface && sym.kind != .TypeAlias {
+                    continue
+                }
+                if symbolMatchesQuery(sym.qualifiedName.view(), sym.name.view(), query) {
+                    if sym.kind == .Interface {
+                        matchedIfaceSyms.push(sym.id)
+                    } else {
+                        matchedTypeSyms.push(sym.id)
+                    }
+                    out.beginObject()
+                    out.putString("symbol", sym.qualifiedName.view())
+                    out.putString("kind", symbolKindText(sym.kind).view())
+                    out.putString("module", modInfo.modulePath.view())
+                    out.putString("file", modInfo.displayPath.view())
+                    out.putU64("startByte", sym.span.begin.byte as U64)
+                    out.putU64("endByte", sym.span.end.byte as U64)
+                    out.putU64("startLine", sym.span.begin.line as U64)
+                    out.putU64("startColumn", sym.span.begin.column as U64)
+                    out.endObject()
+                }
+            }
+            out.endArray()
+
+            // Inherent methods for matched types.
+            out.field("inherentMethods")
+            out.beginArray()
+            for ii in 0..package.impls.len() {
+                let rec = package.impls.at(ii)
+                if rec.hasInterface { continue }
+                var hit = false
+                if rec.targetSymbol != noSymbol {
+                    for ti in 0..matchedTypeSyms.len() {
+                        if matchedTypeSyms.at(ti) == rec.targetSymbol {
+                            hit = true
+                            break
+                        }
+                    }
+                } else if rec.targetName.view() == query {
+                    hit = true
+                }
+                if !hit { continue }
+                for mi in 0..rec.methods.len() {
+                    appendMethodEntryJson(mut out, state, package, rec.methods.at(mi))
+                }
+            }
+            out.endArray()
+
+            // Interfaces implemented by matched types.
+            out.field("implementedInterfaces")
+            out.beginArray()
+            for ii in 0..package.impls.len() {
+                let rec = package.impls.at(ii)
+                if !rec.hasInterface { continue }
+                var hit = false
+                if rec.targetSymbol != noSymbol {
+                    for ti in 0..matchedTypeSyms.len() {
+                        if matchedTypeSyms.at(ti) == rec.targetSymbol {
+                            hit = true
+                            break
+                        }
+                    }
+                } else if rec.targetName.view() == query {
+                    hit = true
+                }
+                if !hit { continue }
+                let ifaceName = if rec.interfaceSymbol != noSymbol && (rec.interfaceSymbol as USize) < package.symbols.len() {
+                    package.symbols.at(rec.interfaceSymbol as USize).qualifiedName.view()
+                } else {
+                    "<unknown>"
+                }
+                out.beginObject()
+                out.putString("interface", ifaceName)
+                out.putString("target", rec.targetName.view())
+                if rec.moduleId < package.modules.len() {
+                    out.putString("module", package.modules.at(rec.moduleId).modulePath.view())
+                    out.putString("file", package.modules.at(rec.moduleId).displayPath.view())
+                }
+                out.field("methods")
+                out.beginArray()
+                for mi in 0..rec.methods.len() {
+                    appendMethodEntryJson(mut out, state, package, rec.methods.at(mi))
+                }
+                out.endArray()
+                out.endObject()
+            }
+            out.endArray()
+
+            // Types implementing matched interfaces.
+            out.field("implementingTypes")
+            out.beginArray()
+            for ii in 0..package.impls.len() {
+                let rec = package.impls.at(ii)
+                if !rec.hasInterface || rec.interfaceSymbol == noSymbol { continue }
+                var hit = false
+                for ti in 0..matchedIfaceSyms.len() {
+                    if matchedIfaceSyms.at(ti) == rec.interfaceSymbol {
+                        hit = true
+                        break
+                    }
+                }
+                if !hit { continue }
+                let targetSym = if rec.targetSymbol != noSymbol && (rec.targetSymbol as USize) < package.symbols.len() {
+                    package.symbols.at(rec.targetSymbol as USize).qualifiedName.view()
+                } else {
+                    rec.targetName.view()
+                }
+                let ifaceName = if (rec.interfaceSymbol as USize) < package.symbols.len() {
+                    package.symbols.at(rec.interfaceSymbol as USize).qualifiedName.view()
+                } else {
+                    query
+                }
+                out.beginObject()
+                out.putString("target", targetSym)
+                out.putString("interface", ifaceName)
+                if rec.moduleId < package.modules.len() {
+                    out.putString("module", package.modules.at(rec.moduleId).modulePath.view())
+                    out.putString("file", package.modules.at(rec.moduleId).displayPath.view())
+                }
+                out.field("methods")
+                out.beginArray()
+                for mi in 0..rec.methods.len() {
+                    appendMethodEntryJson(mut out, state, package, rec.methods.at(mi))
+                }
+                out.endArray()
+                out.endObject()
+            }
+            out.endArray()
+
+            let foundAny = matchedTypeSyms.len() > 0 || matchedIfaceSyms.len() > 0
+            out.putString("queryStatus", if foundAny { "ok" } else { "noTarget" })
+            out.putString("externalImpls", "unknown")
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, diagnostics, files)
+            out.endObject()
+            emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
+            return if foundAny { 0 } else { 1 }
+        }
+        None => {
+            out.putString("queryStatus", "error")
+            out.field("matches")
+            out.beginArray()
+            out.endArray()
+            out.field("inherentMethods")
+            out.beginArray()
+            out.endArray()
+            out.field("implementedInterfaces")
+            out.beginArray()
+            out.endArray()
+            out.field("implementingTypes")
+            out.beginArray()
+            out.endArray()
+            out.putString("externalImpls", "unknown")
+            out.field("diagnostics")
+            appendDiagnosticsJson(mut out, diagnostics, files)
+            out.endObject()
+            emitLineCaptured(captureOutput, mut outStdout, out.finish().view())
+            return 1
+        }
+    }
+}
+
+pub fun runRelationsCaptured(
+    command: Text,
+    options: CliOptions,
+    resident: Bool,
+    mut memo: FileSummaryCache,
+    mut modMemo: ModuleSummaryCache,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
+    if command == "callers" {
+        return runCallersCaptured(options, resident, mut memo, mut modMemo, captureOutput, mut outStdout, mut outStderr)
+    }
+    return runImplsCaptured(options, resident, mut memo, mut modMemo, captureOutput, mut outStdout, mut outStderr)
+}
+
+pub fun runRelationsCommand(command: Text, options: CliOptions) -> I32 {
+    var memo = emptyFileSummaryCache()
+    var modMemo = emptyModuleSummaryCache()
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    return runRelationsCaptured(command, options, false, mut memo, mut modMemo, false, mut unusedOut, mut unusedErr)
+}

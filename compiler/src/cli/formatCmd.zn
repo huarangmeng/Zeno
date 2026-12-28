@@ -1,8 +1,11 @@
-use std.fs.readToString
-use std.io.writeStdout
+use std.fs.{FileKind, readDir, readToString, writeAtomic}
+use std.io.{eprintln, writeStdout}
 use zeno.cli.options.{CliOptions, reportDiagnostics, usageError}
 use zeno.diag.FileTable
+use zeno.driver.dependencyGraph.pathJoin
 use zeno.lex.{Token, lexSource}
+use zeno.resolve.loader.sortStrings
+use zeno.resolve.types.pathIsDirectory
 
 // Only replace the indentation immediately before a real token. A multiline
 // literal is one token; ordinary comments and other trivia are copied verbatim.
@@ -18,8 +21,8 @@ fun indent(source: Text, tokens: Vec<Token>) -> String {
         }
         let start = token.span.begin.byte
         var first = start
-        while first > copied && (source.byteAt(first-1) == 32 || source.byteAt(first-1) == 9) { first -= 1 }
-        if first == 0 || source.byteAt(first-1) == 10 {
+        while first > copied && (source.byteAt(first - 1) == 32 || source.byteAt(first - 1) == 9) { first -= 1 }
+        if first == 0 || source.byteAt(first - 1) == 10 {
             output.push(source.slice(copied, first))
             for _ in 0..depth { output.push("    ") }
             copied = start
@@ -30,21 +33,139 @@ fun indent(source: Text, tokens: Vec<Token>) -> String {
     return move output
 }
 
-pub fun runFormatCommand(options: CliOptions) -> I32 {
-    if !options.hasInput || !options.input.view().endsWith(".zn") {
-        return usageError("expected fmt <source.zn> [--check]")
+// Collapse runs of 3+ consecutive blank lines down to 2 blank lines while leaving
+// string literals and CRLF line endings intact.
+fun collapseExcessBlankLines(source: Text) -> String {
+    var output = String.withCapacity(source.len())
+    var consecutiveBlank: USize = 0
+    var lineStart: USize = 0
+    var i: USize = 0
+    while i < source.len() {
+        var lineEnd = i
+        while lineEnd < source.len() && source.byteAt(lineEnd) != 10 {
+            lineEnd += 1
+        }
+        let nextStart = if lineEnd < source.len() { lineEnd + 1 } else { lineEnd }
+        var isBlank = true
+        for k in lineStart..lineEnd {
+            let b = source.byteAt(k)
+            if b != 32 && b != 9 && b != 13 {
+                isBlank = false
+                break
+            }
+        }
+        if isBlank && lineEnd < source.len() {
+            consecutiveBlank += 1
+            if consecutiveBlank <= 2 {
+                output.push(source.slice(lineStart, nextStart))
+            }
+        } else {
+            consecutiveBlank = 0
+            output.push(source.slice(lineStart, nextStart))
+        }
+        lineStart = nextStart
+        i = nextStart
     }
-    let source = match readToString(options.input.view()) {
-        Ok(value) => move value,
-        Err(_) => return usageError("cannot read source"),
-    }
-    var lexed = lexSource(0, source.view())
+    return move output
+}
+
+fun formatSourceText(path: Text, source: Text, options: CliOptions) -> Result<String, I32> {
+    var lexed = lexSource(0, source)
     if !lexed.accepted() {
         var files = FileTable.new()
-        let _ = files.add(options.input.view())
-        return reportDiagnostics(mut lexed.diagnostics, files, options.format)
+        let _ = files.add(path)
+        return Err(reportDiagnostics(mut lexed.diagnostics, files, options.format))
     }
-    let formatted = indent(source.view(), lexed.tokens)
-    if options.checkApi { return if formatted.view() == source.view() { 0 } else { 1 } }
+    let indented = indent(source, lexed.tokens)
+    let cleaned = collapseExcessBlankLines(indented.view())
+    return Ok(move cleaned)
+}
+
+fun collectZenoFiles(dir: Text, mut out: Vec<String>) {
+    match readDir(dir) {
+        Ok(entries) => {
+            var names = Vec::<String>.withCapacity(entries.len())
+            for i in 0..entries.len() {
+                names.push(String.from(entries.at(i).name.view()))
+            }
+            sortStrings(mut names)
+            for ni in 0..names.len() {
+                let name = names.at(ni).view()
+                if name.startsWith(".") || name == "build" || name == "out" || name == "target" {
+                    continue
+                }
+                let child = pathJoin(dir, name)
+                if pathIsDirectory(child.view()) {
+                    collectZenoFiles(child.view(), mut out)
+                } else if name.endsWith(".zn") {
+                    out.push(move child)
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+pub fun runFormatCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("expected fmt <source.zn|dir> [--check] [--write]")
+    }
+    if options.checkApi && options.fmtWrite {
+        return usageError("--check cannot be combined with --write")
+    }
+    if pathIsDirectory(options.input.view()) {
+        if !options.checkApi && !options.fmtWrite {
+            return usageError("formatting a directory requires --check or --write")
+        }
+        var files = Vec::<String>.withCapacity(16)
+        collectZenoFiles(options.input.view(), mut files)
+        var anyChanged = false
+        for i in 0..files.len() {
+            let path = files.at(i).view()
+            let source = match readToString(path) {
+                Ok(value) => move value
+                Err(_) => return usageError("cannot read source"),
+            }
+            match formatSourceText(path, source.view(), options) {
+                Ok(formatted) => {
+                    if formatted.view() != source.view() {
+                        anyChanged = true
+                        if options.fmtWrite {
+                            if writeAtomic(path, formatted.asBytes()).isErr() {
+                                eprintln("failed to write formatted file")
+                                return 1
+                            }
+                        }
+                    }
+                }
+                Err(code) => return code,
+            }
+        }
+        if options.checkApi && anyChanged { return 1 }
+        return 0
+    }
+    if !options.input.view().endsWith(".zn") {
+        return usageError("expected fmt <source.zn|dir> [--check] [--write]")
+    }
+    let source = match readToString(options.input.view()) {
+        Ok(value) => move value
+        Err(_) => return usageError("cannot read source"),
+    }
+    let formatted = match formatSourceText(options.input.view(), source.view(), options) {
+        Ok(value) => move value
+        Err(code) => return code,
+    }
+    if options.checkApi {
+        return if formatted.view() == source.view() { 0 } else { 1 }
+    }
+    if options.fmtWrite {
+        if formatted.view() != source.view() {
+            if writeAtomic(options.input.view(), formatted.asBytes()).isErr() {
+                eprintln("failed to write formatted file")
+                return 1
+            }
+        }
+        return 0
+    }
     return if writeStdout(formatted.view()).isOk() { 0 } else { 1 }
 }

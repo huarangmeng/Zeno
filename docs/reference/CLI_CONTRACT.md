@@ -32,7 +32,7 @@ zeno check <dir> --benchmark
 - 传入目录或 `--manifest` 时：按 [MANIFEST.md](MANIFEST.md) 与 [PACKAGE.md](PACKAGE.md) 加载包图，并在存在 `Zeno.api` 时执行一致性比对（不一致报 `E0312`）。
 - `--benchmark` 递归检查包内 `benchmark/**/*.zn` 和生产源码，不加载 `tests/`，不执行用户代码。基准模块使用 `[benchmark.dependencies]`，无需入口函数。
 
-`zeno check <单文件或包> --fix` 只对顶层函数中解析器标出的语句分隔分号提出换行替换。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。成功输出输入与原文指纹及 UTF-8 字节编辑；无需修复时按普通检查退出。单文件指定 `-o <新.zn>` 发布完整候选，包指定 `-o <新.json>` 发布整组补丁。目标必须不存在并和临时目录在同一文件系统。没有可移植的原子条件覆盖能力时不原地写入。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
+`zeno check <单文件或包> --fix [--diff] [--write] [-o <新文件>]` 对顶层函数中解析器标出的语句分隔分号提出换行替换，并在无语法阻塞时收集前端诊断中的 `machine_applicable` 编辑（如唯一可见公开声明的缺失 `use` 导入）。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。默认输出输入与原文指纹及 UTF-8 字节编辑；`--diff` 输出标准 unified diff；`--write` 在语义复核与输入指纹复核全部通过后原子写回源文件；`-o <新.zn|.json>` 发布新文件（与 `--write` 互斥）。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
 
 ### 2.2 `zeno build`
 
@@ -69,7 +69,7 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
 - Dev 使用 LLVM 低延迟配置（`-O0`）并严格链接 `libzeno-runtime.a`；全部宿主目标（macOS/Linux/Windows）的 `--release` 统一使用 `-O3` + 全平台并行 ThinLTO（`-flto=thin`）：Linux/Windows 自动选用 `lld`、macOS 优先探测并使用 `ld64.lld`（缺失或 `--linker default` 时回退 Apple `ld`），按 `--jobs`（默认 `all`）显式传递并行 ThinLTO 与链接线程参数（ELF/Mach-O/MinGW `lld` 使用 `--thinlto-jobs` + `--threads`，MSVC `lld-link` 使用 `/opt:lldltojobs` + `/threads`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache` 与 2 GiB/336h 淘汰策略，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none` / Windows GNU `-Wl,--no-insert-timestamp` / Windows MSVC `-Wl,/Brepro`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`out/{bootstrap,release,dev}` 探测）；
 - 安装版从可执行文件定位 `toolchain.toml`，只使用所选 `targets/<triple>/runtime/`；不跨目标搜索宿主运行时。常规 `build` 与 `check` 可直接读取 `targets/<triple>/packages/`，`--cache-dir` 只改变可写缓存位置。`ZENO_STDLIB_FROM_SOURCE=1` 禁用已安装的标准包以验证源码构建；配合新建的空缓存可测量完全冷编译。若输入项目位于包含 `lib/zeno` 的源码工作区，则优先使用工作区的标准库源码并从源码编译标准包，不复用 SDK 的 `sources/stdlib` 或已安装包；自举 Stage 0 会脱离 SDK 目录运行种子编译器，以编译当前仓库源码并支持 `ZENO_RUNTIME_DIR` 回退。
 - 编译器可通过环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径（macOS 默认自动探测 Homebrew LLVM 23）；链接器通过 `--linker auto|mold|wild|lld|default`（或 `ZENO_LINKER`）与 `--link-arg <arg>` 控制（Linux/Windows ThinLTO 自动保证使用 `lld`）。
-- **零开关极速默认路径**：`check`/`build`/`test`/`api` 始终透明接入统一单实例多工作区常驻服务 `zeno-daemon`（按 `(compilerDigest, toolchainEnv)` 全局共享、有界 LRU 多工作区缓存池、1024 MiB 默认内存预算、空闲 `60s` 自动收缩冷工作区、`300s` 自动退出、POSIX `kill(pid, 0)` 0ms 僵死锁清理与崩溃自动单次重试）；Dev 构建在 `zeno-daemon` 进程内经 `Condvar` 零二次 IPC 直调 `libLLVM-23` 多线程编译 CGU，并默认启用多态泛型代码共享（`polyGeneric`）与多包动态库拆分缓存（单文件与 `--release` 自动静态链接）；`zeno test` 在 Dev 宿主环境下默认由 `zeno-daemon` 按需托管单线程 fork 隔离 MCJIT 子进程执行（退出时自动回收，缺失 `zeno-daemon` 或 `--release`/Windows 时自动回退测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
+- **零开关极速默认路径**：`check`/`build`/`test`/`api`/`outline`/`search`/`callers`/`impls`/`context`/`preview`/`diff` 始终透明接入统一单实例多工作区常驻服务 `zeno-daemon`（按 `(compilerDigest, toolchainEnv)` 全局共享、有界 LRU 多工作区缓存池、1024 MiB 默认内存预算、空闲 `60s` 自动收缩冷工作区、`300s` 自动退出、POSIX `kill(pid, 0)` 0ms 僵死锁清理与崩溃自动单次重试），所有查询命令均在 daemon 进程内直接复用常驻文件/模块摘要及 L2 查询池；Dev 构建在 `zeno-daemon` 进程内经 `Condvar` 零二次 IPC 直调 `libLLVM-23` 多线程编译 CGU，并默认启用多态泛型代码共享（`polyGeneric`）与多包动态库拆分缓存（单文件与 `--release` 自动静态链接）；`zeno test` 在 Dev 宿主环境下默认由 `zeno-daemon` 按需托管单线程 fork 隔离 MCJIT 子进程执行（退出时自动回收，缺失 `zeno-daemon` 或 `--release`/Windows 时自动回退测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
 
 ### 2.3 `zeno test`
 
@@ -142,15 +142,16 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--json]
 在指定源码位置查询“这里允许写什么”：
 
 ```sh
-zeno context <file.zn | dir> --hole <name> [--json]
-zeno context <file.zn | dir> --at <file>:<byte> [--json]
-zeno context <file.zn | dir> --function <name> [--json]
+zeno context <file.zn | dir> --hole <name> [--compact] [--expand <ref>] [--json]
+zeno context <file.zn | dir> --at <file>:<line>:<col>|<file>:<byte> [--compact] [--expand <ref>] [--json]
+zeno context <file.zn | dir> --function <name> [--compact] [--expand <ref>] [--json]
 zeno context <file.zn | dir> --hole <name> --max-candidates <N> --json
 zeno context <file.zn | dir> --hole <name> --overlay <path>=<draft-file> --json
 ```
 
 - `--hole` 按名字定位命名占位符；同名多处返回 `queryStatus: "ambiguous"` 及 `matches`（符号与范围）供消歧，退出码 `1`。需要唯一消歧时改用 `--at`。
-- `--at` 的 `<file>` 是与包内模块路径后缀匹配的源码路径，`<byte>` 是从零开始的 UTF-8 字节偏移；选择包含该字节的最内层表达式，空白或越界处返回 `queryStatus: "noExpression"`，退出码 `1`。目标不存在返回 `noTarget`。
+- `--at` 的 `<file>` 是与包内模块路径后缀匹配的源码路径，支持 1-based `<file>:<line>:<col>` 行列坐标与 0-based `<file>:<byte>` UTF-8 字节偏移；选择包含该位置的最内层表达式，空白或越界处返回 `queryStatus: "noExpression"`，退出码 `1`。目标不存在返回 `noTarget`。返回的 `target` 同时包含 `startByte`/`endByte` 与 `startLine`/`startColumn`/`endLine`/`endColumn`；`available[]` 对后续仍有引用的局部绑定附带 `usedLater: true` 与 `laterUseLines[]`。
+- `--compact` 返回高信噪比紧凑首屏，用稳定快照引用（`why/F<n>`、`setup/T<n>`、`decl/D<n>`、`alt/C<n>`）折叠大段依据与测试前置代码；`--expand <ref>` 在同一快照上按需展开单条引用详情（`tool: "zeno-context-expand"`）。
 - `--function <name>` 按简单名或限定名定位自由函数及 `Type.method` 方法（如 `labelView` 或 `Vec.tryPush`；同名多处返回 `ambiguous`），返回该函数的返回类型（保留函数与所属 `impl` 的真实泛型参数名，如 `Vec<T, A>`、`Result<Unit, (AllocError, T)>`）、参数权限、显式约束/效果、返回来源与按 `defId`/单态化反向调用边到达的示例，`target.kind` 为 `"function"`；查询函数时同时展开包级 `tests/**` 黑盒示例，对带 `tests/**` 的 `freestanding` 库包按 hosted profile 检查测试包（与 `zeno test` 一致），方法无直接调用边到达时保守回退到包级示例并在 `unknowns` 说明。
 - `--max-candidates <N>` 限制候选数量（默认 `8`，允许 `1..256`）；预算不足时 `coverage.search` 为 `"truncated"` 并在 `unknowns` 说明，核心上下文（期望类型、可用变量、事实、硬约束、返回来源）不受影响。
 - `--overlay <path>=<draft-file>` 用只读内存草稿替换一个源文件，优先于磁盘内容；可用于编辑器中尚未保存的修改。查询以只读方式复用摘要/查询缓存及上游包产物，草稿不发布摘要缓存、不修改源文件或 `Zeno.api`。
@@ -182,9 +183,9 @@ zeno preview <pkg-dir> --edits <edits.json> [--json] [--run-affected]
 - 行为基线独立保护：对比基线与候选的示例断言（含顶层与嵌套控制流内的 `expect` 及 `std.test` 断言）、`setup` 与示例依赖函数（按解析后的语义调用图跨模块收集，含断言内部嵌套调用且排除直接断言目标函数）；删除或改写原断言、缩小输入构造、修改或移除示例依赖、删除示例均使 `behavior.ok=false` 与预检 `status: "failed"`。默认 `tests[].status` 为 `not_run`；加 `--run-affected` 时在隔离临时工作区（`out/preview-tmp/<candidateSnapshotId>`，运行后清理）通过单次 `zeno test --report-json` 复用单一测试 harness 执行受影响示例，并在运行前把候选模块中被改写或删除的基线示例块及其基线依赖函数（包括跨模块依赖所在模块）恢复为基线版本，因此候选改写验收条件或辅助函数不能掩盖回归。失败按 `failureKind` 区分 `behavior`（`expect failed` / `assertion failed` 业务差异）与 `safety`（panic/前置条件等安全失败），附 `detail` 与可重放的 `replay` 示例过滤命令。预检对基线与候选以只读方式复用摘要缓存与未受覆盖的上游包产物，对带 `tests/**` 的 `freestanding` 包按 hosted profile 检查，不写正式缓存。任一受影响示例失败、基线断言保护失败、差分发现候选与基线在生成输入上结果不同（`behavior.differential`）或阻断性契约不兼容（加强前置条件、削弱后置保证）使预检 `status: "failed"`、退出码 `1`；差分探针只覆盖变更的无契约 `@Pure` 函数（基本/Text 参数至多 2 个、无同模块辅助依赖），未发现差异不代表等价；兼容的契约变化（削弱前置、加强后置）可见但不阻断。包级 `tests/**` 中的示例断言同样纳入基线保护与受保护执行。无法创建临时工作区或启动测试时保留 `not_run` 并说明原因。
 - 退出码：预检通过（含 `--run-affected` 全部通过）`0`；拒绝编辑、候选检查失败、公开摘要不一致或受影响示例失败 `1`；用法错误 `2`；内部错误 `3`。
 
-`zeno preview <当前包目录> --against <基线包目录或Git提交> [--json] [--run-affected]` 与 `--edits` 互斥。Git 版本先解析为提交，再在临时目录中读取相同相对路径的基线包；目录形式适合保存任务开始时的快照。两边分别解析和检查，新增、删除及未跟踪的源码均按模块内容比较。原始断言保护、语义 API 比较与受影响示例沿用编辑预检。
+`zeno preview <当前包目录> --against <基线包目录或Git提交> [--task-base <任务起始目录或Git提交>] [--json] [--run-affected]` 与 `--edits` 互斥。Git 版本先解析为提交，再在临时目录中读取相同相对路径的基线包；目录形式适合保存任务开始时的快照。两边分别解析和检查，新增、删除及未跟踪的源码均按模块内容比较。原始断言保护、语义 API 比较与受影响示例沿用编辑预检。
 
-额外的 `workspace` 对象列出模块增删、清单／锁／公开摘要文件变化、信任授权的改变，以及两侧发生变化且含有 `trust` 或 `extern` 的模块（提示人工复核，不等同于证明权限已扩大）。`testSelection: "none_found"` 表示没找到关联测试。无法判定完整兼容性时返回 `compatibility: "unknown"`。两份快照只能证明总差异，因此 `attribution: "unknown"`，不把已有改动归因给本次任务。
+额外的 `workspace` 对象列出模块增删、清单／锁／公开摘要文件变化、信任授权的改变，以及两侧发生变化且含有 `trust` 或 `extern` 的模块（提示人工复核，不等同于证明权限已扩大）。`testSelection: "none_found"` 表示没找到关联测试。无法判定完整兼容性时返回 `compatibility: "unknown"`。仅提供两份快照时 `attribution: "unknown"`；同时提供 `--task-base` 时返回三方归因 `attribution: "task_separated"`，并附 `taskBaseSnapshotId`、`taskChangedModules`、`preExistingChangedModules` 与 `mixedChangedModules`。
 
 ### 2.9 `zeno stats`、`zeno cache` 与内建编译遥测
 
@@ -206,7 +207,17 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 `outline --module-graph` 额外输出 `rootModules`。成功时按编译器模块顺序给出当前目标纳入的根包模块（包括没有公开声明的模块），字段为 `module`、`file`、`hasImpls`（是否存在已解析的实现记录）和 `imports`。后者只含解析成功的根包内直接 `use` 边，去重。失败时为 `null`。位置参数和 `--deps` 不改变这张根包图。它不描述类型推导、实现选择或所有语义依赖，不能单凭缺少导入边判定缓存一定有效。
 
-搜索可用 `--returns <规范类型>`、`--effect <声明的效果标注>`、`--failure option|result|plain` 取交集；使用任一过滤器时可省略名称。类型和标注精确匹配返回的 `returnType`、`declaredEffects` 拼写。失败策略依据返回类型的内建身份，`plain` 仅指非 Option/Result，不保证不会 panic；未声明的效果不作为承诺。
+搜索可用 `-i`/`--ignore-case`（ASCII 大小写不敏感）、`--receiver <类型>`、`--param <类型>`、`--returns <规范类型>`、`--effect <声明的效果标注>`、`--failure option|result|plain` 取交集；使用任一过滤器时可省略名称。每项输出同时附带 `startLine`/`startColumn`/`endLine`/`endColumn` 与字节区间。类型和标注精确匹配返回的 `returnType`、`declaredEffects` 拼写。失败策略依据返回类型的内建身份，`plain` 仅指非 Option/Result，不保证不会 panic；未声明的效果不作为承诺。
+
+### 2.10b `zeno callers` 与 `zeno impls`
+
+```sh
+zeno callers <path> <symbol> [--deps] [--json]
+zeno impls <path> <type-or-interface> [--deps] [--json]
+```
+
+- `callers` 基于只读语义调用图与单态化基定义反查工作区生产调用者（`callers[]`）与关联测试（`tests[]`），每条包含行列与字节区间，并显式报告 `externalCallers: "unknown"` 与检索覆盖范围。
+- `impls` 基于声明表反查目标类型的固有方法（`inherentMethods[]`）与已实现接口（`implementedInterfaces[]`），或目标接口的全部实现类型（`implementingTypes[]`），并显式报告 `externalImpls: "unknown"`。
 
 `zeno outline <path> [qualified-module]` 列出当前包的公开声明；给定模块限定名时只列该模块。`zeno search <path> <name-fragment>` 在同一范围按区分大小写的限定名子串搜索，包括类型名、方法名与模块路径。例如在 `lib/zeno/alloc` 中搜索 `Vec.tryPush`。同名保留各个位置。
 
@@ -224,9 +235,11 @@ zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <d
 
 `zeno diff <包> --against <目录或 Git 版本> [--api] [--effects]` 使用与工作区 preview 相同的 JSON 协议、退出码及语义比较。查看 `apiChanges` 的前后值与变化字段、`affected` 的可见调用者，以及 `workspace.blackBoxTests` 的关联黑盒测试。没有执行的测试保留其状态；外部消费者的范围是 `unknown`。命令不会扫描所有下游仓库。
 
-### 2.12 `zeno fmt`
+### 2.12 `zeno fmt` 与 `zeno lsp`
 
-`zeno fmt <源文件.zn>` 将格式化的源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1。当前规则是按圆括号、方括号及花括号的嵌套深度统一代码行缩进，不改写字面量或表达式。可执行的[惯用法速查](../../examples/idioms.zn)随 examples 进入 CI。
+`zeno fmt <源文件.zn|目录> [--check] [--write|-w]` 对单文件默认将格式化源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1；`--write` 原子原地写回；传入目录时须配合 `--check` 或 `--write` 递归处理全部 `.zn` 源码（跳过 `build`/`out`/`target` 与隐藏目录）。格式化按括号深度统一缩进并折叠连续 3 行以上空行，不改写字面量与普通注释。可执行的[惯用法速查](../../examples/idioms.zn)（<4 KiB）随 examples 进入 CI。
+
+`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的薄 LSP 适配层，直接复用常驻编译器前端缓存提供 `publishDiagnostics`（支持未保存覆盖层）、`hover`、`definition`、`references`、`documentSymbol` 与 `codeAction`（映射诊断 `suggestions[].edits`）。
 
 ### 2.13 `zeno daemon`
 
@@ -240,7 +253,7 @@ zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 
 ## 3. 输出流与诊断 JSON Lines 契约
 
-诊断的 `suggestions[]` 给出可复查的下一步。当前建议为 `applicability: "needs_review"`，`reason` 引用本次错误，`evidence` 先列主位置再列相关标签的位置，`action` 描述要检查的操作，`edits: []` 表示没有可自动应用的替换。没有相应建议时返回空数组。未解析的裸函数调用可在标签中列出根包内全部同名公开函数，不自动选择导入。
+诊断的 `suggestions[]` 给出可复查的下一步，按语义阶段现场信息分级：`applicability` 为 `machine_applicable`（如唯一可见公开声明的缺失 `use` 导入）、`maybe_incorrect`（如唯一拼写相近的本地符号、无后续使用且非借用参数的 `move ` 插入）或 `needs_review`（如存在歧义候选导入、借用参数消费、后续仍使用的拥有值移动、效果违规，此时 `edits: []`）。每条 `edits[]` 项带 `file`、`startByte`/`endByte`、`startLine`/`startColumn`/`endLine`/`endColumn` 与 `replacement`。未附专门建议的错误回退到按错误码提供的 `needs_review` 审查动作。未解析的裸函数调用在标签中列出根包内全部同名公开函数，不自动选择有歧义的导入。
 
 - **默认文本模式**：
   - 人类可读诊断输出到 **`stderr`**；
@@ -276,4 +289,4 @@ zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 
 - 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物，`--with-runtime` 同时产出 `libzeno-runtime.a` 与 `libzeno-runtime.bc`。
 - 完整双不动点门禁：`scripts/verify_bootstrap.sh` 默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。门禁验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。详见[验收文档](TESTING.md)。
-- 当前仍以显式诊断门控的延后特性：远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、调用自动派生的 `Debug.debug`（`E9008`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）。
+- 当前仍以显式诊断门控的延后特性：远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）；`@Derive(Debug)` 已支持结构体与枚举自动调试格式化（仅缺少 `FormatSink.writeText` 或不可派生类型时回退 `E9008`）。

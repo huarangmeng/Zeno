@@ -1,17 +1,27 @@
 use alloc.json.JsonTextWriter
-use std.fs.{canonicalize, hardLink, readBytes, readToString, tryExists, writeText}
+use core.traits.Ordering
+use std.fs.{canonicalize, hardLink, readBytes, readToString, tryExists, writeAtomic, writeText}
 use std.io.{eprintln, println}
 use std.path.PathBuf
 use std.temp.TempDir
 use zeno.cli.options.{CliOptions, cloneCliOptions, reportDiagnostics, usageError}
 use zeno.diag.{Diagnostic, FileTable}
-use zeno.driver.buildState.discoverCheckSnapshotInputs
+use zeno.driver.buildState.{discoverCheckSnapshotInputs, resolveCacheLayoutForOptions}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.hir.SourceOverlay
-use zeno.session.snapshot.loadProjectRequest
 use zeno.parse.{ParseResult, parseSource}
+use zeno.resolve.resolvePackage
 use zeno.session.run.{checkFixOverlays, runSourceCommand}
+use zeno.session.snapshot.loadProjectRequest
 use zeno.stableId.{Digest256, fingerprintText}
+
+struct PlannedEdit {
+    path: String
+    fingerprint: String
+    startByte: USize
+    endByte: USize
+    replacement: String
+}
 
 fun refuse(message: Text) -> I32 {
     eprintln(message)
@@ -28,7 +38,12 @@ fun inFunction(parsed: ParseResult, at: USize) -> Bool {
     return false
 }
 
-fun planSource(path: Text, source: String, mut edits: JsonTextWriter, mut overlays: Vec<SourceOverlay>) -> Bool {
+fun planSource(
+    path: Text,
+    source: String,
+    mut planned: Vec<PlannedEdit>,
+    mut overlays: Vec<SourceOverlay>,
+) -> Bool {
     let parsed = parseSource(0, source.view())
     if parsed.accepted() { return true }
     if parsed.file.annotations.len() > 0 { return false }
@@ -46,23 +61,230 @@ fun planSource(path: Text, source: String, mut edits: JsonTextWriter, mut overla
         candidate.push(source.view().slice(end, at))
         candidate.pushChar('\n')
         end = at + 1
-        edits.beginObject()
-        edits.putString("path", path)
-        edits.putString("sourceFingerprint", hash.view())
-        edits.putU64("startByte", at as U64)
-        edits.putU64("endByte", end as U64)
-        edits.putString("replacement", "\n")
-        edits.endObject()
+        planned.push(PlannedEdit {
+            path: String.from(path),
+            fingerprint: String.from(hash.view()),
+            startByte: at,
+            endByte: end,
+            replacement: String.from("\n"),
+        })
     }
     candidate.push(source.view().dropFirst(end))
     overlays.push(SourceOverlay { path: String.from(path), text: move candidate })
     return true
 }
 
+fun comparePlannedEdits(a: PlannedEdit, b: PlannedEdit) -> Ordering {
+    let p = a.path.view().cmp(b.path.view())
+    if p != Ordering.Equal { return p }
+    if a.startByte < b.startByte { return Ordering.Less }
+    if a.startByte > b.startByte { return Ordering.Greater }
+    if a.endByte < b.endByte { return Ordering.Less }
+    if a.endByte > b.endByte { return Ordering.Greater }
+    return a.replacement.view().cmp(b.replacement.view())
+}
+
+fun sortPlannedEdits(mut items: Vec<PlannedEdit>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 {
+            if comparePlannedEdits(items.at(j - 1), items.at(j)) != Ordering.Greater { break }
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun hasPlannedEdit(items: Vec<PlannedEdit>, path: Text, startByte: USize, endByte: USize, rep: Text) -> Bool {
+    for i in 0..items.len() {
+        let e = items.at(i)
+        if e.path.view() == path && e.startByte == startByte && e.endByte == endByte &&
+            e.replacement.view() == rep {
+            return true
+        }
+    }
+    return false
+}
+
+// Collect machine_applicable edits from frontend resolve diagnostics (e.g., unique missing imports).
+fun collectResolveMachineEdits(
+    options: CliOptions,
+    single: Bool,
+    srcPrefix: Text,
+    mut planned: Vec<PlannedEdit>,
+    mut overlays: Vec<SourceOverlay>,
+) {
+    if overlays.len() > 0 { return }
+    var diags = Vec::<Diagnostic>.withCapacity(4)
+    var files = FileTable.new()
+    let loaded = match loadProjectRequest(options, "check", mut diags, mut files) {
+        Some(req) => move req
+        None => return
+    }
+    var req = move loaded
+    let layout = resolveCacheLayoutForOptions(options)
+    if layout.queryRoot.len() > 0 {
+        req.cacheDir = String.from(layout.queryRoot.view())
+        req.enableSummaryCache = true
+        req.readOnlySummaryCache = true
+    }
+    let resolved = resolvePackage(req)
+    if resolved.package.modules.len() == 0 { return }
+    let resolvedPkg = resolved.package
+    var fileEdits = Vec::<PlannedEdit>.withCapacity(4)
+    for di in 0..resolved.diagnostics.len() {
+        let diag = resolved.diagnostics.at(di)
+        for si in 0..diag.suggestions.len() {
+            let sug = diag.suggestions.at(si)
+            if sug.applicability.view() != "machine_applicable" { continue }
+            for ei in 0..sug.edits.len() {
+                let ed = sug.edits.at(ei)
+                var targetFile = String.empty()
+                var targetSource = String.empty()
+                for mi in 0..resolvedPkg.modules.len() {
+                    let m = resolvedPkg.modules.at(mi)
+                    if m.fileId == ed.span.file && !m.builtin && !m.isTest {
+                        targetFile = String.from(m.filePath.view())
+                        targetSource = String.from(m.sourceText.view())
+                        break
+                    }
+                }
+                if targetFile.len() == 0 { continue }
+                if !single && !targetFile.view().startsWith(srcPrefix) { continue }
+                if targetFile.view().contains("/tests/") || targetFile.view().contains("\\tests\\") { continue }
+                if ed.span.begin.byte > ed.span.end.byte || ed.span.end.byte > targetSource.len() { continue }
+                if hasPlannedEdit(fileEdits, targetFile.view(), ed.span.begin.byte, ed.span.end.byte, ed.replacement.view()) {
+                    continue
+                }
+                let hash = fingerprintText(targetSource.view())
+                fileEdits.push(PlannedEdit {
+                    path: move targetFile,
+                    fingerprint: move hash,
+                    startByte: ed.span.begin.byte,
+                    endByte: ed.span.end.byte,
+                    replacement: String.from(ed.replacement.view()),
+                })
+            }
+        }
+    }
+    if fileEdits.len() == 0 { return }
+    sortPlannedEdits(mut fileEdits)
+    // Group per file and apply non-overlapping edits to build overlays.
+    var i: USize = 0
+    while i < fileEdits.len() {
+        let filePath = String.from(fileEdits.at(i).path.view())
+        var j = i
+        while j < fileEdits.len() && fileEdits.at(j).path.view() == filePath.view() {
+            j += 1
+        }
+        let original = match readToString(filePath.view()) {
+            Ok(s) => move s
+            Err(_) => {
+                i = j
+                continue
+            }
+        }
+        var candidate = String.withCapacity(original.len() + 64)
+        var cursor: USize = 0
+        var validGroup = true
+        for k in i..j {
+            let e = fileEdits.at(k)
+            if e.startByte < cursor || e.endByte > original.len() {
+                validGroup = false
+                break
+            }
+            candidate.push(original.view().slice(cursor, e.startByte))
+            candidate.push(e.replacement.view())
+            cursor = e.endByte
+        }
+        if validGroup {
+            candidate.push(original.view().dropFirst(cursor))
+            for k in i..j {
+                let e = fileEdits.at(k)
+                planned.push(PlannedEdit {
+                    path: String.from(e.path.view()),
+                    fingerprint: String.from(e.fingerprint.view()),
+                    startByte: e.startByte,
+                    endByte: e.endByte,
+                    replacement: String.from(e.replacement.view()),
+                })
+            }
+            overlays.push(SourceOverlay { path: move filePath, text: move candidate })
+        }
+        i = j
+    }
+}
+
+fun splitLines(text: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(16)
+    var start: USize = 0
+    for i in 0..text.len() {
+        if text.byteAt(i) == 10 {
+            out.push(String.from(text.slice(start, i)))
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        out.push(String.from(text.dropFirst(start)))
+    }
+    return move out
+}
+
+fun formatUnifiedDiff(path: Text, before: Text, after: Text) -> String {
+    var out = String.withCapacity(256)
+    out.push("--- a/")
+    out.push(path)
+    out.push("\n+++ b/")
+    out.push(path)
+    out.push("\n")
+    let oldLines = splitLines(before)
+    let newLines = splitLines(after)
+    var prefix: USize = 0
+    while prefix < oldLines.len() && prefix < newLines.len() &&
+        oldLines.at(prefix).view() == newLines.at(prefix).view() {
+        prefix += 1
+    }
+    var oldEnd = oldLines.len()
+    var newEnd = newLines.len()
+    while oldEnd > prefix && newEnd > prefix &&
+        oldLines.at(oldEnd - 1).view() == newLines.at(newEnd - 1).view() {
+        oldEnd -= 1
+        newEnd -= 1
+    }
+    out.push("@@ -")
+    out.pushFormat(prefix + 1)
+    out.push(",")
+    out.pushFormat(oldEnd - prefix)
+    out.push(" +")
+    out.pushFormat(prefix + 1)
+    out.push(",")
+    out.pushFormat(newEnd - prefix)
+    out.push(" @@\n")
+    for k in prefix..oldEnd {
+        out.pushChar('-')
+        out.push(oldLines.at(k).view())
+        out.pushChar('\n')
+    }
+    for k in prefix..newEnd {
+        out.pushChar('+')
+        out.push(newLines.at(k).view())
+        out.pushChar('\n')
+    }
+    return move out
+}
+
 // Include the source inventory as well as its bytes: adding/removing a file
 // during preflight must invalidate the group too. Missing optional lock/API
 // files have distinct identities from present empty ones.
-fun collect(options: CliOptions, single: Bool, plan: Bool, mut edits: JsonTextWriter, mut overlays: Vec<SourceOverlay>) -> Option<String> {
+fun collect(
+    options: CliOptions,
+    single: Bool,
+    plan: Bool,
+    mut planned: Vec<PlannedEdit>,
+    mut overlays: Vec<SourceOverlay>,
+) -> Option<String> {
     var diags = Vec::<Diagnostic>.withCapacity(2)
     var files = FileTable.new()
     let request = match loadProjectRequest(options, "check", mut diags, mut files) {
@@ -94,19 +316,25 @@ fun collect(options: CliOptions, single: Bool, plan: Bool, mut edits: JsonTextWr
             digest.updateField(source.view())
             var already = false
             for j in 0..overlays.len() { if overlays.at(j).path.view() == path { already = true } }
-            if !already && !planSource(path, source, mut edits, mut overlays) { return None }
+            if !already && !planSource(path, source, mut planned, mut overlays) { return None }
         } else {
             let content = match readBytes(path) { Ok(value) => move value, Err(_) => return None }
             digest.updateBytesField(content.view())
         }
     }
+    if plan && overlays.len() == 0 {
+        collectResolveMachineEdits(options, single, prefix, mut planned, mut overlays)
+    }
     return Some(digest.finishHex())
 }
 
-// No portable compare-and-swap on a source path: only publish new files.
+// No portable compare-and-swap on a source path unless --write is explicitly requested.
 pub fun runFixCommand(options: CliOptions) -> I32 {
     if !options.hasInput || options.hasManifest || options.hasOverlay || options.hasEdits {
-        return usageError("expected check <file-or-package> --fix [-o <new-file>]")
+        return usageError("expected check <file-or-package> --fix [--diff] [--write] [-o <new-file>]")
+    }
+    if options.hasOutput && options.fixWrite {
+        return usageError("--write cannot be combined with -o")
     }
     let original = match canonicalize(options.input.view()) {
         Ok(path) => move path, Err(_) => return refuse("cannot resolve source"),
@@ -115,33 +343,54 @@ pub fun runFixCommand(options: CliOptions) -> I32 {
     check.input = String.from(original.asText())
     let single = check.input.view().endsWith(".zn")
     if check.input.view().contains("/tests/") || check.input.view().contains("\\tests\\") { return refuse("test sources require review") }
+    var planned = Vec::<PlannedEdit>.withCapacity(4)
+    var overlays = Vec::<SourceOverlay>.withCapacity(2)
+    let before = match collect(check, single, true, mut planned, mut overlays) {
+        Some(value) => move value, None => return refuse("edit group requires review"),
+    }
+    if overlays.len() == 0 { return runSourceCommand("check", check) }
     var edits = JsonTextWriter.compact(256)
     edits.beginObject()
     edits.field("edits")
     edits.beginArray()
-    var overlays = Vec::<SourceOverlay>.withCapacity(2)
-    let before = match collect(check, single, true, mut edits, mut overlays) {
-        Some(value) => move value, None => return refuse("edit group requires review"),
+    for i in 0..planned.len() {
+        let e = planned.at(i)
+        edits.beginObject()
+        edits.putString("path", e.path.view())
+        edits.putString("sourceFingerprint", e.fingerprint.view())
+        edits.putU64("startByte", e.startByte as U64)
+        edits.putU64("endByte", e.endByte as U64)
+        edits.putString("replacement", e.replacement.view())
+        edits.endObject()
     }
     edits.endArray()
     edits.putString("inputFingerprint", before.view())
     edits.endObject()
-    if overlays.len() == 0 { return runSourceCommand("check", check) }
+    let document = edits.finish()
+
+    // Preserve a copy of overlays for --diff / --write / -o before checkFixOverlays consumes them.
+    var stagedOverlays = Vec::<SourceOverlay>.withCapacity(overlays.len())
+    for i in 0..overlays.len() {
+        stagedOverlays.push(SourceOverlay {
+            path: String.from(overlays.at(i).path.view()),
+            text: String.from(overlays.at(i).text.view()),
+        })
+    }
+
     let temp = match TempDir.create("zeno-fix") {
         Ok(value) => move value, Err(_) => return refuse("cannot stage candidate"),
     }
-    let document = edits.finish()
     let staged = PathBuf.from(temp.path()).join("publication")
     if options.hasOutput {
-        let content = if single { overlays.at(0).text.view() } else { document.view() }
+        let content = if single { stagedOverlays.at(0).text.view() } else { document.view() }
         if writeText(staged.asText(), content).isErr() { return refuse("cannot stage publication") }
     }
     check.hasOutput = false
     check.cacheDir = String.from(temp.path())
     if checkFixOverlays(check, move overlays) != 0 { return refuse("candidate failed semantic check") }
-    var unused = Vec::<SourceOverlay>.withCapacity(0)
-    var writer = JsonTextWriter.compact(0)
-    let after = match collect(check, single, false, mut writer, mut unused) {
+    var unusedPlanned = Vec::<PlannedEdit>.withCapacity(0)
+    var unusedOverlays = Vec::<SourceOverlay>.withCapacity(0)
+    let after = match collect(check, single, false, mut unusedPlanned, mut unusedOverlays) {
         Some(value) => move value, None => return refuse("cannot recheck input snapshot"),
     }
     if after.view() != before.view() { return refuse("source changed during preflight") }
@@ -154,6 +403,33 @@ pub fun runFixCommand(options: CliOptions) -> I32 {
             return refuse("cannot publish new source; destination must be absent and on the staging filesystem")
         }
     }
-    println(document.view())
+    if options.fixWrite {
+        for i in 0..stagedOverlays.len() {
+            let ov = stagedOverlays.at(i)
+            if writeAtomic(ov.path.view(), ov.text.asBytes()).isErr() {
+                return refuse("failed to write fixed source atomically")
+            }
+        }
+    }
+    if options.fixDiff {
+        var diffOut = String.withCapacity(512)
+        for i in 0..stagedOverlays.len() {
+            let ov = stagedOverlays.at(i)
+            let origText = match readToString(ov.path.view()) {
+                Ok(s) => move s
+                Err(_) => String.empty(),
+            }
+            if !options.fixWrite {
+                diffOut.push(formatUnifiedDiff(ov.path.view(), origText.view(), ov.text.view()).view())
+            }
+        }
+        if diffOut.len() > 0 {
+            println(diffOut.view())
+        } else {
+            println(document.view())
+        }
+    } else {
+        println(document.view())
+    }
     return 0
 }
