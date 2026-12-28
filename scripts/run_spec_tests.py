@@ -1324,6 +1324,7 @@ def discover_cases(
     filters: Sequence[str],
     excludes: Sequence[str],
     categories: Sequence[str] = (),
+    packages: Sequence[str] = (),
 ) -> list[CaseSpec]:
     cases: list[CaseSpec] = []
     for category, shape, mode in SPEC_CATEGORIES:
@@ -1398,9 +1399,17 @@ def discover_cases(
                         shape=shape,
                     )
                 )
+    allowed_packages: set[str] = set()
+    for raw_pkg in packages:
+        for item in raw_pkg.split(","):
+            cleaned = item.strip().lower()
+            if cleaned and cleaned != "all":
+                allowed_packages.add(cleaned)
     default_spec_root = (ROOT / "tests" / "spec").resolve()
     if spec_root.resolve() == default_spec_root:
         for package_name, relative_root in PACKAGE_TEST_PACKAGES:
+            if allowed_packages and package_name.lower() not in allowed_packages:
+                continue
             package_path = ROOT / relative_root
             if not (package_path / "Zeno.toml").is_file():
                 continue
@@ -1426,7 +1435,12 @@ def discover_cases(
             )
 
     filtered: list[CaseSpec] = []
-    allowed_categories = {item.lower() for item in categories}
+    allowed_categories: set[str] = set()
+    for raw_cat in categories:
+        for item in raw_cat.split(","):
+            cleaned = item.strip().lower()
+            if cleaned:
+                allowed_categories.add(cleaned)
     for case in cases:
         if allowed_categories and case.category.lower() not in allowed_categories:
             continue
@@ -1723,7 +1737,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         metavar="NAME",
         help=(
             "只运行指定类别（compile-pass/compile-fail/manifest-pass/manifest-fail/"
-            "package-fail/codegen-*/incremental-*/package-tests/examples），可重复指定"
+            "package-fail/codegen-*/incremental-*/package-tests/examples），可重复指定或逗号分隔"
+        ),
+    )
+    parser.add_argument(
+        "--packages",
+        action="append",
+        default=[],
+        metavar="NAMES",
+        help=(
+            "过滤 package-tests 的包名（compiler/runtime/core/alloc/std/cli/bench 或 all），"
+            "可重复指定或逗号分隔"
         ),
     )
     parser.add_argument(
@@ -1801,6 +1825,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         filters=args.filter,
         excludes=args.exclude,
         categories=args.category,
+        packages=args.packages,
     )
     if not cases:
         print("错误: 没有发现可运行的规格/示例用例（检查 --spec-root/--examples-root/--filter）", file=sys.stderr)

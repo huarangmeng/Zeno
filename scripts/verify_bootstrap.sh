@@ -57,6 +57,16 @@ RUNTIME_ARG="lib/zeno/runtime"
 OUT_ARG="out/bootstrap"
 SKIP_SPEC=0
 SPEC_TIMEOUT=120
+RUNTIME_SMOKES="all"
+RUNTIME_BENCHES="all"
+ZENO_BENCHES="none"
+SKIP_FFI=0
+SKIP_COMPILER_TEST=0
+SKIP_PIPELINE=0
+CROSS_OS_MODE="all"
+SPEC_CATEGORIES_CSV=""
+SPEC_PACKAGES_CSV=""
+SPEC_NO_EXAMPLES=0
 detect_default_jobs() {
     local n=1
     if command -v nproc >/dev/null 2>&1; then
@@ -109,6 +119,16 @@ usage() {
   --single-generation  单代验证：只用种子编译当前源码一代并运行全部门禁，跳过双不动点复编（用于 CI 快速验证）
   --release            走方案 C 多单元并行 ThinLTO (-O3 + 链接期缓存 + 可重现链接) 与跨代跨并发 IR 清单不动点
   --install-seed       验收通过后将无后缀 zeno、libzeno-runtime.a 与 libzeno-runtime.bc 安装到 ~/.zeno/bootstrap/
+  --runtime-smokes S   运行时功能烟雾过滤（all|none|csv，默认 all）
+  --runtime-benches S  运行时基准门禁过滤（all|none|csv，默认 all）
+  --zeno-benches S     要串行运行的 Zeno benchmark 包列表（none|csv，默认 none）
+  --skip-ffi           跳过 C FFI 烟雾测试
+  --skip-compiler-test 跳过编译器内置单元测试
+  --skip-pipeline      跳过 test_build_pipeline.py 回归
+  --cross-os MODE      跨平台语义检查范围（all|std|none，默认 all）
+  --spec-categories S  透传给 run_spec_tests.py 的 --category 逗号列表
+  --spec-packages S    透传给 run_spec_tests.py 的 --packages 逗号列表
+  --spec-no-examples   透传给 run_spec_tests.py 的 --no-examples
   -h, --help           显示本帮助
 
 退出码: 0 通过；1 构建/不动点/测试失败；2 参数或前置条件缺失。
@@ -256,6 +276,76 @@ while [[ $# -gt 0 ]]; do
             ;;
         --install-seed)
             INSTALL_SEED=1
+            shift
+            ;;
+        --runtime-smokes)
+            [[ $# -ge 2 ]] || { echo "错误: --runtime-smokes 需要参数" >&2; exit 2; }
+            RUNTIME_SMOKES="$2"
+            shift 2
+            ;;
+        --runtime-smokes=*)
+            RUNTIME_SMOKES="${1#*=}"
+            shift
+            ;;
+        --runtime-benches)
+            [[ $# -ge 2 ]] || { echo "错误: --runtime-benches 需要参数" >&2; exit 2; }
+            RUNTIME_BENCHES="$2"
+            shift 2
+            ;;
+        --runtime-benches=*)
+            RUNTIME_BENCHES="${1#*=}"
+            shift
+            ;;
+        --zeno-benches)
+            [[ $# -ge 2 ]] || { echo "错误: --zeno-benches 需要参数" >&2; exit 2; }
+            ZENO_BENCHES="$2"
+            shift 2
+            ;;
+        --zeno-benches=*)
+            ZENO_BENCHES="${1#*=}"
+            shift
+            ;;
+        --skip-ffi)
+            SKIP_FFI=1
+            shift
+            ;;
+        --skip-compiler-test)
+            SKIP_COMPILER_TEST=1
+            shift
+            ;;
+        --skip-pipeline)
+            SKIP_PIPELINE=1
+            shift
+            ;;
+        --cross-os)
+            [[ $# -ge 2 ]] || { echo "错误: --cross-os 需要参数 (all|std|none)" >&2; exit 2; }
+            CROSS_OS_MODE="$2"
+            shift 2
+            ;;
+        --cross-os=*)
+            CROSS_OS_MODE="${1#*=}"
+            shift
+            ;;
+        --spec-categories)
+            [[ $# -ge 2 ]] || { echo "错误: --spec-categories 需要参数" >&2; exit 2; }
+            SPEC_CATEGORIES_CSV="$2"
+            shift 2
+            ;;
+        --spec-categories=*)
+            SPEC_CATEGORIES_CSV="${1#*=}"
+            shift
+            ;;
+        --spec-packages)
+            [[ $# -ge 2 ]] || { echo "错误: --spec-packages 需要参数" >&2; exit 2; }
+            SPEC_PACKAGES_CSV="$2"
+            shift 2
+            ;;
+        --spec-packages=*)
+            SPEC_PACKAGES_CSV="${1#*=}"
+            shift
+            ;;
+        --spec-no-examples)
+            SPEC_NO_EXAMPLES=1
             shift
             ;;
         -h|--help)
@@ -654,32 +744,46 @@ LOGS_DIR="$STAGES_PATH/logs"
 mkdir -p "$LOGS_DIR"
 
 # Overlap runtime symbol + functional smoke verification with standalone CLI build;
-# latency-sensitive runtime benchmarks run serially in the quiet window right after Stage 6.
-(bash "$ROOT/tests/runtime/run_smoke.sh" --smoke-only "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
-PID_RT=$!
+# latency-sensitive runtime/Zeno benchmarks run serially in the quiet window right after Stage 6.
+PID_RT=""
+if [[ "$RUNTIME_SMOKES" != "none" ]]; then
+    (bash "$ROOT/tests/runtime/run_smoke.sh" --smoke-only --smokes "$RUNTIME_SMOKES" "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
+    PID_RT=$!
+fi
 
 echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
 if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE"; then
-    wait "$PID_RT" || true
+    if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
     echo "FAIL: 独立 Zeno CLI 构建失败" >&2
     exit 1
 fi
 
-# 6. 零 C++ 链接 + 并行运行运行时/FFI/编译器单测/端到端流水线门禁
-echo "==> [6/6] 零 C++ 依赖、运行时烟雾、FFI、编译器自测与流水线并发门禁"
+# 6. 零 C++ 链接 + 并行运行选定的运行时/FFI/编译器单测/端到端流水线门禁
+echo "==> [6/6] 零 C++ 依赖与按改动面选定的门禁 (smokes=$RUNTIME_SMOKES benches=$RUNTIME_BENCHES zeno_benches=$ZENO_BENCHES cross_os=$CROSS_OS_MODE)"
 check_zero_cpp_linkage "$ZENO2_BIN" "zeno2"
 if [[ "$BUILT_ZENO3" -eq 1 ]]; then
     check_zero_cpp_linkage "$ZENO3_BIN" "zeno3"
 fi
 check_zero_cpp_linkage "$CLI2_BIN" "cli2"
 
-(ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$CLI2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
-PID_FFI=$!
-(cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS") >"$LOGS_DIR/compiler_test.log" 2>&1 &
-PID_CTEST=$!
-(cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
-    "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$CLI2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
-PID_PIPE=$!
+PID_FFI=""
+if [[ "$SKIP_FFI" -eq 0 ]]; then
+    (ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$CLI2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
+    PID_FFI=$!
+fi
+PID_CTEST=""
+if [[ "$SKIP_COMPILER_TEST" -eq 0 ]]; then
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS") >"$LOGS_DIR/compiler_test.log" 2>&1 &
+    PID_CTEST=$!
+fi
+PID_PIPE=""
+if [[ "$SKIP_PIPELINE" -eq 0 ]]; then
+    (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
+        "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$CLI2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
+    PID_PIPE=$!
+fi
+PID_CROSS_OS=""
+if [[ "$CROSS_OS_MODE" != "none" ]]; then
 (
     set -euo pipefail
     cd "$ROOT"
@@ -696,8 +800,10 @@ PID_PIPE=$!
             t_cache="$STAGES_PATH/cross-cache-$triple"
             t_daemon="$STAGES_PATH/cross-daemon-$triple"
             mkdir -p "$t_cache" "$t_daemon"
-            echo "==> check $RUNTIME_ARG ($triple)"
-            ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check "$RUNTIME_ARG"
+            if [[ "$CROSS_OS_MODE" == "all" ]]; then
+                echo "==> check $RUNTIME_ARG ($triple)"
+                ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check "$RUNTIME_ARG"
+            fi
             echo "==> check lib/zeno/std ($triple)"
             ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check lib/zeno/std
             ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
@@ -719,6 +825,7 @@ PID_PIPE=$!
     exit "$CROSS_FAIL"
 ) >"$LOGS_DIR/cross_os_check.log" 2>&1 &
 PID_CROSS_OS=$!
+fi
 
 STAGE6_FAIL=0
 STAGE6_FAILED_SUITES=()
@@ -727,6 +834,9 @@ wait_suite() {
     local pid="$1"
     local title="$2"
     local logfile="$3"
+    if [[ -z "$pid" ]]; then
+        return 0
+    fi
     local rc=0
     wait "$pid" || rc=$?
     echo "==> $title"
@@ -738,11 +848,11 @@ wait_suite() {
         STAGE6_FAILED_LOGS+=("$title::$logfile")
     fi
 }
-wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试" "$LOGS_DIR/runtime_smoke.log"
+wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试 ($RUNTIME_SMOKES)" "$LOGS_DIR/runtime_smoke.log"
 wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
 wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
 wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
-wait_suite "$PID_CROSS_OS" "跨平台语义检查 (Darwin/Linux/Windows-gnu/Windows-msvc)" "$LOGS_DIR/cross_os_check.log"
+wait_suite "$PID_CROSS_OS" "跨平台语义检查 ($CROSS_OS_MODE: Darwin/Linux/Windows-gnu/Windows-msvc)" "$LOGS_DIR/cross_os_check.log"
 if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     for entry in "${STAGE6_FAILED_LOGS[@]}"; do
         failed_title="${entry%%::*}"
@@ -753,8 +863,19 @@ if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     echo "FAIL: 阶段 6 失败项: ${STAGE6_FAILED_SUITES[*]}" >&2
     exit 1
 fi
-echo "==> 运行时延迟与公平性基准门禁 (安静窗口串行执行)"
-bash "$ROOT/tests/runtime/run_smoke.sh" --bench-only "$RT2_LIB"
+if [[ "$RUNTIME_BENCHES" != "none" ]]; then
+    echo "==> 运行时基准门禁 (安静窗口串行执行: $RUNTIME_BENCHES)"
+    bash "$ROOT/tests/runtime/run_smoke.sh" --bench-only --benches "$RUNTIME_BENCHES" "$RT2_LIB"
+fi
+if [[ "$ZENO_BENCHES" != "none" && -n "$ZENO_BENCHES" ]]; then
+    IFS=',' read -r -a ZENO_BENCH_PKGS <<<"$ZENO_BENCHES"
+    echo "==> Zeno 基准套件验证 (并发编译 + 安静窗口串行执行: ${ZENO_BENCH_PKGS[*]})"
+    (
+        cd "$ROOT"
+        ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" benchmark "${ZENO_BENCH_PKGS[@]}" \
+            --release --jobs "$SPEC_JOBS" -- --samples 5 --warmup-ns 5000000 --target-ns 5000000
+    )
+fi
 # The full bootstrap checks cross-generation determinism above. Also check the
 # different invariant that edits to this compiler reproduce a clean Dev build.
 if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
@@ -827,12 +948,23 @@ if [[ "$COMPARE_SPEC" -eq 1 ]]; then
     SPEC_TARGETS+=("zeno3:$CLI3_BIN")
 fi
 
+SPEC_EXTRA_ARGS=()
+if [[ -n "$SPEC_CATEGORIES_CSV" ]]; then
+    SPEC_EXTRA_ARGS+=(--category "$SPEC_CATEGORIES_CSV")
+fi
+if [[ -n "$SPEC_PACKAGES_CSV" ]]; then
+    SPEC_EXTRA_ARGS+=(--packages "$SPEC_PACKAGES_CSV")
+fi
+if [[ "$SPEC_NO_EXAMPLES" -eq 1 ]]; then
+    SPEC_EXTRA_ARGS+=(--no-examples)
+fi
+
 if [[ "${#SPEC_TARGETS[@]}" -gt 1 && "$SPEC_JOBS" -ge 2 ]]; then
     HALF_SPEC_JOBS=$((SPEC_JOBS / 2))
     if [[ "$HALF_SPEC_JOBS" -lt 1 ]]; then
         HALF_SPEC_JOBS=1
     fi
-    echo "==> 并行运行跨代全量 tests/spec 回归 (zeno2 & zeno3，各 jobs=$HALF_SPEC_JOBS)"
+    echo "==> 并行运行跨代 tests/spec 回归 (zeno2 & zeno3，各 jobs=$HALF_SPEC_JOBS)"
     SPEC_PIDS=()
     SPEC_LABELS=()
     for pair in "${SPEC_TARGETS[@]}"; do
@@ -845,7 +977,8 @@ if [[ "${#SPEC_TARGETS[@]}" -gt 1 && "$SPEC_JOBS" -ge 2 ]]; then
         (
             cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$spec_cache" ZENO_DAEMON_DIR="$spec_daemon" \
                 "$PYTHON_BIN" "$SPEC_DRIVER" \
-                --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$HALF_SPEC_JOBS" --report "$report"
+                --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$HALF_SPEC_JOBS" \
+                ${SPEC_EXTRA_ARGS[@]+"${SPEC_EXTRA_ARGS[@]}"} --report "$report"
             rc=$?
             ZENO_DAEMON_DIR="$spec_daemon" "$compiler" daemon stop >/dev/null 2>&1 || true
             rm -rf "$spec_cache" "$spec_daemon"
@@ -859,7 +992,7 @@ if [[ "${#SPEC_TARGETS[@]}" -gt 1 && "$SPEC_JOBS" -ge 2 ]]; then
         label="${SPEC_LABELS[$idx]}"
         rc=0
         wait "${SPEC_PIDS[$idx]}" || rc=$?
-        echo "==> 跨代全量回归 ($label)"
+        echo "==> 跨代回归 ($label)"
         cat "$LOGS_DIR/spec-$label.log"
         if [[ "$rc" -ne 0 ]]; then
             echo "FAIL: 跨代回归 ($label, exit $rc)" >&2
@@ -874,9 +1007,10 @@ else
         label="${pair%%:*}"
         compiler="${pair#*:}"
         report="$REPORT_DIR/spec-$label.json"
-        echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples (jobs=$SPEC_JOBS)"
+        echo "==> 使用零 C++ $label 运行 tests/spec、包级测试与 examples (jobs=$SPEC_JOBS)"
         (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$PYTHON_BIN" "$SPEC_DRIVER" \
-            --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$SPEC_JOBS" --report "$report")
+            --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$SPEC_JOBS" \
+            ${SPEC_EXTRA_ARGS[@]+"${SPEC_EXTRA_ARGS[@]}"} --report "$report")
     done
 fi
 

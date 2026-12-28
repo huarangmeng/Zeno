@@ -56,8 +56,15 @@ RUN_SPEC=0
 RUN_PIPELINE=0
 TEST_FILTER=""
 SPEC_NO_EXAMPLES=0
+CHANGED_MODE=0
+DRY_RUN=0
+RUNTIME_SMOKES="all"
+RUNTIME_BENCHES="all"
+CROSS_OS_MODE="all"
 TEST_TARGETS=()
+BENCH_TARGETS=()
 SPEC_CATEGORIES=()
+SPEC_PACKAGES=()
 SPEC_FILTERS=()
 detect_default_jobs() {
     local n=1
@@ -108,11 +115,15 @@ usage() {
   --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
   --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
   --no-self            只构建 out/dev/zeno，不运行反向自查与编译器自测
-  --with-runtime       按编译顺序重建纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc}，再构建链接新运行时的 CLI，并用新 CLI 重验运行时与 4/4 烟雾测试
+  --with-runtime       按编译顺序重建纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc}，再构建链接新运行时的 CLI，并用新 CLI 重验运行时与烟雾测试
+  --changed            按当前 Git 改动面自动收窄验证与 benchmark 范围（调用 scripts/classify_changes.py）
+  --dry-run            配合 --changed 仅打印按改动面推导出的验证计划，不执行构建或测试
   --test PATH          构建后用新编译器运行 `zeno test PATH`（可重复指定多个目标）
+  --bench PATH         构建后用新编译器运行 `zeno benchmark PATH`（可重复指定多个目标）
   --filter PATTERN     透传给 `--test` 与 `--spec` 的过滤关键字
   --spec               构建后运行 scripts/run_spec_tests.py
   --category NAME      配合 --spec 指定测试分类（可重复指定）
+  --packages NAMES     配合 --spec 过滤 package-tests 的包名（逗号分隔）
   --no-examples        配合 --spec 跳过 examples/
   --pipeline           构建后运行真实增量/缓存/摘要端到端回归 test_build_pipeline.py
   --no-pipeline        明确跳过端到端回归（--test/--spec 默认跳过）
@@ -173,6 +184,14 @@ while [[ $# -gt 0 ]]; do
             WITH_RUNTIME=1
             shift
             ;;
+        --changed)
+            CHANGED_MODE=1
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
         --test)
             [[ $# -ge 2 ]] || { echo "错误: --test 需要路径参数" >&2; exit 2; }
             TEST_TARGETS+=("$2")
@@ -180,6 +199,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --test=*)
             TEST_TARGETS+=("${1#*=}")
+            shift
+            ;;
+        --bench)
+            [[ $# -ge 2 ]] || { echo "错误: --bench 需要路径参数" >&2; exit 2; }
+            BENCH_TARGETS+=("$2")
+            shift 2
+            ;;
+        --bench=*)
+            BENCH_TARGETS+=("${1#*=}")
             shift
             ;;
         --filter)
@@ -212,6 +240,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --category=*)
             SPEC_CATEGORIES+=("${1#*=}")
+            shift
+            ;;
+        --packages)
+            [[ $# -ge 2 ]] || { echo "错误: --packages 需要包名列表" >&2; exit 2; }
+            SPEC_PACKAGES+=("$2")
+            shift 2
+            ;;
+        --packages=*)
+            SPEC_PACKAGES+=("${1#*=}")
             shift
             ;;
         --no-examples)
@@ -292,7 +329,72 @@ if [[ -z "$SEED_RUNTIME_DIR" || ! -f "$SEED_RUNTIME_DIR/libzeno-runtime.a" ]]; t
     exit 2
 fi
 
-if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$SELF_CHECK" -eq 0 && "$SELF_TEST" -eq 0 && "$SELF_BUILD" -eq 0 ]]; then
+SKIP_CLI_BUILD=0
+if [[ "$CHANGED_MODE" -eq 1 ]]; then
+    echo "==> 按当前改动面计算最小验证闭包 (scripts/classify_changes.py)"
+    "$PYTHON_BIN" "$SCRIPT_DIR/classify_changes.py" --working-tree --format summary
+    eval "$("$PYTHON_BIN" "$SCRIPT_DIR/classify_changes.py" --working-tree --format shell)"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        exit 0
+    fi
+    if [[ "$ZENO_CHG_RUN_CI_PLATFORMS" -eq 0 ]]; then
+        echo "PASS: 当前改动仅涉及文档/独立工具脚本，无需执行编译与行为验证。"
+        exit 0
+    fi
+    NO_SELF=1
+    if [[ "$ZENO_CHG_BUILD_RUNTIME" -eq 1 ]]; then
+        WITH_RUNTIME=1
+        RUNTIME_SMOKES="$ZENO_CHG_RUN_RUNTIME_SMOKES"
+        RUNTIME_BENCHES="$ZENO_CHG_RUN_RUNTIME_BENCHES"
+        CROSS_OS_MODE="$ZENO_CHG_RUN_CROSS_OS_CHECK"
+    fi
+    if [[ "$ZENO_CHG_BUILD_TOOLCHAIN" -eq 0 ]]; then
+        SKIP_CLI_BUILD=1
+    fi
+    if [[ "$ZENO_CHG_RUN_COMPILER_TESTS" -eq 1 && "$ZENO_CHG_MODE" == "full" ]]; then
+        SELF_CHECK=1
+        SELF_TEST=1
+    fi
+    if [[ "$ZENO_CHG_RUN_PIPELINE" -eq 1 ]]; then
+        RUN_PIPELINE=1
+    fi
+    if [[ "$ZENO_CHG_SPEC_MODE" == "full" ]]; then
+        RUN_SPEC=1
+    elif [[ "$ZENO_CHG_SPEC_MODE" == "filtered" ]]; then
+        if [[ -n "$ZENO_CHG_LOCAL_STD_FILTER" && "$ZENO_CHG_SPEC_CATEGORIES" == "package-tests" ]]; then
+            # Fast L1/L2 local loop for isolated std/net or std/task changes
+            if [[ ",$ZENO_CHG_PACKAGE_TEST_TARGETS," == *",core,"* ]]; then
+                TEST_TARGETS+=("lib/zeno/core")
+            fi
+            if [[ ",$ZENO_CHG_PACKAGE_TEST_TARGETS," == *",runtime,"* ]]; then
+                TEST_TARGETS+=("lib/zeno/runtime")
+            fi
+            TEST_TARGETS+=("lib/zeno/std")
+            if [[ -z "$TEST_FILTER" ]]; then
+                TEST_FILTER="$ZENO_CHG_LOCAL_STD_FILTER"
+            fi
+        else
+            RUN_SPEC=1
+            if [[ -n "$ZENO_CHG_SPEC_CATEGORIES" ]]; then
+                SPEC_CATEGORIES+=("$ZENO_CHG_SPEC_CATEGORIES")
+            fi
+            if [[ -n "$ZENO_CHG_PACKAGE_TEST_TARGETS" ]]; then
+                SPEC_PACKAGES+=("$ZENO_CHG_PACKAGE_TEST_TARGETS")
+            fi
+            if [[ "$ZENO_CHG_SPEC_INCLUDE_EXAMPLES" -eq 0 ]]; then
+                SPEC_NO_EXAMPLES=1
+            fi
+        fi
+    fi
+    if [[ "$ZENO_CHG_RUN_ZENO_BENCHES" != "none" && -n "$ZENO_CHG_RUN_ZENO_BENCHES" ]]; then
+        IFS=',' read -r -a CHG_BENCHES <<<"$ZENO_CHG_RUN_ZENO_BENCHES"
+        for bpkg in "${CHG_BENCHES[@]}"; do
+            [[ -n "$bpkg" ]] && BENCH_TARGETS+=("$bpkg")
+        done
+    fi
+fi
+
+if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "${#BENCH_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$SELF_CHECK" -eq 0 && "$SELF_TEST" -eq 0 && "$SELF_BUILD" -eq 0 ]]; then
     SELF_CHECK=1
     SELF_TEST=1
     RUN_PIPELINE=1
@@ -337,56 +439,72 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     ACTIVE_RT_DIR="$(cd "$ROOT/$(dirname "$OUT_RT")" && pwd)"
 fi
 
-BUILD_TARGET="${SEED_PROD_CLI:-packages/cli}"
-BUILD_ARGS=("build" "$BUILD_TARGET" "-o" "$OUT_BIN")
-if [[ "$RELEASE_MODE" -eq 1 ]]; then
-    BUILD_ARGS+=("--release")
+if [[ "$SKIP_CLI_BUILD" -eq 1 ]]; then
+    ACTIVE_CLI_BIN="$SEED_BIN"
+    echo "==> [L1] 未改动编译器/标准库源码，直接复用种子 CLI -> $ACTIVE_CLI_BIN"
+else
+    BUILD_TARGET="${SEED_PROD_CLI:-packages/cli}"
+    BUILD_ARGS=("build" "$BUILD_TARGET" "-o" "$OUT_BIN")
+    if [[ "$RELEASE_MODE" -eq 1 ]]; then
+        BUILD_ARGS+=("--release")
+    fi
+
+    echo "==> [L1] 单趟构建独立 CLI ($BUILD_TARGET) -> $OUT_BIN"
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$SEED_PROD_BIN" "${BUILD_ARGS[@]}")
+    ACTIVE_CLI_BIN="$ROOT/$OUT_BIN"
 fi
 
-echo "==> [L1] 单趟构建独立 CLI ($BUILD_TARGET) -> $OUT_BIN"
-(cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$SEED_PROD_BIN" "${BUILD_ARGS[@]}")
-
 if [[ "$WITH_RUNTIME" -eq 1 ]]; then
-    echo "==> [L2/runtime] 用新 CLI 重新生成运行时归档并跑 4/4 烟雾测试"
-    build_runtime_artifacts "$ROOT/$OUT_BIN" "$ACTIVE_RT_DIR"
-    bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT_DIR/libzeno-runtime.a"
-    echo "==> [L2/runtime] 并发跨平台语义检查 (Darwin / Linux / Windows-gnu / Windows-msvc)"
-    CROSS_LOGS="$ROOT/out/dev/.cross-logs"
-    mkdir -p "$CROSS_LOGS"
-    CROSS_TRIPLES=(
-        aarch64-apple-darwin
-        x86_64-unknown-linux-gnu
-        x86_64-pc-windows-gnu
-        x86_64-pc-windows-msvc
-    )
-    CROSS_PIDS=()
-    for triple in "${CROSS_TRIPLES[@]}"; do
-        (
-            set -euo pipefail
-            t_cache="$CROSS_LOGS/cache-$triple"
-            t_daemon="$CROSS_LOGS/daemon-$triple"
-            mkdir -p "$t_cache" "$t_daemon"
-            echo "  -> check runtime & std ($triple)"
-            (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ROOT/$OUT_BIN" check "$RUNTIME_ARG")
-            (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ROOT/$OUT_BIN" check lib/zeno/std)
-            ZENO_DAEMON_DIR="$t_daemon" "$ROOT/$OUT_BIN" daemon stop >/dev/null 2>&1 || true
-        ) >"$CROSS_LOGS/$triple.log" 2>&1 &
-        CROSS_PIDS+=($!)
-    done
-    CROSS_FAIL=0
-    for idx in "${!CROSS_PIDS[@]}"; do
-        triple="${CROSS_TRIPLES[$idx]}"
-        rc=0
-        wait "${CROSS_PIDS[$idx]}" || rc=$?
-        cat "$CROSS_LOGS/$triple.log"
-        if [[ "$rc" -ne 0 ]]; then
-            echo "FAIL: cross-os check ($triple, exit $rc)" >&2
-            CROSS_FAIL=1
+    echo "==> [L2/runtime] 用新 CLI 重新生成运行时归档并按改动面运行烟雾/基准 (smokes=$RUNTIME_SMOKES benches=$RUNTIME_BENCHES)"
+    build_runtime_artifacts "$ACTIVE_CLI_BIN" "$ACTIVE_RT_DIR"
+    if [[ "$RUNTIME_SMOKES" != "none" ]]; then
+        bash "$ROOT/tests/runtime/run_smoke.sh" --smoke-only --smokes "$RUNTIME_SMOKES" "$ACTIVE_RT_DIR/libzeno-runtime.a"
+    fi
+    if [[ "$RUNTIME_BENCHES" != "none" ]]; then
+        bash "$ROOT/tests/runtime/run_smoke.sh" --bench-only --benches "$RUNTIME_BENCHES" "$ACTIVE_RT_DIR/libzeno-runtime.a"
+    fi
+    if [[ "$CROSS_OS_MODE" != "none" ]]; then
+        echo "==> [L2/runtime] 并发跨平台语义检查 ($CROSS_OS_MODE: Darwin / Linux / Windows-gnu / Windows-msvc)"
+        CROSS_LOGS="$ROOT/out/dev/.cross-logs"
+        mkdir -p "$CROSS_LOGS"
+        CROSS_TRIPLES=(
+            aarch64-apple-darwin
+            x86_64-unknown-linux-gnu
+            x86_64-pc-windows-gnu
+            x86_64-pc-windows-msvc
+        )
+        CROSS_PIDS=()
+        for triple in "${CROSS_TRIPLES[@]}"; do
+            (
+                set -euo pipefail
+                t_cache="$CROSS_LOGS/cache-$triple"
+                t_daemon="$CROSS_LOGS/daemon-$triple"
+                mkdir -p "$t_cache" "$t_daemon"
+                if [[ "$CROSS_OS_MODE" == "all" ]]; then
+                    echo "  -> check runtime ($triple)"
+                    (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ACTIVE_CLI_BIN" check "$RUNTIME_ARG")
+                fi
+                echo "  -> check std ($triple)"
+                (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ACTIVE_CLI_BIN" check lib/zeno/std)
+                ZENO_DAEMON_DIR="$t_daemon" "$ACTIVE_CLI_BIN" daemon stop >/dev/null 2>&1 || true
+            ) >"$CROSS_LOGS/$triple.log" 2>&1 &
+            CROSS_PIDS+=($!)
+        done
+        CROSS_FAIL=0
+        for idx in "${!CROSS_PIDS[@]}"; do
+            triple="${CROSS_TRIPLES[$idx]}"
+            rc=0
+            wait "${CROSS_PIDS[$idx]}" || rc=$?
+            cat "$CROSS_LOGS/$triple.log"
+            if [[ "$rc" -ne 0 ]]; then
+                echo "FAIL: cross-os check ($triple, exit $rc)" >&2
+                CROSS_FAIL=1
+            fi
+        done
+        rm -rf "$CROSS_LOGS"
+        if [[ "$CROSS_FAIL" -ne 0 ]]; then
+            exit 1
         fi
-    done
-    rm -rf "$CROSS_LOGS"
-    if [[ "$CROSS_FAIL" -ne 0 ]]; then
-        exit 1
     fi
 fi
 
@@ -397,18 +515,18 @@ DEV_TITLES=()
 DEV_LOGFILES=()
 
 if [[ "$SELF_CHECK" -eq 1 ]]; then
-    (cd "$ROOT" && "$ROOT/$OUT_BIN" check "$COMPILER_ARG") >"$DEV_LOGS/self_check.log" 2>&1 &
+    (cd "$ROOT" && "$ACTIVE_CLI_BIN" check "$COMPILER_ARG") >"$DEV_LOGS/self_check.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 新编译器反向 check $COMPILER_ARG")
     DEV_LOGFILES+=("$DEV_LOGS/self_check.log")
 fi
 
 if [[ "$SELF_TEST" -eq 1 ]]; then
-    SELF_TEST_ARGS=("test" "$COMPILER_ARG")
+    SELF_TEST_ARGS=("test" "$COMPILER_ARG" "--jobs" "$SPEC_JOBS")
     if [[ -n "$TEST_FILTER" ]]; then
         SELF_TEST_ARGS+=("--filter" "$TEST_FILTER")
     fi
-    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ROOT/$OUT_BIN" "${SELF_TEST_ARGS[@]}") >"$DEV_LOGS/self_test.log" 2>&1 &
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" "${SELF_TEST_ARGS[@]}") >"$DEV_LOGS/self_test.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 运行编译器内置单元测试 (zeno test $COMPILER_ARG)")
     DEV_LOGFILES+=("$DEV_LOGS/self_test.log")
@@ -416,7 +534,7 @@ fi
 
 if [[ "$SELF_BUILD" -eq 1 ]]; then
     SELF_LL="out/dev/self.ll"
-    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ROOT/$OUT_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL")
     DEV_LOGFILES+=("$DEV_LOGS/self_build.log")
@@ -424,7 +542,7 @@ fi
 
 if [[ "$RUN_PIPELINE" -eq 1 ]]; then
     (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" \
-        "$PYTHON_BIN" "$ROOT/scripts/test_build_pipeline.py" --compiler "$ROOT/$OUT_BIN" --jobs "$SPEC_JOBS") >"$DEV_LOGS/pipeline.log" 2>&1 &
+        "$PYTHON_BIN" "$ROOT/scripts/test_build_pipeline.py" --compiler "$ACTIVE_CLI_BIN" --jobs "$SPEC_JOBS") >"$DEV_LOGS/pipeline.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 真实增量、构建复用与公开摘要端到端回归 (jobs=$SPEC_JOBS)")
     DEV_LOGFILES+=("$DEV_LOGS/pipeline.log")
@@ -449,18 +567,21 @@ fi
 if [[ "${#TEST_TARGETS[@]}" -gt 0 ]]; then
     for target in "${TEST_TARGETS[@]}"; do
         echo "==> zeno test $target"
-        TEST_ARGS=("test" "$target")
+        TEST_ARGS=("test" "$target" "--jobs" "$SPEC_JOBS")
         if [[ -n "$TEST_FILTER" ]]; then
             TEST_ARGS+=("--filter" "$TEST_FILTER")
         fi
-        (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ROOT/$OUT_BIN" "${TEST_ARGS[@]}")
+        (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" "${TEST_ARGS[@]}")
     done
 fi
 
 if [[ "$RUN_SPEC" -eq 1 ]]; then
-    SPEC_ARGS=("$ROOT/scripts/run_spec_tests.py" "--compiler" "$ROOT/$OUT_BIN" "--jobs" "$SPEC_JOBS")
+    SPEC_ARGS=("$ROOT/scripts/run_spec_tests.py" "--compiler" "$ACTIVE_CLI_BIN" "--jobs" "$SPEC_JOBS")
     for cat_name in "${SPEC_CATEGORIES[@]}"; do
         SPEC_ARGS+=("--category" "$cat_name")
+    done
+    for pkg_name in "${SPEC_PACKAGES[@]}"; do
+        SPEC_ARGS+=("--packages" "$pkg_name")
     done
     for flt in "${SPEC_FILTERS[@]}"; do
         SPEC_ARGS+=("--filter" "$flt")
@@ -472,4 +593,13 @@ if [[ "$RUN_SPEC" -eq 1 ]]; then
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$PYTHON_BIN" "${SPEC_ARGS[@]}")
 fi
 
-echo "PASS: 快速自验证完成 ($OUT_BIN)"
+if [[ "${#BENCH_TARGETS[@]}" -gt 0 ]]; then
+    echo "==> 串行运行受影响的基准套件: ${BENCH_TARGETS[*]}"
+    (
+        cd "$ROOT"
+        ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" benchmark "${BENCH_TARGETS[@]}" \
+            --release --jobs "$SPEC_JOBS" -- --samples 5 --warmup-ns 5000000 --target-ns 5000000
+    )
+fi
+
+echo "PASS: 快速自验证完成 ($ACTIVE_CLI_BIN)"

@@ -112,3 +112,20 @@
 | `runtime.net.socketUnixBind` / `socketUnixConnect` / `socketUnixAccept` / `socketUnixLocalAddr` / `socketUnixPeerAddr` / `socketUnixSendTo` / `socketUnixRecvFrom` | Unix Domain Socket 流式与数据报生命周期（Windows 返回 `Unsupported`） |
 | `runtime.net.resolveHost` / `dnsListFree` / `metricsSnapshot` | 系统 DNS 解析、结果释放与只读网络/反应堆遥测快照 |
 | `runtime.task.runtimeCreateWithConfig` / `runtimeCreateSingleThread` / `timerCreate` / `timerCreateOn` / `timerPoll` / `timerCancel` / `timerRelease` | 多 Reactor 与单线程内联调度器及池化时间堆定时器 |
+
+---
+
+## 5. 网络基准套件与按改动面触发
+
+网络子系统提供两层标准基准套件，并由 `scripts/classify_changes.py` 与 CI / `scripts/dev_verify.sh --changed` 绑定到网络改动面（仅在修改 `core.net`、`runtime` 网络/Reactor、`std.net`/`std.buffered` 或基准套件本身时自动触发，不增加无关提交的验证耗时）：
+
+- **Zeno 标准基准套件**（`packages/bench/examples/netBench/`，基于 `packages/bench` 与 `zeno benchmark`）：
+  - `net/addr-parse-v4`、`net/addr-parse-v6`（零分配 `core.net.SocketAddr.parse`）
+  - `net/tcp-ping-pong-blocking`（TCP 回环 `TCP_NODELAY` 同步往返延迟）
+  - `net/tcp-ping-pong-async-inline`（`Executor.singleThread()` 单线程内联 Reactor 异步往返延迟与 `Buffer` 复用）
+  - `net/tcp-ping-pong-async-mt`（`Executor.withConfig(2, 1, 2)` 多 Reactor 异步往返延迟）
+  - `net/tcp-throughput-64k`（TCP 回环 64 KiB 流式吞吐）
+  - `net/udp-batch-loopback`（UDP 回环 8 包 `trySendBatch`/`tryRecvBatch` 批量收发）
+  - `net/timer-pool-cycle`（单线程内联 Reactor 高频定时器池复用周期）
+- **运行时 C ABI 基准门禁**（`tests/runtime/net_bench.cpp`，经 `tests/runtime/run_smoke.sh --bench-only --benches net_bench` 运行）：
+  - 直接测量 `runtime.net` / `runtime.task` C ABI 下的内联 Reactor RTT、多 Reactor RTT、UDP 8 包批处理以及 16 桶分片定时器池命中率（校验 `timer_pool_hits > 0`）。
