@@ -43,13 +43,22 @@ if [[ -f "$LLVM_LIBDIR/libLLVM-${LLVM_MAJOR}.dylib" || -f "$LLVM_LIBDIR/libLLVM-
   LLVM_LIB_FLAG="-lLLVM-${LLVM_MAJOR}"
 fi
 
-echo "==> Building unified zeno-daemon (LLVM $LLVM_VER at $LLVM_LIBDIR)"
+BUILD_MODE_FLAGS=(-O2 -fno-lto)
+for arg in "$@"; do
+  case "$arg" in
+    --release)
+      BUILD_MODE_FLAGS=(--release)
+      ;;
+  esac
+done
+
+echo "==> Building unified zeno-daemon (LLVM $LLVM_VER at $LLVM_LIBDIR, flags=${BUILD_MODE_FLAGS[*]})"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_LLVM_CLANG="$LLVM_CLANG" \
 ZENO_DEBUG_BACKEND=clang \
 ZENO_DEBUG_DEV_STATIC=1 \
   "$ZENO_BIN" build packages/daemon \
-  -O2 -fno-lto \
+  "${BUILD_MODE_FLAGS[@]}" \
   --link-arg "-L$LLVM_LIBDIR" \
   --link-arg "$LLVM_LIB_FLAG" \
   --link-arg "-Wl,-rpath,$LLVM_LIBDIR" \

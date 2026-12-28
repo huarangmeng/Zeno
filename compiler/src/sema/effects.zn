@@ -14,7 +14,7 @@ use zeno.sema.annotations.hasAnnotationKind
 use zeno.sema.state.{BodyReuse, FnMeta, SemaState, effectCallsSetHash}
 use zeno.sema.support.{
     cExternCallEffects, effectBitsFromBound, externalEffectsForName, mayBoundBits, mergeEffectBits,
-    newBuckets, semaError,
+    semaError,
 }
 
 fun effectViolationSpan(
@@ -176,6 +176,16 @@ fun checkInterfaceImplEffects(
     hasFilter: Bool,
     inScope: BitVec,
 ) {
+    // Pre-index interface methods once to avoid O(implMethods * allMethods) scans.
+    var ifaceMethods = Vec::<USize>.withCapacity(64)
+    for i in 0..state.methods.len() {
+        if state.methods.at(i).isInterfaceMethod {
+            ifaceMethods.push(i)
+        }
+    }
+    if ifaceMethods.len() == 0 {
+        return
+    }
     for implIndex in 0..state.hir.impls.len() {
         let record = state.hir.impls.at(implIndex)
         if !record.hasInterface || record.interfaceDecl == noHirDecl {
@@ -196,10 +206,9 @@ fun checkInterfaceImplEffects(
                 continue
             }
             let implName = String.from(implMeta.name.view())
-            for i in 0..state.methods.len() {
-                let interfaceMethod = state.methods.at(i)
-                if interfaceMethod.isInterfaceMethod &&
-                    interfaceMethod.ownerDecl == record.interfaceDecl &&
+            for ii in 0..ifaceMethods.len() {
+                let interfaceMethod = state.methods.at(ifaceMethods.at(ii))
+                if interfaceMethod.ownerDecl == record.interfaceDecl &&
                     interfaceMethod.name.view() == implName.view() {
                     let allowedFnId = interfaceMethod.fnId
                     if (allowedFnId as USize) < state.fnMetas.len() {
@@ -474,21 +483,49 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
             return
         }
 
-        // Fast path 2: incremental reverse-cone Tarjan SCC solver (exact for both addition & revocation).
+        // Fast path 2: incremental reverse-cone Tarjan SCC solver using flat CSR
+        // reverse edges (2 contiguous allocations instead of fnCount heap Vecs).
         if cleanCount > 0 && changedSeeds.len() * 4 < fnCount {
-            var callers = newBuckets(fnCount)
+            var inDegree = Vec::<USize>.withCapacity(fnCount)
+            for _ in 0..fnCount {
+                inDegree.push(0)
+            }
             var revEdgesBuilt: USize = 0
             for caller in 0..fnCount {
                 let edges = state.fnMetas.at(caller).calls
                 for c in 0..edges.len() {
-                    let callee = edges.at(c)
-                    if (callee as USize) < fnCount {
-                        callers.atMut(callee as USize).push(caller)
+                    let callee = edges.at(c) as USize
+                    if callee < fnCount {
+                        let _ = inDegree.replaceAt(callee, inDegree.at(callee) + 1)
                         revEdgesBuilt += 1
                     }
                 }
             }
             state.timings.reverseEdgesRebuilt = revEdgesBuilt
+            var callerOffsets = Vec::<USize>.withCapacity(fnCount + 1)
+            var cursor = Vec::<USize>.withCapacity(fnCount)
+            var runningOff: USize = 0
+            for fnId in 0..fnCount {
+                callerOffsets.push(runningOff)
+                cursor.push(runningOff)
+                runningOff += inDegree.at(fnId)
+            }
+            callerOffsets.push(runningOff)
+            var callerEdges = Vec::<USize>.withCapacity(revEdgesBuilt)
+            for _ in 0..revEdgesBuilt {
+                callerEdges.push(0)
+            }
+            for caller in 0..fnCount {
+                let edges = state.fnMetas.at(caller).calls
+                for c in 0..edges.len() {
+                    let callee = edges.at(c) as USize
+                    if callee < fnCount {
+                        let slot = cursor.at(callee)
+                        let _ = callerEdges.replaceAt(slot, caller)
+                        let _ = cursor.replaceAt(callee, slot + 1)
+                    }
+                }
+            }
             var inCone = BitVec.withCapacity(fnCount)
             for _ in 0..fnCount {
                 inCone.push(false)
@@ -508,9 +545,10 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                     Some(v) => v
                     None => break
                 }
-                let parents = callers.at(cur)
-                for pi in 0..parents.len() {
-                    let p = parents.at(pi)
+                let startOff = callerOffsets.at(cur)
+                let endOff = callerOffsets.at(cur + 1)
+                for pi in startOff..endOff {
+                    let p = callerEdges.at(pi)
                     if !inCone.test(p) {
                         inCone.set(p)
                         coneNodes.push(p)
@@ -538,30 +576,56 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
         }
     }
 
-    // Full-package solver (cold builds or widespread invalidation).
+    // Full-package solver (cold builds or widespread invalidation) using flat CSR
+    // reverse edges (2 contiguous allocations instead of fnCount heap Vecs).
     state.timings.effectSeedRowsScanned = fnCount
+    var inDegree = Vec::<USize>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        inDegree.push(0)
+    }
+    var revEdgesBuilt: USize = 0
+    var queue = VecDeque::<USize>.withCapacity(fnCount)
+    var queued = BitVec.withCapacity(fnCount)
     for fnId in 0..fnCount {
         let effects = computeBaseEffectsForFn(state, package, fnId)
         var metaMut = state.hir.functions.atMut(fnId)
         metaMut.effects = effects
-    }
-    var callers = newBuckets(fnCount)
-    var revEdgesBuilt: USize = 0
-    var queue = VecDeque::<USize>.withCapacity(fnCount)
-    var queued = BitVec.withCapacity(fnCount)
-    for caller in 0..fnCount {
-        let edges = state.fnMetas.at(caller).calls
+        let edges = state.fnMetas.at(fnId).calls
         for c in 0..edges.len() {
-            let callee = edges.at(c)
-            if (callee as USize) < fnCount {
-                callers.atMut(callee as USize).push(caller)
+            let callee = edges.at(c) as USize
+            if callee < fnCount {
+                let _ = inDegree.replaceAt(callee, inDegree.at(callee) + 1)
                 revEdgesBuilt += 1
             }
         }
-        let active = state.hir.functions.at(caller).effects != 0
+        let active = effects != 0
         queued.push(active)
         if active {
-            queue.pushBack(caller)
+            queue.pushBack(fnId)
+        }
+    }
+    var callerOffsets = Vec::<USize>.withCapacity(fnCount + 1)
+    var cursor = Vec::<USize>.withCapacity(fnCount)
+    var running: USize = 0
+    for i in 0..fnCount {
+        callerOffsets.push(running)
+        cursor.push(running)
+        running += inDegree.at(i)
+    }
+    callerOffsets.push(running)
+    var callerEdges = Vec::<USize>.withCapacity(revEdgesBuilt)
+    for _ in 0..revEdgesBuilt {
+        callerEdges.push(0)
+    }
+    for caller in 0..fnCount {
+        let edges = state.fnMetas.at(caller).calls
+        for c in 0..edges.len() {
+            let callee = edges.at(c) as USize
+            if callee < fnCount {
+                let pos = cursor.at(callee)
+                let _ = callerEdges.replaceAt(pos, caller)
+                let _ = cursor.replaceAt(callee, pos + 1)
+            }
         }
     }
     state.timings.reverseEdgesRebuilt = revEdgesBuilt
@@ -572,9 +636,11 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
         }
         queued.clear(callee)
         let bits = state.hir.functions.at(callee).effects
-        let parents = callers.at(callee)
-        for i in 0..parents.len() {
-            let caller = parents.at(i)
+        let start = callerOffsets.at(callee)
+        let end = callerOffsets.at(callee + 1)
+        var ei = start
+        while ei < end {
+            let caller = callerEdges.at(ei)
             let previous = state.hir.functions.at(caller).effects
             let merged = previous | bits
             if merged != previous {
@@ -584,6 +650,7 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                     queue.pushBack(caller)
                 }
             }
+            ei += 1
         }
     }
     state.timings.effectSolverNodes = fnCount

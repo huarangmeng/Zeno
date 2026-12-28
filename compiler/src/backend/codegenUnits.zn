@@ -309,12 +309,13 @@ fun stripGenericArgsForBucket(baseKey: Text) -> Text from baseKey {
     return baseKey
 }
 
-pub fun codegenUnitForStableItem(
+pub fun codegenUnitForStableItemWithPolicy(
     stableKey: Text,
     isMono: Bool,
     modFnCount: USize,
     unitCount: USize,
     isolateStdlib: Bool,
+    coLocateTemplates: Bool,
 ) -> USize {
     if unitCount <= 1 {
         return 0
@@ -328,15 +329,17 @@ pub fun codegenUnitForStableItem(
     let stdlibUnits: USize = if isolateStdlib { stdlibReservedUnitCount(unitCount) } else { 0 }
     let appUnits = unitCount - stdlibUnits
     if stdlibUnits > 0 && isPureBuiltinCodegenKey(baseKey) {
-        let tmplKey = stripGenericArgsForBucket(baseKey)
-        return appUnits + stableUnitBucket(tmplKey, stdlibUnits)
+        let bucketKey = if coLocateTemplates { stripGenericArgsForBucket(baseKey) } else { baseKey }
+        return appUnits + stableUnitBucket(bucketKey, stdlibUnits)
     }
     if isMono || isGenericInstanceKey(baseKey) {
-        // Co-locate instances of the same generic template into one deterministic CGU
-        // so Dev polymorphic generic deduplication collapses equivalent instantiations
-        // inside that CGU without breaking cross-CGU incremental link compatibility.
-        let tmplKey = stripGenericArgsForBucket(baseKey)
-        return stableUnitBucket(tmplKey, appUnits)
+        // In Dev mode (`coLocateTemplates == true`), co-locate instances of the same generic
+        // template into one deterministic CGU so polymorphic generic deduplication collapses
+        // equivalent instantiations inside that CGU. In Release ThinLTO (`coLocateTemplates == false`),
+        // spread concrete monomorphizations evenly across all CGUs by full `baseKey` to avoid
+        // straggler CGUs during parallel `-O3` & ThinLTO codegen.
+        let bucketKey = if coLocateTemplates { stripGenericArgsForBucket(baseKey) } else { baseKey }
+        return stableUnitBucket(bucketKey, appUnits)
     }
     let modKey = moduleKeyFromDefId(baseKey)
     if modKey.len() < baseKey.len() {
@@ -357,8 +360,28 @@ pub fun codegenUnitForStableItem(
     return stableUnitBucket(baseKey, appUnits)
 }
 
+pub fun codegenUnitForStableItem(
+    stableKey: Text,
+    isMono: Bool,
+    modFnCount: USize,
+    unitCount: USize,
+    isolateStdlib: Bool,
+) -> USize {
+    return codegenUnitForStableItemWithPolicy(
+        stableKey, isMono, modFnCount, unitCount, isolateStdlib, true,
+    )
+}
+
 pub fun codegenUnitForKey(stableKey: Text, unitCount: USize) -> USize {
-    return codegenUnitForStableItem(stableKey, isGenericInstanceKey(stableKey), 0, unitCount, true)
+    return codegenUnitForStableItemWithPolicy(
+        stableKey, isGenericInstanceKey(stableKey), 0, unitCount, true, true,
+    )
+}
+
+pub fun codegenUnitForReleaseKey(stableKey: Text, unitCount: USize) -> USize {
+    return codegenUnitForStableItemWithPolicy(
+        stableKey, isGenericInstanceKey(stableKey), 0, unitCount, false, false,
+    )
 }
 
 pub fun codegenUnitForHirFnWithCounts(
@@ -384,7 +407,36 @@ pub fun codegenUnitForHirFnWithCounts(
     } else {
         0
     }
-    return codegenUnitForStableItem(key, isMono, modCnt, unitCount, true)
+    return codegenUnitForStableItemWithPolicy(key, isMono, modCnt, unitCount, true, true)
+}
+
+/// Balanced deterministic CGU assignment for Release ThinLTO builds:
+/// distributes monomorphized instances by full `InstanceId` across all CGUs and does not
+/// reserve isolated stdlib CGUs, minimizing parallel `-O3` & ThinLTO tail latency.
+pub fun codegenUnitForReleaseHirFnWithCounts(
+    hir: HirModule,
+    fnId: HirFnId,
+    moduleFnCounts: Vec<USize>,
+    unitCount: USize,
+) -> USize {
+    if unitCount <= 1 || (fnId as USize) >= hir.functions.len() {
+        return 0
+    }
+    let func = hir.function(fnId)
+    let isMono = func.instanceId.len() > 0 && func.instanceId.view() != func.defId.view()
+    let key: Text = if func.instanceId.len() > 0 {
+        func.instanceId.view()
+    } else if func.defId.len() > 0 {
+        func.defId.view()
+    } else {
+        func.llvmSymbol.view()
+    }
+    let modCnt: USize = if func.moduleId < moduleFnCounts.len() {
+        moduleFnCounts.at(func.moduleId)
+    } else {
+        0
+    }
+    return codegenUnitForStableItemWithPolicy(key, isMono, modCnt, unitCount, false, false)
 }
 
 pub fun codegenUnitForHirFn(hir: HirModule, fnId: HirFnId, unitCount: USize) -> USize {
@@ -493,4 +545,25 @@ example codegenUnitsDecoupledAndModuleFirst {
     // In separate package mode (isolateStdlib=false), stdlib distributes across all units.
     let uPkgStd = codegenUnitForStableItem("std::std.io::fun:println", false, 30, 16, false)
     expect uPkgStd < 16
+
+    // 6. Release ThinLTO mode spreads generic instances across all CGUs instead of co-locating.
+    var relMonoSpread = Vec::<USize>.withCapacity(8)
+    for i in 0..16 {
+        var key = String.from("alloc::alloc.vec::impl:Vec::push<app::app.types::struct:T")
+        key.pushFormat(i)
+        key.push(">")
+        let u = codegenUnitForReleaseKey(key.view(), 16)
+        expect u < 16
+        var seen = false
+        for j in 0..relMonoSpread.len() {
+            if relMonoSpread.at(j) == u {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            relMonoSpread.push(u)
+        }
+    }
+    expect relMonoSpread.len() >= 4
 }

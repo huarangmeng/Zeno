@@ -580,6 +580,119 @@ pub struct LlvmCompileOutcome {
     pub compileNanos: U64
 }
 
+/// Per-worker-thread reusable LLVM TargetMachine + TargetData cache,
+/// eliminating redundant `LLVMGetTargetFromTriple`/`LLVMCreateTargetMachine`
+/// allocations across CGUs while staying 100% thread-local (zero lock contention).
+pub struct LlvmWorkerContext {
+    pub triple: String
+    pub optLevel: String
+    pub pic: Bool
+    pub tm: CPointer<U8>
+    pub dl: CPointer<U8>
+}
+
+pub fun emptyLlvmWorkerContext() -> LlvmWorkerContext {
+    return LlvmWorkerContext {
+        triple: String.empty(),
+        optLevel: String.empty(),
+        pic: false,
+        tm: nullPtr::<U8>(),
+        dl: nullPtr::<U8>(),
+    }
+}
+
+pub fun disposeLlvmWorkerContext(mut wc: LlvmWorkerContext) {
+    if !isNull::<U8>(wc.dl) {
+        trust { llvmDisposeTargetData(wc.dl) }
+        wc.dl = nullPtr::<U8>()
+    }
+    if !isNull::<U8>(wc.tm) {
+        trust { llvmDisposeTargetMachine(wc.tm) }
+        wc.tm = nullPtr::<U8>()
+    }
+    wc.triple.clear()
+    wc.optLevel.clear()
+}
+
+fun bytesContainAscii(haystack: Bytes, needle: Text) -> Bool {
+    let nLen = needle.len()
+    let hLen = haystack.len()
+    if nLen == 0 { return true }
+    if nLen > hLen { return false }
+    let first = needle.byteAt(0)
+    let limit = hLen - nLen
+    var i: USize = 0
+    while i <= limit {
+        if haystack.at(i) == first {
+            var j: USize = 1
+            while j < nLen && haystack.at(i + j) == needle.byteAt(j) {
+                j += 1
+            }
+            if j == nLen {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fun ensureWorkerTargetMachine(
+    mut wc: LlvmWorkerContext,
+    effTriple: Text,
+    optLevel: Text,
+    pic: Bool,
+) -> Option<String> {
+    let effPic = pic || effTriple.contains("darwin") || effTriple.contains("apple")
+    if !isNull::<U8>(wc.tm) && wc.triple.view() == effTriple &&
+        wc.optLevel.view() == optLevel && wc.pic == effPic {
+        return None
+    }
+    disposeLlvmWorkerContext(mut wc)
+    let cTriple = cStrBuf(effTriple)
+    let cEmpty = cStrBuf("")
+    var target = nullPtr::<U8>()
+    var errPtr = nullPtr::<U8>()
+    let lookupRc: I32 = trust {
+        llvmGetTargetFromTriple(
+            sliceAsPtr(cTriple.view()),
+            addressOfMut::<CPointer<U8>>(mut target),
+            addressOfMut::<CPointer<U8>>(mut errPtr),
+        )
+    }
+    if lookupRc != 0 || isNull::<U8>(target) {
+        var msg = String.from("LLVMGetTargetFromTriple failed: ")
+        if !isNull::<U8>(errPtr) {
+            msg.push(readCString(ptrAsConst::<U8>(errPtr)).view())
+            trust { llvmDisposeMessage(errPtr) }
+        }
+        return Some(move msg)
+    }
+    let cgLevel = optCodeGenLevel(optLevel)
+    let relocMode: I32 = if effPic { 2 } else { 0 }
+    let tm: CPointer<U8> = trust {
+        llvmCreateTargetMachine(
+            target,
+            sliceAsPtr(cTriple.view()),
+            sliceAsPtr(cEmpty.view()),
+            sliceAsPtr(cEmpty.view()),
+            cgLevel,
+            relocMode,
+            0,
+        )
+    }
+    if isNull::<U8>(tm) {
+        return Some(String.from("LLVMCreateTargetMachine returned null"))
+    }
+    let dl: CPointer<U8> = trust { llvmCreateTargetDataLayout(tm) }
+    wc.triple = String.from(effTriple)
+    wc.optLevel = String.from(optLevel)
+    wc.pic = effPic
+    wc.tm = tm
+    wc.dl = dl
+    return None
+}
+
 fun optCodeGenLevel(optLevel: Text) -> I32 {
     if optLevel == "O0" || optLevel == "-O0" { return 0 }
     if optLevel == "O1" || optLevel == "-O1" { return 1 }
@@ -753,6 +866,191 @@ pub fun emitLlvmModuleToBytes(
         error: String.empty(),
         compileNanos: start.elapsed().nanos,
     }
+}
+
+/// Compiles an `LLVMModuleRef` reusing the worker thread's cached `TargetMachine`.
+pub fun emitLlvmModuleToBytesCached(
+    mut wc: LlvmWorkerContext,
+    module: CPointer<U8>,
+    triple: Text,
+    optLevel: Text,
+    thinLto: Bool,
+    pic: Bool,
+    emitBitcode: Bool,
+    skipO0Passes: Bool,
+) -> LlvmCompileOutcome {
+    let start = Instant.now()
+    let effTriple = if triple.len() > 0 { String.from(triple) } else { defaultTargetTripleText() }
+    match ensureWorkerTargetMachine(mut wc, effTriple.view(), optLevel, pic) {
+        Some(errMsg) => {
+            return LlvmCompileOutcome {
+                ok: false,
+                outputBytes: Buffer.empty(),
+                error: move errMsg,
+                compileNanos: start.elapsed().nanos,
+            }
+        }
+        None => {}
+    }
+    let tm = wc.tm
+    let cTriple = cStrBuf(effTriple.view())
+    trust { llvmSetTarget(module, sliceAsPtr(cTriple.view())) }
+    if !isNull::<U8>(wc.dl) {
+        trust { llvmSetModuleDataLayout(module, wc.dl) }
+    }
+    let isO0 = (optLevel == "O0" || optLevel == "-O0") && !thinLto
+    if !(isO0 && skipO0Passes) {
+        let pipeline = passPipelineFor(optLevel, thinLto)
+        if pipeline.len() > 0 {
+            let cPipe = cStrBuf(pipeline.view())
+            let pbOpts: CPointer<U8> = trust { llvmCreatePassBuilderOptions() }
+            let passErr: CPointer<U8> = trust { llvmRunPasses(module, sliceAsPtr(cPipe.view()), tm, pbOpts) }
+            trust { llvmDisposePassBuilderOptions(pbOpts) }
+            if !isNull::<U8>(passErr) {
+                let errCStr: CPointer<U8> = trust { llvmGetErrorMessage(passErr) }
+                var msg = String.from("LLVMRunPasses failed: ")
+                if !isNull::<U8>(errCStr) {
+                    msg.push(readCString(ptrAsConst::<U8>(errCStr)).view())
+                    trust { llvmDisposeErrorMessage(errCStr) }
+                }
+                return LlvmCompileOutcome {
+                    ok: false,
+                    outputBytes: Buffer.empty(),
+                    error: move msg,
+                    compileNanos: start.elapsed().nanos,
+                }
+            }
+        }
+    }
+    var outMemBuf = nullPtr::<U8>()
+    if emitBitcode {
+        let bcBuf: CPointer<U8> = trust { llvmWriteBitcodeToMemoryBuffer(module) }
+        outMemBuf = bcBuf
+        if isNull::<U8>(outMemBuf) {
+            return LlvmCompileOutcome {
+                ok: false,
+                outputBytes: Buffer.empty(),
+                error: String.from("LLVMWriteBitcodeToMemoryBuffer returned null"),
+                compileNanos: start.elapsed().nanos,
+            }
+        }
+    } else {
+        var emitErr = nullPtr::<U8>()
+        let emitRc: I32 = trust {
+            llvmTargetMachineEmitToMemoryBuffer(
+                tm,
+                module,
+                1,
+                addressOfMut::<CPointer<U8>>(mut emitErr),
+                addressOfMut::<CPointer<U8>>(mut outMemBuf),
+            )
+        }
+        if emitRc != 0 || isNull::<U8>(outMemBuf) {
+            var msg = String.from("LLVMTargetMachineEmitToMemoryBuffer failed: ")
+            if !isNull::<U8>(emitErr) {
+                msg.push(readCString(ptrAsConst::<U8>(emitErr)).view())
+                trust { llvmDisposeMessage(emitErr) }
+            }
+            return LlvmCompileOutcome {
+                ok: false,
+                outputBytes: Buffer.empty(),
+                error: move msg,
+                compileNanos: start.elapsed().nanos,
+            }
+        }
+    }
+    let bufStart: CConstPointer<U8> = trust { llvmGetBufferStart(outMemBuf) }
+    let bufSize: USize = trust { llvmGetBufferSize(outMemBuf) }
+    var resultBytes = Buffer.withCapacity(bufSize)
+    if bufSize > 0 && !isNullConst::<U8>(bufStart) {
+        let slice: Bytes = trust { sliceFromRawParts(bufStart, bufSize) }
+        resultBytes.extendFromSlice(slice)
+    }
+    trust { llvmDisposeMemoryBuffer(outMemBuf) }
+    return LlvmCompileOutcome {
+        ok: true,
+        outputBytes: move resultBytes,
+        error: String.empty(),
+        compileNanos: start.elapsed().nanos,
+    }
+}
+
+/// Parses an LLVM IR text buffer in a dedicated per-call `LLVMContext` and compiles
+/// it to object/bitcode bytes reusing the worker's cached `TargetMachine`.
+pub fun compileIrBufferToBytesCached(
+    mut wc: LlvmWorkerContext,
+    irBytes: Bytes,
+    triple: Text,
+    optLevel: Text,
+    thinLto: Bool,
+    pic: Bool,
+    emitBitcode: Bool,
+) -> LlvmCompileOutcome {
+    let start = Instant.now()
+    var nulBuf = Buffer.withCapacity(irBytes.len() + 1)
+    nulBuf.extendFromSlice(irBytes)
+    nulBuf.push(0)
+    let cName = cStrBuf("zeno_unit.ll")
+    let ctx: CPointer<U8> = trust { llvmContextCreate() }
+    if isNull::<U8>(ctx) {
+        return LlvmCompileOutcome {
+            ok: false,
+            outputBytes: Buffer.empty(),
+            error: String.from("LLVMContextCreate failed"),
+            compileNanos: start.elapsed().nanos,
+        }
+    }
+    let memBuf: CPointer<U8> = trust {
+        llvmCreateMemoryBufferWithMemoryRange(
+            sliceAsPtr(nulBuf.view()),
+            irBytes.len(),
+            sliceAsPtr(cName.view()),
+            1,
+        )
+    }
+    var module = nullPtr::<U8>()
+    var errPtr = nullPtr::<U8>()
+    let parseRc: I32 = trust {
+        llvmParseIrInContext2(
+            ctx,
+            memBuf,
+            addressOfMut::<CPointer<U8>>(mut module),
+            addressOfMut::<CPointer<U8>>(mut errPtr),
+        )
+    }
+    trust { llvmDisposeMemoryBuffer(memBuf) }
+    if parseRc != 0 || isNull::<U8>(module) {
+        var msg = String.from("LLVMParseIRInContext2 failed: ")
+        if !isNull::<U8>(errPtr) {
+            msg.push(readCString(ptrAsConst::<U8>(errPtr)).view())
+            trust { llvmDisposeMessage(errPtr) }
+        }
+        trust { llvmContextDispose(ctx) }
+        return LlvmCompileOutcome {
+            ok: false,
+            outputBytes: Buffer.empty(),
+            error: move msg,
+            compileNanos: start.elapsed().nanos,
+        }
+    }
+    let skipO0 = !thinLto && (optLevel == "O0" || optLevel == "-O0") &&
+        !bytesContainAscii(irBytes, "llvm.coro.")
+    var outcome = emitLlvmModuleToBytesCached(
+        mut wc,
+        module,
+        triple,
+        optLevel,
+        thinLto,
+        pic,
+        emitBitcode,
+        skipO0,
+    )
+    trust {
+        llvmDisposeModule(module)
+        llvmContextDispose(ctx)
+    }
+    outcome.compileNanos = start.elapsed().nanos
+    return move outcome
 }
 
 /// Parses an LLVM IR text buffer in a dedicated per-call `LLVMContext` and compiles
