@@ -5,8 +5,18 @@
 //! the [JsonSink] / [JsonWriter] streaming writer used by `alloc.json` and `std.json`.
 
 use core.char.parseF64
+use core.ffi.CConstPointer
 use core.format.{Debug, Format, FormatError, FormatSink}
-use core.raw.{addressOfMut, ptrCast, ptrReadMut}
+use core.raw.{
+    addressOfMut, constPtrAdd, ptrCast, ptrRead, ptrReadMut, sliceAsPtr, textFromRawParts,
+}
+
+const decimalDigitPairs: Text = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+@Pure @NoAlloc @NoPanic @Total
+fun jsonByteAt(base: CConstPointer<U8>, idx: USize) -> U8 {
+    return ptrRead::<U8>(constPtrAdd(base, idx))
+}
 
 const maxU64Value: U64 = 18446744073709551615
 const maxU64Div10: U64 = 1844674407370955161
@@ -103,62 +113,74 @@ impl JsonNumber {
         if length == 0 {
             return Err(.InvalidSyntax)
         }
+        let base = sliceAsPtr(bytes)
         var index: USize = 0
         var negative = false
-        if bytes[0] == 45 {
+        if jsonByteAt(base, 0) == 45 {
             negative = true
             index = 1
             if index >= length {
                 return Err(.InvalidSyntax)
             }
         }
-        let first = bytes[index]
+        let first = jsonByteAt(base, index)
         var sawFractionOrExponent = false
         var magnitude: U64 = 0
         var overflowed = false
         if first == 48 {
-            index += 1
-            if index < length && bytes[index] >= 48 && bytes[index] <= 57 {
-                return Err(.InvalidSyntax)
+            index +%= 1
+            if index < length {
+                let nb = jsonByteAt(base, index)
+                if nb -% 48u8 <= 9u8 {
+                    return Err(.InvalidSyntax)
+                }
             }
-        } else if first >= 49 && first <= 57 {
+        } else if first -% 49u8 <= 8u8 {
             while index < length {
-                let byte = bytes[index]
-                if byte < 48 || byte > 57 {
+                let d = jsonByteAt(base, index) -% 48u8
+                if d > 9u8 {
                     break
                 }
-                let digit = (byte - 48) as U64
+                let digit = d as U64
                 if magnitude > maxU64Div10 || (magnitude == maxU64Div10 && digit > 5) {
                     overflowed = true
                 } else {
                     magnitude = magnitude *% 10 +% digit
                 }
-                index += 1
+                index +%= 1
             }
         } else {
             return Err(.InvalidSyntax)
         }
-        if index < length && bytes[index] == 46 {
+        if index < length && jsonByteAt(base, index) == 46 {
             sawFractionOrExponent = true
-            index += 1
-            if index >= length || bytes[index] < 48 || bytes[index] > 57 {
+            index +%= 1
+            if index >= length || jsonByteAt(base, index) -% 48u8 > 9u8 {
                 return Err(.InvalidSyntax)
             }
-            while index < length && bytes[index] >= 48 && bytes[index] <= 57 {
-                index += 1
+            index +%= 1
+            while index < length && jsonByteAt(base, index) -% 48u8 <= 9u8 {
+                index +%= 1
             }
         }
-        if index < length && (bytes[index] == 101 || bytes[index] == 69) {
-            sawFractionOrExponent = true
-            index += 1
-            if index < length && (bytes[index] == 43 || bytes[index] == 45) {
-                index += 1
-            }
-            if index >= length || bytes[index] < 48 || bytes[index] > 57 {
-                return Err(.InvalidSyntax)
-            }
-            while index < length && bytes[index] >= 48 && bytes[index] <= 57 {
-                index += 1
+        if index < length {
+            let eb = jsonByteAt(base, index)
+            if eb == 101 || eb == 69 {
+                sawFractionOrExponent = true
+                index +%= 1
+                if index < length {
+                    let sb = jsonByteAt(base, index)
+                    if sb == 43 || sb == 45 {
+                        index +%= 1
+                    }
+                }
+                if index >= length || jsonByteAt(base, index) -% 48u8 > 9u8 {
+                    return Err(.InvalidSyntax)
+                }
+                index +%= 1
+                while index < length && jsonByteAt(base, index) -% 48u8 <= 9u8 {
+                    index +%= 1
+                }
             }
         }
         if index != length {
@@ -426,18 +448,349 @@ impl JsonLexer {
     /// control bytes, and surrogate pairs, and literals must be followed by a delimiter.
     @NoAlloc
     pub fun next(mut self) -> Result<Option<JsonToken>, JsonError> {
-        let startPosition = JsonPosition { offset: self.pos, line: self.line, column: self.column }
-        var scanner = JsonByteLexer.new(startPosition)
-        let result = scanner.scan(self.input.asBytes(), self.pos, true)?
+        let bytes = self.input.asBytes()
+        let length = bytes.len()
+        let base = sliceAsPtr(bytes)
+        var pos = self.pos
+        var line = self.line
+        var col = self.column
+
+        // Skip whitespace with a tight unchecked loop.
+        while pos < length {
+            let b = jsonByteAt(base, pos)
+            if b == 32 || b == 9 || b == 13 {
+                pos +%= 1
+                col +%= 1
+            } else if b == 10 {
+                pos +%= 1
+                line +%= 1
+                col = 1
+            } else {
+                break
+            }
+        }
+        if pos >= length {
+            self.pos = pos
+            self.line = line
+            self.column = col
+            return Ok(None)
+        }
+
+        let start = pos
+        let startPos = JsonPosition { offset: pos, line: line, column: col }
+        let first = jsonByteAt(base, pos)
+
+        // Single-character structural tokens (fast return).
+        if first == 123 || first == 125 || first == 91 || first == 93 || first == 58 || first == 44 {
+            self.pos = pos +% 1
+            self.line = line
+            self.column = col +% 1
+            let kind: JsonTokenKind = if first == 123 {
+                .ObjectStart
+            } else if first == 125 {
+                .ObjectEnd
+            } else if first == 91 {
+                .ArrayStart
+            } else if first == 93 {
+                .ArrayEnd
+            } else if first == 58 {
+                .Colon
+            } else {
+                .Comma
+            }
+            return Ok(Some(JsonToken {
+                kind: kind,
+                raw: self.input.slice(start, start +% 1),
+                start: start,
+                position: startPos,
+            }))
+        }
+
+        // String token: tight scan over unescaped UTF-8 bytes without per-byte mode dispatch.
+        if first == 34 {
+            pos +%= 1
+            while pos < length {
+                let b = jsonByteAt(base, pos)
+                if b == 34 {
+                    let end = pos +% 1
+                    self.pos = end
+                    self.line = line
+                    self.column = col +% (end -% start)
+                    return Ok(Some(JsonToken {
+                        kind: .String,
+                        raw: self.input.slice(start, end),
+                        start: start,
+                        position: startPos,
+                    }))
+                }
+                if b >= 0x20 && b != 92 {
+                    pos +%= 1
+                    continue
+                }
+                if b < 0x20 {
+                    let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                    self.pos = pos
+                    self.line = line
+                    self.column = errPos.column
+                    return Err(JsonError { kind: .UnescapedControl, position: errPos })
+                }
+                // Backslash escape: advance past '\'
+                pos +%= 1
+                if pos >= length {
+                    let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                    self.pos = pos
+                    self.line = line
+                    self.column = errPos.column
+                    return Err(JsonError { kind: .UnexpectedEnd, position: errPos })
+                }
+                let esc = jsonByteAt(base, pos)
+                if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 ||
+                    esc == 110 || esc == 114 || esc == 116 {
+                    pos +%= 1
+                    continue
+                }
+                if esc == 117 {
+                    pos +%= 1
+                    var code: U32 = 0
+                    var k: USize = 0
+                    while k < 4 {
+                        if pos >= length {
+                            let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                            self.pos = pos
+                            self.line = line
+                            self.column = errPos.column
+                            return Err(JsonError { kind: .UnexpectedEnd, position: errPos })
+                        }
+                        let d = match jsonHexDigitValue(jsonByteAt(base, pos)) {
+                            Some(v) => v
+                            None => {
+                                let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                                self.pos = pos
+                                self.line = line
+                                self.column = errPos.column
+                                return Err(JsonError { kind: .InvalidUnicodeEscape, position: errPos })
+                            }
+                        }
+                        code = (code << 4) | d
+                        pos +%= 1
+                        k +%= 1
+                    }
+                    if code >= 0xDC00 && code <= 0xDFFF {
+                        let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                        self.pos = pos
+                        self.line = line
+                        self.column = errPos.column
+                        return Err(JsonError { kind: .UnpairedSurrogate, position: errPos })
+                    }
+                    if code >= 0xD800 && code <= 0xDBFF {
+                        if pos >= length || jsonByteAt(base, pos) != 92 {
+                            let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                            self.pos = pos
+                            self.line = line
+                            self.column = errPos.column
+                            return Err(JsonError { kind: .UnpairedSurrogate, position: errPos })
+                        }
+                        pos +%= 1
+                        if pos >= length || jsonByteAt(base, pos) != 117 {
+                            let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                            self.pos = pos
+                            self.line = line
+                            self.column = errPos.column
+                            return Err(JsonError { kind: .UnpairedSurrogate, position: errPos })
+                        }
+                        pos +%= 1
+                        var low: U32 = 0
+                        k = 0
+                        while k < 4 {
+                            if pos >= length {
+                                let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                                self.pos = pos
+                                self.line = line
+                                self.column = errPos.column
+                                return Err(JsonError { kind: .UnexpectedEnd, position: errPos })
+                            }
+                            let d = match jsonHexDigitValue(jsonByteAt(base, pos)) {
+                                Some(v) => v
+                                None => {
+                                    let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                                    self.pos = pos
+                                    self.line = line
+                                    self.column = errPos.column
+                                    return Err(JsonError { kind: .InvalidUnicodeEscape, position: errPos })
+                                }
+                            }
+                            low = (low << 4) | d
+                            pos +%= 1
+                            k +%= 1
+                        }
+                        if low < 0xDC00 || low > 0xDFFF {
+                            let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                            self.pos = pos
+                            self.line = line
+                            self.column = errPos.column
+                            return Err(JsonError { kind: .UnpairedSurrogate, position: errPos })
+                        }
+                    }
+                    continue
+                }
+                let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                self.pos = pos
+                self.line = line
+                self.column = errPos.column
+                return Err(JsonError { kind: .InvalidEscape, position: errPos })
+            }
+            let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+            self.pos = pos
+            self.line = line
+            self.column = errPos.column
+            return Err(JsonError { kind: .UnexpectedEnd, position: errPos })
+        }
+
+        // Number token: tight RFC 8259 scan.
+        if first == 45 || (first -% 48u8) <= 9u8 {
+            if first == 45 {
+                pos +%= 1
+                if pos >= length {
+                    let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                    self.pos = pos
+                    self.line = line
+                    self.column = errPos.column
+                    return Err(JsonError { kind: .InvalidNumber, position: errPos })
+                }
+            }
+            let lead = jsonByteAt(base, pos)
+            if lead == 48 {
+                pos +%= 1
+            } else if lead -% 49u8 <= 8u8 {
+                pos +%= 1
+                while pos < length && (jsonByteAt(base, pos) -% 48u8) <= 9u8 {
+                    pos +%= 1
+                }
+            } else {
+                let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                self.pos = pos
+                self.line = line
+                self.column = errPos.column
+                return Err(JsonError { kind: .InvalidNumber, position: errPos })
+            }
+            if pos < length && jsonByteAt(base, pos) == 46 {
+                pos +%= 1
+                if pos >= length || (jsonByteAt(base, pos) -% 48u8) > 9u8 {
+                    let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                    self.pos = pos
+                    self.line = line
+                    self.column = errPos.column
+                    return Err(JsonError { kind: .InvalidNumber, position: errPos })
+                }
+                pos +%= 1
+                while pos < length && (jsonByteAt(base, pos) -% 48u8) <= 9u8 {
+                    pos +%= 1
+                }
+            }
+            if pos < length {
+                let eb = jsonByteAt(base, pos)
+                if eb == 101 || eb == 69 {
+                    pos +%= 1
+                    if pos < length {
+                        let sb = jsonByteAt(base, pos)
+                        if sb == 43 || sb == 45 {
+                            pos +%= 1
+                        }
+                    }
+                    if pos >= length || (jsonByteAt(base, pos) -% 48u8) > 9u8 {
+                        let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                        self.pos = pos
+                        self.line = line
+                        self.column = errPos.column
+                        return Err(JsonError { kind: .InvalidNumber, position: errPos })
+                    }
+                    pos +%= 1
+                    while pos < length && (jsonByteAt(base, pos) -% 48u8) <= 9u8 {
+                        pos +%= 1
+                    }
+                }
+            }
+            if pos < length && !isJsonDelimiterByte(jsonByteAt(base, pos)) {
+                let errPos = JsonPosition { offset: pos, line: line, column: col +% (pos -% start) }
+                self.pos = pos
+                self.line = line
+                self.column = errPos.column
+                return Err(JsonError { kind: .InvalidNumber, position: errPos })
+            }
+            self.pos = pos
+            self.line = line
+            self.column = col +% (pos -% start)
+            return Ok(Some(JsonToken {
+                kind: .Number,
+                raw: self.input.slice(start, pos),
+                start: start,
+                position: startPos,
+            }))
+        }
+
+        // Literal tokens: true / false / null fast check.
+        if first == 116 {
+            if pos +% 4 <= length && jsonByteAt(base, pos +% 1) == 114 &&
+                jsonByteAt(base, pos +% 2) == 117 && jsonByteAt(base, pos +% 3) == 101 {
+                let end = pos +% 4
+                if end == length || isJsonDelimiterByte(jsonByteAt(base, end)) {
+                    self.pos = end
+                    self.line = line
+                    self.column = col +% 4
+                    return Ok(Some(JsonToken {
+                        kind: .True,
+                        raw: self.input.slice(start, end),
+                        start: start,
+                        position: startPos,
+                    }))
+                }
+            }
+        } else if first == 102 {
+            if pos +% 5 <= length && jsonByteAt(base, pos +% 1) == 97 &&
+                jsonByteAt(base, pos +% 2) == 108 && jsonByteAt(base, pos +% 3) == 115 &&
+                jsonByteAt(base, pos +% 4) == 101 {
+                let end = pos +% 5
+                if end == length || isJsonDelimiterByte(jsonByteAt(base, end)) {
+                    self.pos = end
+                    self.line = line
+                    self.column = col +% 5
+                    return Ok(Some(JsonToken {
+                        kind: .False,
+                        raw: self.input.slice(start, end),
+                        start: start,
+                        position: startPos,
+                    }))
+                }
+            }
+        } else if first == 110 {
+            if pos +% 4 <= length && jsonByteAt(base, pos +% 1) == 117 &&
+                jsonByteAt(base, pos +% 2) == 108 && jsonByteAt(base, pos +% 3) == 108 {
+                let end = pos +% 4
+                if end == length || isJsonDelimiterByte(jsonByteAt(base, end)) {
+                    self.pos = end
+                    self.line = line
+                    self.column = col +% 4
+                    return Ok(Some(JsonToken {
+                        kind: .Null,
+                        raw: self.input.slice(start, end),
+                        start: start,
+                        position: startPos,
+                    }))
+                }
+            }
+        }
+
+        // Fallback to JsonByteLexer for exact malformed-literal error positions.
+        var scanner = JsonByteLexer.new(startPos)
+        let result = scanner.scan(bytes, start, true)?
         self.pos = result.endOffset
         self.line = result.endPosition.line
         self.column = result.endPosition.column
         if result.hasToken {
-            let start = result.startOffset
             return Ok(Some(JsonToken {
                 kind: result.kind,
-                raw: self.input.slice(start, result.endOffset),
-                start: start,
+                raw: self.input.slice(result.startOffset, result.endOffset),
+                start: result.startOffset,
                 position: result.position,
             }))
         }
@@ -775,31 +1128,44 @@ impl JsonByteLexer {
                 return Err(self.errorHere(.UnexpectedByte))
             }
             if self.mode == lexString {
-                if index >= length {
-                    if eof {
-                        return Err(self.errorHere(.UnexpectedEnd))
+                let base = sliceAsPtr(bytes)
+                let runStart = index
+                while index < length {
+                    let byte = jsonByteAt(base, index)
+                    if byte >= 0x20 && byte != 34 && byte != 92 {
+                        index +%= 1
+                        continue
                     }
-                    return Ok(self.noTokenResult(false, index))
-                }
-                let byte = bytes[index]
-                if byte == 34 {
-                    self.advance(byte)
-                    index += 1
-                    self.mode = lexBetween
-                    return Ok(self.tokenResult(.String, index))
-                }
-                if byte < 0x20 {
-                    return Err(self.errorHere(.UnescapedControl))
-                }
-                if byte == 92 {
-                    self.advance(byte)
-                    index += 1
+                    let adv = index -% runStart
+                    self.offset +%= adv
+                    self.column +%= adv
+                    if byte == 34 {
+                        self.offset +%= 1
+                        self.column +%= 1
+                        index +%= 1
+                        self.mode = lexBetween
+                        return Ok(self.tokenResult(.String, index))
+                    }
+                    if byte < 0x20 {
+                        return Err(self.errorHere(.UnescapedControl))
+                    }
+                    // byte == 92 ('\\')
+                    self.offset +%= 1
+                    self.column +%= 1
+                    index +%= 1
                     self.mode = lexEscape
+                    break
+                }
+                if self.mode == lexEscape {
                     continue
                 }
-                self.advance(byte)
-                index += 1
-                continue
+                let adv = index -% runStart
+                self.offset +%= adv
+                self.column +%= adv
+                if eof {
+                    return Err(self.errorHere(.UnexpectedEnd))
+                }
+                return Ok(self.noTokenResult(false, index))
             }
             if self.mode == lexEscape {
                 if index >= length {
@@ -1407,13 +1773,14 @@ pub fun writeJsonString<S: FormatSink>(mut sink: S, text: Text, asciiOnly: Bool)
     }
     let bytes = text.asBytes()
     let length = bytes.len()
+    let base = sliceAsPtr(bytes)
     let hex = "0123456789abcdef"
     var start: USize = 0
     var index: USize = 0
     while index < length {
-        let byte = bytes[index]
+        let byte = jsonByteAt(base, index)
         if byte >= 0x20 && byte != 34 && byte != 92 {
-            index += 1
+            index +%= 1
             continue
         }
         if index > start {
@@ -1437,12 +1804,9 @@ pub fun writeJsonString<S: FormatSink>(mut sink: S, text: Text, asciiOnly: Bool)
             var escape: Array<U8, 6> = [92, 117, 48, 48, 0, 0]
             escape[4] = hex.byteAt((byte >> 4) as USize)
             escape[5] = hex.byteAt((byte & 15) as USize)
-            match Text.fromUtf8(escape.view().slice(0, 6)) {
-                Ok(value) => sink.writeText(value)?,
-                Err(_) => return Err(.SinkFailed),
-            }
+            sink.writeText(textFromRawParts(sliceAsPtr(escape.view()), 6))?
         }
-        index += 1
+        index +%= 1
         start = index
     }
     if start < length {
@@ -1543,10 +1907,7 @@ pub fun writeJsonNumber<S: FormatSink>(mut sink: S, value: JsonNumber) -> Result
             if length == 0 {
                 return Err(.SinkFailed)
             }
-            match Text.fromUtf8(buffer.view().slice(0, length)) {
-                Ok(text) => return sink.writeText(text),
-                Err(_) => return Err(.SinkFailed),
-            }
+            return sink.writeText(textFromRawParts(sliceAsPtr(buffer.view()), length))
         }
     }
 }
@@ -1555,21 +1916,27 @@ fun writeUnsignedDecimal<S: FormatSink>(mut sink: S, value: U64) -> Result<Unit,
     var buffer: Array<U8, 20> = [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ]
+    let pairBase = sliceAsPtr(decimalDigitPairs.asBytes())
     var remaining = value
     var first: USize = 20
-    loop {
+    while remaining >= 100u64 {
+        let rem = (remaining % 100u64) as USize
+        remaining /= 100u64
+        let pIdx = rem << 1
+        first -%= 2
+        buffer[first] = jsonByteAt(pairBase, pIdx)
+        buffer[first +% 1] = jsonByteAt(pairBase, pIdx +% 1)
+    }
+    if remaining >= 10u64 {
+        let pIdx = (remaining as USize) << 1
+        first -%= 2
+        buffer[first] = jsonByteAt(pairBase, pIdx)
+        buffer[first +% 1] = jsonByteAt(pairBase, pIdx +% 1)
+    } else {
         first -%= 1
-        buffer[first] = 48 +% U8.truncate(remaining % 10)
-        remaining /= 10
-        if remaining == 0 {
-            break
-        }
+        buffer[first] = 48u8 +% U8.truncate(remaining)
     }
-    match Text.fromUtf8(buffer.view().slice(first, 20)) {
-        Ok(text) => return sink.writeText(text),
-        Err(_) => return Err(.SinkFailed),
-    }
-    return Ok(())
+    return sink.writeText(textFromRawParts(constPtrAdd(sliceAsPtr(buffer.view()), first), 20 -% first))
 }
 
 fun f64Bits(value: F64) -> U64 {
@@ -1649,6 +2016,89 @@ fun formatJsonFloat(value: F64, mut buffer: Array<U8, 64>) -> USize {
         buffer[pos + 1] = 46
         buffer[pos + 2] = 48
         return pos + 3
+    }
+    // Exact shortest-decimal fast path for common finite floats with <= 6 fractional digits:
+    // tests k = 0..=6 in ascending order and verifies bit-exact F64 round-trip, avoiding
+    // multi-limb bignum + repeated parseF64 for 95%+ of real-world JSON numbers.
+    let absVal: F64 = if negative { 0.0 - value } else { value }
+    if absVal >= 0.000001 && absVal < 100000000000000.0 {
+        var scaleF: F64 = 1.0
+        var k: USize = 0
+        while k <= 6 {
+            let scaled = absVal * scaleF
+            if scaled < 9007199254740991.0 {
+                let rounded = U64.truncate(scaled + 0.5)
+                if rounded > 0u64 {
+                    let checkAbs = F64.truncate(rounded) / scaleF
+                    let checkSigned: F64 = if negative { 0.0 - checkAbs } else { checkAbs }
+                    if f64Bits(checkSigned) == bits {
+                        var digits: Array<U8, 24> = [
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        ]
+                        var dPos: USize = 24
+                        var rem = rounded
+                        while rem > 0u64 {
+                            dPos -%= 1
+                            digits[dPos] = 48u8 +% U8.truncate(rem % 10u64)
+                            rem /= 10u64
+                        }
+                        let dLen = 24 -% dPos
+                        var out: USize = 0
+                        if negative {
+                            buffer[out] = 45u8
+                            out +%= 1
+                        }
+                        if k == 0 {
+                            var di: USize = 0
+                            while di < dLen {
+                                buffer[out] = digits[dPos +% di]
+                                out +%= 1
+                                di +%= 1
+                            }
+                            buffer[out] = 46u8
+                            buffer[out +% 1] = 48u8
+                            return out +% 2
+                        } else if dLen <= k {
+                            buffer[out] = 48u8
+                            buffer[out +% 1] = 46u8
+                            out +%= 2
+                            var z = k -% dLen
+                            while z > 0 {
+                                buffer[out] = 48u8
+                                out +%= 1
+                                z -%= 1
+                            }
+                            var di: USize = 0
+                            while di < dLen {
+                                buffer[out] = digits[dPos +% di]
+                                out +%= 1
+                                di +%= 1
+                            }
+                            return out
+                        } else {
+                            let intLen = dLen -% k
+                            var di: USize = 0
+                            while di < intLen {
+                                buffer[out] = digits[dPos +% di]
+                                out +%= 1
+                                di +%= 1
+                            }
+                            buffer[out] = 46u8
+                            out +%= 1
+                            while di < dLen {
+                                buffer[out] = digits[dPos +% di]
+                                out +%= 1
+                                di +%= 1
+                            }
+                            return out
+                        }
+                    }
+                }
+            }
+            scaleF = scaleF * 10.0
+            k +%= 1
+        }
     }
     var mantissa: U64 = 0
     var binaryExponent: I32 = 0
@@ -2274,83 +2724,78 @@ pub fun decodeJsonString<S: FormatSink>(raw: Text, mut sink: S) -> Result<Unit, 
     if length < 2 {
         return Ok(())
     }
-    let end = length - 1
+    let base = sliceAsPtr(bytes)
+    let end = length -% 1
     var textStart: USize = 1
     var index: USize = 1
     while index < end {
-        let byte = bytes[index]
+        let byte = jsonByteAt(base, index)
         if byte != 92 {
-            index += 1
+            index +%= 1
             continue
         }
         if index > textStart {
             sink.writeText(raw.slice(textStart, index))?
         }
-        index += 1
-        let escape = bytes[index]
+        index +%= 1
+        let escape = jsonByteAt(base, index)
         if escape == 117 {
             var code: U32 = 0
             var count: USize = 0
-            index += 1
+            index +%= 1
             while count < 4 {
-                let digit = match jsonHexDigitValue(bytes[index + count]) {
+                let digit = match jsonHexDigitValue(jsonByteAt(base, index +% count)) {
                     Some(value) => value
                     None => return Err(.SinkFailed),
                 }
-                code = code * 16 + digit
-                count += 1
+                code = (code << 4) | digit
+                count +%= 1
             }
-            index += 4
+            index +%= 4
             if code >= 0xD800 && code <= 0xDBFF {
-                index += 2
+                index +%= 2
                 var low: U32 = 0
                 count = 0
                 while count < 4 {
-                    let digit = match jsonHexDigitValue(bytes[index + count]) {
+                    let digit = match jsonHexDigitValue(jsonByteAt(base, index +% count)) {
                         Some(value) => value
                         None => return Err(.SinkFailed),
                     }
-                    low = low * 16 + digit
-                    count += 1
+                    low = (low << 4) | digit
+                    count +%= 1
                 }
-                index += 4
+                index +%= 4
                 let scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                 var encoded: Array<U8, 4> = [0, 0, 0, 0]
                 let encodedLen = utf8EncodeScalar(scalar, mut encoded)
-                match Text.fromUtf8(encoded.view().slice(0, encodedLen)) {
-                    Ok(text) => sink.writeText(text)?,
-                    Err(_) => return Err(.SinkFailed),
-                }
+                sink.writeText(textFromRawParts(sliceAsPtr(encoded.view()), encodedLen))?
             } else {
                 var encoded: Array<U8, 4> = [0, 0, 0, 0]
                 let encodedLen = utf8EncodeScalar(code, mut encoded)
-                match Text.fromUtf8(encoded.view().slice(0, encodedLen)) {
-                    Ok(text) => sink.writeText(text)?,
-                    Err(_) => return Err(.SinkFailed),
-                }
+                sink.writeText(textFromRawParts(sliceAsPtr(encoded.view()), encodedLen))?
             }
         } else {
-            var decoded: U8 = escape
-            if escape == 98 {
-                decoded = 8
-            } else if escape == 102 {
-                decoded = 12
+            index +%= 1
+            if escape == 34 {
+                sink.writeText("\"")?
+            } else if escape == 92 {
+                sink.writeText("\\")?
+            } else if escape == 47 {
+                sink.writeText("/")?
             } else if escape == 110 {
-                decoded = 10
+                sink.writeText("\n")?
             } else if escape == 114 {
-                decoded = 13
+                sink.writeText("\r")?
             } else if escape == 116 {
-                decoded = 9
-            } else if escape == 34 || escape == 92 || escape == 47 {
-                decoded = escape
+                sink.writeText("\t")?
+            } else if escape == 98 {
+                var single: Array<U8, 1> = [8]
+                sink.writeText(textFromRawParts(sliceAsPtr(single.view()), 1))?
+            } else if escape == 102 {
+                var single: Array<U8, 1> = [12]
+                sink.writeText(textFromRawParts(sliceAsPtr(single.view()), 1))?
             } else {
                 return Err(.SinkFailed)
-            }
-            index += 1
-            var single: Array<U8, 1> = [decoded]
-            match Text.fromUtf8(single.view().slice(0, 1)) {
-                Ok(text) => sink.writeText(text)?,
-                Err(_) => return Err(.SinkFailed),
             }
         }
         textStart = index

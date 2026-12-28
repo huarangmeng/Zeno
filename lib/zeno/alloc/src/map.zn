@@ -20,7 +20,10 @@ use core.alloc.{AllocError, Allocator, GlobalAllocator, Layout}
 use core.ffi.CPointer
 use core.mem.replace
 use core.panic.{oom, panic}
-use core.raw.{addressOfMut, atomicCompareExchangeU64, atomicLoadU64, ptrAsConst, trapNow}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, constPtrAdd, ptrAdd, ptrAsConst,
+    ptrRead, ptrWrite, trapNow,
+}
 use core.traits.{Hash, HashKey, KeyView, Eq}
 use alloc.tableSizing.{capacityForEntries, exceedsDenseLimit, loadLimit, minimumTableCapacity}
 
@@ -44,20 +47,12 @@ fun mixHash(value: U64) -> U64 {
     return mixed ^ (mixed >> 31)
 }
 
-// Bisect a nonzero byte mask; no target-specific intrinsics are required.
+// Branchless lowest-set-lane index for a nonzero high-bit byte mask (subset of 0x8080808080808080).
+@Pure @NoAlloc @NoPanic @Total
 fun firstLane(mask: U64) -> USize {
-    var bits = mask
-    var n: USize = 0
-    if (bits & 0xffffffff) == 0 {
-        bits = bits >> 32
-        n = 4
-    }
-    if (bits & 0xffff) == 0 {
-        bits = bits >> 16
-        n += 2
-    }
-    if (bits & 0xff) == 0 { n += 1 }
-    return n
+    let lsb = mask & (0u64 -% mask)
+    let lowerBytes = ((lsb >> 7) -% 1u64) & byteMask
+    return ((lowerBytes *% byteMask) >> 56) as USize
 }
 
 fun fingerprintOf(hash: U64) -> U8 {
@@ -109,6 +104,11 @@ fun matchByteMask(word: U64, target: U8) -> U64 {
     let target64: U64 = target as U64
     let pattern: U64 = target64 *% byteMask
     return zeroByteMask(word ^ pattern)
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun emptyByteMask(word: U64) -> U64 {
+    return zeroByteMask(~word)
 }
 
 /// Handle identifying an occupied entry inside a [Map], valid until the map mutates structurally.
@@ -343,21 +343,25 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
             }
         }
         let fingerprint = fingerprintOf(hash)
-        let capacity = self.control.len() * 8
-        let mask = capacity - 1
-        let groupMask = self.control.len() - 1
-        let startGroup = ((hash as USize) & mask) >> 3
+        let pattern: U64 = (fingerprint as U64) *% byteMask
+        let groupCount = self.control.len()
+        let capacity = groupCount << 3
+        let groupMask = groupCount - 1
+        let startGroup = ((hash as USize) >> 3) & groupMask
+        let keyCount = self.keys.len()
+        let ctrlPtr = self.control.rawDataPtr()
+        let idxPtr = self.indices.rawDataPtr()
+        let keysView = self.keys.view()
         var firstDeletedSlot = capacity
         var step: USize = 0
-        while step < self.control.len() {
-            let wordIndex = (startGroup + step) & groupMask
-            let word = self.control.at(wordIndex)
-            let matches = matchByteMask(word, fingerprint)
-            var candidates = matches
+        while step < groupCount {
+            let wordIndex = (startGroup +% step) & groupMask
+            let word = ptrRead::<U64>(constPtrAdd(ctrlPtr, wordIndex))
+            var candidates = zeroByteMask(word ^ pattern)
             while candidates != 0 {
                 let slot = (wordIndex << 3) | firstLane(candidates)
-                let dense = self.indices.at(slot) as USize
-                if dense < self.keys.len() && key.eq(self.keys.at(dense)) {
+                let dense = ptrRead::<U32>(constPtrAdd(idxPtr, slot)) as USize
+                if key.eq(keysView.at(dense)) {
                     var valueSlot = self.values.atMut(dense)
                     let old = replace(mut valueSlot, move value)
                     self.invalidateSlots()
@@ -365,55 +369,57 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
                 }
                 candidates = candidates & (candidates -% 1)
             }
-            if firstDeletedSlot == capacity {
-                let deletedMatches = matchByteMask(word, deletedControl)
-                if deletedMatches != 0 {
-                    firstDeletedSlot = wordIndex * 8 + firstLane(deletedMatches)
+            // Fast 1-instruction check: only high-bit-set bytes can be empty (0xFF) or deleted (0x80).
+            if (word & highBitMask) != 0 {
+                let emptyMatches = emptyByteMask(word)
+                if firstDeletedSlot == capacity {
+                    let deletedMatches = matchByteMask(word, deletedControl)
+                    if deletedMatches != 0 {
+                        firstDeletedSlot = (wordIndex << 3) | firstLane(deletedMatches)
+                    }
+                }
+                if emptyMatches != 0 {
+                    if exceedsDenseLimit(keyCount, 1) {
+                        return Err((AllocError.TooLarge, Layout { size: 0, align: 1 }, move key, move value))
+                    }
+                    let denseIndex = keyCount
+                    if denseIndex == self.keys.capacity() {
+                        match self.keys.reserveStorage(1) {
+                            Ok(_) => {}
+                            Err((error, layout)) => return Err((error, layout, move key, move value))
+                        }
+                    }
+                    if denseIndex == self.values.capacity() {
+                        match self.values.reserveStorage(1) {
+                            Ok(_) => {}
+                            Err((error, layout)) => return Err((error, layout, move key, move value))
+                        }
+                    }
+                    var targetSlot = firstDeletedSlot
+                    // Only a new entry can require more capacity. Reprobe after a rebuild.
+                    if denseIndex + 1 > loadLimit(capacity) {
+                        match self.tryRebuildTable(capacityForEntries(denseIndex + 1)) {
+                            Ok(_) => {}
+                            Err((error, layout)) => return Err((error, layout, move key, move value))
+                        }
+                        targetSlot = self.findEmptySlotForInsert(hash)
+                    } else if targetSlot != capacity {
+                        self.tombstones -= 1
+                    } else if denseIndex + self.tombstones + 1 > loadLimit(capacity) {
+                        self.rebuildTable(capacity)
+                        targetSlot = self.findEmptySlotForInsert(hash)
+                    } else {
+                        targetSlot = (wordIndex << 3) | firstLane(emptyMatches)
+                    }
+                    self.keys.push(move key)
+                    self.values.push(move value)
+                    self.writeControlByte(targetSlot, fingerprint)
+                    self.indices.writeUnchecked(targetSlot, U32.truncate(denseIndex))
+                    self.invalidateSlots()
+                    return Ok(None)
                 }
             }
-            let emptyMatches = matchByteMask(word, emptyControl)
-            if emptyMatches != 0 {
-                if exceedsDenseLimit(self.keys.len(), 1) {
-                    return Err((AllocError.TooLarge, Layout { size: 0, align: 1 }, move key, move value))
-                }
-                let denseIndex = self.keys.len()
-                if denseIndex == self.keys.capacity() {
-                    match self.keys.reserveStorage(1) {
-                        Ok(_) => {}
-                        Err((error, layout)) => return Err((error, layout, move key, move value))
-                    }
-                }
-                if denseIndex == self.values.capacity() {
-                    match self.values.reserveStorage(1) {
-                        Ok(_) => {}
-                        Err((error, layout)) => return Err((error, layout, move key, move value))
-                    }
-                }
-                var targetSlot = firstDeletedSlot
-                // Only a new entry can require more capacity. Reprobe after a rebuild.
-                if denseIndex + 1 > loadLimit(capacity) {
-                    match self.tryRebuildTable(capacityForEntries(denseIndex + 1)) {
-                        Ok(_) => {}
-                        Err((error, layout)) => return Err((error, layout, move key, move value))
-                    }
-                    targetSlot = self.findEmptySlotForInsert(hash)
-                } else if targetSlot != capacity {
-                    self.tombstones -= 1
-                } else if denseIndex + self.tombstones + 1 > loadLimit(capacity) {
-                    self.rebuildTable(capacity)
-                    targetSlot = self.findEmptySlotForInsert(hash)
-                } else {
-                    targetSlot = wordIndex * 8 + firstLane(emptyMatches)
-                }
-                self.keys.push(move key)
-                self.values.push(move value)
-                self.writeControlByte(targetSlot, fingerprint)
-                var indexSlot = self.indices.atMut(targetSlot)
-                indexSlot = U32.truncate(denseIndex)
-                self.invalidateSlots()
-                return Ok(None)
-            }
-            step += 1
+            step +%= 1
         }
         panic("map table has no empty slot")
     }
@@ -422,14 +428,15 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     @Pure @NoAlloc
     @Ensures(result is Some(slot) ==> self.hasSlot(slot))
     pub fun find<Q: KeyView<K>>(self, key: Q) -> Option<MapSlot> {
-        match self.findIndex(key) {
-            Some(index) => {
-                return Some(MapSlot { index: index, owner: self.owner, generation: self.generation })
-            }
-            None => {
-                return None
-            }
+        let keyLen = self.keys.len()
+        if keyLen == 0 {
+            return None
         }
+        let dense = self.findDenseIndex(key, mixHash(hashKeyOf(key)))
+        if dense < keyLen {
+            return Some(MapSlot { index: dense, owner: self.owner, generation: self.generation })
+        }
+        return None
     }
 
     /// Returns a shared borrow of the value stored at `slot`.
@@ -462,7 +469,11 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     /// Returns `true` if the map contains an entry matching `key`. Complexity: O(1) average.
     @Pure @NoAlloc
     pub fun containsKey<Q: KeyView<K>>(self, key: Q) -> Bool {
-        return self.findIndex(key).isSome()
+        let keyLen = self.keys.len()
+        if keyLen == 0 {
+            return false
+        }
+        return self.findDenseIndex(key, mixHash(hashKeyOf(key))) < keyLen
     }
 
     /// Removes the entry matching `key` and returns its value, or `None` if absent.
@@ -598,23 +609,64 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     }
 
     fun findIndex<Q: KeyView<K>>(self, key: Q) -> Option<USize> {
-        if self.keys.len() == 0 { return None }
-        return self.findIndexHashed(key, mixHash(hashKeyOf(key)))
+        let keyLen = self.keys.len()
+        if keyLen == 0 { return None }
+        let dense = self.findDenseIndex(key, mixHash(hashKeyOf(key)))
+        if dense < keyLen { return Some(dense) }
+        return None
     }
 
     /// Run a reader on the matched borrow and return only an owned result.
     pub fun readHashed<Q: KeyView<K>, R: Escapable, F: Fn<fun(V) -> R>>(self, key: Q, hash: MapHash, f: F) -> Option<R> {
-        match self.findIndexHashed(key, hash.bits) {
-            Some(i) => return Some(f(self.values.at(i)))
-            None => return None
-        }
+        let keyLen = self.keys.len()
+        if keyLen == 0 { return None }
+        let dense = self.findDenseIndex(key, hash.bits)
+        if dense < keyLen { return Some(f(self.values.at(dense))) }
+        return None
     }
 
     fun findIndexHashed<Q: KeyView<K>>(self, key: Q, hash: U64) -> Option<USize> {
-        match self.probe(key, hash) {
-            Some((dense, _)) => return Some(dense)
-            None => return None
+        let keyLen = self.keys.len()
+        if keyLen == 0 { return None }
+        let dense = self.findDenseIndex(key, hash)
+        if dense < keyLen { return Some(dense) }
+        return None
+    }
+
+    // Returns the dense entry index on hit, or `self.keys.len()` on miss.
+    // Caller ensures `self.keys.len() > 0` (which implies `self.control.len() > 0`).
+    @Pure @NoAlloc
+    fun findDenseIndex<Q: KeyView<K>>(self, key: Q, hash: U64) -> USize {
+        let keyLen = self.keys.len()
+        let groupCount = self.control.len()
+        if groupCount == 0 {
+            return keyLen
         }
+        let pattern: U64 = (fingerprintOf(hash) as U64) *% byteMask
+        let groupMask = groupCount - 1
+        let startGroup = ((hash as USize) >> 3) & groupMask
+        let ctrlPtr = self.control.rawDataPtr()
+        let idxPtr = self.indices.rawDataPtr()
+        let keysView = self.keys.view()
+        var step: USize = 0
+        while step < groupCount {
+            let wordIndex = (startGroup +% step) & groupMask
+            let word = ptrRead::<U64>(constPtrAdd(ctrlPtr, wordIndex))
+            var candidates = zeroByteMask(word ^ pattern)
+            while candidates != 0 {
+                let slot = (wordIndex << 3) | firstLane(candidates)
+                let dense = ptrRead::<U32>(constPtrAdd(idxPtr, slot)) as USize
+                if key.matches(keysView.at(dense)) {
+                    return dense
+                }
+                candidates = candidates & (candidates -% 1)
+            }
+            if (word & highBitMask) != 0 && emptyByteMask(word) != 0 {
+                return keyLen
+            }
+            step +%= 1
+        }
+        return keyLen
     }
 
     fun probe<Q: KeyView<K>>(self, key: Q, hash: U64) -> Option<(USize, USize)> {
@@ -622,82 +674,84 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
         if groupCount == 0 || self.keys.len() == 0 {
             return None
         }
-        let fingerprint = fingerprintOf(hash)
-        let capacity = groupCount * 8
-        let mask = capacity - 1
+        let pattern: U64 = (fingerprintOf(hash) as U64) *% byteMask
         let groupMask = groupCount - 1
-        let startGroup = ((hash as USize) & mask) >> 3
+        let startGroup = ((hash as USize) >> 3) & groupMask
+        let ctrlPtr = self.control.rawDataPtr()
+        let idxPtr = self.indices.rawDataPtr()
+        let keysView = self.keys.view()
         var step: USize = 0
         while step < groupCount {
-            let wordIndex = (startGroup + step) & groupMask
-            let word = self.control.at(wordIndex)
-            let matches = matchByteMask(word, fingerprint)
-            var candidates = matches
+            let wordIndex = (startGroup +% step) & groupMask
+            let word = ptrRead::<U64>(constPtrAdd(ctrlPtr, wordIndex))
+            var candidates = zeroByteMask(word ^ pattern)
             while candidates != 0 {
                 let slot = (wordIndex << 3) | firstLane(candidates)
-                let dense = self.indices.at(slot) as USize
-                if dense < self.keys.len() && key.matches(self.keys.at(dense)) {
+                let dense = ptrRead::<U32>(constPtrAdd(idxPtr, slot)) as USize
+                if key.matches(keysView.at(dense)) {
                     return Some((dense, slot))
                 }
                 candidates = candidates & (candidates -% 1)
             }
-            if matchByteMask(word, emptyControl) != 0 {
+            if (word & highBitMask) != 0 && emptyByteMask(word) != 0 {
                 return None
             }
-            step += 1
+            step +%= 1
         }
         return None
     }
 
     fun findEmptySlotForInsert(self, hash: U64) -> USize {
-        let capacity = self.control.len() * 8
-        let mask = capacity - 1
-        let groupMask = self.control.len() - 1
-        let startGroup = ((hash as USize) & mask) >> 3
+        let groupCount = self.control.len()
+        let groupMask = groupCount - 1
+        let startGroup = ((hash as USize) >> 3) & groupMask
+        let ctrlPtr = self.control.rawDataPtr()
         var step: USize = 0
-        while step < self.control.len() {
-            let wordIndex = (startGroup + step) & groupMask
-            let word = self.control.at(wordIndex)
-            let empties = matchByteMask(word, emptyControl)
-            if empties != 0 {
-                return wordIndex * 8 + firstLane(empties)
+        while step < groupCount {
+            let wordIndex = (startGroup +% step) & groupMask
+            let word = ptrRead::<U64>(constPtrAdd(ctrlPtr, wordIndex))
+            if (word & highBitMask) != 0 {
+                let empties = emptyByteMask(word)
+                if empties != 0 {
+                    return (wordIndex << 3) | firstLane(empties)
+                }
             }
-            step += 1
+            step +%= 1
         }
         return 0
     }
 
     fun findSlotOfDense(self, hash: U64, denseIndex: USize) -> USize {
         let groupCount = self.control.len()
-        let capacity = groupCount * 8
-        let mask = capacity - 1
+        let capacity = groupCount << 3
         let groupMask = groupCount - 1
-        let fingerprint = fingerprintOf(hash)
-        let startGroup = ((hash as USize) & mask) >> 3
+        let pattern: U64 = (fingerprintOf(hash) as U64) *% byteMask
+        let startGroup = ((hash as USize) >> 3) & groupMask
+        let ctrlPtr = self.control.rawDataPtr()
+        let idxPtr = self.indices.rawDataPtr()
         var step: USize = 0
         while step < groupCount {
-            let wordIndex = (startGroup + step) & groupMask
-            let word = self.control.at(wordIndex)
-            let matches = matchByteMask(word, fingerprint)
-            var candidates = matches
+            let wordIndex = (startGroup +% step) & groupMask
+            let word = ptrRead::<U64>(constPtrAdd(ctrlPtr, wordIndex))
+            var candidates = zeroByteMask(word ^ pattern)
             while candidates != 0 {
                 let slot = (wordIndex << 3) | firstLane(candidates)
-                if (self.indices.at(slot) as USize) == denseIndex {
+                if (ptrRead::<U32>(constPtrAdd(idxPtr, slot)) as USize) == denseIndex {
                     return slot
                 }
                 candidates = candidates & (candidates -% 1)
             }
-            if matchByteMask(word, emptyControl) != 0 {
+            if (word & highBitMask) != 0 && emptyByteMask(word) != 0 {
                 break
             }
-            step += 1
+            step +%= 1
         }
         var slot: USize = 0
         while slot < capacity {
-            if (self.indices.at(slot) as USize) == denseIndex {
+            if (ptrRead::<U32>(constPtrAdd(idxPtr, slot)) as USize) == denseIndex {
                 return slot
             }
-            slot += 1
+            slot +%= 1
         }
         return 0
     }
@@ -705,11 +759,11 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
     fun writeControlByte(mut self, slotIndex: USize, value: U8) {
         let wordIndex = slotIndex >> 3
         let lane = slotIndex & 7
-        let shift: U64 = (lane * 8) as U64
+        let shift: U64 = (lane << 3) as U64
         let mask: U64 = ~((0xFF as U64) << shift)
         let bits: U64 = (value as U64) << shift
-        var word = self.control.atMut(wordIndex)
-        word = (word & mask) | bits
+        let prev = self.control.readUnchecked(wordIndex)
+        self.control.writeUnchecked(wordIndex, (prev & mask) | bits)
     }
 
     fun removeLocated(mut self, denseIndex: USize, foundSlot: USize) -> (K, V) {
@@ -764,13 +818,7 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
         let groupCount = tableCapacity >> 3
         if groupCount == self.control.len() {
             // Dense entries are the source of truth, so no replacement storage is needed.
-            let emptyWord = emptyControlWord()
-            var w: USize = 0
-            while w < groupCount {
-                var targetWord = self.control.atMut(w)
-                targetWord = emptyWord
-                w += 1
-            }
+            self.control.fillBytesAndSetLen(groupCount, emptyControl)
             self.indexDenseEntries()
             return Ok(())
         }
@@ -781,12 +829,7 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
                 return Err(error)
             }
         }
-        let emptyWord = emptyControlWord()
-        var w: USize = 0
-        while w < groupCount {
-            newControl.push(emptyWord)
-            w += 1
-        }
+        newControl.fillBytesAndSetLen(groupCount, emptyControl)
         var newIndices = Vec::<U32, A>.emptyIn(self.indices.copyAllocator())
         match newIndices.reserveStorage(tableCapacity) {
             Ok(_) => {}
@@ -794,11 +837,7 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
                 return Err(error)
             }
         }
-        var z: USize = 0
-        while z < tableCapacity {
-            newIndices.push(0)
-            z += 1
-        }
+        newIndices.fillBytesAndSetLen(tableCapacity, 0)
         let oldControl = replace(mut self.control, move newControl)
         let oldIndices = replace(mut self.indices, move newIndices)
         let _ = oldControl
@@ -809,14 +848,38 @@ impl<K: HashKey, V, A: Allocator + Copy> Map<K, V, A> {
 
     fun indexDenseEntries(mut self) {
         self.tombstones = 0
+        let count = self.keys.len()
+        let groupCount = self.control.len()
+        let groupMask = groupCount - 1
+        let ctrlMut = self.control.rawDataMutPtr()
+        let ctrlConst = ptrAsConst(ctrlMut)
+        let idxMut = self.indices.rawDataMutPtr()
+        let keysView = self.keys.view()
         var i: USize = 0
-        while i < self.keys.len() {
-            let hash = mixHash(hashKeyOf(self.keys.at(i)))
-            let slot = self.findEmptySlotForInsert(hash)
-            self.writeControlByte(slot, fingerprintOf(hash))
-            var indexSlot = self.indices.atMut(slot)
-            indexSlot = U32.truncate(i)
-            i += 1
+        while i < count {
+            let hash = mixHash(hashKeyOf(keysView.at(i)))
+            let startGroup = ((hash as USize) >> 3) & groupMask
+            var step: USize = 0
+            var targetSlot: USize = 0
+            while step < groupCount {
+                let wordIndex = (startGroup +% step) & groupMask
+                let word = ptrRead::<U64>(constPtrAdd(ctrlConst, wordIndex))
+                if (word & highBitMask) != 0 {
+                    let empties = emptyByteMask(word)
+                    if empties != 0 {
+                        targetSlot = (wordIndex << 3) | firstLane(empties)
+                        let lane = targetSlot & 7
+                        let shift: U64 = (lane << 3) as U64
+                        let clearMask: U64 = ~((0xFF as U64) << shift)
+                        let bits: U64 = (fingerprintOf(hash) as U64) << shift
+                        ptrWrite::<U64>(ptrAdd(ctrlMut, wordIndex), (word & clearMask) | bits)
+                        ptrWrite::<U32>(ptrAdd(idxMut, targetSlot), U32.truncate(i))
+                        break
+                    }
+                }
+                step +%= 1
+            }
+            i +%= 1
         }
     }
 }
@@ -825,18 +888,24 @@ impl<K: HashKey, V: Copy, A: Allocator + Copy> Map<K, V, A> {
     /// Copy a matching value with its previously computed lookup hash.
     @Pure @NoAlloc
     pub fun getHashed<Q: KeyView<K>>(self, key: Q, hash: MapHash) -> Option<V> {
-        match self.findIndexHashed(key, hash.bits) {
-            Some(i) => return Some(self.values.at(i))
-            None => return None
+        let keyLen = self.keys.len()
+        if keyLen == 0 { return None }
+        let dense = self.findDenseIndex(key, hash.bits)
+        if dense < keyLen {
+            return Some(ptrRead::<V>(constPtrAdd(self.values.rawDataPtr(), dense)))
         }
+        return None
     }
 
     /// Transform a present value using a single key probe. A miss never calls f.
     pub fun updateHashed<Q: KeyView<K>, F: Fn<fun(V) -> V>>(mut self, key: Q, hash: MapHash, f: F) -> Bool {
-        if self.findIndexHashed(key, hash.bits) is Some(i) {
-            var entry = self.values.atMut(i)
-            let next = f(entry)
-            entry = next
+        let keyLen = self.keys.len()
+        if keyLen == 0 { return false }
+        let dense = self.findDenseIndex(key, hash.bits)
+        if dense < keyLen {
+            let valPtr = ptrAdd(self.values.rawDataMutPtr(), dense)
+            let old = ptrRead::<V>(ptrAsConst(valPtr))
+            ptrWrite::<V>(valPtr, f(old))
             return true
         }
         return false
@@ -845,14 +914,13 @@ impl<K: HashKey, V: Copy, A: Allocator + Copy> Map<K, V, A> {
     /// Returns a copy of the value matching `key`, or `None` if absent. Complexity: O(1) average.
     @Pure @NoAlloc
     pub fun get<Q: KeyView<K>>(self, key: Q) -> Option<V> {
-        match self.findIndex(key) {
-            Some(index) => {
-                return Some(self.values.at(index))
-            }
-            None => {
-                return None
-            }
+        let keyLen = self.keys.len()
+        if keyLen == 0 { return None }
+        let dense = self.findDenseIndex(key, mixHash(hashKeyOf(key)))
+        if dense < keyLen {
+            return Some(ptrRead::<V>(constPtrAdd(self.values.rawDataPtr(), dense)))
         }
+        return None
     }
 }
 
