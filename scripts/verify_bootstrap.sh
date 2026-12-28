@@ -58,8 +58,9 @@ OUT_ARG="out/bootstrap"
 SKIP_SPEC=0
 SPEC_TIMEOUT=120
 RUNTIME_SMOKES="all"
-RUNTIME_BENCHES="all"
+RUNTIME_BENCHES="none"
 ZENO_BENCHES="none"
+CHECK_BENCHMARKS="none"
 SKIP_FFI=0
 SKIP_COMPILER_TEST=0
 SKIP_PIPELINE=0
@@ -120,8 +121,9 @@ usage() {
   --release            走方案 C 多单元并行 ThinLTO (-O3 + 链接期缓存 + 可重现链接) 与跨代跨并发 IR 清单不动点
   --install-seed       验收通过后将无后缀 zeno、libzeno-runtime.a 与 libzeno-runtime.bc 安装到 ~/.zeno/bootstrap/
   --runtime-smokes S   运行时功能烟雾过滤（all|none|csv，默认 all）
-  --runtime-benches S  运行时基准门禁过滤（all|none|csv，默认 all）
-  --zeno-benches S     要串行运行的 Zeno benchmark 包列表（none|csv，默认 none）
+  --runtime-benches S  运行时基准门禁过滤（all|none|csv，默认 none，仅本地按需开启）
+  --zeno-benches S     要串行运行的 Zeno benchmark 包列表（none|csv，默认 none，仅本地按需开启）
+  --check-benchmarks S 要执行 `zeno check <pkg> --benchmark` 的包列表（none|csv，默认 none）
   --skip-ffi           跳过 C FFI 烟雾测试
   --skip-compiler-test 跳过编译器内置单元测试
   --skip-pipeline      跳过 test_build_pipeline.py 回归
@@ -303,6 +305,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --zeno-benches=*)
             ZENO_BENCHES="${1#*=}"
+            shift
+            ;;
+        --check-benchmarks)
+            [[ $# -ge 2 ]] || { echo "错误: --check-benchmarks 需要参数" >&2; exit 2; }
+            CHECK_BENCHMARKS="$2"
+            shift 2
+            ;;
+        --check-benchmarks=*)
+            CHECK_BENCHMARKS="${1#*=}"
             shift
             ;;
         --skip-ffi)
@@ -862,6 +873,15 @@ if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     done
     echo "FAIL: 阶段 6 失败项: ${STAGE6_FAILED_SUITES[*]}" >&2
     exit 1
+fi
+if [[ "$CHECK_BENCHMARKS" != "none" && -n "$CHECK_BENCHMARKS" ]]; then
+    IFS=',' read -r -a CHECK_BENCH_PKGS <<<"$CHECK_BENCHMARKS"
+    echo "==> 检查受影响包的 benchmark/ 编译语义 (${CHECK_BENCH_PKGS[*]})"
+    for bpkg in "${CHECK_BENCH_PKGS[@]}"; do
+        [[ -n "$bpkg" ]] || continue
+        echo "  -> zeno check $bpkg --benchmark"
+        (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" check "$bpkg" --benchmark)
+    done
 fi
 if [[ "$RUNTIME_BENCHES" != "none" ]]; then
     echo "==> 运行时基准门禁 (安静窗口串行执行: $RUNTIME_BENCHES)"

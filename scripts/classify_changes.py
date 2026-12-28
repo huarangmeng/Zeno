@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Change-impact classifier for Zeno CI and local verification.
 
-Maps changed repository paths to the minimal, sound verification and benchmark
-closure according to docs/reference/TESTING.md. Unknown paths fail safe to
-full verification so no transitive dependency or platform gate is silently
-skipped.
+Maps changed repository paths to the minimal, sound verification closure
+according to docs/reference/TESTING.md. Unknown paths fail safe to full
+verification so no transitive dependency or platform gate is silently skipped.
+
+Timing benchmarks are NEVER executed on shared CI runners; CI only typechecks
+affected `<pkg>/benchmark/` units (`check_benchmarks`). Local developers can
+opt into executing affected benchmarks via `scripts/dev_verify.sh --changed --with-bench`.
 """
 
 from __future__ import annotations
@@ -12,7 +15,6 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
-import os
 import shlex
 import subprocess
 import sys
@@ -37,8 +39,6 @@ VALID_SPEC_CATEGORIES = {
     "context-query",
     "patch-preview",
 }
-
-ALL_PACKAGES = ("compiler", "runtime", "core", "alloc", "std", "cli", "bench")
 
 DOCS_EXACT = {"README.md", "AGENTS.md", ".gitignore"}
 
@@ -132,6 +132,13 @@ def is_doc_path(path: str) -> bool:
     return False
 
 
+def normalize_path(path: str) -> str:
+    p = path.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 @dataclass
 class VerificationPlan:
     mode: str  # docs-only | scoped | full
@@ -143,8 +150,10 @@ class VerificationPlan:
     build_runtime: bool
     publish_seed: bool
     run_runtime_smokes: str  # all | none | csv
-    run_runtime_benches: str  # all | none | csv
-    run_zeno_benches: str  # none | csv
+    check_benchmarks: str  # none | csv of packages to `zeno check <pkg> --benchmark`
+    local_runtime_benches: str  # none | csv (local only; CI never runs timing benches)
+    local_zeno_benches: str  # none | csv (local only; CI never runs timing benches)
+    local_zeno_bench_filter: str  # optional --filter for local zeno benchmark
     run_ffi_smoke: bool
     run_compiler_tests: bool
     run_pipeline: bool
@@ -157,13 +166,6 @@ class VerificationPlan:
     package_test_targets: str  # empty or csv or all
     spec_include_examples: bool
     local_std_filter: str  # optional filter for local dev_verify.sh --changed
-
-
-def normalize_path(path: str) -> str:
-    p = path.strip().replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    return p
 
 
 def classify_paths(paths: Sequence[str], force_full: bool = False) -> VerificationPlan:
@@ -180,8 +182,10 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             build_runtime=True,
             publish_seed=True,
             run_runtime_smokes="all",
-            run_runtime_benches="all",
-            run_zeno_benches="packages/bench/examples/netBench,packages/bench/examples/vecAppend",
+            check_benchmarks="lib/zeno/std,lib/zeno/alloc",
+            local_runtime_benches="task_fairness_bench,poll_pipe_bench,net_bench",
+            local_zeno_benches="lib/zeno/std",
+            local_zeno_bench_filter="",
             run_ffi_smoke=True,
             run_compiler_tests=True,
             run_pipeline=True,
@@ -207,8 +211,10 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             build_runtime=False,
             publish_seed=False,
             run_runtime_smokes="none",
-            run_runtime_benches="none",
-            run_zeno_benches="none",
+            check_benchmarks="none",
+            local_runtime_benches="none",
+            local_zeno_benches="none",
+            local_zeno_bench_filter="",
             run_ffi_smoke=False,
             run_compiler_tests=False,
             run_pipeline=False,
@@ -252,18 +258,22 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             runtime_src_changed = True
         elif path.startswith("tests/runtime/"):
             scopes.add("runtime_tests_other")
+        elif path.startswith("lib/zeno/alloc/benchmark/"):
+            scopes.add("alloc_bench")
         elif path.startswith("lib/zeno/alloc/"):
             scopes.add("alloc")
+        elif path == "lib/zeno/std/benchmark/net.zn":
+            scopes.add("std_net_bench")
+        elif path.startswith("lib/zeno/std/benchmark/"):
+            scopes.add("std_bench")
         elif path in STD_NET_FILES:
             scopes.add("std_net")
         elif path in STD_TASK_FILES:
             scopes.add("std_task")
         elif path.startswith("lib/zeno/std/"):
             scopes.add("std_other")
-        elif path.startswith("packages/bench/examples/netBench/"):
-            scopes.add("bench_net")
-        elif path.startswith("packages/bench/examples/vecAppend/"):
-            scopes.add("bench_vec")
+        elif path.startswith("packages/bench/examples/"):
+            scopes.add("bench_examples")
         elif path.startswith("packages/bench/"):
             scopes.add("bench_core")
         elif path.startswith("compiler/"):
@@ -309,8 +319,10 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             build_runtime=False,
             publish_seed=False,
             run_runtime_smokes="none",
-            run_runtime_benches="none",
-            run_zeno_benches="none",
+            check_benchmarks="none",
+            local_runtime_benches="none",
+            local_zeno_benches="none",
+            local_zeno_bench_filter="",
             run_ffi_smoke=False,
             run_compiler_tests=False,
             run_pipeline=False,
@@ -336,19 +348,19 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
     has_runtime_other = "runtime_other" in scopes
     has_runtime_tests_other = "runtime_tests_other" in scopes
     has_alloc = "alloc" in scopes
+    has_alloc_bench = "alloc_bench" in scopes
     has_std_net = "std_net" in scopes
     has_std_task = "std_task" in scopes
     has_std_other = "std_other" in scopes
+    has_std_net_bench = "std_net_bench" in scopes
+    has_std_bench = "std_bench" in scopes
     has_std = has_std_net or has_std_task or has_std_other
     has_bench_core = "bench_core" in scopes
-    has_bench_net = "bench_net" in scopes
-    has_bench_vec = "bench_vec" in scopes
+    has_bench_examples = "bench_examples" in scopes
     has_cli = "cli" in scopes
     has_ffi = "ffi" in scopes
     has_examples = "examples" in scopes
-    has_spec = "spec" in scopes
 
-    # Dev scripts or daemon-only edits don't affect SDK seeds or 3-platform CI matrix.
     if non_doc_scopes <= {"dev_scripts", "daemon"}:
         return VerificationPlan(
             mode="scoped",
@@ -360,8 +372,10 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             build_runtime=False,
             publish_seed=False,
             run_runtime_smokes="none",
-            run_runtime_benches="none",
-            run_zeno_benches="none",
+            check_benchmarks="none",
+            local_runtime_benches="none",
+            local_zeno_benches="none",
+            local_zeno_bench_filter="",
             run_ffi_smoke=False,
             run_compiler_tests=False,
             run_pipeline=False,
@@ -382,7 +396,7 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
     )
     publish_seed = build_toolchain
 
-    # Runtime C++ smoke suites
+    # Runtime C++ smoke suites (functional only; never timing benchmarks on CI)
     if ci_full or has_compiler or has_core_other or has_runtime_other or has_runtime_tests_other:
         run_runtime_smokes = "all"
     else:
@@ -395,23 +409,32 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             smoke_list.extend(["host_os_smoke", "io_fault_smoke", "host_extensions_smoke"])
         run_runtime_smokes = ",".join(smoke_list) if smoke_list else "none"
 
-    # Runtime C++ benchmarks: ONLY when their subsystem (or CI infra) changes!
-    rt_bench_list: list[str] = []
-    if ci_full or has_runtime_task or has_std_task:
-        rt_bench_list.append("task_fairness_bench")
-    if ci_full or has_runtime_poll:
-        rt_bench_list.append("poll_pipe_bench")
-    if ci_full or has_runtime_net or has_core_net:
-        rt_bench_list.append("net_bench")
-    run_runtime_benches = ",".join(rt_bench_list) if rt_bench_list else "none"
+    # Benchmark compile-checks for CI (`zeno check <pkg> --benchmark`, zero timing execution)
+    check_bench_pkgs: list[str] = []
+    if ci_full or has_std or has_std_bench or has_std_net_bench or has_core_net or has_runtime_net or has_bench_core:
+        check_bench_pkgs.append("lib/zeno/std")
+    if ci_full or has_alloc or has_alloc_bench:
+        check_bench_pkgs.append("lib/zeno/alloc")
+    check_benchmarks = ",".join(check_bench_pkgs) if check_bench_pkgs else "none"
 
-    # Zeno benchmark packages: ONLY when their owning subsystem changes!
+    # Local-only timing benchmark suggestions/targets (`dev_verify.sh --changed --with-bench`)
+    rt_bench_list: list[str] = []
+    if has_runtime_task or has_std_task:
+        rt_bench_list.append("task_fairness_bench")
+    if has_runtime_poll:
+        rt_bench_list.append("poll_pipe_bench")
+    if has_runtime_net or has_core_net:
+        rt_bench_list.append("net_bench")
+    local_runtime_benches = ",".join(rt_bench_list) if rt_bench_list else "none"
+
     zeno_bench_list: list[str] = []
-    if ci_full or has_core_net or has_runtime_net or has_std_net or has_bench_net or has_bench_core:
-        zeno_bench_list.append("packages/bench/examples/netBench")
-    if ci_full or has_alloc or has_bench_vec or has_bench_core:
+    net_touched = has_core_net or has_runtime_net or has_std_net or has_std_net_bench
+    if net_touched or has_std_bench or has_bench_core:
+        zeno_bench_list.append("lib/zeno/std")
+    if has_bench_examples:
         zeno_bench_list.append("packages/bench/examples/vecAppend")
-    run_zeno_benches = ",".join(zeno_bench_list) if zeno_bench_list else "none"
+    local_zeno_benches = ",".join(zeno_bench_list) if zeno_bench_list else "none"
+    local_zeno_bench_filter = "net/" if (net_touched and not has_std_bench and not has_bench_core) else ""
 
     run_ffi_smoke = ci_full or has_compiler or has_core_other or runtime_src_changed or has_ffi
     run_compiler_tests = (
@@ -459,8 +482,6 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             add_pkg("cli")
         if has_std_net:
             add_pkg("std")
-            if has_core_net:
-                add_pkg("core")
         if has_std_task:
             add_pkg("std")
             add_pkg("runtime")
@@ -491,9 +512,8 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
             package_targets_str = ""
             spec_include_examples = False
 
-    # Local std test filter hint for rapid `dev_verify.sh --changed`
     local_std_filter = ""
-    if non_doc_scopes <= {"std_net", "runtime_net", "core_net", "bench_net"} and (
+    if non_doc_scopes <= {"std_net", "runtime_net", "core_net", "std_net_bench"} and (
         has_std_net or has_runtime_net or has_core_net
     ):
         local_std_filter = "tests.net."
@@ -518,8 +538,10 @@ def classify_paths(paths: Sequence[str], force_full: bool = False) -> Verificati
         build_runtime=build_runtime,
         publish_seed=publish_seed,
         run_runtime_smokes=run_runtime_smokes,
-        run_runtime_benches=run_runtime_benches,
-        run_zeno_benches=run_zeno_benches,
+        check_benchmarks=check_benchmarks,
+        local_runtime_benches=local_runtime_benches,
+        local_zeno_benches=local_zeno_benches,
+        local_zeno_bench_filter=local_zeno_bench_filter,
         run_ffi_smoke=run_ffi_smoke,
         run_compiler_tests=run_compiler_tests,
         run_pipeline=run_pipeline,
@@ -571,12 +593,11 @@ def collect_working_tree_paths() -> list[str]:
                 p = line.strip()
                 if not p:
                     continue
-                if p.startswith(("out/", "build/", "file-index/")):
+                if p.startswith(("out/", "build/", "file-index/")) or "/__pycache__/" in p or p.endswith(".pyc"):
                     continue
                 found.add(p)
     if found:
         return sorted(found)
-    # Clean working tree: fall back to branch diff against origin/master or HEAD~1.
     for rev in ("origin/master", "HEAD~1"):
         rc, out = git_output(["diff", "--name-only", rev, "HEAD"])
         if rc == 0 and out.strip():
@@ -614,7 +635,6 @@ def format_plan(plan: VerificationPlan, fmt: str) -> str:
                 val = str(v)
             lines.append(f"ZENO_CHG_{k.upper()}={shlex.quote(val)}")
         return "\n".join(lines)
-    # summary
     lines = [
         f"mode:                {plan.mode} ({plan.reason})",
         f"changed files:       {plan.changed_count}",
@@ -622,8 +642,8 @@ def format_plan(plan: VerificationPlan, fmt: str) -> str:
         f"run_ci_platforms:    {bool_str(plan.run_ci_platforms)}",
         f"build_toolchain:     {bool_str(plan.build_toolchain)} (build_runtime={bool_str(plan.build_runtime)}, publish_seed={bool_str(plan.publish_seed)})",
         f"runtime_smokes:      {plan.run_runtime_smokes}",
-        f"runtime_benches:     {plan.run_runtime_benches}",
-        f"zeno_benches:        {plan.run_zeno_benches}",
+        f"check_benchmarks:    {plan.check_benchmarks} (CI checks compilation only; timing benches are local-only)",
+        f"local_benches:       runtime={plan.local_runtime_benches} zeno={plan.local_zeno_benches} filter={plan.local_zeno_bench_filter or '<all>'}",
         f"ffi / ctest / pipe:  ffi={bool_str(plan.run_ffi_smoke)} compiler_tests={bool_str(plan.run_compiler_tests)} pipeline={bool_str(plan.run_pipeline)}",
         f"cross_os / msvc:     cross_os={plan.run_cross_os_check} msvc={bool_str(plan.run_msvc_check)}",
         f"spec:                mode={plan.spec_mode} categories={plan.spec_categories or '<all>'} packages={plan.package_test_targets or '<none>'}",

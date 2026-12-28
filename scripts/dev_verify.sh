@@ -58,11 +58,14 @@ TEST_FILTER=""
 SPEC_NO_EXAMPLES=0
 CHANGED_MODE=0
 DRY_RUN=0
+WITH_BENCH=0
 RUNTIME_SMOKES="all"
-RUNTIME_BENCHES="all"
+RUNTIME_BENCHES="none"
 CROSS_OS_MODE="all"
 TEST_TARGETS=()
+CHECK_BENCH_TARGETS=()
 BENCH_TARGETS=()
+BENCH_FILTER=""
 SPEC_CATEGORIES=()
 SPEC_PACKAGES=()
 SPEC_FILTERS=()
@@ -116,7 +119,8 @@ usage() {
   --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
   --no-self            只构建 out/dev/zeno，不运行反向自查与编译器自测
   --with-runtime       按编译顺序重建纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc}，再构建链接新运行时的 CLI，并用新 CLI 重验运行时与烟雾测试
-  --changed            按当前 Git 改动面自动收窄验证与 benchmark 范围（调用 scripts/classify_changes.py）
+  --changed            按当前 Git 改动面自动收窄验证范围（调用 scripts/classify_changes.py；默认仅检查 benchmark/ 编译不跑计时）
+  --with-bench         配合 --changed 本地额外串行执行受影响的计时基准（如 std net benchmark / runtime net_bench）
   --dry-run            配合 --changed 仅打印按改动面推导出的验证计划，不执行构建或测试
   --test PATH          构建后用新编译器运行 `zeno test PATH`（可重复指定多个目标）
   --bench PATH         构建后用新编译器运行 `zeno benchmark PATH`（可重复指定多个目标）
@@ -186,6 +190,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --changed)
             CHANGED_MODE=1
+            shift
+            ;;
+        --with-bench)
+            WITH_BENCH=1
             shift
             ;;
         --dry-run)
@@ -345,8 +353,18 @@ if [[ "$CHANGED_MODE" -eq 1 ]]; then
     if [[ "$ZENO_CHG_BUILD_RUNTIME" -eq 1 ]]; then
         WITH_RUNTIME=1
         RUNTIME_SMOKES="$ZENO_CHG_RUN_RUNTIME_SMOKES"
-        RUNTIME_BENCHES="$ZENO_CHG_RUN_RUNTIME_BENCHES"
+        if [[ "$WITH_BENCH" -eq 1 ]]; then
+            RUNTIME_BENCHES="$ZENO_CHG_LOCAL_RUNTIME_BENCHES"
+        else
+            RUNTIME_BENCHES="none"
+        fi
         CROSS_OS_MODE="$ZENO_CHG_RUN_CROSS_OS_CHECK"
+    fi
+    if [[ "$ZENO_CHG_CHECK_BENCHMARKS" != "none" && -n "$ZENO_CHG_CHECK_BENCHMARKS" ]]; then
+        IFS=',' read -r -a CHG_CHECK_BENCHES <<<"$ZENO_CHG_CHECK_BENCHMARKS"
+        for bpkg in "${CHG_CHECK_BENCHES[@]}"; do
+            [[ -n "$bpkg" ]] && CHECK_BENCH_TARGETS+=("$bpkg")
+        done
     fi
     if [[ "$ZENO_CHG_BUILD_TOOLCHAIN" -eq 0 ]]; then
         SKIP_CLI_BUILD=1
@@ -386,15 +404,16 @@ if [[ "$CHANGED_MODE" -eq 1 ]]; then
             fi
         fi
     fi
-    if [[ "$ZENO_CHG_RUN_ZENO_BENCHES" != "none" && -n "$ZENO_CHG_RUN_ZENO_BENCHES" ]]; then
-        IFS=',' read -r -a CHG_BENCHES <<<"$ZENO_CHG_RUN_ZENO_BENCHES"
+    if [[ "$WITH_BENCH" -eq 1 && "$ZENO_CHG_LOCAL_ZENO_BENCHES" != "none" && -n "$ZENO_CHG_LOCAL_ZENO_BENCHES" ]]; then
+        IFS=',' read -r -a CHG_BENCHES <<<"$ZENO_CHG_LOCAL_ZENO_BENCHES"
         for bpkg in "${CHG_BENCHES[@]}"; do
             [[ -n "$bpkg" ]] && BENCH_TARGETS+=("$bpkg")
         done
+        BENCH_FILTER="$ZENO_CHG_LOCAL_ZENO_BENCH_FILTER"
     fi
 fi
 
-if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "${#BENCH_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$SELF_CHECK" -eq 0 && "$SELF_TEST" -eq 0 && "$SELF_BUILD" -eq 0 ]]; then
+if [[ "$NO_SELF" -eq 0 && "${#TEST_TARGETS[@]}" -eq 0 && "${#CHECK_BENCH_TARGETS[@]}" -eq 0 && "${#BENCH_TARGETS[@]}" -eq 0 && "$RUN_SPEC" -eq 0 && "$SELF_CHECK" -eq 0 && "$SELF_TEST" -eq 0 && "$SELF_BUILD" -eq 0 ]]; then
     SELF_CHECK=1
     SELF_TEST=1
     RUN_PIPELINE=1
@@ -593,13 +612,31 @@ if [[ "$RUN_SPEC" -eq 1 ]]; then
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$PYTHON_BIN" "${SPEC_ARGS[@]}")
 fi
 
+if [[ "${#CHECK_BENCH_TARGETS[@]}" -gt 0 ]]; then
+    for bpkg in "${CHECK_BENCH_TARGETS[@]}"; do
+        echo "==> zeno check $bpkg --benchmark"
+        (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" check "$bpkg" --benchmark)
+    done
+fi
+
 if [[ "${#BENCH_TARGETS[@]}" -gt 0 ]]; then
-    echo "==> 串行运行受影响的基准套件: ${BENCH_TARGETS[*]}"
+    echo "==> 本地串行运行受影响的基准套件: ${BENCH_TARGETS[*]}"
+    BENCH_RUNNER_ARGS=(--samples 5 --warmup-ns 5000000 --target-ns 5000000)
+    if [[ -n "$BENCH_FILTER" ]]; then
+        BENCH_RUNNER_ARGS+=(--filter "$BENCH_FILTER")
+    fi
     (
         cd "$ROOT"
         ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" benchmark "${BENCH_TARGETS[@]}" \
-            --release --jobs "$SPEC_JOBS" -- --samples 5 --warmup-ns 5000000 --target-ns 5000000
+            --release --jobs "$SPEC_JOBS" -- "${BENCH_RUNNER_ARGS[@]}"
     )
+elif [[ "$CHANGED_MODE" -eq 1 && "$ZENO_CHG_LOCAL_ZENO_BENCHES" != "none" && -n "$ZENO_CHG_LOCAL_ZENO_BENCHES" ]]; then
+    echo "提示: 本次改动命中基准套件 ($ZENO_CHG_LOCAL_ZENO_BENCHES)，本地可按需加 --with-bench 或手动运行:"
+    if [[ -n "$ZENO_CHG_LOCAL_ZENO_BENCH_FILTER" ]]; then
+        echo "  $ACTIVE_CLI_BIN benchmark $ZENO_CHG_LOCAL_ZENO_BENCHES --release -- --filter $ZENO_CHG_LOCAL_ZENO_BENCH_FILTER"
+    else
+        echo "  $ACTIVE_CLI_BIN benchmark $ZENO_CHG_LOCAL_ZENO_BENCHES --release"
+    fi
 fi
 
 echo "PASS: 快速自验证完成 ($ACTIVE_CLI_BIN)"
