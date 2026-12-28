@@ -350,16 +350,44 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     echo "==> [L2/runtime] 用新 CLI 重新生成运行时归档并跑 4/4 烟雾测试"
     build_runtime_artifacts "$ROOT/$OUT_BIN" "$ACTIVE_RT_DIR"
     bash "$ROOT/tests/runtime/run_smoke.sh" "$ACTIVE_RT_DIR/libzeno-runtime.a"
-    echo "==> [L2/runtime] 跨平台语义检查 (Darwin / Linux / Windows-gnu / Windows-msvc)"
-    for triple in \
-        aarch64-apple-darwin \
-        x86_64-unknown-linux-gnu \
-        x86_64-pc-windows-gnu \
-        x86_64-pc-windows-msvc; do
-        echo "  -> check runtime & std ($triple)"
-        (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" "$ROOT/$OUT_BIN" check "$RUNTIME_ARG")
-        (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" "$ROOT/$OUT_BIN" check lib/zeno/std)
+    echo "==> [L2/runtime] 并发跨平台语义检查 (Darwin / Linux / Windows-gnu / Windows-msvc)"
+    CROSS_LOGS="$ROOT/out/dev/.cross-logs"
+    mkdir -p "$CROSS_LOGS"
+    CROSS_TRIPLES=(
+        aarch64-apple-darwin
+        x86_64-unknown-linux-gnu
+        x86_64-pc-windows-gnu
+        x86_64-pc-windows-msvc
+    )
+    CROSS_PIDS=()
+    for triple in "${CROSS_TRIPLES[@]}"; do
+        (
+            set -euo pipefail
+            t_cache="$CROSS_LOGS/cache-$triple"
+            t_daemon="$CROSS_LOGS/daemon-$triple"
+            mkdir -p "$t_cache" "$t_daemon"
+            echo "  -> check runtime & std ($triple)"
+            (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ROOT/$OUT_BIN" check "$RUNTIME_ARG")
+            (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ROOT/$OUT_BIN" check lib/zeno/std)
+            ZENO_DAEMON_DIR="$t_daemon" "$ROOT/$OUT_BIN" daemon stop >/dev/null 2>&1 || true
+        ) >"$CROSS_LOGS/$triple.log" 2>&1 &
+        CROSS_PIDS+=($!)
     done
+    CROSS_FAIL=0
+    for idx in "${!CROSS_PIDS[@]}"; do
+        triple="${CROSS_TRIPLES[$idx]}"
+        rc=0
+        wait "${CROSS_PIDS[$idx]}" || rc=$?
+        cat "$CROSS_LOGS/$triple.log"
+        if [[ "$rc" -ne 0 ]]; then
+            echo "FAIL: cross-os check ($triple, exit $rc)" >&2
+            CROSS_FAIL=1
+        fi
+    done
+    rm -rf "$CROSS_LOGS"
+    if [[ "$CROSS_FAIL" -ne 0 ]]; then
+        exit 1
+    fi
 fi
 
 DEV_LOGS="$ROOT/out/dev/.verify-logs"

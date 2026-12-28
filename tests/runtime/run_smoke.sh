@@ -1,8 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+MODE="all"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --smoke-only) MODE="smoke"; shift ;;
+        --bench-only) MODE="bench"; shift ;;
+        -*)
+            echo "用法: tests/runtime/run_smoke.sh [--smoke-only|--bench-only] <path/to/libzeno-runtime.a>" >&2
+            exit 2
+            ;;
+        *) break ;;
+    esac
+done
+
 if [[ $# -lt 1 ]]; then
-    echo "用法: tests/runtime/run_smoke.sh <path/to/libzeno-runtime.a>" >&2
+    echo "用法: tests/runtime/run_smoke.sh [--smoke-only|--bench-only] <path/to/libzeno-runtime.a>" >&2
     exit 2
 fi
 
@@ -19,6 +32,7 @@ BUILD_DIR="$(mktemp -d "$TMPDIR_ROOT/zeno-runtime-smoke.XXXXXX")"
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 ulimit -c 0 2>/dev/null || true
 
+if [[ "$MODE" != "bench" ]]; then
 echo "==> 检查纯 Zeno 运行时符号导出 (runtime.<mod>.<name>)"
 SYMBOLS_FILE="$BUILD_DIR/symbols.txt"
 nm -g --defined-only "$RUNTIME_LIB" | tr -d '\r' | awk '{print $NF}' | sed 's/^_//' | sort -u > "$SYMBOLS_FILE"
@@ -247,6 +261,7 @@ for symbol in "${EXPECTED_SYMBOLS[@]}"; do
     fi
 done
 echo "PASS: 纯 Zeno 运行时符号校验通过"
+fi
 
 IS_WINDOWS=0
 LINK_FLAGS=""
@@ -258,21 +273,25 @@ esac
 if [[ "$IS_WINDOWS" -eq 1 ]]; then
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -I$SCRIPT_DIR/include"
     LINK_FLAGS="-lshell32 -lbcrypt -lws2_32"
-    SUITES="smoke task_sync_smoke net_smoke host_os_windows_smoke host_extensions_smoke"
+    SMOKE_SUITES=(smoke task_sync_smoke net_smoke host_os_windows_smoke host_extensions_smoke)
     EXE_SUFFIX=".exe"
 else
     COMMON_FLAGS="-std=c++20 -UNDEBUG -Wall -Wextra -Wpedantic -Werror -pthread -I$SCRIPT_DIR/include"
-    SUITES="smoke task_sync_smoke net_smoke host_os_smoke host_extensions_smoke"
+    SMOKE_SUITES=(smoke task_sync_smoke net_smoke host_os_smoke clock_fault_smoke io_fault_smoke host_extensions_smoke)
     EXE_SUFFIX=""
 fi
+BENCH_SUITES=(task_fairness_bench poll_pipe_bench)
 
-ALL_SUITES=($SUITES task_fairness_bench poll_pipe_bench)
-COMPILE_TARGETS=("${ALL_SUITES[@]}")
-if [[ "$IS_WINDOWS" -eq 0 ]]; then
-    COMPILE_TARGETS+=(clock_fault_smoke io_fault_smoke)
+COMPILE_TARGETS=()
+if [[ "$MODE" == "smoke" ]]; then
+    COMPILE_TARGETS=("${SMOKE_SUITES[@]}")
+elif [[ "$MODE" == "bench" ]]; then
+    COMPILE_TARGETS=("${BENCH_SUITES[@]}")
+else
+    COMPILE_TARGETS=("${SMOKE_SUITES[@]}" "${BENCH_SUITES[@]}")
 fi
 
-echo "==> 并行编译 ${#COMPILE_TARGETS[@]} 个纯 Zeno 运行时烟雾/基准测试"
+echo "==> 并行编译 ${#COMPILE_TARGETS[@]} 个纯 Zeno 运行时测试目标 (mode=$MODE)"
 COMPILE_PIDS=()
 for target in "${COMPILE_TARGETS[@]}"; do
     "$CXX" $COMMON_FLAGS "$SCRIPT_DIR/$target.cpp" "$RUNTIME_LIB" $LINK_FLAGS -o "$BUILD_DIR/$target$EXE_SUFFIX" &
@@ -289,14 +308,38 @@ if [[ "$COMPILE_FAIL" -ne 0 ]]; then
     exit 1
 fi
 
-for suite in "${ALL_SUITES[@]}"; do
-    echo "==> 运行运行时测试: $suite"
-    "$BUILD_DIR/$suite$EXE_SUFFIX"
-    if [[ "$suite" == "host_os_smoke" ]]; then
-        "$BUILD_DIR/clock_fault_smoke"
-        "$BUILD_DIR/io_fault_smoke"
+if [[ "$MODE" == "all" || "$MODE" == "smoke" ]]; then
+    echo "==> 并行运行 ${#SMOKE_SUITES[@]} 个纯 Zeno 运行时功能烟雾测试"
+    SMOKE_PIDS=()
+    for suite in "${SMOKE_SUITES[@]}"; do
+        "$BUILD_DIR/$suite$EXE_SUFFIX" >"$BUILD_DIR/$suite.log" 2>&1 &
+        SMOKE_PIDS+=($!)
+    done
+    SMOKE_FAIL=0
+    for idx in "${!SMOKE_PIDS[@]}"; do
+        suite="${SMOKE_SUITES[$idx]}"
+        rc=0
+        wait "${SMOKE_PIDS[$idx]}" || rc=$?
+        echo "==> 运行运行时测试: $suite"
+        cat "$BUILD_DIR/$suite.log"
+        if [[ "$rc" -ne 0 ]]; then
+            echo "FAIL: $suite (exit $rc)" >&2
+            SMOKE_FAIL=1
+        else
+            echo "PASS: $suite"
+        fi
+    done
+    if [[ "$SMOKE_FAIL" -ne 0 ]]; then
+        exit 1
     fi
-    echo "PASS: $suite"
-done
+fi
 
-echo "PASS: 全部纯 Zeno 运行时烟雾测试通过"
+if [[ "$MODE" == "all" || "$MODE" == "bench" ]]; then
+    for suite in "${BENCH_SUITES[@]}"; do
+        echo "==> 串行运行运行时基准门禁: $suite"
+        "$BUILD_DIR/$suite$EXE_SUFFIX"
+        echo "PASS: $suite"
+    done
+fi
+
+echo "PASS: 纯 Zeno 运行时测试通过 (mode=$MODE)"

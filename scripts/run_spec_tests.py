@@ -759,11 +759,13 @@ def run_diag_command(
     root: Path,
     *,
     parse_json: bool = True,
+    extra_args: Sequence[str] = (),
 ) -> CommandRecord:
     argv = [
         compiler,
         subcommand,
         compiler_arg(target, root),
+        *extra_args,
         "--json",
     ]
     result = run_command(argv, root, timeout)
@@ -1219,6 +1221,8 @@ def execute_case(
     case: CaseSpec,
     timeout: float,
     root: Path,
+    *,
+    package_test_jobs: int = 0,
 ) -> CaseResult:
     if case.skip_reason is not None:
         return CaseResult(
@@ -1285,8 +1289,15 @@ def execute_case(
         else:
             check_fail_command(record, markers, root, reasons)
     elif case.category == "package-tests":
+        extra_args = ("--jobs", str(package_test_jobs)) if package_test_jobs >= 1 else ()
         record = run_diag_command(
-            compiler, "test", case.path, timeout, root, parse_json=True
+            compiler,
+            "test",
+            case.path,
+            timeout,
+            root,
+            parse_json=True,
+            extra_args=extra_args,
         )
         commands.append(record)
         if case.mode == "pass":
@@ -1440,11 +1451,13 @@ def run_suite(
     if jobs == 1:
         return [execute_case(compiler, case, timeout, root) for case in cases]
 
-    # Native test harnesses share out/test/<package>.harness. Keep equal
-    # package names in the same group, whether inferred or from a manifest.
+    # Native package harnesses share <pkg>/build/test/<package>.harness; keep
+    # equal package-test names grouped while running single-file compile-pass
+    # and example cases fully concurrently (their harnesses are input-hashed).
     groups: dict[tuple[str, str], list[tuple[int, CaseSpec]]] = {}
     unknown_packages: list[tuple[int, CaseSpec]] = []
-    package_keys: set[tuple[str, str]] = set()
+    package_priority: dict[tuple[str, str], int] = {}
+    heavy_order = {"std": 0, "compiler": 1, "alloc": 2, "core": 3, "cli": 4, "bench": 5, "runtime": 6}
     cache_root = (root / os.environ["ZENO_CACHE_DIR"]).resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
     for index, case in enumerate(cases):
@@ -1458,15 +1471,16 @@ def run_suite(
             if not isinstance(name, str) or not name:
                 unknown_packages.append((index, case))
                 continue
-            key = ("native", name.lower())
-            package_keys.add(key)
-        elif case.category in ("compile-pass", "examples"):
-            stem = case.path.stem
-            package = stem if re.fullmatch(r"[a-z][A-Za-z0-9]*", stem) else "app"
-            key = ("native", package.lower())
+            lower_name = name.lower()
+            key = ("pkg", lower_name)
+            package_priority[key] = heavy_order.get(lower_name, 7)
         else:
             key = ("case", str(index))
         groups.setdefault(key, []).append((index, case))
+
+    # Give large package suites internal harness shard parallelism when multiple
+    # workers are available so `std` / `compiler` do not tail-stall on 1 core.
+    package_test_jobs = min(4, max(2, jobs // 2)) if jobs >= 2 else 1
 
     def run_group(group: list[tuple[int, CaseSpec]]) -> list[tuple[int, CaseResult]]:
         results: list[tuple[int, CaseResult]] = []
@@ -1476,7 +1490,18 @@ def run_suite(
             cache = tempfile.mkdtemp(prefix="case-", dir=cache_root)
             CASE_ENV.env = {**os.environ, "ZENO_CACHE_DIR": cache}
             try:
-                results.append((index, execute_case(compiler, case, timeout, root)))
+                results.append(
+                    (
+                        index,
+                        execute_case(
+                            compiler,
+                            case,
+                            timeout,
+                            root,
+                            package_test_jobs=package_test_jobs,
+                        ),
+                    )
+                )
             finally:
                 del CASE_ENV.env
                 for _ in range(3):
@@ -1489,9 +1514,10 @@ def run_suite(
                     shutil.rmtree(cache, ignore_errors=True)
         return results
 
-    # Start the expensive package suites first so smaller cases can fill
-    # the remaining workers while those packages compile.
-    ordered = sorted(groups, key=lambda key: key not in package_keys)
+    # Longest-Processing-Time (LPT) scheduling: launch the heaviest package
+    # suites (`std`, `compiler`, `alloc`, `core`, ...) first so smaller spec
+    # cases backfill the remaining workers while they compile and run.
+    ordered = sorted(groups, key=lambda key: package_priority.get(key, 100))
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         indexed = [result for group in pool.map(run_group, (groups[key] for key in ordered)) for result in group]
     indexed.extend(run_group(unknown_packages))

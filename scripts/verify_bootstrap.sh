@@ -653,8 +653,9 @@ build_standalone_cli() {
 LOGS_DIR="$STAGES_PATH/logs"
 mkdir -p "$LOGS_DIR"
 
-# Overlap runtime symbol/smoke verification with standalone CLI build since RT2_LIB is already ready.
-(bash "$ROOT/tests/runtime/run_smoke.sh" "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
+# Overlap runtime symbol + functional smoke verification with standalone CLI build;
+# latency-sensitive runtime benchmarks run serially in the quiet window right after Stage 6.
+(bash "$ROOT/tests/runtime/run_smoke.sh" --smoke-only "$RT2_LIB") >"$LOGS_DIR/runtime_smoke.log" 2>&1 &
 PID_RT=$!
 
 echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
@@ -674,7 +675,7 @@ check_zero_cpp_linkage "$CLI2_BIN" "cli2"
 
 (ZENO_LLVM_CLANG="$CLANG_BIN" bash "$ROOT/tests/ffi/run_smoke.sh" "$CLI2_BIN" "$RT2_LIB") >"$LOGS_DIR/ffi_smoke.log" 2>&1 &
 PID_FFI=$!
-(cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG") >"$LOGS_DIR/compiler_test.log" 2>&1 &
+(cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS") >"$LOGS_DIR/compiler_test.log" 2>&1 &
 PID_CTEST=$!
 (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
     "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$CLI2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
@@ -682,16 +683,40 @@ PID_PIPE=$!
 (
     set -euo pipefail
     cd "$ROOT"
-    for triple in \
-        aarch64-apple-darwin \
-        x86_64-unknown-linux-gnu \
-        x86_64-pc-windows-gnu \
-        x86_64-pc-windows-msvc; do
-        echo "==> check $RUNTIME_ARG ($triple)"
-        ZENO_HOST_TRIPLE="$triple" "$CLI2_BIN" check "$RUNTIME_ARG"
-        echo "==> check lib/zeno/std ($triple)"
-        ZENO_HOST_TRIPLE="$triple" "$CLI2_BIN" check lib/zeno/std
+    CROSS_TRIPLES=(
+        aarch64-apple-darwin
+        x86_64-unknown-linux-gnu
+        x86_64-pc-windows-gnu
+        x86_64-pc-windows-msvc
+    )
+    CROSS_PIDS=()
+    for triple in "${CROSS_TRIPLES[@]}"; do
+        (
+            set -euo pipefail
+            t_cache="$STAGES_PATH/cross-cache-$triple"
+            t_daemon="$STAGES_PATH/cross-daemon-$triple"
+            mkdir -p "$t_cache" "$t_daemon"
+            echo "==> check $RUNTIME_ARG ($triple)"
+            ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check "$RUNTIME_ARG"
+            echo "==> check lib/zeno/std ($triple)"
+            ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check lib/zeno/std
+            ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
+            rm -rf "$t_cache" "$t_daemon"
+        ) >"$LOGS_DIR/cross_$triple.log" 2>&1 &
+        CROSS_PIDS+=($!)
     done
+    CROSS_FAIL=0
+    for idx in "${!CROSS_PIDS[@]}"; do
+        triple="${CROSS_TRIPLES[$idx]}"
+        rc=0
+        wait "${CROSS_PIDS[$idx]}" || rc=$?
+        cat "$LOGS_DIR/cross_$triple.log"
+        if [[ "$rc" -ne 0 ]]; then
+            echo "FAIL: cross-os check ($triple, exit $rc)" >&2
+            CROSS_FAIL=1
+        fi
+    done
+    exit "$CROSS_FAIL"
 ) >"$LOGS_DIR/cross_os_check.log" 2>&1 &
 PID_CROSS_OS=$!
 
@@ -728,6 +753,8 @@ if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     echo "FAIL: 阶段 6 失败项: ${STAGE6_FAILED_SUITES[*]}" >&2
     exit 1
 fi
+echo "==> 运行时延迟与公平性基准门禁 (安静窗口串行执行)"
+bash "$ROOT/tests/runtime/run_smoke.sh" --bench-only "$RT2_LIB"
 # The full bootstrap checks cross-generation determinism above. Also check the
 # different invariant that edits to this compiler reproduce a clean Dev build.
 if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
@@ -800,14 +827,58 @@ if [[ "$COMPARE_SPEC" -eq 1 ]]; then
     SPEC_TARGETS+=("zeno3:$CLI3_BIN")
 fi
 
-for pair in "${SPEC_TARGETS[@]}"; do
-    label="${pair%%:*}"
-    compiler="${pair#*:}"
-    report="$REPORT_DIR/spec-$label.json"
-    echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples (jobs=$SPEC_JOBS)"
-    (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$PYTHON_BIN" "$SPEC_DRIVER" \
-        --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$SPEC_JOBS" --report "$report")
-done
+if [[ "${#SPEC_TARGETS[@]}" -gt 1 && "$SPEC_JOBS" -ge 2 ]]; then
+    HALF_SPEC_JOBS=$((SPEC_JOBS / 2))
+    if [[ "$HALF_SPEC_JOBS" -lt 1 ]]; then
+        HALF_SPEC_JOBS=1
+    fi
+    echo "==> 并行运行跨代全量 tests/spec 回归 (zeno2 & zeno3，各 jobs=$HALF_SPEC_JOBS)"
+    SPEC_PIDS=()
+    SPEC_LABELS=()
+    for pair in "${SPEC_TARGETS[@]}"; do
+        label="${pair%%:*}"
+        compiler="${pair#*:}"
+        report="$REPORT_DIR/spec-$label.json"
+        spec_cache="$STAGES_PATH/spec-cache-$label"
+        spec_daemon="$STAGES_PATH/spec-daemon-$label"
+        mkdir -p "$spec_cache" "$spec_daemon"
+        (
+            cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$spec_cache" ZENO_DAEMON_DIR="$spec_daemon" \
+                "$PYTHON_BIN" "$SPEC_DRIVER" \
+                --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$HALF_SPEC_JOBS" --report "$report"
+            rc=$?
+            ZENO_DAEMON_DIR="$spec_daemon" "$compiler" daemon stop >/dev/null 2>&1 || true
+            rm -rf "$spec_cache" "$spec_daemon"
+            exit "$rc"
+        ) >"$LOGS_DIR/spec-$label.log" 2>&1 &
+        SPEC_PIDS+=($!)
+        SPEC_LABELS+=("$label")
+    done
+    SPEC_FAIL=0
+    for idx in "${!SPEC_PIDS[@]}"; do
+        label="${SPEC_LABELS[$idx]}"
+        rc=0
+        wait "${SPEC_PIDS[$idx]}" || rc=$?
+        echo "==> 跨代全量回归 ($label)"
+        cat "$LOGS_DIR/spec-$label.log"
+        if [[ "$rc" -ne 0 ]]; then
+            echo "FAIL: 跨代回归 ($label, exit $rc)" >&2
+            SPEC_FAIL=1
+        fi
+    done
+    if [[ "$SPEC_FAIL" -ne 0 ]]; then
+        exit 1
+    fi
+else
+    for pair in "${SPEC_TARGETS[@]}"; do
+        label="${pair%%:*}"
+        compiler="${pair#*:}"
+        report="$REPORT_DIR/spec-$label.json"
+        echo "==> 使用零 C++ $label 运行全量 tests/spec、包级测试与 examples (jobs=$SPEC_JOBS)"
+        (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$PYTHON_BIN" "$SPEC_DRIVER" \
+            --compiler "$compiler" --timeout "$SPEC_TIMEOUT" --jobs "$SPEC_JOBS" --report "$report")
+    done
+fi
 
 if [[ "$COMPARE_SPEC" -eq 1 ]]; then
 echo "==> 比较 zeno2 与 zeno3 的 tests/spec JSON 诊断输出（字节级一致）"

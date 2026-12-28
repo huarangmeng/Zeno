@@ -3,6 +3,7 @@ use core.mem.replace
 use std.fs.{removeFile, tryExists, writeAtomic}
 use std.io.{eprintln, print, println}
 use std.process.Command
+use std.thread.{Thread, ThreadHandle}
 use std.time.Instant
 use zeno.arena.CompilationArena
 use zeno.backend.codegenUnits.{
@@ -1153,6 +1154,11 @@ fun testHarnessOutputPathForOptions(
     options: CliOptions,
 ) -> String {
     var base = String.from(packageName)
+    if buildRoot.len() == 0 && options.input.len() > 0 {
+        let inputTag = shortFingerprintText(options.input.view())
+        base.pushChar('.')
+        base.push(inputTag.view())
+    }
     if options.hasTestFilter || options.testExact {
         var selKey = String.from(if options.testExact { "exact:" } else { "sub:" })
         selKey.push(options.testFilter.view())
@@ -1239,54 +1245,90 @@ fun testMetadataPath(outputPath: Text) -> String {
     return move path
 }
 
-fun runTestHarness(
-    move entries: Vec<TestCaseEntry>, outputPath: Text, packageName: Text, options: CliOptions,
-    files: FileTable, mut diagnostics: Vec<Diagnostic>, mut telemetry: CompileTelemetry,
-    capture: Bool, mut outStdout: String, mut outStderr: String,
-) -> I32 {
-    let totalCount = entries.len()
-    var statuses = Vec::<U8>.withCapacity(totalCount)
-    var failureKinds = Vec::<String>.withCapacity(totalCount)
-    var failureMessages = Vec::<String>.withCapacity(totalCount)
-    var failureDetails = Vec::<String>.withCapacity(totalCount)
-    for _ in 0..totalCount {
+struct TestShardResult {
+    start: USize
+    spawnFailed: Bool
+    statuses: Vec<U8>
+    failureKinds: Vec<String>
+    failureMessages: Vec<String>
+    failureDetails: Vec<String>
+}
+
+fun resolveTestHarnessShards(totalCount: USize, requestedJobs: USize) -> USize {
+    if totalCount < 8 || requestedJobs == 1 {
+        return 1
+    }
+    var maxShards: USize = if requestedJobs == 0 { 4 } else { requestedJobs }
+    if maxShards > 8 {
+        maxShards = 8
+    }
+    let byWork = totalCount / 4
+    if byWork < maxShards {
+        maxShards = byWork
+    }
+    if maxShards < 1 {
+        return 1
+    }
+    return maxShards
+}
+
+fun findShardTestIndex(names: Vec<String>, target: Text) -> Option<USize> {
+    for i in 0..names.len() {
+        if names.at(i).view() == target {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun runTestHarnessRange(
+    outputPath: Text,
+    shardNames: Vec<String>,
+    shardStart: USize,
+    shardEnd: USize,
+) -> TestShardResult {
+    let shardLen = shardEnd - shardStart
+    var statuses = Vec::<U8>.withCapacity(shardLen)
+    var failureKinds = Vec::<String>.withCapacity(shardLen)
+    var failureMessages = Vec::<String>.withCapacity(shardLen)
+    var failureDetails = Vec::<String>.withCapacity(shardLen)
+    for _ in 0..shardLen {
         statuses.push(testStatusPending)
         failureKinds.push(String.empty())
         failureMessages.push(String.empty())
         failureDetails.push(String.empty())
     }
-    let runStart = Instant.now()
-    var rangeStart: USize = 0
-    while rangeStart < totalCount {
+    var rangeStart = shardStart
+    while rangeStart < shardEnd {
         var runner = Command.new(outputPath)
         var startArg = String.from("--zeno-test-start=")
         startArg.push(usizeToText(rangeStart).view())
         runner.arg(startArg.view())
         var endArg = String.from("--zeno-test-end=")
-        endArg.push(usizeToText(totalCount).view())
+        endArg.push(usizeToText(shardEnd).view())
         runner.arg(endArg.view())
         let runResult = runner.output()
         match runResult {
             Ok(result) => {
                 let stderrText = lossyTextFromBytes(result.stderr.view())
-                var activeIndex: Option<USize> = None
+                var activeLocal: Option<USize> = None
                 var extraLines = Vec::<String>.withCapacity(16)
                 for line in stderrText.view().lines() {
                     match harnessBeginName(line) {
                         Some(name) => {
-                            match findTestIndexByName(entries, name.view()) {
+                            match findShardTestIndex(shardNames, name.view()) {
                                 Some(found) => {
-                                    activeIndex = Some(found)
+                                    activeLocal = Some(found)
                                 }
                                 None => {}
                             }
                         }
                         None => {
                             if line.startsWith("__ZENO_TEST_END__:") {
-                                match activeIndex {
+                                match activeLocal {
                                     Some(done) => {
                                         let _ = statuses.replaceAt(done, testStatusPassed)
-                                        activeIndex = None
+                                        activeLocal = None
                                     }
                                     None => {}
                                 }
@@ -1303,25 +1345,25 @@ fun runTestHarness(
                     }
                 }
                 if result.status.code == 0 && result.status.signal.isNone() {
-                    for i in rangeStart..totalCount {
-                        if statuses.at(i) == testStatusPending {
-                            let _ = statuses.replaceAt(i, testStatusPassed)
+                    for idx in (rangeStart - shardStart)..shardLen {
+                        if statuses.at(idx) == testStatusPending {
+                            let _ = statuses.replaceAt(idx, testStatusPassed)
                         }
                     }
-                    rangeStart = totalCount
+                    rangeStart = shardEnd
                 } else {
                     appendFailureLines(mut extraLines, result.stdout.view())
-                    var failedIndex = rangeStart
-                    match activeIndex {
+                    var failedLocal = rangeStart - shardStart
+                    match activeLocal {
                         Some(idx) => {
-                            if idx >= rangeStart && idx < totalCount {
-                                failedIndex = idx
+                            if idx >= (rangeStart - shardStart) && idx < shardLen {
+                                failedLocal = idx
                             }
                         }
                         None => {}
                     }
-                    if failedIndex >= totalCount {
-                        failedIndex = rangeStart
+                    if failedLocal >= shardLen {
+                        failedLocal = rangeStart - shardStart
                     }
                     var statusNote = String.empty()
                     match result.status.signal {
@@ -1345,7 +1387,7 @@ fun runTestHarness(
                         detail.push(statusNote.view())
                     } else {
                         var fallback = String.from("example '")
-                        fallback.push(entries.at(failedIndex).name.view())
+                        fallback.push(shardNames.at(failedLocal).view())
                         fallback.push("' failed")
                         message = move fallback
                         detail = String.from(statusNote.view())
@@ -1357,24 +1399,175 @@ fun runTestHarness(
                     } else if !message.view().contains("panic") && result.status.signal.isSome() {
                         kind = String.from("signal")
                     }
-                    let _ = statuses.replaceAt(failedIndex, testStatusFailed)
-                    let _ = failureKinds.replaceAt(failedIndex, move kind)
-                    let _ = failureMessages.replaceAt(failedIndex, move message)
-                    let _ = failureDetails.replaceAt(failedIndex, move detail)
-                    rangeStart = failedIndex + 1
+                    let _ = statuses.replaceAt(failedLocal, testStatusFailed)
+                    let _ = failureKinds.replaceAt(failedLocal, move kind)
+                    let _ = failureMessages.replaceAt(failedLocal, move message)
+                    let _ = failureDetails.replaceAt(failedLocal, move detail)
+                    rangeStart = shardStart + failedLocal + 1
                 }
             }
             Err(_) => {
-                diagnostics.push(makeError(
-                    .CodegenVerificationFailed,
-                    "failed to start test harness",
-                    "test",
-                    "toolchain",
-                    zeroSpan(0),
-                ))
-                return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+                return TestShardResult {
+                    start: shardStart,
+                    spawnFailed: true,
+                    statuses: move statuses,
+                    failureKinds: move failureKinds,
+                    failureMessages: move failureMessages,
+                    failureDetails: move failureDetails,
+                }
             }
         }
+    }
+    return TestShardResult {
+        start: shardStart,
+        spawnFailed: false,
+        statuses: move statuses,
+        failureKinds: move failureKinds,
+        failureMessages: move failureMessages,
+        failureDetails: move failureDetails,
+    }
+}
+
+fun mergeShardResult(
+    move shard: TestShardResult,
+    mut statuses: Vec<U8>,
+    mut failureKinds: Vec<String>,
+    mut failureMessages: Vec<String>,
+    mut failureDetails: Vec<String>,
+) -> Bool {
+    if shard.spawnFailed {
+        return false
+    }
+    let count = shard.statuses.len()
+    for localIdx in 0..count {
+        let globalIdx = shard.start + localIdx
+        let _ = statuses.replaceAt(globalIdx, shard.statuses.at(localIdx))
+        let _ = failureKinds.replaceAt(globalIdx, String.from(shard.failureKinds.at(localIdx).view()))
+        let _ = failureMessages.replaceAt(globalIdx, String.from(shard.failureMessages.at(localIdx).view()))
+        let _ = failureDetails.replaceAt(globalIdx, String.from(shard.failureDetails.at(localIdx).view()))
+    }
+    return true
+}
+
+fun runTestHarness(
+    move entries: Vec<TestCaseEntry>, outputPath: Text, packageName: Text, options: CliOptions,
+    files: FileTable, mut diagnostics: Vec<Diagnostic>, mut telemetry: CompileTelemetry,
+    capture: Bool, mut outStdout: String, mut outStderr: String,
+) -> I32 {
+    let totalCount = entries.len()
+    var statuses = Vec::<U8>.withCapacity(totalCount)
+    var failureKinds = Vec::<String>.withCapacity(totalCount)
+    var failureMessages = Vec::<String>.withCapacity(totalCount)
+    var failureDetails = Vec::<String>.withCapacity(totalCount)
+    for _ in 0..totalCount {
+        statuses.push(testStatusPending)
+        failureKinds.push(String.empty())
+        failureMessages.push(String.empty())
+        failureDetails.push(String.empty())
+    }
+    let runStart = Instant.now()
+    let shardCount = resolveTestHarnessShards(totalCount, options.jobs)
+    var anySpawnFailed = false
+    if shardCount <= 1 {
+        var names = Vec::<String>.withCapacity(totalCount)
+        for i in 0..totalCount {
+            names.push(String.from(entries.at(i).name.view()))
+        }
+        let outcome = runTestHarnessRange(outputPath, move names, 0, totalCount)
+        if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+            anySpawnFailed = true
+        }
+    } else {
+        let baseLen = totalCount / shardCount
+        let remLen = totalCount % shardCount
+        var shardStarts = Vec::<USize>.withCapacity(shardCount)
+        var shardEnds = Vec::<USize>.withCapacity(shardCount)
+        var cursor: USize = 0
+        for s in 0..shardCount {
+            let len = baseLen + (if s < remLen { 1 } else { 0 })
+            shardStarts.push(cursor)
+            shardEnds.push(cursor + len)
+            cursor += len
+        }
+        var handles = Vec::<Option<ThreadHandle<TestShardResult>>>.withCapacity(shardCount)
+        var fallbackResults = Vec::<Option<TestShardResult>>.withCapacity(shardCount)
+        for _ in 0..shardCount {
+            handles.push(None)
+            fallbackResults.push(None)
+        }
+        for s in 1..shardCount {
+            let sStart = shardStarts.at(s)
+            let sEnd = shardEnds.at(s)
+            var shardNames = Vec::<String>.withCapacity(sEnd - sStart)
+            for idx in sStart..sEnd {
+                shardNames.push(String.from(entries.at(idx).name.view()))
+            }
+            let ownedOutPath = String.from(outputPath)
+            match Thread.spawn(|| [move ownedOutPath, move shardNames] {
+                runTestHarnessRange(ownedOutPath.view(), shardNames, sStart, sEnd)
+            }) {
+                Ok(handle) => {
+                    let _ = handles.replaceAt(s, Some(move handle))
+                }
+                Err(_) => {
+                    var retryNames = Vec::<String>.withCapacity(sEnd - sStart)
+                    for idx in sStart..sEnd {
+                        retryNames.push(String.from(entries.at(idx).name.view()))
+                    }
+                    let inlineOutcome = runTestHarnessRange(outputPath, move retryNames, sStart, sEnd)
+                    let _ = fallbackResults.replaceAt(s, Some(move inlineOutcome))
+                }
+            }
+        }
+        // Run shard 0 inline on the calling thread while shards 1..N run concurrently.
+        let s0Start = shardStarts.at(0)
+        let s0End = shardEnds.at(0)
+        var names0 = Vec::<String>.withCapacity(s0End - s0Start)
+        for idx in s0Start..s0End {
+            names0.push(String.from(entries.at(idx).name.view()))
+        }
+        let outcome0 = runTestHarnessRange(outputPath, move names0, s0Start, s0End)
+        if !mergeShardResult(move outcome0, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+            anySpawnFailed = true
+        }
+        for s in 1..shardCount {
+            let maybeHandle = handles.replaceAt(s, None)
+            match move maybeHandle {
+                Some(handle) => {
+                    match (move handle).join() {
+                        Ok(outcome) => {
+                            if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+                                anySpawnFailed = true
+                            }
+                        }
+                        Err(_) => {
+                            anySpawnFailed = true
+                        }
+                    }
+                }
+                None => {
+                    let maybeFallback = fallbackResults.replaceAt(s, None)
+                    match move maybeFallback {
+                        Some(outcome) => {
+                            if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+                                anySpawnFailed = true
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+    if anySpawnFailed {
+        diagnostics.push(makeError(
+            .CodegenVerificationFailed,
+            "failed to start test harness",
+            "test",
+            "toolchain",
+            zeroSpan(0),
+        ))
+        return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
     }
     for i in 0..totalCount {
         if statuses.at(i) == testStatusPending {

@@ -87,7 +87,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 - `--filter <pattern>` 按 `<modulePath>.<exampleName>` 子串过滤待执行的测试；`--exact` 改为匹配完整测试名。指定过滤器但零个测试匹配时报告诊断并以退出码 `1` 失败。测试顺序固定按 `(modulePath, exampleName)` 字典序。
 - `--list` 只运行到测试发现阶段，按稳定顺序每行输出一个完整测试名；不生成 LLVM IR、不调用 clang/链接器，退出码 `0`。
 - 测试 harness 是独立构建产物：缓存在 `<buildRoot>/test/<package>.harness[.exe]`，并配套记录顺序测试清单 `<harness>.tests`。快照回执覆盖清单、锁文件、`src/`、`tests/`、内建 `std.test`、编译器/工具链/运行时身份以及 `--filter`/`--exact` 选择。快照未变且 harness 校验通过时，直接执行缓存二进制（零解析/检查/代码生成/链接任务）；源码或选择变化时重新构建 harness。
-- 每个测试开始/结束时向 stderr 写入保留事件标记 `__ZENO_TEST_BEGIN__:<fnId>:<fullName>` 与 `__ZENO_TEST_END__:<fnId>`。正常路径在单个进程内顺序执行全部测试；`expect` 失败、普通 panic 或终止信号导致进程中止时，驱动依据最后启动的测试精确定位失败项并记录消息、位置与终止原因，然后通过内部参数 `--zeno-test-start=<n>`/`--zeno-test-end=<n>` 续跑剩余测试（不依赖栈展开或每测一进程），保证全部失败都被报告且不跳过后续测试。区间选择由 `std.test` 的 `pkg` 级辅助直接读取进程 argv，零分配且不引入宿主环境/String 依赖。
+- 每个测试开始/结束时向 stderr 写入保留事件标记 `__ZENO_TEST_BEGIN__:<fnId>:<fullName>` 与 `__ZENO_TEST_END__:<fnId>`。原生 harness 路径在测试用例数 `>= 8` 且未传 `--jobs 1` 时，自动按 `--jobs`（默认最多 4 分片、每分片至少 4 个用例、上限 8 分片）将 `[0, N)` 切分为独立进程并发执行，并按原始字典序汇总确定性结果报告；传 `--jobs 1` 强制单进程顺序执行。任一分片内发生 `expect` 失败、普通 panic 或终止信号导致进程中止时，驱动依据最后启动的测试精确定位失败项并记录消息、位置与终止原因，然后通过内部参数 `--zeno-test-start=<n>`/`--zeno-test-end=<n>` 续跑该分片剩余测试（不依赖栈展开或每测一进程），保证全部失败都被报告且不跳过后续测试。单文件 `.zn` harness 按输入路径摘要隔离文件名，避免并发执行时冲突。区间选择由 `std.test` 的 `pkg` 级辅助直接读取进程 argv，零分配且不引入宿主环境/String 依赖。
 - 默认文本模式输出简洁测试报告：`running N tests`、逐条 `test <fullName> ... ok|FAILED`、失败详情块（测试声明位置、panic 首行、源码位置、信号/退出码、`replay: zeno test <pkg> --exact <fullName>`）与 `test result: ... X passed; Y failed; Z skipped in Nms` 汇总；诊断仍输出到 stderr。`--json` 在全部通过时保持 stdout 为空，失败时按诊断协议输出 JSON Lines（含失败消息与详情 note），文本报告不写入 stdout。
 - `--report-json <path>` 原子写出稳定的机器报告（`schemaVersion: 1`）：`package`、`status`（`ok`/`failed`）、`summary`（`total`/`passed`/`failed`/`skipped`/`durationMs`）以及按发现顺序排序的 `tests[]`（`name`/`module`/`file`/`line`/`status`，失败项附 `failure`：`kind`（`assertion`/`panic`/`signal`）、`message`、`detail`）。报告文件与 `--json` 的诊断流互不污染；`durationMs` 是报告中唯一随运行变化的字段。
 - 任一测试失败返回退出码 `1`；用法错误返回 `2`；内部错误返回 `3`。`std.test` 断言快速路径不分配内存，仅在失败路径通过 `Debug` 格式化值。
@@ -97,7 +97,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 构建并运行标准 benchmark 应用，或离线比较/提升运行报告：
 
 ```sh
-zeno benchmark <pkg> [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
+zeno benchmark <pkg>... [--jobs <N>] [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
   [-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]
 zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
   [--gate never|regression|non-equivalent|strict] [--threshold <ratio>] [--band <ratio>] \
@@ -107,7 +107,7 @@ zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
 zeno benchmark promote <run-dir> <baseline-dir> [--force]
 ```
 
-- `<pkg>` 默认为 Release 构建标准 runner 应用（`--release` 预设：`-O3` + ThinLTO），`--dev` 切换为 Dev 布局与 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 单独覆盖优化级别或 LTO。`--build-only` 仅构建并输出可执行文件路径。`--` 后的参数原样传给标准 runner。非宿主目标执行目前不支持，驱动不会静默回退到本机二进制。
+- `<pkg>...` 默认为 Release 构建标准 runner 应用（`--release` 预设：`-O3` + ThinLTO），`--dev` 切换为 Dev 布局与 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 单独覆盖优化级别或 LTO，`--jobs <N>` 控制编译并发度。传入多个包路径时，自动采用**并行编译 + 严格串行采样**流水线（先并发构建全部基准可执行文件，再按输入顺序逐一采样以避免多包争抢 CPU 污染测量；多包模式不接受 `--out`）。`--build-only` 仅构建并输出可执行文件路径。`--` 后的参数原样传给标准 runner。非宿主目标执行目前不支持，驱动不会静默回退到本机二进制。
 - 驱动将实际编译配置通过 `ZENO_BENCH_OPTIMIZE`（如 `O2`、`Oz`）与 `ZENO_BENCH_LTO`（`off`/`thin`）传给 runner，用于 `run.json` 的构建元数据与跨配置比较。
 - runner 打印 `--list` 描述行与 `--output-dir` 报告目录；`run.json` 的 `status` 必须为 `complete`，`samples.jsonl` 的条数与 SHA-256 摘要必须一致。
 - `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。

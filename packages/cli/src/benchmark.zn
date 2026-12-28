@@ -8,9 +8,11 @@ use alloc.json.JsonTextWriter
 use alloc.string.String
 use alloc.vec.Vec
 use core.char.{parseF64, parseU64}
+use std.env
 use std.fs.{createDir, createDirAll, exists}
 use std.io.{eprintln, println}
 use std.process.Command
+use std.thread.{Thread, ThreadHandle}
 use bench.analysis.{
     ComparePolicy, ComparisonResult, ComparisonVerdict, compareReports, comparisonVerdictLabel,
 }
@@ -19,7 +21,7 @@ use bench.gate.{GateDecision, GateMode, evaluateGate}
 use bench.protocol.readRunDirectory
 use zeno.cli.options.defaultCliOptions
 use zeno.driver.compileConfig.{
-    LtoMode, applyCompileFlag, applyPresetCompileConfig, compileFlagErrorMessage,
+    CompileConfig, LtoMode, applyCompileFlag, applyPresetCompileConfig, compileFlagErrorMessage,
     defaultCompileConfig, isCompileFlag, ltoName, optimizationName, releaseCompileConfig,
 }
 use zeno.driver.dependencyGraph.pathJoin
@@ -31,7 +33,7 @@ fun benchmarkLtoName(mode: LtoMode) -> Text {
 
 fun benchmarkUsage() {
     eprintln("usage:")
-    eprintln("  zeno benchmark <pkg> [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]")
+    eprintln("  zeno benchmark <pkg>... [--jobs <N>] [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]")
     eprintln("  zeno benchmark compare <baseline-dir> <candidate-dir> [--json] [--gate never|regression|non-equivalent|strict]")
     eprintln("  zeno benchmark promote <run-dir> <baseline-dir> [--force]")
 }
@@ -380,17 +382,140 @@ fun parentDir(path: Text) -> String {
     return String.from(path.slice(0, slash))
 }
 
+struct BenchBuildOutcome {
+    exitCode: I32
+    outPath: String
+    stderrText: String
+}
+
+fun defaultBenchOutPath(packagePath: Text, profileRelease: Bool) -> String {
+    if profileRelease {
+        return pathJoin(packagePath, "build/benchmark/app")
+    }
+    return pathJoin(packagePath, "build/benchmark/app-dev")
+}
+
+fun resolveCliSelfExecutable(args: Vec<String>) -> String {
+    match env.executablePath() {
+        Ok(path) => return String.from(path.asText()),
+        Err(_) => {
+            if args.len() > 0 {
+                return String.from(args.at(0).view())
+            }
+            return String.from("zeno")
+        }
+    }
+}
+
+fun buildSingleBenchSubprocess(
+    cliExe: Text,
+    packagePath: Text,
+    profileRelease: Bool,
+    optFlag: Text,
+    ltoFlag: Text,
+    perPkgJobs: USize,
+) -> BenchBuildOutcome {
+    let outPath = defaultBenchOutPath(packagePath, profileRelease)
+    var cmd = Command.new(cliExe)
+    cmd.arg("benchmark")
+    cmd.arg(packagePath)
+    cmd.arg("--build-only")
+    if profileRelease {
+        cmd.arg("--release")
+    } else {
+        cmd.arg("--dev")
+    }
+    if optFlag.len() > 0 {
+        cmd.arg(optFlag)
+    }
+    if ltoFlag.len() > 0 {
+        cmd.arg(ltoFlag)
+    }
+    if perPkgJobs > 0 {
+        cmd.arg("--jobs")
+        cmd.arg(String.fromFormat(perPkgJobs).view())
+    }
+    let cacheDir = pathJoin(packagePath, "build/benchmark/cache")
+    let _ = ensureDir(cacheDir.view())
+    let _ = cmd.env("ZENO_CACHE_DIR", cacheDir.view())
+    match cmd.output() {
+        Ok(res) => {
+            let code = match res.status.signal {
+                Some(_) => 1,
+                None => res.status.code,
+            }
+            var errMsg = String.empty()
+            if res.stderr.len() > 0 {
+                match String.fromUtf8(res.stderr) {
+                    Ok(s) => { errMsg = move s }
+                    Err(_) => {}
+                }
+            }
+            if errMsg.len() == 0 && code != 0 && res.stdout.len() > 0 {
+                match String.fromUtf8(res.stdout) {
+                    Ok(s) => { errMsg = move s }
+                    Err(_) => {}
+                }
+            }
+            return BenchBuildOutcome {
+                exitCode: code,
+                outPath: move outPath,
+                stderrText: move errMsg,
+            }
+        }
+        Err(_) => {
+            return BenchBuildOutcome {
+                exitCode: 1,
+                outPath: move outPath,
+                stderrText: String.from("cannot spawn benchmark build worker"),
+            }
+        }
+    }
+}
+
+fun runBenchBinary(
+    outPath: Text,
+    args: Vec<String>,
+    runnerStart: USize,
+    compile: CompileConfig,
+) -> I32 {
+    var command = Command.new(outPath)
+    var i = runnerStart
+    while i < args.len() {
+        command.arg(args.at(i).view())
+        i += 1
+    }
+    let _ = command.env("ZENO_BENCH_OPTIMIZE", optimizationName(compile.optimization))
+    let _ = command.env("ZENO_BENCH_LTO", benchmarkLtoName(compile.lto))
+    let _ = command.env("ZENO_BENCH_TOOL_VERSION", "zeno 0.3.0")
+    match command.status() {
+        Ok(status) => {
+            match status.signal {
+                Some(_) => return 1,
+                None => return status.code,
+            }
+        }
+        Err(_) => {
+            eprintln("cannot execute benchmark binary")
+            return 1
+        }
+    }
+}
+
 fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {
-    let packagePath = String.from(args.at(pkgIndex).view())
+    var packagePaths = Vec::<String>.withCapacity(4)
     var buildOnly = false
     var profileRelease = true
     var compile = releaseCompileConfig()
     var hasOptimizationFlag = false
     var hasLtoFlag = false
+    var optFlagText = String.empty()
+    var ltoFlagText = String.empty()
+    var jobs: USize = 0
     var outPath = String.empty()
     var hasOut = false
     var runnerStart: USize = args.len()
-    var index = pkgIndex + 1
+    var index = pkgIndex
     while index < args.len() {
         let text = args.at(index).view()
         if text == "--build-only" {
@@ -411,14 +536,39 @@ fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {
                 hasOptimizationFlag,
                 hasLtoFlag,
             )
+        } else if text == "--jobs" || text.startsWith("--jobs=") {
+            var value = String.empty()
+            if text.startsWith("--jobs=") {
+                value = String.from(text.dropFirst(7))
+            } else {
+                match requireArg(args, mut index, "--jobs") {
+                    Some(parsed) => { value = move parsed }
+                    None => return 2,
+                }
+            }
+            match parseU64Value(value.view()) {
+                Some(parsed) => {
+                    if parsed == 0 || parsed > 32 {
+                        eprintln("expected --jobs 1..32")
+                        return 2
+                    }
+                    jobs = parsed as USize
+                }
+                None => {
+                    eprintln("expected --jobs 1..32")
+                    return 2
+                }
+            }
         } else if isCompileFlag(text) {
             match applyCompileFlag(compile, text) {
                 Ok(updated) => {
                     compile = updated
                     if text.startsWith("-O") {
                         hasOptimizationFlag = true
+                        optFlagText = String.from(text)
                     } else {
                         hasLtoFlag = true
+                        ltoFlagText = String.from(text)
                     }
                 }
                 Err(error) => {
@@ -442,21 +592,133 @@ fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {
         } else if text == "--" {
             runnerStart = index + 1
             break
-        } else {
+        } else if text.startsWith("-") {
             var message = String.from("unknown benchmark option '")
             message.push(text)
             message.push("'")
             eprintln(message.view())
             benchmarkUsage()
             return 2
+        } else {
+            packagePaths.push(String.from(text))
         }
         index += 1
     }
-    if !hasOut {
-        outPath = pathJoin(packagePath.view(), "build/benchmark/app")
-        if !profileRelease {
-            outPath = pathJoin(packagePath.view(), "build/benchmark/app-dev")
+    if packagePaths.len() == 0 {
+        benchmarkUsage()
+        return 2
+    }
+    if packagePaths.len() > 1 {
+        if hasOut {
+            eprintln("--out cannot be combined with multiple benchmark packages")
+            return 2
         }
+        // Phase 1: build all benchmark packages concurrently (compile-parallel),
+        // then Phase 2: run all benchmark binaries strictly serially (zero noise).
+        let cliExe = resolveCliSelfExecutable(args)
+        let pkgCount = packagePaths.len()
+        let perPkgJobs: USize = if jobs == 0 {
+            0
+        } else if jobs <= pkgCount {
+            1
+        } else {
+            jobs / pkgCount
+        }
+        var handles = Vec::<Option<ThreadHandle<BenchBuildOutcome>>>.withCapacity(pkgCount)
+        var outcomes = Vec::<Option<BenchBuildOutcome>>.withCapacity(pkgCount)
+        for _ in 0..pkgCount {
+            handles.push(None)
+            outcomes.push(None)
+        }
+        for i in 0..pkgCount {
+            let cliCopy = String.from(cliExe.view())
+            let pkgCopy = String.from(packagePaths.at(i).view())
+            let optCopy = String.from(optFlagText.view())
+            let ltoCopy = String.from(ltoFlagText.view())
+            match Thread.spawn(|| [move cliCopy, move pkgCopy, move optCopy, move ltoCopy] {
+                buildSingleBenchSubprocess(
+                    cliCopy.view(),
+                    pkgCopy.view(),
+                    profileRelease,
+                    optCopy.view(),
+                    ltoCopy.view(),
+                    perPkgJobs,
+                )
+            }) {
+                Ok(h) => {
+                    let _ = handles.replaceAt(i, Some(move h))
+                }
+                Err(_) => {
+                    let fallback = buildSingleBenchSubprocess(
+                        cliExe.view(),
+                        packagePaths.at(i).view(),
+                        profileRelease,
+                        optFlagText.view(),
+                        ltoFlagText.view(),
+                        perPkgJobs,
+                    )
+                    let _ = outcomes.replaceAt(i, Some(move fallback))
+                }
+            }
+        }
+        var builtPaths = Vec::<String>.withCapacity(pkgCount)
+        var firstBuildFail: I32 = 0
+        for i in 0..pkgCount {
+            let maybeHandle = handles.replaceAt(i, None)
+            let outcomeOpt: Option<BenchBuildOutcome> = match move maybeHandle {
+                Some(h) => {
+                    match (move h).join() {
+                        Ok(res) => Some(move res)
+                        Err(_) => Some(BenchBuildOutcome {
+                            exitCode: 1,
+                            outPath: String.empty(),
+                            stderrText: String.from("benchmark build thread failed"),
+                        })
+                    }
+                }
+                None => outcomes.replaceAt(i, None)
+            }
+            match move outcomeOpt {
+                Some(res) => {
+                    if res.exitCode != 0 {
+                        if res.stderrText.len() > 0 {
+                            eprintln(res.stderrText.view())
+                        }
+                        if firstBuildFail == 0 {
+                            firstBuildFail = res.exitCode
+                        }
+                    } else {
+                        builtPaths.push(move res.outPath)
+                    }
+                }
+                None => {
+                    if firstBuildFail == 0 {
+                        firstBuildFail = 1
+                    }
+                }
+            }
+        }
+        if firstBuildFail != 0 {
+            return firstBuildFail
+        }
+        if buildOnly {
+            for i in 0..builtPaths.len() {
+                println(builtPaths.at(i).view())
+            }
+            return 0
+        }
+        for i in 0..builtPaths.len() {
+            let rc = runBenchBinary(builtPaths.at(i).view(), args, runnerStart, compile)
+            if rc != 0 {
+                return rc
+            }
+        }
+        return 0
+    }
+
+    let packagePath = String.from(packagePaths.at(0).view())
+    if !hasOut {
+        outPath = defaultBenchOutPath(packagePath.view(), profileRelease)
     }
     let parent = parentDir(outPath.view())
     if parent.len() > 0 && !ensureDir(parent.view()) {
@@ -471,6 +733,7 @@ fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {
     buildOptions.hasInput = true
     buildOptions.releaseProfile = profileRelease
     buildOptions.compile = compile
+    buildOptions.jobs = jobs
     buildOptions.emitKind = String.from("bin")
     buildOptions.output = String.from(outPath.view())
     buildOptions.hasOutput = true
@@ -483,27 +746,7 @@ fun runApp(args: Vec<String>, pkgIndex: USize) -> I32 {
         println(outPath.view())
         return 0
     }
-    var command = Command.new(outPath.view())
-    var i = runnerStart
-    while i < args.len() {
-        command.arg(args.at(i).view())
-        i += 1
-    }
-    let _ = command.env("ZENO_BENCH_OPTIMIZE", optimizationName(compile.optimization))
-    let _ = command.env("ZENO_BENCH_LTO", benchmarkLtoName(compile.lto))
-    let _ = command.env("ZENO_BENCH_TOOL_VERSION", "zeno 0.3.0")
-    match command.status() {
-        Ok(status) => {
-            match status.signal {
-                Some(_) => return 1,
-                None => return status.code,
-            }
-        }
-        Err(_) => {
-            eprintln("cannot execute benchmark binary")
-            return 1
-        }
-    }
+    return runBenchBinary(outPath.view(), args, runnerStart, compile)
 }
 
 pub fun runBenchmarkCommand(args: Vec<String>) -> I32 {
