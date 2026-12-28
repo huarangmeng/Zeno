@@ -1,6 +1,6 @@
 // Compilation session: one resolved input snapshot drives check/api/test/build.
 use core.mem.replace
-use std.fs.{removeFile, tryExists, writeAtomic}
+use std.fs.{readBytes, removeFile, tryExists, writeAtomic}
 use std.io.{eprintln, print, println}
 use std.process.Command
 use std.thread.{Thread, ThreadHandle}
@@ -28,9 +28,11 @@ use zeno.driver.queryPublish.{PendingAsyncCacheBuild, spawnAsyncCacheBuild}
 use zeno.driver.unitPlan.{materializeDirtyDevUnits, planDevCodegenUnitsWithDigests}
 use zeno.cli.checkState.checkWithReuse
 use zeno.cli.testReport.{
-    TestCaseEntry, TestRunReport, collectTestCaseEntries, findTestIndexByName,
-    parseTestMetadataChecked, renderTestMetadata, renderTestReportJson, renderTestReportText,
-    testStatusFailed, testStatusPassed, testStatusPending,
+    TestCaseEntry, TestReceiptMeta, TestRunReport, collectTestCaseEntries, findTestIndexByName,
+    parseTestMetadataChecked, parseTestReceiptMeta, renderTestMetadata, renderTestReceiptMeta,
+    renderTestReportJson, renderTestReportText, testFilterModeTag, testReceiptFormatVersion,
+    testReceiptMetaPath, testStatusFailed, testStatusPassed, testStatusPending,
+    validateTestMetadataEntries,
 }
 use zeno.backend.devDylib.ensureRuntimeSharedLibPublic
 use zeno.backend.linkConfig.{
@@ -41,7 +43,7 @@ use zeno.backend.workerClient.{
     WorkerIrJob, compileIrBatchViaWorker, emptyBackendWorkerSession, resolveBackendWorkerPath,
     runJitRequestResidentOrSession, shouldUseJitForTest, shutdownBackendWorker,
 }
-use zeno.stableId.shortFingerprintText
+use zeno.stableId.{fastDigestBytes, hash256ToHex, shortFingerprintText}
 use zeno.driver.compileConfig.usesThinLto
 use zeno.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultOutputPath,
@@ -53,7 +55,7 @@ use zeno.hir.{
     HirExampleEntry, ResolveRequest, ResolvedPackage, ResolvedSymbolKind, SemaResult, SemaTimings,
     SourceOverlay, defaultResolveRequest, defaultSemaOptions,
 }
-use zeno.manifest.zeroSpan
+use zeno.manifest.{Manifest, zeroSpan}
 use zeno.mir.{MirPrelowerCache, emptyMirPrelowerCache}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.resolve.resolveEditorRequestWithCaches
@@ -142,6 +144,8 @@ fun recordSemaTelemetry(mut telemetry: CompileTelemetry, timings: SemaTimings, f
     telemetry.instancesCreated = timings.monomorphized
     telemetry.effectSolverNodes = timings.effectSolverNodes
     telemetry.effectSolverSccs = timings.effectSolverSccs
+    telemetry.effectSeedRowsScanned = timings.effectSeedRowsScanned
+    telemetry.reverseEdgesRebuilt = timings.reverseEdgesRebuilt
 }
 
 pub fun checkFixOverlays(options: CliOptions, move overlays: Vec<SourceOverlay>) -> I32 {
@@ -326,37 +330,33 @@ fun runSourceCommandInner(
         )
         telemetry.cacheBytesRead += probed.bytesRead
         if probed.token.view() == "hit" || probed.token.view() == "relinked" {
-            let metadataPath = testMetadataPath(cachedOutputPath.view())
-            match readTextFile(metadataPath.view()) {
-                Some(metadataText) => {
-                    var cachedFiles = FileTable.new()
-                    match parseTestMetadataChecked(metadataText.view(), mut cachedFiles) {
-                        Some(cachedEntries) => {
-                            if !options.hasTestFilter || options.testFilter.len() == 0 ||
-                                cachedEntries.len() > 0 {
-                                if probed.token.view() == "hit" {
-                                    telemetry.cacheHitKind = String.from("test-hit")
-                                    explain(options, "zeno reuse: verified test harness, rechecked=0 objects=0 links=0")
-                                } else {
-                                    telemetry.cacheHitKind = String.from("test-relinked")
-                                    explain(options, "zeno reuse: repaired test harness via relink, rechecked=0 objects=0")
-                                }
-                                return runTestHarness(
-                                    move cachedEntries,
-                                    cachedOutputPath.view(),
-                                    cachedPackageName.view(),
-                                    options,
-                                    cachedFiles,
-                                    mut projectDiagnostics,
-                                    mut telemetry,
-                                    capture,
-                                    mut outStdout,
-                                    mut outStderr,
-                                )
-                            }
-                        }
-                        None => {}
+            var cachedFiles = FileTable.new()
+            match verifyPairedTestArtifactHit(
+                cachedOutputPath.view(),
+                options,
+                probed.token.view() == "hit",
+                mut cachedFiles,
+            ) {
+                Some(cachedEntries) => {
+                    if probed.token.view() == "hit" {
+                        telemetry.cacheHitKind = String.from("test-hit")
+                        explain(options, "zeno reuse: verified test harness, rechecked=0 objects=0 links=0")
+                    } else {
+                        telemetry.cacheHitKind = String.from("test-relinked")
+                        explain(options, "zeno reuse: repaired test harness via relink, rechecked=0 objects=0")
                     }
+                    return runTestHarness(
+                        move cachedEntries,
+                        cachedOutputPath.view(),
+                        cachedPackageName.view(),
+                        options,
+                        cachedFiles,
+                        mut projectDiagnostics,
+                        mut telemetry,
+                        capture,
+                        mut outStdout,
+                        mut outStderr,
+                    )
                 }
                 None => {}
             }
@@ -795,7 +795,7 @@ fun runSourceCommandInner(
         telemetry.filesParsed += package.lazyFilesParsed
         telemetry.lexParseNs += package.lazyParseNanos
         elapsed(options, "unit-materialize", matStart)
-        // P10.4 bulk release: QuerySession, SourceArena, ParseArena, and frontend symbol tables
+        // Bulk release: QuerySession, SourceArena, ParseArena, and frontend symbol tables
         // are no longer needed once dirty units are materialized before MIR/LLVM codegen.
         session.releaseMemory()
         let releasedFrontendMods = package.releaseSourceAndParseArenas()
@@ -1258,6 +1258,7 @@ fun testMetadataPath(outputPath: Text) -> String {
 struct TestShardResult {
     start: USize
     spawnFailed: Bool
+    executedCount: USize
     statuses: Vec<U8>
     failureKinds: Vec<String>
     failureMessages: Vec<String>
@@ -1308,6 +1309,7 @@ fun runTestHarnessRange(
         failureMessages.push(String.empty())
         failureDetails.push(String.empty())
     }
+    var executedCount: USize = 0
     var rangeStart = shardStart
     while rangeStart < shardEnd {
         var runner = Command.new(outputPath)
@@ -1322,15 +1324,23 @@ fun runTestHarnessRange(
             Ok(result) => {
                 let stderrText = lossyTextFromBytes(result.stderr.view())
                 var activeLocal: Option<USize> = None
+                var expectedNextLocal = rangeStart - shardStart
+                var protocolError = String.empty()
                 var extraLines = Vec::<String>.withCapacity(16)
                 for line in stderrText.view().lines() {
                     match harnessBeginName(line) {
                         Some(name) => {
                             match findShardTestIndex(shardNames, name.view()) {
                                 Some(found) => {
+                                    if activeLocal.isSome() || found != expectedNextLocal {
+                                        protocolError = String.from("test harness event order mismatch")
+                                    }
                                     activeLocal = Some(found)
+                                    executedCount += 1
                                 }
-                                None => {}
+                                None => {
+                                    protocolError = String.from("test harness reported unknown test name")
+                                }
                             }
                         }
                         None => {
@@ -1338,9 +1348,12 @@ fun runTestHarnessRange(
                                 match activeLocal {
                                     Some(done) => {
                                         let _ = statuses.replaceAt(done, testStatusPassed)
+                                        expectedNextLocal = done + 1
                                         activeLocal = None
                                     }
-                                    None => {}
+                                    None => {
+                                        protocolError = String.from("test harness emitted END without BEGIN")
+                                    }
                                 }
                             } else {
                                 let trimmed = line.trim()
@@ -1355,9 +1368,19 @@ fun runTestHarnessRange(
                     }
                 }
                 if result.status.code == 0 && result.status.signal.isNone() {
-                    for idx in (rangeStart - shardStart)..shardLen {
-                        if statuses.at(idx) == testStatusPending {
-                            let _ = statuses.replaceAt(idx, testStatusPassed)
+                    if protocolError.len() > 0 || activeLocal.isSome() || expectedNextLocal != shardLen {
+                        let protoMsg = if protocolError.len() > 0 {
+                            protocolError.view()
+                        } else {
+                            "test harness exited 0 without completing all expected test cases"
+                        }
+                        for idx in (rangeStart - shardStart)..shardLen {
+                            if statuses.at(idx) == testStatusPending {
+                                let _ = statuses.replaceAt(idx, testStatusFailed)
+                                let _ = failureKinds.replaceAt(idx, String.from("protocol"))
+                                let _ = failureMessages.replaceAt(idx, String.from(protoMsg))
+                                let _ = failureDetails.replaceAt(idx, String.from("exit code 0"))
+                            }
                         }
                     }
                     rangeStart = shardEnd
@@ -1420,6 +1443,7 @@ fun runTestHarnessRange(
                 return TestShardResult {
                     start: shardStart,
                     spawnFailed: true,
+                    executedCount: executedCount,
                     statuses: move statuses,
                     failureKinds: move failureKinds,
                     failureMessages: move failureMessages,
@@ -1431,6 +1455,7 @@ fun runTestHarnessRange(
     return TestShardResult {
         start: shardStart,
         spawnFailed: false,
+        executedCount: executedCount,
         statuses: move statuses,
         failureKinds: move failureKinds,
         failureMessages: move failureMessages,
@@ -1444,10 +1469,12 @@ fun mergeShardResult(
     mut failureKinds: Vec<String>,
     mut failureMessages: Vec<String>,
     mut failureDetails: Vec<String>,
+    mut totalExecuted: USize,
 ) -> Bool {
     if shard.spawnFailed {
         return false
     }
+    totalExecuted += shard.executedCount
     let count = shard.statuses.len()
     for localIdx in 0..count {
         let globalIdx = shard.start + localIdx
@@ -1478,13 +1505,14 @@ fun runTestHarness(
     let runStart = Instant.now()
     let shardCount = resolveTestHarnessShards(totalCount, options.jobs)
     var anySpawnFailed = false
+    var totalExecuted: USize = 0
     if shardCount <= 1 {
         var names = Vec::<String>.withCapacity(totalCount)
         for i in 0..totalCount {
             names.push(String.from(entries.at(i).name.view()))
         }
         let outcome = runTestHarnessRange(outputPath, move names, 0, totalCount)
-        if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+        if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails, mut totalExecuted) {
             anySpawnFailed = true
         }
     } else {
@@ -1537,7 +1565,7 @@ fun runTestHarness(
             names0.push(String.from(entries.at(idx).name.view()))
         }
         let outcome0 = runTestHarnessRange(outputPath, move names0, s0Start, s0End)
-        if !mergeShardResult(move outcome0, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+        if !mergeShardResult(move outcome0, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails, mut totalExecuted) {
             anySpawnFailed = true
         }
         for s in 1..shardCount {
@@ -1546,7 +1574,7 @@ fun runTestHarness(
                 Some(handle) => {
                     match (move handle).join() {
                         Ok(outcome) => {
-                            if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+                            if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails, mut totalExecuted) {
                                 anySpawnFailed = true
                             }
                         }
@@ -1559,7 +1587,7 @@ fun runTestHarness(
                     let maybeFallback = fallbackResults.replaceAt(s, None)
                     match move maybeFallback {
                         Some(outcome) => {
-                            if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails) {
+                            if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails, mut totalExecuted) {
                                 anySpawnFailed = true
                             }
                         }
@@ -1569,6 +1597,7 @@ fun runTestHarness(
             }
         }
     }
+    telemetry.testsExecuted += totalExecuted
     if anySpawnFailed {
         diagnostics.push(makeError(
             .CodegenVerificationFailed,
@@ -1581,7 +1610,9 @@ fun runTestHarness(
     }
     for i in 0..totalCount {
         if statuses.at(i) == testStatusPending {
-            let _ = statuses.replaceAt(i, testStatusPassed)
+            let _ = statuses.replaceAt(i, testStatusFailed)
+            let _ = failureKinds.replaceAt(i, String.from("protocol"))
+            let _ = failureMessages.replaceAt(i, String.from("test case did not execute"))
         }
     }
     let durationNs = runStart.elapsed().nanos
@@ -1687,13 +1718,23 @@ fun runTestHarnessJit(
             return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
         var activeIndex: Option<USize> = None
+        var expectedNext = rangeStart
+        var protocolError = String.empty()
         var extraLines = Vec::<String>.withCapacity(16)
         for line in res.stderrText.view().lines() {
             match harnessBeginName(line) {
                 Some(name) => {
                     match findTestIndexByName(entries, name.view()) {
-                        Some(found) => { activeIndex = Some(found) }
-                        None => {}
+                        Some(found) => {
+                            if activeIndex.isSome() || found != expectedNext {
+                                protocolError = String.from("JIT test harness event order mismatch")
+                            }
+                            activeIndex = Some(found)
+                            telemetry.testsExecuted += 1
+                        }
+                        None => {
+                            protocolError = String.from("JIT test harness reported unknown test name")
+                        }
                     }
                 }
                 None => {
@@ -1701,9 +1742,12 @@ fun runTestHarnessJit(
                         match activeIndex {
                             Some(done) => {
                                 let _ = statuses.replaceAt(done, testStatusPassed)
+                                expectedNext = done + 1
                                 activeIndex = None
                             }
-                            None => {}
+                            None => {
+                                protocolError = String.from("JIT test harness emitted END without BEGIN")
+                            }
                         }
                     } else {
                         let trimmed = line.trim()
@@ -1718,9 +1762,19 @@ fun runTestHarnessJit(
             }
         }
         if res.exitCode == 0 && !res.hasSignal {
-            for i in rangeStart..totalCount {
-                if statuses.at(i) == testStatusPending {
-                    let _ = statuses.replaceAt(i, testStatusPassed)
+            if protocolError.len() > 0 || activeIndex.isSome() || expectedNext != totalCount {
+                let protoMsg = if protocolError.len() > 0 {
+                    protocolError.view()
+                } else {
+                    "JIT test harness exited 0 without completing all expected test cases"
+                }
+                for i in rangeStart..totalCount {
+                    if statuses.at(i) == testStatusPending {
+                        let _ = statuses.replaceAt(i, testStatusFailed)
+                        let _ = failureKinds.replaceAt(i, String.from("protocol"))
+                        let _ = failureMessages.replaceAt(i, String.from(protoMsg))
+                        let _ = failureDetails.replaceAt(i, String.from("exit code 0"))
+                    }
                 }
             }
             rangeStart = totalCount
@@ -1786,7 +1840,9 @@ fun runTestHarnessJit(
     }
     for i in 0..totalCount {
         if statuses.at(i) == testStatusPending {
-            let _ = statuses.replaceAt(i, testStatusPassed)
+            let _ = statuses.replaceAt(i, testStatusFailed)
+            let _ = failureKinds.replaceAt(i, String.from("protocol"))
+            let _ = failureMessages.replaceAt(i, String.from("test case did not execute"))
         }
     }
     let durationNs = runStart.elapsed().nanos
@@ -1838,6 +1894,146 @@ fun runTestHarnessJit(
         diagnostics.push(move diag)
     }
     return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+}
+
+/// Verifies paired `(harness, .tests, .ztr)` integrity for a pre-resolve test hit.
+/// Rejects empty, truncated, reordered, swapped-filter, or hash-mismatched manifests.
+fun verifyPairedTestArtifactHit(
+    outputPath: Text,
+    options: CliOptions,
+    requireExactHarnessDigest: Bool,
+    mut files: FileTable,
+) -> Option<Vec<TestCaseEntry>> {
+    let metaPath = testMetadataPath(outputPath)
+    let receiptPath = testReceiptMetaPath(outputPath)
+    let receiptText = match readTextFile(receiptPath.view()) {
+        Some(t) => move t
+        None => return None
+    }
+    let receipt = match parseTestReceiptMeta(receiptText.view()) {
+        Some(r) => move r
+        None => return None
+    }
+    let expectedMode = testFilterModeTag(
+        options.hasTestFilter,
+        options.testFilter.view(),
+        options.testExact,
+    )
+    if receipt.filterMode.view() != expectedMode {
+        return None
+    }
+    if expectedMode != "all" && receipt.filterText.view() != options.testFilter.view() {
+        return None
+    }
+    if requireExactHarnessDigest {
+        let harnessBytes = match readBytes(outputPath) {
+            Ok(b) => move b
+            Err(_) => return None
+        }
+        let actualHarnessDig = hash256ToHex(fastDigestBytes(harnessBytes.view()))
+        if actualHarnessDig.view() != receipt.harnessDigest.view() {
+            return None
+        }
+    }
+    let metaBytes = match readBytes(metaPath.view()) {
+        Ok(b) => move b
+        Err(_) => return None
+    }
+    let actualMetaDig = hash256ToHex(fastDigestBytes(metaBytes.view()))
+    if actualMetaDig.view() != receipt.metadataDigest.view() {
+        return None
+    }
+    let metaText = match String.fromUtf8(move metaBytes) {
+        Ok(s) => move s
+        Err(_) => return None
+    }
+    let entries = match parseTestMetadataChecked(metaText.view(), mut files) {
+        Some(e) => move e
+        None => return None
+    }
+    if entries.len() != receipt.entryCount {
+        return None
+    }
+    if !validateTestMetadataEntries(
+        entries,
+        options.hasTestFilter,
+        options.testFilter.view(),
+        options.testExact,
+    ) {
+        return None
+    }
+    return Some(move entries)
+}
+
+/// Atomically publishes paired `(.tests, .ztr, build receipt)` for a built test harness.
+/// Never publishes the build receipt if writing `.tests` or `.ztr` fails or harness cannot be hashed.
+fun publishPairedTestArtifacts(
+    buildRoot: Text,
+    options: CliOptions,
+    manifest: Manifest,
+    testInputs: Vec<String>,
+    outputPath: Text,
+    entries: Vec<TestCaseEntry>,
+    receiptToken: Text,
+    compiledObjects: Bool,
+    compilerDigest: Text,
+    clangDigest: Text,
+    runtimeDigest: Text,
+    freshColdCache: Bool,
+    mut bytesWritten: USize,
+) -> Bool {
+    let harnessBytes = match readBytes(outputPath) {
+        Ok(b) => move b
+        Err(_) => return false
+    }
+    let harnessDig = hash256ToHex(fastDigestBytes(harnessBytes.view()))
+    let metadataPath = testMetadataPath(outputPath)
+    ensureParentDirectory(metadataPath.view())
+    let metadataText = renderTestMetadata(entries)
+    let metaDig = hash256ToHex(fastDigestBytes(metadataText.asBytes()))
+    match writeAtomic(metadataPath.view(), metadataText.asBytes()) {
+        Ok(_) => { bytesWritten += metadataText.len() }
+        Err(_) => return false
+    }
+    let receiptMeta = TestReceiptMeta {
+        formatVersion: testReceiptFormatVersion,
+        filterMode: String.from(testFilterModeTag(
+            options.hasTestFilter,
+            options.testFilter.view(),
+            options.testExact,
+        )),
+        filterText: if options.hasTestFilter {
+            String.from(options.testFilter.view())
+        } else {
+            String.empty()
+        },
+        harnessDigest: move harnessDig,
+        metadataDigest: move metaDig,
+        entryCount: entries.len(),
+    }
+    let receiptMetaText = renderTestReceiptMeta(receiptMeta)
+    let receiptMetaPath = testReceiptMetaPath(outputPath)
+    match writeAtomic(receiptMetaPath.view(), receiptMetaText.asBytes()) {
+        Ok(_) => { bytesWritten += receiptMetaText.len() }
+        Err(_) => return false
+    }
+    if buildRoot.len() > 0 && receiptToken.len() == 64 {
+        bytesWritten += publishBuildReceiptWithHint(
+            buildRoot,
+            options,
+            manifest,
+            testInputs,
+            outputPath,
+            receiptToken,
+            compiledObjects,
+            compilerDigest,
+            clangDigest,
+            runtimeDigest,
+            freshColdCache,
+            bytesWritten as U64,
+        )
+    }
+    return true
 }
 
 fun writeTestMetadataIfPossible(outputPath: Text, entries: Vec<TestCaseEntry>) {
@@ -1978,8 +2174,46 @@ fun runTestCommand(
                         fnId: e.fnId,
                     })
                 }
+                var linkedNativeHarness = false
+                // Persist reusable native test harness + paired (.tests, .ztr, build receipt)
+                // from the single `.o` so repeat runs hit `test-hit` with 0 compilation!
+                if compiledSingleObj && layout.buildRoot.len() > 0 && probe.token.len() == 64 {
+                    let linkStart = Instant.now()
+                    if linkTestHarnessFromObject(
+                        clangPath.view(),
+                        testTriple,
+                        options.linker.view(),
+                        jitObjPath.view(),
+                        rtDylib.view(),
+                        outputPath.view(),
+                    ) {
+                        telemetry.linkTimeNs += linkStart.elapsed().nanos
+                        linkedNativeHarness = true
+                        let _ = publishPairedTestArtifacts(
+                            layout.buildRoot.view(),
+                            options,
+                            testManifest,
+                            testInputs,
+                            outputPath.view(),
+                            entriesForPersist,
+                            probe.token.view(),
+                            true,
+                            probe.compilerDigest.view(),
+                            probe.clangDigest.view(),
+                            probe.runtimeDigest.view(),
+                            probe.freshColdCache,
+                            mut telemetry.cacheBytesWritten,
+                        )
+                    }
+                }
                 if options.explain || options.timings {
-                    emitToolStderr(options, "zeno test-jit engine=libllvm-mcjit objects=0 links=0")
+                    var jitMsg = String.from("zeno test-jit engine=")
+                    jitMsg.push(if compiledSingleObj { "libllvm-orc-obj" } else { "libllvm-mcjit-ir" })
+                    jitMsg.push(" objects=")
+                    jitMsg.pushFormat(if compiledSingleObj { 1 } else { 0 })
+                    jitMsg.push(" links=")
+                    jitMsg.pushFormat(if linkedNativeHarness { 1 } else { 0 })
+                    emitToolStderr(options, jitMsg.view())
                 }
                 let jitInputPath: Text = if compiledSingleObj { jitObjPath.view() } else { jitIrPath.view() }
                 let jitCode = runTestHarnessJit(
@@ -1996,36 +2230,6 @@ fun runTestCommand(
                     mut outStdout,
                     mut outStderr,
                 )
-                // Persist reusable native test harness + receipt from the single `.o` regardless
-                // of test case pass/fail so repeat runs hit `test-hit` with 0 compilation!
-                if compiledSingleObj && layout.buildRoot.len() > 0 && probe.token.len() == 64 {
-                    let linkStart = Instant.now()
-                    if linkTestHarnessFromObject(
-                        clangPath.view(),
-                        testTriple,
-                        options.linker.view(),
-                        jitObjPath.view(),
-                        rtDylib.view(),
-                        outputPath.view(),
-                    ) {
-                        telemetry.linkTimeNs += linkStart.elapsed().nanos
-                        writeTestMetadataIfPossible(outputPath.view(), entriesForPersist)
-                        telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
-                            layout.buildRoot.view(),
-                            options,
-                            testManifest,
-                            testInputs,
-                            outputPath.view(),
-                            probe.token.view(),
-                            true,
-                            probe.compilerDigest.view(),
-                            probe.clangDigest.view(),
-                            probe.runtimeDigest.view(),
-                            probe.freshColdCache,
-                            telemetry.cacheBytesWritten as U64,
-                        )
-                    }
-                }
                 let _ = removeFile(jitIrPath.view())
                 let _ = removeFile(jitObjPath.view())
                 return jitCode
@@ -2048,24 +2252,22 @@ fun runTestCommand(
         if !ok {
             return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
         }
-        if layout.buildRoot.len() > 0 && probe.token.len() == 64 {
-            telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
-                layout.buildRoot.view(),
-                options,
-                testManifest,
-                testInputs,
-                outputPath.view(),
-                probe.token.view(),
-                telemetry.objectsCompiled > 0,
-                probe.compilerDigest.view(),
-                probe.clangDigest.view(),
-                probe.runtimeDigest.view(),
-                probe.freshColdCache,
-                telemetry.cacheBytesWritten as U64,
-            )
-        }
+        let _ = publishPairedTestArtifacts(
+            layout.buildRoot.view(),
+            options,
+            testManifest,
+            testInputs,
+            outputPath.view(),
+            entries,
+            probe.token.view(),
+            telemetry.objectsCompiled > 0,
+            probe.compilerDigest.view(),
+            probe.clangDigest.view(),
+            probe.runtimeDigest.view(),
+            probe.freshColdCache,
+            mut telemetry.cacheBytesWritten,
+        )
     }
-    writeTestMetadataIfPossible(outputPath.view(), entries)
     return runTestHarness(
         move entries,
         outputPath.view(),

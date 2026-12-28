@@ -1,6 +1,8 @@
 //! QuerySession fingerprinting, lazy Cold shard loading, and local dependency validation.
 
+use alloc.shared.Shared
 use zeno.driver.depIndex.ReverseBucketMap
+use zeno.driver.queryResident.ImmutableHotShard
 use zeno.driver.depStore.emptyShardedDepIndex
 use zeno.driver.queryStore.{
     ColdInstanceRow,
@@ -58,7 +60,7 @@ use zeno.driver.queryTypes.{
 }
 
 impl QuerySession {
-    /// P10.4 bulk release of query index tables, memo caches, and sharded hot/cold
+    /// Bulk release of query index tables, memo caches, and sharded hot/cold
     /// buffers once `unit-materialize` has finished and codegen begins.
     pub fun releaseMemory(mut self) {
         self.defIdToFn = StringIndexTable.new(0)
@@ -91,17 +93,16 @@ impl QuerySession {
         self.monoSummaries = Vec::<Option<InstanceSummary>>.withCapacity(0)
         self.monoSummaryTried = Vec::<Bool>.withCapacity(0)
         self.monoTransitiveCache = Vec::<Option<MonoTransitiveEntry>>.withCapacity(0)
-        self.hotBodies = Vec::<HotBodyRow>.withCapacity(0)
-        self.cachedBodyIndex = StringIndexTable.new(0)
-        self.hotInsts = Vec::<HotInstanceRow>.withCapacity(0)
-        self.cachedInstIndex = StringIndexTable.new(0)
+        self.hotShards = Vec::<Shared<ImmutableHotShard>>.withCapacity(0)
+        self.shardBodyStarts = Vec::<USize>.withCapacity(0)
+        self.shardInstStarts = Vec::<USize>.withCapacity(0)
+        self.hotBodyCount = 0
+        self.hotInstCount = 0
         self.cachedBodyValid = Vec::<Bool>.withCapacity(0)
         self.cachedInstValid = Vec::<Bool>.withCapacity(0)
         self.cachedUnitRows = Vec::<CachedUnitRow>.withCapacity(0)
         self.prevShardDirs = Vec::<QueryShardDirEntry>.withCapacity(0)
         self.prevShardHotOk = Vec::<Bool>.withCapacity(0)
-        self.shardBodyRowMap = Vec::<Vec<USize>>.withCapacity(0)
-        self.shardInstRowMap = Vec::<Vec<USize>>.withCapacity(0)
         self.coldShardsLoaded = Vec::<Bool>.withCapacity(0)
         self.coldImageSlots = Vec::<USize>.empty()
         self.coldImages = Vec::<IndexedColdShard>.empty()
@@ -112,7 +113,6 @@ impl QuerySession {
         self.prevDeclIndex = StringIndexTable.new(0)
         self.layoutTypeDeps = ReverseBucketMap.new(0)
         self.layoutTypeKeys = Vec::<String>.withCapacity(0)
-        self.bodiesByModule = ReverseBucketMap.new(0)
         self.depStore = emptyShardedDepIndex("")
         self.restoredBodyRowOfFn = Vec::<USize>.withCapacity(0)
         self.prevInferredEffects = Vec::<HirEffectBits>.withCapacity(0)
@@ -649,11 +649,12 @@ impl QuerySession {
 
     /// Loads the Cold replay spec of cached instance `instIdx` on demand (dirty codegen units only).
     pub fun loadCachedInstanceColdSpec(mut self, instIdx: USize) -> Option<ColdInstanceRow> {
-        if instIdx >= self.hotInsts.len() {
+        if instIdx >= self.hotInstLen() {
             return None
         }
-        let sid = self.hotInsts.at(instIdx).shardId as USize
-        let slot = self.coldRowIndex(sid, self.hotInsts.at(instIdx).localSlot as USize, true)
+        let sid = self.hotInstShardOf(instIdx)
+        let localSlot = self.hotInstSlotOf(instIdx)
+        let slot = self.coldRowIndex(sid, localSlot, true)
         if slot == noIdx { return None }
         let coldShard = self.coldShards.at(sid)
         return Some(cloneColdInstanceRow(coldShard.instances.at(slot)))
@@ -662,7 +663,7 @@ impl QuerySession {
     pub fun validateBodyDepsWithoutMonos(
         mut self, package: ResolvedPackage, state: SemaState, rowIndex: USize,
     ) -> Bool {
-        let defId = String.from(self.hotBodies.at(rowIndex).defId.view())
+        let defId = String.from(self.hotBodyAt(rowIndex).defId.view())
         let fnId = self.defIdToFn.get(defId.view())
         if fnId == noIdx || fnId >= state.bodyReuse.len() {
             return false
@@ -674,16 +675,17 @@ impl QuerySession {
             return false
         }
         let curBodyHash = self.bodyHashForFn(package, state, U32.truncate(fnId as U64))
-        if curBodyHash.len() == 0 || curBodyHash.view() != self.hotBodies.at(rowIndex).bodyHash.view() {
+        if curBodyHash.len() == 0 || curBodyHash.view() != self.hotBodyAt(rowIndex).bodyHash.view() {
             return false
         }
         let curSigHash = self.signatureFingerprint(state, defId.view())
-        if curSigHash.view() != self.hotBodies.at(rowIndex).selfSigHash.view() {
+        if curSigHash.view() != self.hotBodyAt(rowIndex).selfSigHash.view() {
             return false
         }
         // Only now lazily open the Cold shard for `rowIndex` to check fine-grained deps.
-        let sid = self.hotBodies.at(rowIndex).shardId as USize
-        let slot = self.coldRowIndex(sid, self.hotBodies.at(rowIndex).localSlot as USize, false)
+        let sid = self.hotBodyShardOf(rowIndex)
+        let localSlot = self.hotBodySlotOf(rowIndex)
+        let slot = self.coldRowIndex(sid, localSlot, false)
         if slot == noIdx { return false }
         let sigCount = self.coldShards.at(sid).bodies.at(slot).depSigs.len()
         for i in 0..sigCount {
@@ -753,7 +755,7 @@ impl QuerySession {
     }
 
     pub fun validateInstanceLocally(mut self, package: ResolvedPackage, state: SemaState, instIdx: USize) -> Bool {
-        let baseDefId = String.from(self.hotInsts.at(instIdx).baseDefId.view())
+        let baseDefId = String.from(self.hotInstAt(instIdx).baseDefId.view())
         let baseFnId = self.defIdToFn.get(baseDefId.view())
         if baseFnId == noIdx || baseFnId >= state.fnMetas.len() {
             return false
@@ -763,25 +765,26 @@ impl QuerySession {
             let fromPreloaded = baseModId < package.modules.len() &&
                 package.modules.at(baseModId).fromPreloadedArtifact
             if !fromPreloaded {
-                let tmplRowIdx = self.cachedBodyIndex.get(baseDefId.view())
+                let tmplRowIdx = self.findHotBodyRow(baseDefId.view())
                 if tmplRowIdx == noIdx || !self.cachedBodyValid.at(tmplRowIdx) {
                     return false
                 }
             }
             let curTmplBodyHash = self.bodyHashForFn(package, state, U32.truncate(baseFnId as U64))
-            if curTmplBodyHash.view() != self.hotInsts.at(instIdx).templateBodyHash.view() {
+            if curTmplBodyHash.view() != self.hotInstAt(instIdx).templateBodyHash.view() {
                 return false
             }
         }
-        let callCount = self.hotInsts.at(instIdx).calledDefIds.len()
+        let callCount = self.hotInstAt(instIdx).calledDefIds.len()
         for i in 0..callCount {
-            let calleeDef = self.hotInsts.at(instIdx).calledDefIds.at(i).view()
+            let calleeDef = self.hotInstAt(instIdx).calledDefIds.at(i).view()
             if self.defIdToFn.get(calleeDef) == noIdx {
                 return false
             }
         }
-        let sid = self.hotInsts.at(instIdx).shardId as USize
-        let slot = self.coldRowIndex(sid, self.hotInsts.at(instIdx).localSlot as USize, true)
+        let sid = self.hotInstShardOf(instIdx)
+        let localSlot = self.hotInstSlotOf(instIdx)
+        let slot = self.coldRowIndex(sid, localSlot, true)
         if slot == noIdx { return false }
         let layoutCount = self.coldShards.at(sid).instances.at(slot).argLayouts.len()
         for i in 0..layoutCount {

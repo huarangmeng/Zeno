@@ -226,19 +226,170 @@ fun checkInterfaceImplEffects(
     }
 }
 
+/// Exact O(|cone| + |E_cone|) iterative Tarjan SCC solver for an affected cone.
+/// Emits SCCs in reverse topological order (callees before callers): every SCC's
+/// exact least fixed-point effect is the union of its members' fresh `baseEffects`
+/// plus all external callees' already-verified/solved effects. Handles both effect
+/// addition and effect revocation inside arbitrary cycles (`a -> b -> a`) in one pass.
+fun solveConeWithTarjanSccs(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    coneNodes: Vec<USize>,
+    inCone: BitVec,
+) -> USize {
+    let n = coneNodes.len()
+    if n == 0 {
+        return 0
+    }
+    let fnCount = state.fnMetas.len()
+    let unvisited: USize = 18446744073709551615
+    var globalToLocal = Vec::<USize>.withCapacity(fnCount)
+    for _ in 0..fnCount {
+        globalToLocal.push(unvisited)
+    }
+    for li in 0..n {
+        let _ = globalToLocal.replaceAt(coneNodes.at(li), li)
+    }
+    var disc = Vec::<USize>.withCapacity(n)
+    var low = Vec::<USize>.withCapacity(n)
+    var onStack = BitVec.withCapacity(n)
+    for _ in 0..n {
+        disc.push(unvisited)
+        low.push(unvisited)
+        onStack.push(false)
+    }
+    var tarjanStack = Vec::<USize>.withCapacity(n)
+    var callNode = Vec::<USize>.withCapacity(n)
+    var callEdge = Vec::<USize>.withCapacity(n)
+    var nextDisc: USize = 0
+    var sccCount: USize = 0
+    var comp = Vec::<USize>.withCapacity(8)
+
+    for root in 0..n {
+        if disc.at(root) != unvisited {
+            continue
+        }
+        let _ = disc.replaceAt(root, nextDisc)
+        let _ = low.replaceAt(root, nextDisc)
+        nextDisc += 1
+        onStack.set(root)
+        tarjanStack.push(root)
+        callNode.push(root)
+        callEdge.push(0)
+
+        while callNode.len() > 0 {
+            let topIdx = callNode.len() - 1
+            let uLocal = callNode.at(topIdx)
+            let edgeIdx = callEdge.at(topIdx)
+            let uGlobal = coneNodes.at(uLocal)
+            let edges = state.fnMetas.at(uGlobal).calls
+            if edgeIdx < edges.len() {
+                let _ = callEdge.replaceAt(topIdx, edgeIdx + 1)
+                let vGlobal = edges.at(edgeIdx) as USize
+                if vGlobal >= fnCount || !inCone.test(vGlobal) {
+                    continue
+                }
+                let vLocal = globalToLocal.at(vGlobal)
+                if vLocal == unvisited {
+                    continue
+                }
+                if disc.at(vLocal) == unvisited {
+                    let _ = disc.replaceAt(vLocal, nextDisc)
+                    let _ = low.replaceAt(vLocal, nextDisc)
+                    nextDisc += 1
+                    onStack.set(vLocal)
+                    tarjanStack.push(vLocal)
+                    callNode.push(vLocal)
+                    callEdge.push(0)
+                } else if onStack.test(vLocal) {
+                    let curLow = low.at(uLocal)
+                    let vDisc = disc.at(vLocal)
+                    if vDisc < curLow {
+                        let _ = low.replaceAt(uLocal, vDisc)
+                    }
+                }
+            } else {
+                let _ = callNode.pop()
+                let _ = callEdge.pop()
+                if callNode.len() > 0 {
+                    let parentLocal = callNode.at(callNode.len() - 1)
+                    let pLow = low.at(parentLocal)
+                    let uLow = low.at(uLocal)
+                    if uLow < pLow {
+                        let _ = low.replaceAt(parentLocal, uLow)
+                    }
+                }
+                if low.at(uLocal) == disc.at(uLocal) {
+                    comp.clear()
+                    loop {
+                        let wLocal = match tarjanStack.pop() {
+                            Some(v) => v
+                            None => break
+                        }
+                        onStack.clear(wLocal)
+                        comp.push(coneNodes.at(wLocal))
+                        if wLocal == uLocal {
+                            break
+                        }
+                    }
+                    // Callees in earlier SCCs and outside `inCone` already have exact final effects.
+                    // Compute exact least fixed-point union across this SCC in one pass.
+                    var sccEff: HirEffectBits = 0
+                    for ci in 0..comp.len() {
+                        let mGlobal = comp.at(ci)
+                        sccEff = sccEff | computeBaseEffectsForFn(state, package, mGlobal)
+                        let mEdges = state.fnMetas.at(mGlobal).calls
+                        for ei in 0..mEdges.len() {
+                            let calleeG = mEdges.at(ei) as USize
+                            if calleeG >= fnCount {
+                                continue
+                            }
+                            // Only merge callees outside this SCC (either outside cone or in an
+                            // already-popped earlier SCC; intra-SCC members share `sccEff`).
+                            if !inCone.test(calleeG) {
+                                sccEff = sccEff | state.hir.functions.at(calleeG).effects
+                            } else {
+                                let calleeL = globalToLocal.at(calleeG)
+                                if calleeL != unvisited && !onStack.test(calleeL) {
+                                    // Check whether calleeG is in `comp`; if not, it's in an already-solved SCC.
+                                    var inCurComp = false
+                                    for cj in 0..comp.len() {
+                                        if comp.at(cj) == calleeG {
+                                            inCurComp = true
+                                            break
+                                        }
+                                    }
+                                    if !inCurComp {
+                                        sccEff = sccEff | state.hir.functions.at(calleeG).effects
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for ci in 0..comp.len() {
+                        state.hir.functions.atMut(comp.at(ci)).effects = sccEff
+                    }
+                    sccCount += 1
+                }
+            }
+        }
+    }
+    return sccCount
+}
+
 /// Propagates transitive effects across the call graph and validates all effect
 /// annotations and interface bounds.
 ///
-/// Incremental fast paths (S4):
+/// Incremental fast paths:
 ///   1. Zero-propagation cutoff: when every rechecked/restored function kept
 ///      identical `directEffects` and `calls` sets compared to the verified
 ///      prior snapshot, restored effects are mathematically identical — zero
-///      reverse-graph construction, zero fixed-point work on unrelated modules.
-///   2. Incremental reverse-cone fixed point: when a small set of seed functions
-///      changed direct effects or call edges (including effect revocation inside
+///      reverse-graph construction, zero SCC work on unrelated modules.
+///   2. Incremental reverse-cone Tarjan SCC solver: when a small set of seed
+///      functions changed direct effects or call edges (including revocation inside
 ///      recursive cycles `a -> b -> a`), collect only the reverse-reachable cone
-///      of callers, re-solve every node inside the cone from fresh `baseEffects`
-///      + verified external callees, and validate only nodes in the cone.
+///      and solve its exact Tarjan SCCs in bottom-up topological order from fresh
+///      `baseEffects` + verified external callees.
 pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage) {
     let fnCount = state.fnMetas.len()
     let prevCount = state.hasPrevEffect.len()
@@ -252,10 +403,14 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
         var changedSeeds = Vec::<USize>.withCapacity(16)
         var recheckedFns = Vec::<USize>.withCapacity(16)
         var cleanCount: USize = 0
+        var seedRowsScanned: USize = 0
         for fnId in 0..fnCount {
             let meta = state.fnMetas.at(fnId)
             let isRestored = fnId < reuseLen && state.bodyReuse.at(fnId) == BodyReuse.Restored
-            if fnId < prevCount && state.hasPrevEffect.at(fnId) && !meta.isInterfaceMethod && !meta.isExtern {
+            let modClean = meta.moduleId < state.prevModClean.len() &&
+                state.prevModClean.at(meta.moduleId)
+            if fnId < prevCount && state.hasPrevEffect.at(fnId) &&
+                (!meta.isExtern && (!meta.isInterfaceMethod || modClean)) {
                 if isRestored {
                     if meta.directEffects == state.prevDirectEffects.at(fnId) &&
                         meta.calls.len() == state.prevCallCount.at(fnId) {
@@ -263,8 +418,10 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                         cleanCount += 1
                         continue
                     }
+                    seedRowsScanned += 1
                     changedSeeds.push(fnId)
                 } else {
+                    seedRowsScanned += 1
                     recheckedFns.push(fnId)
                     let baseEff = computeBaseEffectsForFn(state, package, fnId)
                     if baseEff == state.prevDirectEffects.at(fnId) &&
@@ -277,8 +434,6 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                 }
             } else {
                 let baseEff = computeBaseEffectsForFn(state, package, fnId)
-                let modClean = meta.moduleId < state.prevModClean.len() &&
-                    state.prevModClean.at(meta.moduleId)
                 if modClean && meta.calls.len() == 0 &&
                     (meta.isExtern || meta.isInterfaceMethod || !meta.hasBody ||
                         meta.genericParams.len() > 0) {
@@ -289,6 +444,7 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                     state.hir.functions.atMut(fnId).effects = baseEff
                     cleanCount += 1
                 } else {
+                    seedRowsScanned += 1
                     if !isRestored {
                         recheckedFns.push(fnId)
                     }
@@ -296,11 +452,13 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                 }
             }
         }
+        state.timings.effectSeedRowsScanned = seedRowsScanned
 
         // Fast path 1: zero-propagation cutoff! No function changed direct effects or call edges.
         if changedSeeds.len() == 0 && cleanCount == fnCount {
             state.timings.effectSolverNodes = recheckedFns.len()
             state.timings.effectSolverSccs = 0
+            state.timings.reverseEdgesRebuilt = 0
             var checkMask = BitVec.withCapacity(fnCount)
             for _ in 0..fnCount {
                 checkMask.push(false)
@@ -316,18 +474,21 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
             return
         }
 
-        // Fast path 2: incremental reverse-cone fixed point (exact for both addition and revocation).
+        // Fast path 2: incremental reverse-cone Tarjan SCC solver (exact for both addition & revocation).
         if cleanCount > 0 && changedSeeds.len() * 4 < fnCount {
             var callers = newBuckets(fnCount)
+            var revEdgesBuilt: USize = 0
             for caller in 0..fnCount {
                 let edges = state.fnMetas.at(caller).calls
                 for c in 0..edges.len() {
                     let callee = edges.at(c)
                     if (callee as USize) < fnCount {
                         callers.atMut(callee as USize).push(caller)
+                        revEdgesBuilt += 1
                     }
                 }
             }
+            state.timings.reverseEdgesRebuilt = revEdgesBuilt
             var inCone = BitVec.withCapacity(fnCount)
             for _ in 0..fnCount {
                 inCone.push(false)
@@ -358,56 +519,9 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
                 }
             }
 
-            // Re-initialize EVERY node inside the affected cone from fresh `baseEffects`
-            // plus verified `prevEffects` of external callees outside the cone. This guarantees
-            // exact least fixed-point results even when effects are REVOKED inside cycles!
-            var queue = VecDeque::<USize>.withCapacity(coneNodes.len() + 8)
-            var queued = BitVec.withCapacity(fnCount)
-            for _ in 0..fnCount {
-                queued.push(false)
-            }
-            for ci in 0..coneNodes.len() {
-                let u = coneNodes.at(ci)
-                var eff = computeBaseEffectsForFn(state, package, u)
-                let edges = state.fnMetas.at(u).calls
-                for ei in 0..edges.len() {
-                    let v = edges.at(ei) as USize
-                    if v < fnCount && !inCone.test(v) {
-                        eff = eff | state.hir.functions.at(v).effects
-                    }
-                }
-                state.hir.functions.atMut(u).effects = eff
-                if eff != 0 {
-                    queued.set(u)
-                    queue.pushBack(u)
-                }
-            }
-            loop {
-                let callee = match queue.popFront() {
-                    Some(v) => v
-                    None => break
-                }
-                queued.clear(callee)
-                let bits = state.hir.functions.at(callee).effects
-                let parents = callers.at(callee)
-                for pi in 0..parents.len() {
-                    let caller = parents.at(pi)
-                    if !inCone.test(caller) {
-                        continue
-                    }
-                    let previous = state.hir.functions.at(caller).effects
-                    let merged = previous | bits
-                    if merged != previous {
-                        state.hir.functions.atMut(caller).effects = merged
-                        if !queued.test(caller) {
-                            queued.set(caller)
-                            queue.pushBack(caller)
-                        }
-                    }
-                }
-            }
+            let solvedSccs = solveConeWithTarjanSccs(mut state, package, coneNodes, inCone)
             state.timings.effectSolverNodes = coneNodes.len()
-            state.timings.effectSolverSccs = if coneNodes.len() > 0 { 1 } else { 0 }
+            state.timings.effectSolverSccs = solvedSccs
             for ri in 0..recheckedFns.len() {
                 let fid = recheckedFns.at(ri)
                 if !inCone.test(fid) {
@@ -425,12 +539,14 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
     }
 
     // Full-package solver (cold builds or widespread invalidation).
+    state.timings.effectSeedRowsScanned = fnCount
     for fnId in 0..fnCount {
         let effects = computeBaseEffectsForFn(state, package, fnId)
         var metaMut = state.hir.functions.atMut(fnId)
         metaMut.effects = effects
     }
     var callers = newBuckets(fnCount)
+    var revEdgesBuilt: USize = 0
     var queue = VecDeque::<USize>.withCapacity(fnCount)
     var queued = BitVec.withCapacity(fnCount)
     for caller in 0..fnCount {
@@ -439,6 +555,7 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
             let callee = edges.at(c)
             if (callee as USize) < fnCount {
                 callers.atMut(callee as USize).push(caller)
+                revEdgesBuilt += 1
             }
         }
         let active = state.hir.functions.at(caller).effects != 0
@@ -447,6 +564,7 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
             queue.pushBack(caller)
         }
     }
+    state.timings.reverseEdgesRebuilt = revEdgesBuilt
     loop {
         let callee = match queue.popFront() {
             Some(value) => value,
@@ -469,7 +587,7 @@ pub fun propagateAndCheckEffects(mut state: SemaState, package: ResolvedPackage)
         }
     }
     state.timings.effectSolverNodes = fnCount
-    state.timings.effectSolverSccs = if fnCount > 0 { 1 } else { 0 }
+    state.timings.effectSolverSccs = 0
     for fnId in 0..fnCount {
         checkEffectRequirementsForFn(mut state, package, fnId)
     }

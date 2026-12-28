@@ -28,8 +28,10 @@ use std.task.{Executor, Task, TaskError, offload}
 use std.thread.Thread
 use std.time.{Duration, Instant, SystemTime, sleep}
 use zeno.backend.inprocBridge.{
-    InprocBackendBridge, InprocRpcChannel, cloneInprocBackendBridge, closeInprocChannel,
-    completeInprocRequest, newInprocBackendBridge, takeInprocRequest,
+    InprocBackendBridge, InprocMemIrChannel, InprocMemIrJob, InprocMemIrResult, InprocRpcChannel,
+    cloneInprocBackendBridge, closeInprocChannel, closeInprocMemIrChannel,
+    completeInprocMemIrBatch, completeInprocRequest, newInprocBackendBridge,
+    takeInprocMemIrBatch, takeInprocRequest,
 }
 use zeno.backend.workerClient.{
     emptyBackendWorkerSession, sendJsonRpcText, shutdownBackendWorker, spawnBackendWorker,
@@ -57,7 +59,9 @@ use zenoDaemon.llvmC.{
     compileIrBufferToBytes, defaultTargetTripleText, initNativeLlvmTargets, isPidAlivePosix,
     jitRunIrBufferIsolated, jitRunObjBufferIsolated, loadDynamicLibraryForJit,
 }
-use zenoDaemon.zmirLower.compileZMirWireToObject
+use zenoDaemon.zmirLower.{
+    checkZMirBatchCapabilities, compileSsaBatchToObject, compileZMirWireToObject,
+}
 
 fun jsonText(v: JsonValue, key: Text) -> Option<String> {
     let obj = match v.asObject() { Some(o) => o, None => return None }
@@ -767,6 +771,148 @@ fun runJitServeLoop() -> I32 {
     return 0
 }
 
+fun executeSingleMemIrJob(job: InprocMemIrJob) -> InprocMemIrResult {
+    let out = compileIrBufferToBytes(
+        job.irBytes.view(),
+        job.triple.view(),
+        job.optLevel.view(),
+        job.thinLto,
+        job.pic,
+        job.emitBitcode,
+    )
+    if !out.ok {
+        return InprocMemIrResult {
+            unitId: job.unitId,
+            ok: false,
+            bytesWritten: 0,
+            cacheWritten: 0,
+            compileNanos: out.compileNanos,
+            error: move out.error,
+        }
+    }
+    var cacheWritten: USize = 0
+    if job.cacheDir.len() > 0 && job.objectKey.len() == 64 {
+        cacheWritten = writeObjectBlob(
+            job.cacheDir.view(),
+            job.objectKey.view(),
+            out.outputBytes.view(),
+        )
+    }
+    var bytesWritten: USize = 0
+    if job.outPath.len() > 0 {
+        match writeAtomic(job.outPath.view(), out.outputBytes.view()) {
+            Ok(_) => { bytesWritten = out.outputBytes.len() }
+            Err(_) => {
+                return InprocMemIrResult {
+                    unitId: job.unitId,
+                    ok: false,
+                    bytesWritten: 0,
+                    cacheWritten: cacheWritten,
+                    compileNanos: out.compileNanos,
+                    error: String.from("cannot write output object file"),
+                }
+            }
+        }
+    }
+    return InprocMemIrResult {
+        unitId: job.unitId,
+        ok: true,
+        bytesWritten: bytesWritten,
+        cacheWritten: cacheWritten,
+        compileNanos: out.compileNanos,
+        error: String.empty(),
+    }
+}
+
+async fun runMemIrBatchAsync(move jobs: Vec<InprocMemIrJob>) -> Result<Vec<InprocMemIrResult>, TaskError> {
+    let count = jobs.len()
+    var tasks = Vec::<Option<Task<InprocMemIrResult>>>.withCapacity(count)
+    for i in 0..count {
+        let j = jobs.at(i)
+        let copyJob = InprocMemIrJob {
+            unitId: j.unitId,
+            irBytes: j.irBytes.clone(),
+            outPath: String.from(j.outPath.view()),
+            cacheDir: String.from(j.cacheDir.view()),
+            objectKey: String.from(j.objectKey.view()),
+            triple: String.from(j.triple.view()),
+            optLevel: String.from(j.optLevel.view()),
+            thinLto: j.thinLto,
+            pic: j.pic,
+            emitBitcode: j.emitBitcode,
+        }
+        let t = offload(|| [move copyJob] { executeSingleMemIrJob(copyJob) })
+        tasks.push(Some(move t))
+    }
+    var results = Vec::<InprocMemIrResult>.withCapacity(count)
+    for wi in 0..tasks.len() {
+        let slot = tasks.replaceAt(wi, None::<Task<InprocMemIrResult>>)
+        match move slot {
+            Some(rawTask) => {
+                var task = move rawTask
+                match await task {
+                    Ok(r) => results.push(move r)
+                    Err(_) => {
+                        results.push(InprocMemIrResult {
+                            unitId: wi as U64,
+                            ok: false,
+                            bytesWritten: 0,
+                            cacheWritten: 0,
+                            compileNanos: 0,
+                            error: String.from("in-memory IR offload task failed"),
+                        })
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return Ok(move results)
+}
+
+fun runInprocMemIrLoop(chan: Shared<InprocMemIrChannel>) -> USize {
+    loop {
+        let (jobs, reqWorkers) = match takeInprocMemIrBatch(chan.clone()) {
+            Some(pair) => move pair
+            None => break
+        }
+        var results = Vec::<InprocMemIrResult>.withCapacity(jobs.len())
+        if jobs.len() <= 1 || reqWorkers <= 1 {
+            for i in 0..jobs.len() {
+                let j = jobs.at(i)
+                results.push(executeSingleMemIrJob(InprocMemIrJob {
+                    unitId: j.unitId,
+                    irBytes: j.irBytes.clone(),
+                    outPath: String.from(j.outPath.view()),
+                    cacheDir: String.from(j.cacheDir.view()),
+                    objectKey: String.from(j.objectKey.view()),
+                    triple: String.from(j.triple.view()),
+                    optLevel: String.from(j.optLevel.view()),
+                    thinLto: j.thinLto,
+                    pic: j.pic,
+                    emitBitcode: j.emitBitcode,
+                }))
+            }
+        } else {
+            var workers = reqWorkers
+            if workers > jobs.len() { workers = jobs.len() }
+            if workers > 32 { workers = 32 }
+            if workers == 0 { workers = 1 }
+            match Executor.withWorkerCounts(1, workers) {
+                Ok(pool) => {
+                    match pool.run(runMemIrBatchAsync(move jobs)) {
+                        Ok(Ok(resVec)) => { results = move resVec }
+                        _ => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        completeInprocMemIrBatch(chan.clone(), move results)
+    }
+    return 0
+}
+
 fun runInprocCompileLoop(chan: Shared<InprocRpcChannel>) -> USize {
     loop {
         let reqText = match takeInprocRequest(chan.clone()) {
@@ -898,7 +1044,9 @@ pub fun main() -> I32 {
         }
         let cChan = bridge.compileChan.clone()
         let jChan = bridge.jitChan.clone()
+        let mChan = bridge.memChan.clone()
         let compileThread = Thread.spawn(|| [move cChan] { runInprocCompileLoop(cChan) })
+        let memThread = Thread.spawn(|| [move mChan] { runInprocMemIrLoop(mChan) })
         let jitSelf = String.from(selfPath.view())
         let jitThread = Thread.spawn(|| [move jitSelf, move jChan] { runInprocJitLoop(jitSelf, jChan) })
         let code = if mode == "stdio" {
@@ -907,8 +1055,13 @@ pub fun main() -> I32 {
             runUnifiedDaemonServer(opts, Some(cloneInprocBackendBridge(bridge)), compDig.view())
         }
         closeInprocChannel(bridge.compileChan.clone())
+        closeInprocMemIrChannel(bridge.memChan.clone())
         closeInprocChannel(bridge.jitChan.clone())
         match move compileThread {
+            Ok(h) => { let _ = h.join() }
+            Err(_) => {}
+        }
+        match move memThread {
             Ok(h) => { let _ = h.join() }
             Err(_) => {}
         }
@@ -1035,17 +1188,58 @@ pub fun main() -> I32 {
         }
         let wire = encodeZMirWireBatch(batch)
         let wireLen = wire.len()
-        let out = compileZMirWireToObject(move wire, true)
-        if !out.ok || out.outputBytes.len() == 0 {
-            eprintln(out.error.view())
+        // Group A: equivalent text LLVM IR via in-memory buffer
+        var textIr = String.from("define i32 @zeno_test_abs_diff(i32 %0, i32 %1) {{\n")
+        textIr.push("bb0:\n")
+        textIr.push("  %t = icmp sgt i32 %0, %1\n")
+        textIr.push("  br i1 %t, label %bb1, label %bb2\n")
+        textIr.push("bb1:\n")
+        textIr.push("  %t1 = sub i32 %0, %1\n")
+        textIr.push("  br label %bb3\n")
+        textIr.push("bb2:\n")
+        textIr.push("  %t2 = sub i32 %1, %0\n")
+        textIr.push("  br label %bb3\n")
+        textIr.push("bb3:\n")
+        textIr.push("  %phi = phi i32 [ %t1, %bb1 ], [ %t2, %bb2 ]\n")
+        textIr.push("  ret i32 %phi\n")
+        textIr.push("}}\n")
+        let outA = compileIrBufferToBytes(textIr.asBytes(), batch.targetTriple.view(), "O0", false, true, false)
+        if !outA.ok || outA.outputBytes.len() == 0 {
+            eprintln(outA.error.view())
             return 1
         }
-        var w = JsonTextWriter.compact(192)
+        // Group B: ZMirWire binary encode -> decode -> capability precheck -> LLVM-C Builder
+        let outB = compileZMirWireToObject(move wire, true)
+        if !outB.ok || outB.outputBytes.len() == 0 {
+            eprintln(outB.error.view())
+            return 1
+        }
+        // Group C: direct in-memory SsaMirBatch -> shared LLVM-C Builder (zero wire codec!)
+        let outC = compileSsaBatchToObject(batch, true)
+        if !outC.ok || outC.outputBytes.len() == 0 {
+            eprintln(outC.error.view())
+            return 1
+        }
+        // Negative check: corrupt wire payload must fail hard, never silently succeed
+        var badWire = Buffer.withCapacity(4)
+        badWire.extendFromSlice("BAD!".asBytes())
+        let badOut = compileZMirWireToObject(move badWire, true)
+        if badOut.ok {
+            eprintln("corrupt ZMirWire payload unexpectedly succeeded")
+            return 1
+        }
+        var w = JsonTextWriter.compact(320)
         w.beginObject()
         w.putBool("ok", true)
         w.putU64("wireBytes", wireLen as U64)
-        w.putU64("objectBytes", out.outputBytes.len() as U64)
-        w.putU64("compileNs", out.compileNanos)
+        w.putU64("objectBytes", outB.outputBytes.len() as U64)
+        w.putU64("compileNs", outB.compileNanos)
+        w.putU64("groupAObjectBytes", outA.outputBytes.len() as U64)
+        w.putU64("groupACompileNs", outA.compileNanos)
+        w.putU64("groupBObjectBytes", outB.outputBytes.len() as U64)
+        w.putU64("groupBCompileNs", outB.compileNanos)
+        w.putU64("groupCObjectBytes", outC.outputBytes.len() as U64)
+        w.putU64("groupCCompileNs", outC.compileNanos)
         w.endObject()
         println(w.finish().view())
         return 0

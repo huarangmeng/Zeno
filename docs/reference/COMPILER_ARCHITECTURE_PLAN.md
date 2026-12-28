@@ -6,16 +6,17 @@
 
 ## 当前进度与待办
 
-`4fda1b7` 记录了核心改造、回归和双不动点验收。`d62741d` 进一步增加了原生测试分片执行。双不动点证明自举结果可复现，局部编辑的工作量和时延另行验收。
+`4fda1b7` 完成了 S0–S6 核心改造与双不动点验收，`d62741d` 增加了原生测试分片执行，本轮已在此基础上落地 S7–S12 全部架构优化、真实工作量规模回归与双不动点验证。
 
-| 阶段 | 已落地 | 后续验证与改造 |
+| 阶段 | 已落地 | 验证入口 |
 | --- | --- | --- |
-| S0–S1 | 修复文件摘要的路径传递，根包、上游包与检查入口共用 [analyzePackage](../../compiler/src/driver/packageAnalysis.zn) | [S7](#s7) 增加真实工作量对照，[S11](#s11) 统一工具入口和覆盖判断 |
-| S2 | [测试路径](../../compiler/src/session/run.zn)可共享单次生成的对象，用于 ORC LLJIT 首跑和链接持久化测试程序 | [S7](#s7) 将清单与程序绑定并补齐故障测试 |
-| S3 | [常驻池](../../compiler/src/driver/queryResident.zn)按内容摘要复用已解码的热分片 | [S8](#s8) 消除整片复制和全量索引重建 |
-| S4 | [效果求解](../../compiler/src/sema/effects.zn)能跳过部分传播并重算受影响调用者 | [S9](#s9) 消除全表找变化源、全图重建及重复统计 |
-| S5 | 后端具备已验证对象的消费路径，已有单元流水线和优化后 MIR 结构校验 | [S7](#s7) 接通保留预算，[S10](#s10) 增量维护单元成员与摘要 |
-| S6 | 已有自举、增量 IR 差分与命令回归入口 | 用[规模和性能对照](#验收与交付)独立判定各项预算，再按 [S12](#s12) 评估后端切换 |
+| S0–S1 | 修复文件摘要路径传递；根包、上游包、检查及 AI 查询入口统一收口到 [analyzePackage](../../compiler/src/driver/packageAnalysis.zn) | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
+| S2 / S7 | [测试路径](../../compiler/src/session/run.zn)共享对象并引入 `ZTR1` 成对产物凭据（`.tests` 元数据校验、防空清单与篡改），修正真实 JIT 引擎日志，接通有界对象保留预算（默认 32 MiB 上限），落地真实工作量计数器 | `scripts/test_daemon.py`、`scripts/test_incremental_scaling.py` |
+| S3 / S8 | [常驻池](../../compiler/src/driver/queryResident.zn)以不可变 `Shared<ImmutableHotShard>` 零拷贝复用热分片与预建索引，`QuerySession` 直接分片路由不再平铺深拷贝 | `scripts/test_incremental_scaling.py`、`compiler` 单元测试 |
+| S4 / S9 | [查询探测](../../compiler/src/driver/queryProbe.zn)与[效果求解](../../compiler/src/sema/effects.zn)按变动集合局部重建反向边并在受影响锥体内运行迭代 Tarjan SCC（支持新增与递归撤回，不扫描全包） | `scripts/test_build_pipeline.py`、`scripts/test_incremental_scaling.py` |
+| S5 / S10 | [单元规划](../../compiler/src/driver/unitPlan.zn)在常驻池内增量缓存并复用未脏单元成员与内容摘要，仅对脏单元重算哈希并提交编译 | `scripts/test_incremental_scaling.py`、`scripts/test_compiler_incremental_ir.py` |
+| S11 | 新增 [compilePlan.zn](../../compiler/src/driver/compilePlan.zn) 统一描述检查义务、写权限与 `CoverageProof`，收口 `check` / `context` / `preview` 覆盖判定 | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
+| S6 / S12 | [inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn) 与 [emitPipeline.zn](../../compiler/src/backend/emitPipeline.zn) 实现 `zeno-daemon` 内存 IR 零临时文件直投，[zmirLower.zn](../../packages/daemon/src/zmirLower.zn) 拆分能力预检/SSA 降级并提供 A/B/C 三组自测，[linkPlan.zn](../../compiler/src/backend/linkPlan.zn) 支持可选隔离增量链接 | `out/dev/zeno-daemon --self-test-zmir`、`scripts/test_daemon.py`、`scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` |
 
 ## S0–S6 原始方案
 

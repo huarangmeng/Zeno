@@ -1,10 +1,11 @@
-//! Function-level incremental query system (P1.2 + P3.3 + Sharded Binary Cache):
+//! Function-level incremental query system (+ Sharded Binary Cache):
 //! Models parseFile, resolveModule, resolveSignature, checkBody, inferEffects,
 //! instantiate, layoutOf, lowerMir, and emitCodegenUnit with stable DefId/InstanceId
 //! keys, fine-grained dependency tracking, early cutoff, and sharded two-tier
 //! (Hot/Cold) binary persistence under `<cache>/query-index/`, `<cache>/query-data/`,
 //! and `<cache>/dependency-index/`.
 
+use alloc.shared.Shared
 use std.env
 use std.fs.{canonicalize, readBytes}
 use std.time.Instant
@@ -49,7 +50,10 @@ use zeno.sema.hirImage.preparePackagedConsts
 use zeno.sema.state.SemaState
 use zeno.stableId.{Digest256, fastHash128Hex}
 use zeno.sema.imageBindings.StringIndexTable
-use zeno.driver.queryResident.ResidentQueryPool
+use zeno.driver.queryResident.{
+    ImmutableHotShard, ResidentQueryPool, buildImmutableHotShard, cloneResidentQueryPoolOpt,
+    emptyImmutableHotShard,
+}
 use zeno.driver.queryTypes.{
     CachedUnitRow,
     FunctionSummary,
@@ -145,40 +149,33 @@ fun loadShardedQueryCache(mut session: QuerySession, residentPool: Option<Reside
     session.cacheBytesRead += depStore.bytesRead
     depStore.bytesRead = 0
 
-    // Load Hot shards (`ZQH2`) with per-shard local corruption isolation; ZERO Cold shards loaded!
+    // Load Hot shards (`ZQH2`) via zero-copy `Shared<ImmutableHotShard>`:
+    // ZERO row deep-cloning, ZERO global body/inst flattening, ZERO Cold shards loaded!
     let sc = root.shardCount
-    var totalExpectedBodies: USize = 0
-    var totalExpectedInsts: USize = 0
-    for s in 0..sc {
-        if s < root.shards.len() {
-            totalExpectedBodies += root.shards.at(s).bodyCount
-            totalExpectedInsts += root.shards.at(s).instCount
-        }
-    }
-    var hotBodies = Vec::<HotBodyRow>.withCapacity(totalExpectedBodies)
-    var bodyIdx = StringIndexTable.new(totalExpectedBodies + 16)
-    var bodiesByMod = ReverseBucketMap.new(prevMods.len() + 16)
-    var hotInsts = Vec::<HotInstanceRow>.withCapacity(totalExpectedInsts)
-    var instIdx = StringIndexTable.new(totalExpectedInsts + 16)
+    let emptySh = emptyImmutableHotShard()
+    var hotShards = Vec::<Shared<ImmutableHotShard>>.withCapacity(sc)
+    var shardBodyStarts = Vec::<USize>.withCapacity(sc + 1)
+    var shardInstStarts = Vec::<USize>.withCapacity(sc + 1)
     var shardHotOk = Vec::<Bool>.withCapacity(sc)
-    var shardBodyMap = Vec::<Vec<USize>>.withCapacity(sc)
-    var shardInstMap = Vec::<Vec<USize>>.withCapacity(sc)
     var coldLoaded = Vec::<Bool>.withCapacity(sc)
     var coldSlots = Vec::<USize>.withCapacity(sc)
     var coldShards = Vec::<DecodedColdShard>.withCapacity(sc)
+    var totalBodies: USize = 0
+    var totalInsts: USize = 0
 
     for s in 0..sc {
         let entry = root.shards.at(s)
-        var bMap = Vec::<USize>.withCapacity(entry.bodyCount)
-        var iMap = Vec::<USize>.withCapacity(entry.instCount)
+        shardBodyStarts.push(totalBodies)
+        shardInstStarts.push(totalInsts)
         var ok = false
+        var chosenShard = emptySh.clone()
         if entry.bodyCount == 0 && entry.instCount == 0 {
             ok = true
         } else if entry.hotHash.len() > 0 {
-            var loadedOpt: Option<DecodedHotShard> = None
+            var loadedOpt: Option<Shared<ImmutableHotShard>> = None
             match residentPool {
                 Some(pool) => {
-                    match pool.getHotShard(entry.hotHash.view(), s) {
+                    match pool.getHotShardShared(entry.hotHash.view()) {
                         Some(cachedShard) => {
                             session.residentQueryHits += cachedShard.bodies.len() + cachedShard.instances.len()
                             loadedOpt = Some(move cachedShard)
@@ -196,46 +193,33 @@ fun loadShardedQueryCache(mut session: QuerySession, residentPool: Option<Reside
                         session.queryHotRowsDecoded += decoded.bodies.len() + decoded.instances.len()
                         session.queryHotBytesDecoded += sz
                         session.queryHotShardsDecoded += 1
+                        let immutable = buildImmutableHotShard(move decoded, sz)
                         match residentPool {
                             Some(pool) => {
-                                pool.putHotShard(entry.hotHash.view(), decoded, sz)
+                                pool.putHotShardShared(entry.hotHash.view(), immutable)
                             }
                             None => {}
                         }
-                        loadedOpt = Some(move decoded)
+                        loadedOpt = Some(move immutable)
                     }
                     None => {}
                 }
             }
             match move loadedOpt {
-                Some(decoded) => {
-                    if decoded.bodies.len() == entry.bodyCount &&
-                        decoded.instances.len() == entry.instCount {
+                Some(sh) => {
+                    if sh.bodies.len() == entry.bodyCount &&
+                        sh.instances.len() == entry.instCount {
                         ok = true
-                        for row in (move decoded.bodies).intoIter() {
-                            let gIdx = hotBodies.len()
-                            let _ = bodyIdx.insert(row.defId.view(), gIdx)
-                            let bMod = modulePathFromDefId(row.defId.view())
-                            if bMod.len() > 0 {
-                                bodiesByMod.add(bMod, gIdx)
-                            }
-                            bMap.push(gIdx)
-                            hotBodies.push(move row)
-                        }
-                        for row in (move decoded.instances).intoIter() {
-                            let gIdx = hotInsts.len()
-                            let _ = instIdx.insert(row.instanceId.view(), gIdx)
-                            iMap.push(gIdx)
-                            hotInsts.push(move row)
-                        }
+                        totalBodies += sh.bodies.len()
+                        totalInsts += sh.instances.len()
+                        chosenShard = move sh
                     }
                 }
                 None => {}
             }
         }
+        hotShards.push(move chosenShard)
         shardHotOk.push(ok)
-        shardBodyMap.push(move bMap)
-        shardInstMap.push(move iMap)
         coldLoaded.push(false)
         coldSlots.push(noIdx)
         coldShards.push(DecodedColdShard {
@@ -243,17 +227,18 @@ fun loadShardedQueryCache(mut session: QuerySession, residentPool: Option<Reside
             instances: Vec::<ColdInstanceRow>.withCapacity(0),
         })
     }
+    shardBodyStarts.push(totalBodies)
+    shardInstStarts.push(totalInsts)
 
-    session.hotBodies = move hotBodies
-    session.cachedBodyIndex = move bodyIdx
-    session.hotInsts = move hotInsts
-    session.cachedInstIndex = move instIdx
+    session.hotShards = move hotShards
+    session.shardBodyStarts = move shardBodyStarts
+    session.shardInstStarts = move shardInstStarts
+    session.hotBodyCount = totalBodies
+    session.hotInstCount = totalInsts
     session.cachedUnitRows = move units
     session.prevShardCount = sc
     session.prevShardDirs = move root.shards
     session.prevShardHotOk = move shardHotOk
-    session.shardBodyRowMap = move shardBodyMap
-    session.shardInstRowMap = move shardInstMap
     session.coldShardsLoaded = move coldLoaded
     session.coldImageSlots = move coldSlots
     session.coldImages = Vec::<IndexedColdShard>.empty()
@@ -264,12 +249,11 @@ fun loadShardedQueryCache(mut session: QuerySession, residentPool: Option<Reside
     session.prevDeclIndex = move prevDeclIdx
     session.layoutTypeDeps = move layoutTypeDeps
     session.layoutTypeKeys = move layoutTypeKeys
-    session.bodiesByModule = move bodiesByMod
     session.depStore = move depStore
     session.prevIndexLoaded = true
     session.prevRootIndexDigest = move rootDigest
     session.prevDepDirHash = move root.depDirHash
-    session.queriesLoaded = session.hotBodies.len() + session.hotInsts.len() +
+    session.queriesLoaded = session.hotBodyCount + session.hotInstCount +
         session.cachedUnitRows.len()
     session.queryLoadNanos = loadStart.elapsed().nanos
 }
@@ -461,6 +445,8 @@ pub fun beginQuerySessionInCacheWithDigest(
         queryHotBytesDecoded: 0,
         queryHotShardsDecoded: 0,
         residentQueryHits: 0,
+        queryRowsCloned: 0,
+        callEdgesRebound: 0,
         queryEffectRowsVisited: 0,
         queryColdRowsDecoded: 0,
         queryColdRowsIndexed: 0,
@@ -504,18 +490,17 @@ pub fun beginQuerySessionInCacheWithDigest(
         monoSummaries: Vec::<Option<InstanceSummary>>.withCapacity(0),
         monoSummaryTried: Vec::<Bool>.withCapacity(0),
         monoTransitiveCache: Vec::<Option<MonoTransitiveEntry>>.withCapacity(0),
-        hotBodies: Vec::<HotBodyRow>.withCapacity(0),
-        cachedBodyIndex: StringIndexTable.new(0),
-        hotInsts: Vec::<HotInstanceRow>.withCapacity(0),
-        cachedInstIndex: StringIndexTable.new(0),
+        hotShards: Vec::<Shared<ImmutableHotShard>>.withCapacity(0),
+        shardBodyStarts: Vec::<USize>.withCapacity(0),
+        shardInstStarts: Vec::<USize>.withCapacity(0),
+        hotBodyCount: 0,
+        hotInstCount: 0,
         cachedBodyValid: Vec::<Bool>.withCapacity(0),
         cachedInstValid: Vec::<Bool>.withCapacity(0),
         cachedUnitRows: Vec::<CachedUnitRow>.withCapacity(0),
         prevShardCount: 0,
         prevShardDirs: Vec::<QueryShardDirEntry>.withCapacity(0),
         prevShardHotOk: Vec::<Bool>.withCapacity(0),
-        shardBodyRowMap: Vec::<Vec<USize>>.withCapacity(0),
-        shardInstRowMap: Vec::<Vec<USize>>.withCapacity(0),
         coldShardsLoaded: Vec::<Bool>.withCapacity(0),
         coldImageSlots: Vec::<USize>.empty(),
         coldImages: Vec::<IndexedColdShard>.empty(),
@@ -526,7 +511,6 @@ pub fun beginQuerySessionInCacheWithDigest(
         prevDeclIndex: StringIndexTable.new(0),
         layoutTypeDeps: ReverseBucketMap.new(0),
         layoutTypeKeys: Vec::<String>.withCapacity(0),
-        bodiesByModule: ReverseBucketMap.new(0),
         depStore: move depStoreEmpty,
         prevIndexLoaded: false,
         prevRootIndexDigest: String.empty(),
@@ -535,6 +519,7 @@ pub fun beginQuerySessionInCacheWithDigest(
         prevInferredEffects: Vec::<HirEffectBits>.withCapacity(0),
         hasPrevEffects: Vec::<Bool>.withCapacity(0),
         upstreamPkgInterfaceFps: move upstreamPkgInterfaceFps,
+        residentPool: cloneResidentQueryPoolOpt(options.residentQueryPool),
     }
     if session.active && restoreFacts {
         loadShardedQueryCache(mut session, options.residentQueryPool)

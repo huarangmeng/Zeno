@@ -1588,10 +1588,11 @@ def sharded_cache_corruption_isolation(zeno, root):
     assert len(hot_shards) >= 2 and len(cold_shards) >= 2, (len(hot_shards), len(cold_shards))
     assert len(fi_shards) >= 2 and len(ms_shards) >= 2, (len(fi_shards), len(ms_shards))
 
-    # 2. Corrupt 1 Hot query shard (+ clear check snapshot so query-data is actually loaded).
+    # 2. Corrupt 1 Hot query shard (+ clear check snapshot + restart daemon so disk shard is read).
     for snap in (q_cache / "snapshots").glob("c_*.zsnap"):
         snap.unlink()
     hot_shards[0].write_bytes(b"corrupted hot shard")
+    run([zeno, "daemon", "stop", pkg, "--cache-dir", cache])
     s_hot_corrupt = run_check()
     assert s_hot_corrupt["functions_reused"] > 200, s_hot_corrupt
     assert s_hot_corrupt["functions_checked"] > 0, s_hot_corrupt
@@ -2767,7 +2768,7 @@ def s4_incremental_scc_effect_addition_and_revocation(zeno, root):
         "    if n <= 0 {\n"
         "        var v = Vec::<I32>.withCapacity(4)\n"
         "        v.push(1)\n"
-        "        return v.len() as I32\n"
+        "        return v.at(0)\n"
         "    }\n"
         "    return a(n - 1)\n"
         "}\n"
@@ -2788,6 +2789,101 @@ def s4_incremental_scc_effect_addition_and_revocation(zeno, root):
         "}\n"
     )
     run([zeno, "check", pkg, "--cache-dir", cache])
+
+    # 4. S9.2 published non-empty effect revocation: publish `b` WITH Alloc (without @NoAlloc
+    #    on caller), confirm caller inherits Alloc in Zeno.api, then revoke Alloc from `b` and
+    #    confirm Alloc disappears from both cycle and caller!
+    caller_zn.write_text(
+        "use s4scc.cycle.a\n"
+        "pub fun entry() -> I32 { return a(3) }\n"
+    )
+    cycle_zn.write_text(
+        "use alloc.vec.Vec\n"
+        "pub fun a(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return b(n - 1)\n"
+        "}\n"
+        "pub fun b(n: I32) -> I32 {\n"
+        "    if n <= 0 {\n"
+        "        var v = Vec::<I32>.withCapacity(4)\n"
+        "        v.push(1)\n"
+        "        return v.at(0)\n"
+        "    }\n"
+        "    return a(n - 1)\n"
+        "}\n"
+    )
+    run([zeno, "api", pkg, "--update", "--cache-dir", cache])
+    api_alloc = (pkg / "Zeno.api").read_text()
+    assert "Alloc" in api_alloc, api_alloc
+    cycle_zn.write_text(
+        "use alloc.vec.Vec\n"
+        "pub fun a(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 1 }\n"
+        "    return b(n - 1)\n"
+        "}\n"
+        "pub fun b(n: I32) -> I32 {\n"
+        "    if n <= 0 { return 4 }\n"
+        "    return a(n - 1)\n"
+        "}\n"
+    )
+    run([zeno, "api", pkg, "--update", "--cache-dir", cache])
+    api_clean = (pkg / "Zeno.api").read_text()
+    assert "Alloc" not in api_clean, api_clean
+
+
+def s9_slot_shift_and_s11_cross_command_coverage(zeno: Path, root: Path):
+    """S9.1 shard slot-shift reverse-edge preservation + S11 context->check unreachable error."""
+    pkg = root / "s9s11"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "s9s11"\nversion = "0.1.0"\nkind = "application"\n\n'
+        '[dependencies]\ncore = "builtin"\n'
+    )
+    (pkg / "src/defs.zn").write_text(
+        "pub fun aaaKeep() -> I32 { return 1 }\n"
+        "pub fun targetFn() -> I32 { return 10 }\n"
+        "pub fun zzzDrop() -> I32 { return 2 }\n"
+    )
+    (pkg / "src/main.zn").write_text(
+        "use s9s11.defs.targetFn\n"
+        "pub fun main() -> I32 { return targetFn() }\n"
+        "fun unreachableHelper() -> I32 { return 5 }\n"
+    )
+    cache = (root / "s9s11_cache").resolve()
+    run([zeno, "check", pkg, "--cache-dir", cache])
+
+    # S9.1: Insert a new decl before `targetFn`, delete adjacent `zzzDrop` -> shifts shard slots!
+    (pkg / "src/defs.zn").write_text(
+        "pub fun aaaInserted() -> I32 { return 0 }\n"
+        "pub fun aaaKeep() -> I32 { return 1 }\n"
+        "pub fun targetFn() -> I32 { return 10 }\n"
+    )
+    run([zeno, "check", pkg, "--cache-dir", cache])
+    # Now change `targetFn`'s signature -> reverse dep MUST still hit `main` after slot shift!
+    (pkg / "src/defs.zn").write_text(
+        "pub fun aaaInserted() -> I32 { return 0 }\n"
+        "pub fun aaaKeep() -> I32 { return 1 }\n"
+        "pub fun targetFn(x: I32) -> I32 { return x }\n"
+    )
+    r_sig = run([zeno, "check", pkg, "--cache-dir", cache], expected=1)
+    assert "targetFn" in r_sig.stderr or "argument" in r_sig.stderr, r_sig.stderr
+
+    # Restore valid signature, then introduce an error in unreachableHelper and run `context` -> `check`!
+    (pkg / "src/defs.zn").write_text(
+        "pub fun aaaInserted() -> I32 { return 0 }\n"
+        "pub fun aaaKeep() -> I32 { return 1 }\n"
+        "pub fun targetFn() -> I32 { return 10 }\n"
+    )
+    (pkg / "src/main.zn").write_text(
+        "use s9s11.defs.targetFn\n"
+        "pub fun main() -> I32 { return targetFn() }\n"
+        'fun unreachableHelper() -> I32 { return "bad" }\n'
+    )
+    # S11: `context` query on `main` (read-only) must NOT allow subsequent `check` to miss unreachable error!
+    ctx_res = run([zeno, "context", pkg, "--function", "s9s11.main.main", "--cache-dir", cache])
+    assert "s9s11.main.main" in ctx_res.stdout, ctx_res.stdout
+    r_chk = run([zeno, "check", pkg, "--cache-dir", cache], expected=1)
+    assert "type" in r_chk.stderr or "mismatch" in r_chk.stderr or "E0301" in r_chk.stderr, r_chk.stderr
 
 
 def main():
@@ -2810,6 +2906,7 @@ def main():
         separate_package_artifact_corruption_fallback,
         s0_cache_boundary_and_continuous_edit_recovery,
         s4_incremental_scc_effect_addition_and_revocation,
+        s9_slot_shift_and_s11_cross_command_coverage,
         release_o3_thinlto_runtime_bitcode,
         function_cache,
         check_build_bridge,

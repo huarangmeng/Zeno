@@ -4,6 +4,7 @@ use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use std.io.println
 use std.fs.{FileKind, createDirAll, readDir, readToString, removeDirAll, writeText}
 use std.process.Command
+use std.temp.TempDir
 use zeno.behavior.{
     BehaviorDifferential,
     BehaviorProbe,
@@ -20,6 +21,7 @@ use zeno.behavior.model.{
 use zeno.cli.options.{
     CliOptions,
     DiagnosticFormat,
+    defaultCliOptions,
     readTextFile,
 }
 use zeno.diag.{
@@ -28,23 +30,27 @@ use zeno.diag.{
     FileTable,
     Severity,
 }
-use zeno.driver.packagePlan.injectUpstreamArtifactEffects
+use zeno.cache.packageArtifact.clonePackageArtifact
+use zeno.driver.packageAnalysis.{
+    PackageRole,
+    analyzePackage,
+    defaultPackageAnalysisRequest,
+}
 use zeno.hir.{
     PublicApiSummary,
     ResolvedPackage,
     SemaOptions,
     SemaResult,
     SourceOverlay,
+    defaultResolveRequest,
 }
 use zeno.manifest.TargetProfile
 use zeno.packageArtifactTypes.PackageArtifact
 use zeno.resolve.loader.overlayTextFor
 use zeno.scheduler.BuildScheduler
 use zeno.session.snapshot.{isSingleSourceFile, projectRootDir}
-use zeno.sema.prepareDeclarations
 use zeno.sema.canonicalSummary.buildNamedPublicApiSummary
-use zeno.sema.finalize.{finalizeState, packageSemaResult}
-use zeno.sema.parallelCheck.lowerPendingBodiesWithScheduler
+use zeno.sema.finalize.packageSemaResult
 use zeno.sema.contractParse.ContractCompatFinding
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.cli.previewDiff.{
@@ -553,9 +559,24 @@ pub fun runAffectedTests(
         }
         return true
     }
-    var workspace = String.from("out/preview-tmp/")
-    workspace.push(candidateSnapshotId)
-    let _ = removeDirAll(workspace.view())
+    let _ = createDirAll("out/preview-tmp")
+    var prefix = String.from("pv-")
+    if candidateSnapshotId.len() > 16 {
+        prefix.push(candidateSnapshotId.slice(0, 16))
+    } else {
+        prefix.push(candidateSnapshotId)
+    }
+    let workspaceGuard = match TempDir.createIn("out/preview-tmp", prefix.view()) {
+        Ok(td) => move td
+        Err(_) => {
+            for i in 0..impact.tests.len() {
+                impact.tests.atMut(i).status = String.from("not_run")
+                impact.tests.atMut(i).reason.push("; cannot allocate isolated candidate workspace")
+            }
+            return true
+        }
+    }
+    let workspace = String.from(workspaceGuard.path())
     let rootDir = projectRootDir(options)
     var treeRoot = String.from(workspace.view())
     treeRoot.push("/pkg")
@@ -800,10 +821,31 @@ pub fun runDifferentialProbes(
         }
         return move output
     }
-    var workspace = String.from("out/preview-tmp/")
-    workspace.push(candidateSnapshotId)
-    workspace.push("-diff")
-    let _ = removeDirAll(workspace.view())
+    let _ = createDirAll("out/preview-tmp")
+    var diffPrefix = String.from("pvd-")
+    if candidateSnapshotId.len() > 16 {
+        diffPrefix.push(candidateSnapshotId.slice(0, 16))
+    } else {
+        diffPrefix.push(candidateSnapshotId)
+    }
+    let workspaceGuard = match TempDir.createIn("out/preview-tmp", diffPrefix.view()) {
+        Ok(td) => move td
+        Err(_) => {
+            for i in 0..probes.len() {
+                let probe = probes.at(i)
+                output.results.push(BehaviorProbeResult {
+                    function: String.from(probe.function.view()),
+                    exampleName: String.from(probe.exampleName.view()),
+                    modulePath: String.from(probe.modulePath.view()),
+                    inputCount: probe.inputCalls.len(),
+                    status: String.from("not_run"),
+                    detail: String.from("cannot allocate isolated differential workspace"),
+                })
+            }
+            return move output
+        }
+    }
+    let workspace = String.from(workspaceGuard.path())
     let rootDir = projectRootDir(options)
     var treeRoot = String.from(workspace.view())
     treeRoot.push("/pkg")
@@ -1056,12 +1098,25 @@ pub fun runPreviewSema(
     preloadedArtifacts: Vec<PackageArtifact>,
     compareLocalDeps: Bool, mut dependencyApi: PublicApiSummary,
 ) -> SemaResult {
-    var state = prepareDeclarations(mut package, options)
-    if preloadedArtifacts.len() > 0 {
-        let _ = injectUpstreamArtifactEffects(mut state, package, preloadedArtifacts)
+    var resolveReq = defaultResolveRequest("", false)
+    resolveReq.preloadedArtifacts = Vec::<PackageArtifact>.withCapacity(preloadedArtifacts.len())
+    for ai in 0..preloadedArtifacts.len() {
+        resolveReq.preloadedArtifacts.push(clonePackageArtifact(preloadedArtifacts.at(ai)))
     }
-    lowerPendingBodiesWithScheduler(mut state, mut package, scheduler)
-    let summary = finalizeState(mut state, mut package, options)
+    var analysisReq = defaultPackageAnalysisRequest(.ReadOnlyQuery)
+    analysisReq.enableQueryReuse = false
+    let cliOpts = defaultCliOptions()
+    var semaOpts = options
+    var analysis = analyzePackage(
+        scheduler,
+        cliOpts,
+        resolveReq,
+        mut package,
+        mut semaOpts,
+        move analysisReq,
+    )
+    var state = move analysis.state
+    let summary = move analysis.summary
     if compareLocalDeps {
         var seen = Vec::<String>.withCapacity(4)
         for i in 0..package.modules.len() {

@@ -1,10 +1,12 @@
 //! Data structures, fingerprint helpers, and deterministic sorting for the incremental query engine.
 
+use alloc.shared.Shared
 use core.traits.Ordering
 use zeno.ast.Visibility
-use zeno.cache.store.cachedToolContentDigestOr
+use zeno.cache.store.{cachedToolContentDigestOr, shardBucketForKey}
 use zeno.cli.options.CliOptions
-use zeno.driver.depIndex.ReverseBucketMap
+use zeno.driver.depIndex.{ReverseBucketMap, modulePathFromDefId}
+use zeno.driver.queryResident.{ImmutableHotShard, ResidentQueryPool}
 use zeno.driver.depStore.{
     ShardedDepIndex,
     emptyShardedDepIndex,
@@ -227,6 +229,7 @@ pub struct StagedQueryPublishJob {
     pub rootDecls: Vec<RootDeclSnapshot>
     pub rootEdges: Vec<RootTypeEdge>
     pub rootUnits: Vec<RootUnitRow>
+    pub residentPool: Option<ResidentQueryPool>
 }
 
 pub struct ExecutedQueryPublish {
@@ -262,6 +265,7 @@ pub fun emptyStagedQueryPublishJob() -> StagedQueryPublishJob {
         rootDecls: Vec::<RootDeclSnapshot>.withCapacity(0),
         rootEdges: Vec::<RootTypeEdge>.withCapacity(0),
         rootUnits: Vec::<RootUnitRow>.withCapacity(0),
+        residentPool: None,
     }
 }
 
@@ -280,6 +284,8 @@ pub struct QuerySession {
     pub queryHotBytesDecoded: USize
     pub queryHotShardsDecoded: USize
     pub residentQueryHits: USize
+    pub queryRowsCloned: USize
+    pub callEdgesRebound: USize
     pub queryEffectRowsVisited: USize
     pub queryColdRowsDecoded: USize
     pub queryColdRowsIndexed: USize
@@ -324,19 +330,18 @@ pub struct QuerySession {
     pub monoSummaries: Vec<Option<InstanceSummary>>
     pub monoSummaryTried: Vec<Bool>
     pub monoTransitiveCache: Vec<Option<MonoTransitiveEntry>>
-    // Two-tier sharded query cache state (Hot loaded eagerly; Cold & DepIndex loaded lazily).
-    pub hotBodies: Vec<HotBodyRow>
-    pub cachedBodyIndex: StringIndexTable
-    pub hotInsts: Vec<HotInstanceRow>
-    pub cachedInstIndex: StringIndexTable
+    // Two-tier sharded query cache state (zero-copy Shared<ImmutableHotShard>, no flattening).
+    pub hotShards: Vec<Shared<ImmutableHotShard>>
+    pub shardBodyStarts: Vec<USize>
+    pub shardInstStarts: Vec<USize>
+    pub hotBodyCount: USize
+    pub hotInstCount: USize
     pub cachedBodyValid: Vec<Bool>
     pub cachedInstValid: Vec<Bool>
     pub cachedUnitRows: Vec<CachedUnitRow>
     pub prevShardCount: USize
     pub prevShardDirs: Vec<QueryShardDirEntry>
     pub prevShardHotOk: Vec<Bool>
-    pub shardBodyRowMap: Vec<Vec<USize>>
-    pub shardInstRowMap: Vec<Vec<USize>>
     pub coldShardsLoaded: Vec<Bool>
     pub coldImageSlots: Vec<USize>
     pub coldImages: Vec<IndexedColdShard>
@@ -347,7 +352,6 @@ pub struct QuerySession {
     pub prevDeclIndex: StringIndexTable
     pub layoutTypeDeps: ReverseBucketMap
     pub layoutTypeKeys: Vec<String>
-    pub bodiesByModule: ReverseBucketMap
     pub depStore: ShardedDepIndex
     pub prevIndexLoaded: Bool
     pub prevRootIndexDigest: String
@@ -356,6 +360,150 @@ pub struct QuerySession {
     pub prevInferredEffects: Vec<HirEffectBits>
     pub hasPrevEffects: Vec<Bool>
     pub upstreamPkgInterfaceFps: StringValueTable
+    pub residentPool: Option<ResidentQueryPool>
+}
+
+fun findShardForGlobalRow(starts: Vec<USize>, rowIdx: USize) -> USize {
+    let sc = if starts.len() > 0 { starts.len() - 1 } else { 0 }
+    if sc == 0 {
+        return 0
+    }
+    var lo: USize = 0
+    var hi: USize = sc
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts.at(mid) <= rowIdx {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+impl QuerySession {
+    pub fun hotBodyLen(self) -> USize {
+        return self.hotBodyCount
+    }
+
+    pub fun hotInstLen(self) -> USize {
+        return self.hotInstCount
+    }
+
+    pub fun hotBodyShardOf(self, rowIdx: USize) -> USize {
+        return findShardForGlobalRow(self.shardBodyStarts, rowIdx)
+    }
+
+    pub fun hotInstShardOf(self, rowIdx: USize) -> USize {
+        return findShardForGlobalRow(self.shardInstStarts, rowIdx)
+    }
+
+    pub fun hotBodySlotOf(self, rowIdx: USize) -> USize {
+        let sid = self.hotBodyShardOf(rowIdx)
+        return rowIdx - self.shardBodyStarts.at(sid)
+    }
+
+    pub fun hotInstSlotOf(self, rowIdx: USize) -> USize {
+        let sid = self.hotInstShardOf(rowIdx)
+        return rowIdx - self.shardInstStarts.at(sid)
+    }
+
+    pub fun hotBodyRowIndex(self, sid: USize, localSlot: USize) -> USize {
+        if sid + 1 >= self.shardBodyStarts.len() {
+            return noIdx
+        }
+        let start = self.shardBodyStarts.at(sid)
+        let end = self.shardBodyStarts.at(sid + 1)
+        if localSlot >= end - start {
+            return noIdx
+        }
+        return start + localSlot
+    }
+
+    pub fun hotInstRowIndex(self, sid: USize, localSlot: USize) -> USize {
+        if sid + 1 >= self.shardInstStarts.len() {
+            return noIdx
+        }
+        let start = self.shardInstStarts.at(sid)
+        let end = self.shardInstStarts.at(sid + 1)
+        if localSlot >= end - start {
+            return noIdx
+        }
+        return start + localSlot
+    }
+
+    pub fun hotBodyAt(self, rowIdx: USize) -> HotBodyRow from self {
+        let sid = findShardForGlobalRow(self.shardBodyStarts, rowIdx)
+        let slot = rowIdx - self.shardBodyStarts.at(sid)
+        return self.hotShards.at(sid).bodies.at(slot)
+    }
+
+    pub fun hotInstAt(self, rowIdx: USize) -> HotInstanceRow from self {
+        let sid = findShardForGlobalRow(self.shardInstStarts, rowIdx)
+        let slot = rowIdx - self.shardInstStarts.at(sid)
+        return self.hotShards.at(sid).instances.at(slot)
+    }
+
+    /// O(1) shard-routed lookup for a cached hot body row by `defId` (zero global index rebuild).
+    pub fun findHotBodyRow(self, defId: Text) -> USize {
+        if defId.len() == 0 || self.prevShardCount == 0 || self.hotShards.len() == 0 {
+            return noIdx
+        }
+        let modPath = modulePathFromDefId(defId)
+        let sid = shardBucketForKey(modPath, self.prevShardCount)
+        if sid < self.hotShards.len() {
+            let slot = self.hotShards.at(sid).bodyIndex.get(defId)
+            if slot != noIdx {
+                return self.shardBodyStarts.at(sid) + slot
+            }
+        }
+        return noIdx
+    }
+
+    /// O(1) shard-routed lookup for a cached hot instance row by `instanceId`.
+    pub fun findHotInstRow(self, instanceId: Text) -> USize {
+        if instanceId.len() == 0 || self.prevShardCount == 0 || self.hotShards.len() == 0 {
+            return noIdx
+        }
+        let modPath = modulePathFromDefId(instanceId)
+        let sid = shardBucketForKey(modPath, self.prevShardCount)
+        if sid < self.hotShards.len() {
+            let slot = self.hotShards.at(sid).instIndex.get(instanceId)
+            if slot != noIdx {
+                return self.shardInstStarts.at(sid) + slot
+            }
+        }
+        // Fallback across remaining shards only if instanceId prefix did not carry base module.
+        for s in 0..self.hotShards.len() {
+            if s == sid {
+                continue
+            }
+            let slot = self.hotShards.at(s).instIndex.get(instanceId)
+            if slot != noIdx {
+                return self.shardInstStarts.at(s) + slot
+            }
+        }
+        return noIdx
+    }
+
+    /// Appends global hot body row indices belonging to `modulePath` by inspecting ONLY
+    /// the single shard assigned to `modulePath` (never flattens `bodiesByModule`).
+    pub fun appendHotBodyRowsForModule(self, modulePath: Text, mut out: Vec<USize>) {
+        if modulePath.len() == 0 || self.prevShardCount == 0 || self.hotShards.len() == 0 {
+            return
+        }
+        let sid = shardBucketForKey(modulePath, self.prevShardCount)
+        if sid >= self.hotShards.len() {
+            return
+        }
+        let start = self.shardBodyStarts.at(sid)
+        let bodies = self.hotShards.at(sid).bodies
+        for slot in 0..bodies.len() {
+            if modulePathFromDefId(bodies.at(slot).defId.view()) == modulePath {
+                out.push(start + slot)
+            }
+        }
+    }
 }
 
 pub fun hash128(text: Text) -> String {
@@ -976,7 +1124,7 @@ pub fun expandTransitiveLayoutDeclKeys(
 }
 
 pub fun enqueueBodyReaderRefs(
-    shardBodyRowMap: Vec<Vec<USize>>,
+    shardBodyStarts: Vec<USize>,
     refs: Vec<U64>,
     bodyCount: USize,
     mut flags: Vec<Bool>,
@@ -986,18 +1134,22 @@ pub fun enqueueBodyReaderRefs(
         let r = refs.at(i)
         let sid = readerShardId(r)
         let slot = readerLocalSlot(r)
-        if sid < shardBodyRowMap.len() && slot < shardBodyRowMap.at(sid).len() {
-            let idx = shardBodyRowMap.at(sid).at(slot)
-            if idx < bodyCount && !flags.at(idx) {
-                let _ = flags.replaceAt(idx, true)
-                queue.push(idx)
+        if sid + 1 < shardBodyStarts.len() {
+            let start = shardBodyStarts.at(sid)
+            let end = shardBodyStarts.at(sid + 1)
+            if slot < end - start {
+                let idx = start + slot
+                if idx < bodyCount && !flags.at(idx) {
+                    let _ = flags.replaceAt(idx, true)
+                    queue.push(idx)
+                }
             }
         }
     }
 }
 
 pub fun enqueueInstReaderRefs(
-    shardInstRowMap: Vec<Vec<USize>>,
+    shardInstStarts: Vec<USize>,
     refs: Vec<U64>,
     instCount: USize,
     mut flags: Vec<Bool>,
@@ -1007,11 +1159,15 @@ pub fun enqueueInstReaderRefs(
         let r = refs.at(i)
         let sid = readerShardId(r)
         let slot = readerLocalSlot(r)
-        if sid < shardInstRowMap.len() && slot < shardInstRowMap.at(sid).len() {
-            let idx = shardInstRowMap.at(sid).at(slot)
-            if idx < instCount && !flags.at(idx) {
-                let _ = flags.replaceAt(idx, true)
-                queue.push(idx)
+        if sid + 1 < shardInstStarts.len() {
+            let start = shardInstStarts.at(sid)
+            let end = shardInstStarts.at(sid + 1)
+            if slot < end - start {
+                let idx = start + slot
+                if idx < instCount && !flags.at(idx) {
+                    let _ = flags.replaceAt(idx, true)
+                    queue.push(idx)
+                }
             }
         }
     }
@@ -1221,7 +1377,7 @@ pub fun computeConstHash(package: ResolvedPackage, state: SemaState, declId: Hir
     d.updateU64(visibilityCode(decl.visibility))
     updateDigestCanonicalType(mut d, state.hir, decl.targetType)
     // Prefer evaluated constant value so rewriting an expression with identical result
-    // stops downstream invalidation (P3.3 constant early cutoff).
+    // stops downstream invalidation (constant early cutoff).
     if decl.kind == HirDeclKind.Const && decl.initExpr != noHirExpr {
         match tryEvalConstHirExpr(state.hir, decl.initExpr, 0) {
             Some(evalVal) => {

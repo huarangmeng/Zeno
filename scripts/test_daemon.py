@@ -109,8 +109,18 @@ def test_1_daemon_probe_and_zmir(daemon_bin: Path, env: dict[str, str]) -> None:
 
     zmir, _ = run_cmd([str(daemon_bin), "--self-test-zmir"], env=env, check=True)
     zinfo = json.loads(zmir.stdout.strip())
-    assert zinfo["ok"] is True and zinfo["objectBytes"] > 0, zinfo
-    print(f"  PASS: {info['engine']} ({info['defaultTriple']}), ZMW1 {zinfo['wireBytes']}B -> {zinfo['objectBytes']}B obj")
+    assert (
+        zinfo["ok"] is True
+        and zinfo["objectBytes"] > 0
+        and zinfo["groupAObjectBytes"] > 0
+        and zinfo["groupBObjectBytes"] > 0
+        and zinfo["groupCObjectBytes"] > 0
+    ), zinfo
+    print(
+        f"  PASS: {info['engine']} ({info['defaultTriple']}), "
+        f"A={zinfo['groupAObjectBytes']}B B(ZMW1 {zinfo['wireBytes']}B)={zinfo['groupBObjectBytes']}B "
+        f"C={zinfo['groupCObjectBytes']}B"
+    )
 
 
 def test_2_single_instance_multi_workspace_and_dylib(zeno: Path, daemon_bin: Path, tmp: Path) -> None:
@@ -186,26 +196,75 @@ def test_3_mcjit_tests_and_panic_isolation(zeno: Path, daemon_bin: Path, tmp: Pa
     cache = tmp / "cache_jit"
     try:
         rj, dt_j = run_cmd([str(zeno), "test", str(app), "--explain-rebuild", "--cache-dir", str(cache)], env=env, check=True)
-        assert "zeno test-jit engine=libllvm-mcjit" in rj.stderr and "2 passed; 0 failed" in rj.stdout, (rj.stdout, rj.stderr)
+        assert ("zeno test-jit engine=libllvm-orc-obj" in rj.stderr or "zeno test-jit engine=libllvm-mcjit" in rj.stderr) and "2 passed; 0 failed" in rj.stdout, (rj.stdout, rj.stderr)
 
-        # S2: Exact repeat run must hit `test-hit` with 0 parse/check/compile/link while executing tests!
+        # S2 + S7.1: Exact repeat run must hit `test-hit` with 0 parse/check/compile/link while executing ALL 2 tests!
         stats_hit = tmp / "test_hit_stats.json"
         env_hit = dict(env, ZENO_STATS_JSON=str(stats_hit))
         rhit, _ = run_cmd([str(zeno), "test", str(app), "--cache-dir", str(cache)], env=env_hit, check=True)
         assert "2 passed; 0 failed" in rhit.stdout, rhit.stdout
         sh = json.loads(stats_hit.read_text(encoding="utf-8"))
-        assert sh["cache_hit_kind"] == "test-hit" and sh["files_parsed"] == 0 and sh["functions_checked"] == 0 and sh["objects_compiled"] == 0 and sh["link_time"] == 0, sh
+        assert (
+            sh["cache_hit_kind"] == "test-hit"
+            and sh["files_parsed"] == 0
+            and sh["functions_checked"] == 0
+            and sh["objects_compiled"] == 0
+            and sh["link_time"] == 0
+            and sh["tests_executed"] == 2
+        ), sh
+
+        # S7.1 fault matrix: empty .tests, truncated .tests, swapped order, missing .ztr must NEVER silently skip tests!
+        test_dir = cache / "build" / "test"
+        meta_files = list(test_dir.glob("*.harness.tests"))
+        assert len(meta_files) == 1, meta_files
+        meta_p = meta_files[0]
+        orig_meta = meta_p.read_text(encoding="utf-8")
+        # (a) empty .tests -> must rebuild & run both tests (never report 0 passed!)
+        meta_p.write_text("", encoding="utf-8")
+        r_empty, _ = run_cmd([str(zeno), "test", str(app), "--cache-dir", str(cache)], env=env_hit, check=True)
+        assert "2 passed; 0 failed" in r_empty.stdout, r_empty.stdout
+        assert json.loads(stats_hit.read_text(encoding="utf-8"))["tests_executed"] == 2
+        # (b) truncated .tests (only 1 of 2 valid lines!) -> ZTR1 digest/count catches it!
+        first_line = orig_meta.splitlines()[0] + "\n"
+        meta_p.write_text(first_line, encoding="utf-8")
+        r_trunc, _ = run_cmd([str(zeno), "test", str(app), "--cache-dir", str(cache)], env=env_hit, check=True)
+        assert "2 passed; 0 failed" in r_trunc.stdout, r_trunc.stdout
+        # (c) swapped order in .tests -> ZTR1 digest + ordering check catches it!
+        lines_meta = orig_meta.splitlines()
+        meta_p.write_text("\n".join(reversed(lines_meta)) + "\n", encoding="utf-8")
+        r_swap, _ = run_cmd([str(zeno), "test", str(app), "--cache-dir", str(cache)], env=env_hit, check=True)
+        assert "2 passed; 0 failed" in r_swap.stdout, r_swap.stdout
 
         rf, _ = run_cmd([str(zeno), "test", str(app), "--filter", "testSecond", "--cache-dir", str(cache)], env=env, check=True)
         assert "1 passed; 0 failed" in rf.stdout, rf.stdout
 
-        # S2: Exact repeat of filtered run also hits `test-hit` cleanly (independent selection harness)
+        # S2 + S7.1: Exact repeat of filtered run also hits `test-hit` cleanly (independent selection harness)
         stats_fhit = tmp / "test_fhit_stats.json"
         env_fhit = dict(env, ZENO_STATS_JSON=str(stats_fhit))
         rfhit, _ = run_cmd([str(zeno), "test", str(app), "--filter", "testSecond", "--cache-dir", str(cache)], env=env_fhit, check=True)
         assert "1 passed; 0 failed" in rfhit.stdout, rfhit.stdout
         sfh = json.loads(stats_fhit.read_text(encoding="utf-8"))
-        assert sfh["cache_hit_kind"] == "test-hit" and sfh["files_parsed"] == 0 and sfh["objects_compiled"] == 0, sfh
+        assert sfh["cache_hit_kind"] == "test-hit" and sfh["files_parsed"] == 0 and sfh["objects_compiled"] == 0 and sfh["tests_executed"] == 1, sfh
+
+        # S7.1 parallel shard parity: 17 tests across --jobs 1 vs --jobs 8 with first & last failures
+        shard_pkg = tmp / "shard_pkg"
+        (shard_pkg / "src").mkdir(parents=True)
+        (shard_pkg / "Zeno.toml").write_text(
+            '[package]\nname = "shardPkg"\nversion = "0.1.0"\nkind = "library"\n'
+            '[dependencies]\ncore = "builtin"\nstd = "builtin"\n',
+            encoding="utf-8",
+        )
+        t_lines = []
+        for ti in range(17):
+            cond = "1 == 2" if ti in (0, 16) else f"{ti} == {ti}"
+            t_lines.append(f"example t{ti:02d} {{\n    expect {cond}\n}}\n")
+        (shard_pkg / "src" / "lib.zn").write_text("\n".join(t_lines), encoding="utf-8")
+        shard_cache = tmp / "shard_cache"
+        r_s1, _ = run_cmd([str(zeno), "test", str(shard_pkg), "--jobs", "1", "--cache-dir", str(shard_cache)], env=env)
+        assert r_s1.returncode == 1 and "15 passed; 2 failed" in r_s1.stdout, r_s1.stdout
+        r_s8, _ = run_cmd([str(zeno), "test", str(shard_pkg), "--jobs", "8", "--cache-dir", str(shard_cache)], env=env)
+        assert r_s8.returncode == 1 and "15 passed; 2 failed" in r_s8.stdout, r_s8.stdout
+        assert "test shardPkg.lib.t00 ... FAILED" in r_s8.stdout and "test shardPkg.lib.t16 ... FAILED" in r_s8.stdout, r_s8.stdout
 
         # Add a failing test before a passing test: fork isolation must report BOTH without killing daemon
         main_zn = app / "src" / "main.zn"

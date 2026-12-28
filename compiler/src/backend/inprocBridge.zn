@@ -1,14 +1,16 @@
-//! Pure-Zeno in-process RPC bridge (`Condvar` + `Mutex`, zero `trust`) connecting
-//! `compiler/` to `packages/daemon`'s in-process `libLLVM-23` AOT compiler and
-//! owned single-threaded MCJIT test executor.
+//! Pure-Zeno in-process RPC & zero-copy memory IR handoff bridge (`Condvar` + `Mutex`,
+//! zero `trust`) connecting `compiler/` to `packages/daemon`'s in-process `libLLVM-23`
+//! AOT compiler and owned single-threaded MCJIT/ORC LLJIT test executor.
 //!
-//! Keeps `compiler/` 100% pure Zeno with zero `trust` and zero C++/`libLLVM`
-//! linkage while eliminating the second IPC hop and second background process
-//! whenever compilation runs inside `zeno-daemon`.
+//! Keeps `compiler/` 100% pure Zeno with zero `trust` and zero C++/`libLLVM` linkage
+//! while eliminating the second IPC hop, second background process, AND temporary `.ll`
+//! file round-trips whenever compilation runs inside `zeno-daemon`.
 
 use alloc.shared.Shared
 use core.mem.replace
 use std.sync.{Condvar, Mutex, MutexGuard}
+
+pub const defaultInprocMemIrBudgetBytes: USize = 64 * 1024 * 1024
 
 pub struct InprocChannelState {
     pub pendingReq: String
@@ -24,9 +26,50 @@ pub struct InprocRpcChannel {
     pub cond: Condvar
 }
 
+/// Zero-temp-file in-memory IR compilation job handed directly to `packages/daemon`'s
+/// in-process `libLLVM` threads without touching disk for `.ll` files.
+pub struct InprocMemIrJob {
+    pub unitId: U64
+    pub irBytes: Shared<Buffer>
+    pub outPath: String
+    pub cacheDir: String
+    pub objectKey: String
+    pub triple: String
+    pub optLevel: String
+    pub thinLto: Bool
+    pub pic: Bool
+    pub emitBitcode: Bool
+}
+
+pub struct InprocMemIrResult {
+    pub unitId: U64
+    pub ok: Bool
+    pub bytesWritten: USize
+    pub cacheWritten: USize
+    pub compileNanos: U64
+    pub error: String
+}
+
+pub struct InprocMemIrChannelState {
+    pub pendingJobs: Vec<InprocMemIrJob>
+    pub pendingWorkers: USize
+    pub hasReq: Bool
+    pub results: Vec<InprocMemIrResult>
+    pub hasResp: Bool
+    pub closed: Bool
+}
+
+pub struct InprocMemIrChannel {
+    pub callLock: Mutex<Bool>
+    pub state: Mutex<InprocMemIrChannelState>
+    pub cond: Condvar
+    pub budgetBytes: USize
+}
+
 pub struct InprocBackendBridge {
     pub compileChan: Shared<InprocRpcChannel>
     pub jitChan: Shared<InprocRpcChannel>
+    pub memChan: Shared<InprocMemIrChannel>
 }
 
 fun makeChannel() -> Option<Shared<InprocRpcChannel>> {
@@ -47,6 +90,26 @@ fun makeChannel() -> Option<Shared<InprocRpcChannel>> {
     }))
 }
 
+fun makeMemIrChannel(budgetBytes: USize) -> Option<Shared<InprocMemIrChannel>> {
+    let cv = match Condvar.new() {
+        Ok(c) => move c
+        Err(_) => return None
+    }
+    return Some(Shared.new(InprocMemIrChannel {
+        callLock: Mutex.new(false),
+        state: Mutex.new(InprocMemIrChannelState {
+            pendingJobs: Vec::<InprocMemIrJob>.withCapacity(0),
+            pendingWorkers: 1,
+            hasReq: false,
+            results: Vec::<InprocMemIrResult>.withCapacity(0),
+            hasResp: false,
+            closed: false,
+        }),
+        cond: move cv,
+        budgetBytes: budgetBytes,
+    }))
+}
+
 pub fun newInprocBackendBridge() -> Option<InprocBackendBridge> {
     let cChan = match makeChannel() {
         Some(c) => move c
@@ -56,9 +119,14 @@ pub fun newInprocBackendBridge() -> Option<InprocBackendBridge> {
         Some(c) => move c
         None => return None
     }
+    let mChan = match makeMemIrChannel(defaultInprocMemIrBudgetBytes) {
+        Some(c) => move c
+        None => return None
+    }
     return Some(InprocBackendBridge {
         compileChan: move cChan,
         jitChan: move jChan,
+        memChan: move mChan,
     })
 }
 
@@ -66,6 +134,7 @@ pub fun cloneInprocBackendBridge(b: InprocBackendBridge) -> InprocBackendBridge 
     return InprocBackendBridge {
         compileChan: b.compileChan.clone(),
         jitChan: b.jitChan.clone(),
+        memChan: b.memChan.clone(),
     }
 }
 
@@ -134,6 +203,77 @@ pub fun completeInprocRequest(chan: Shared<InprocRpcChannel>, move respJson: Str
 
 /// Closes a channel cleanly on daemon shutdown, waking all waiters immediately.
 pub fun closeInprocChannel(chan: Shared<InprocRpcChannel>) {
+    var g = chan.state.lock()
+    g.closed = true
+    let _ = chan.cond.notifyAll()
+    MutexGuard.unlock(move g)
+}
+
+/// Client side: submits a batch of in-memory LLVM IR buffers directly to the
+/// in-process `zeno-daemon` libLLVM backend with zero temporary `.ll` file writes.
+pub fun callInprocMemIrBatch(
+    chan: Shared<InprocMemIrChannel>,
+    move jobs: Vec<InprocMemIrJob>,
+    workers: USize,
+) -> Option<Vec<InprocMemIrResult>> {
+    let callGuard = chan.callLock.lock()
+    var g = chan.state.lock()
+    if g.closed {
+        MutexGuard.unlock(move g)
+        MutexGuard.unlock(move callGuard)
+        return None
+    }
+    g.pendingJobs = move jobs
+    g.pendingWorkers = workers
+    g.hasReq = true
+    g.hasResp = false
+    g.results = Vec::<InprocMemIrResult>.withCapacity(0)
+    let _ = chan.cond.notifyAll()
+    while !g.hasResp && !g.closed {
+        let _ = chan.cond.wait(mut g)
+    }
+    var out: Option<Vec<InprocMemIrResult>> = None
+    if g.hasResp {
+        let res = replace(mut g.results, Vec::<InprocMemIrResult>.withCapacity(0))
+        g.hasResp = false
+        out = Some(move res)
+    }
+    MutexGuard.unlock(move g)
+    MutexGuard.unlock(move callGuard)
+    return move out
+}
+
+/// Server side: takes the next in-memory IR compilation batch or returns None on close.
+pub fun takeInprocMemIrBatch(chan: Shared<InprocMemIrChannel>) -> Option<(Vec<InprocMemIrJob>, USize)> {
+    var g = chan.state.lock()
+    while !g.hasReq && !g.closed {
+        let _ = chan.cond.wait(mut g)
+    }
+    if !g.hasReq {
+        MutexGuard.unlock(move g)
+        return None
+    }
+    let jobs = replace(mut g.pendingJobs, Vec::<InprocMemIrJob>.withCapacity(0))
+    let workers = g.pendingWorkers
+    g.hasReq = false
+    MutexGuard.unlock(move g)
+    return Some((move jobs, workers))
+}
+
+/// Server side: delivers compilation results and wakes the waiting compiler thread.
+pub fun completeInprocMemIrBatch(
+    chan: Shared<InprocMemIrChannel>,
+    move results: Vec<InprocMemIrResult>,
+) {
+    var g = chan.state.lock()
+    g.results = move results
+    g.hasResp = true
+    let _ = chan.cond.notifyAll()
+    MutexGuard.unlock(move g)
+}
+
+/// Shutdown: closes the memory IR channel and wakes all blocked threads.
+pub fun closeInprocMemIrChannel(chan: Shared<InprocMemIrChannel>) {
     var g = chan.state.lock()
     g.closed = true
     let _ = chan.cond.notifyAll()

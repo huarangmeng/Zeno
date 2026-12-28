@@ -13,6 +13,10 @@
 
 use std.time.Instant
 use zeno.cli.options.{CliOptions, emitToolStderr}
+use zeno.diag.{ErrorCode, FileId, Severity}
+use zeno.driver.compilePlan.{
+    CheckObligation, CoverageProof, WriteCapability, currentCoveragePolicyVersion,
+}
 use zeno.driver.packagePlan.injectUpstreamArtifactEffects
 use zeno.driver.queryEngine.{
     beginQuerySession, beginQuerySessionInCacheWithDigest, beginQuerySessionWithDigest,
@@ -28,7 +32,7 @@ use zeno.sema.hirImage.captureTypedBody
 use zeno.sema.hirReachability.isGenericTemplateFn
 use zeno.sema.parallelCheck.{lowerPendingBodiesLazy, lowerPendingBodiesWithScheduler}
 use zeno.sema.prepareDeclarations
-use zeno.sema.state.SemaState
+use zeno.sema.state.{BodyReuse, SemaState}
 use zeno.telemetry.CompileTelemetry
 
 /// Identifies which compilation role invoked `analyzePackage`.
@@ -37,11 +41,13 @@ pub copy enum PackageRole {
     RootCheck
     RootBuild
     UpstreamPackage
+    ReadOnlyQuery
 }
 
 /// Configuration for one package analysis invocation.
 pub struct PackageAnalysisRequest {
     pub role: PackageRole
+    pub writeCap: WriteCapability
     pub enableQueryReuse: Bool
     pub useCustomCacheDir: Bool
     pub customCacheDir: String
@@ -51,6 +57,9 @@ pub struct PackageAnalysisRequest {
     pub templatePackageName: String
     pub explainCheckReuse: Bool
     pub releaseParseArenaEarlyWhenCold: Bool
+    pub hasForceFreshFile: Bool
+    pub forceFreshFileId: FileId
+    pub retryOnNonHoleError: Bool
 }
 
 /// Self-contained result returned by `analyzePackage`. Callers decide whether to
@@ -64,12 +73,20 @@ pub struct PackageAnalysisResult {
     pub probeNs: U64
     pub fallbackCount: USize
     pub coverageComplete: Bool
+    pub coverageProof: CoverageProof
     pub templateBodies: Vec<Buffer>
 }
 
 pub fun defaultPackageAnalysisRequest(role: PackageRole) -> PackageAnalysisRequest {
+    let cap: WriteCapability = match role {
+        .RootCheck => .QueryCacheOnly
+        .RootBuild => .BuildAndQueryCache
+        .UpstreamPackage => .BuildAndQueryCache
+        .ReadOnlyQuery => .ReadOnly
+    }
     return PackageAnalysisRequest {
         role: role,
+        writeCap: cap,
         enableQueryReuse: true,
         useCustomCacheDir: false,
         customCacheDir: String.empty(),
@@ -79,6 +96,9 @@ pub fun defaultPackageAnalysisRequest(role: PackageRole) -> PackageAnalysisReque
         templatePackageName: String.empty(),
         explainCheckReuse: false,
         releaseParseArenaEarlyWhenCold: false,
+        hasForceFreshFile: false,
+        forceFreshFileId: 0,
+        retryOnNonHoleError: false,
     }
 }
 
@@ -163,6 +183,22 @@ pub fun analyzePackage(
         analysisReq,
     )
     var queryReused = session.probeCheckBodies(mut state, package)
+    if analysisReq.hasForceFreshFile {
+        // Ensure functions in the queried file are lowered fresh so query capture runs.
+        for pi in 0..state.pendingBodies.len() {
+            let pending = state.pendingBodies.at(pi)
+            if pending.moduleId < package.modules.len() &&
+                package.modules.at(pending.moduleId).fileId == analysisReq.forceFreshFileId {
+                if (pending.fnId as USize) < state.bodyReuse.len() {
+                    let _ = state.bodyReuse.replaceAt(pending.fnId as USize, BodyReuse.Full)
+                }
+                if (pending.fnId as USize) < state.fnMetas.len() {
+                    state.fnMetas.atMut(pending.fnId as USize).calls.clear()
+                    state.fnMetas.atMut(pending.fnId as USize).depFuncRefs.clear()
+                }
+            }
+        }
+    }
     var pkgReused = if request.preloadedArtifacts.len() > 0 {
         injectUpstreamArtifactEffects(mut state, package, request.preloadedArtifacts)
     } else {
@@ -200,10 +236,20 @@ pub fun analyzePackage(
     }
     var summary = finalizeState(mut state, mut package, semaOptions)
     var fallbackCount: USize = 0
-    if !semaOptions.lazyCheck && queryReused > 0 && !summary.checkedCleanup {
-        // Restored root facts could not prove cleanup completeness; discard
-        // partial state & diagnostics and retry once cleanly while keeping
-        // independently verified upstream PackageArtifacts.
+    var needRetry = !semaOptions.lazyCheck && queryReused > 0 && !summary.checkedCleanup
+    if !needRetry && analysisReq.retryOnNonHoleError && queryReused > 0 {
+        for di in 0..state.diagnostics.len() {
+            let d = state.diagnostics.at(di)
+            if d.severity == Severity.Error && d.code != ErrorCode.IncompleteExpression {
+                needRetry = true
+                break
+            }
+        }
+    }
+    if needRetry {
+        // Restored root facts could not prove cleanup completeness (or non-hole
+        // errors occurred during query capture); discard partial state & diagnostics
+        // and retry once cleanly while keeping independently verified upstream PackageArtifacts.
         fallbackCount = 1
         state = prepareDeclarations(mut package, semaOptions)
         session = openAnalysisQuerySession(
@@ -233,8 +279,26 @@ pub fun analyzePackage(
         }
         summary = finalizeState(mut state, mut package, semaOptions)
     }
-    let _ = session.analyzeEffectCutoffWithTarjanScc(state)
+    // Incremental Tarjan SCC solving already ran inside `finalizeState`
+    // (`propagateAndCheckEffects`); avoid redundant post-hoc full-graph Tarjan
+    // statistics on warm hot requests.
+    if options.explain && queryReused > 0 && state.timings.effectSolverSccs > 0 {
+        let _ = session.analyzeEffectCutoffWithTarjanScc(state)
+    }
     let coverageComplete = !semaOptions.lazyCheck && summary.checkedCleanup
+    let proofObligation: CheckObligation = if semaOptions.lazyCheck || semaOptions.hasQueryTarget {
+        .TargetClosure
+    } else {
+        .FullPackage
+    }
+    let coverageProof = CoverageProof {
+        valid: true,
+        inputIdentity: String.from(session.envFingerprint.view()),
+        policyVersion: currentCoveragePolicyVersion,
+        obligation: proofObligation,
+        unresolvedCount: if coverageComplete { 0 } else { 1 },
+        diagnosticsComplete: !semaOptions.lazyCheck,
+    }
     return PackageAnalysisResult {
         state: move state,
         session: move session,
@@ -244,6 +308,7 @@ pub fun analyzePackage(
         probeNs: probeNs,
         fallbackCount: fallbackCount,
         coverageComplete: coverageComplete,
+        coverageProof: move coverageProof,
         templateBodies: move templateBodies,
     }
 }
@@ -266,6 +331,8 @@ pub fun recordAnalysisTelemetry(
     telemetry.queryHotBytesDecoded = analysis.session.queryHotBytesDecoded
     telemetry.queryHotShardsDecoded = analysis.session.queryHotShardsDecoded
     telemetry.residentQueryHits += analysis.session.residentQueryHits
+    telemetry.queryRowsCloned += analysis.session.queryRowsCloned
+    telemetry.callEdgesRebound += analysis.session.callEdgesRebound
     telemetry.queryEffectRowsVisited = analysis.session.queryEffectRowsVisited
     telemetry.queryColdRowsIndexed = analysis.session.queryColdRowsIndexed
     telemetry.queryColdRowsDecoded = analysis.session.queryColdRowsDecoded

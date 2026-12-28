@@ -1,4 +1,4 @@
-//! Dev multi-unit codegen planner & query-to-backend bridge (P1.2 + P1.3):
+//! Dev multi-unit codegen planner & query-to-backend bridge:
 //! Computes stable unit content hashes from canonical query rows, probes the
 //! object cache, and materializes only dirty codegen units on demand.
 
@@ -22,6 +22,7 @@ use zeno.driver.queryTypes.{
     CachedInstanceRow, CachedMirRow, CachedUnitRow, QuerySession,
     isStructuralComparisonTrait, sortStringsInPlace,
 }
+use zeno.driver.queryResident.ResidentUnitPlanView
 use zeno.driver.queryStore.ColdInstanceRow
 use zeno.hir.{
     HirAbi, HirAnnotation, HirDecl, HirDeclId, HirDeclKind, HirEffectBits, HirExampleEntry, HirExprId,
@@ -497,6 +498,34 @@ pub struct DevUnitPlan {
     pub reachableMask: Vec<Bool>
     pub buildCacheDir: String
     pub fnUnitFps: Vec<String>
+    pub unitMembersReplanned: USize
+    pub unitHashesRecomputed: USize
+}
+
+fun resolveObjectRetainBudget(options: CliOptions) -> USize {
+    if options.objectRetainBudgetOverride.len() > 0 {
+        match parseU64(options.objectRetainBudgetOverride.view().trim()) {
+            Ok(v) => return v as USize
+            Err(_) => {}
+        }
+    }
+    match env.var("ZENO_OBJECT_RETAIN_BUDGET_BYTES") {
+        Some(raw) => {
+            match parseU64(raw.view().trim()) {
+                Ok(v) => return v as USize
+                Err(_) => {}
+            }
+        }
+        None => {}
+    }
+    var budget: USize = 32 * 1024 * 1024
+    if options.daemon.maxMemMb > 0 {
+        let cap = ((options.daemon.maxMemMb as USize) * 1024 * 1024) / 8
+        if cap < budget {
+            budget = cap
+        }
+    }
+    return budget
 }
 
 fun effectiveUnitLlvmSymbol(func: HirFunction) -> Text from func {
@@ -840,7 +869,7 @@ pub fun planDevCodegenUnitsWithDigests(
         reachableClosure.push(false)
     }
     var fnQueue = Vec::<HirFnId>.withCapacity(stableCount)
-    var reachableInstSet = StringIndexTable.new(state.monoQueue.len() + session.hotInsts.len() + 16)
+    var reachableInstSet = StringIndexTable.new(state.monoQueue.len() + session.hotInstLen() + 16)
     var reachableInstIds = Vec::<String>.withCapacity(state.monoQueue.len() + 32)
 
     let hasHirReachable = state.hir.reachable.len() == totalFns
@@ -965,11 +994,11 @@ pub fun planDevCodegenUnitsWithDigests(
             }
         }
     }
-    for ci in 0..session.hotInsts.len() {
+    for ci in 0..session.hotInstLen() {
         if !session.cachedInstValid.at(ci) {
             continue
         }
-        let cRow = session.hotInsts.at(ci)
+        let cRow = session.hotInstAt(ci)
         let baseFnRaw = session.defIdToFn.get(cRow.baseDefId.view())
         let baseFnId = if baseFnRaw == noIdx { noHirFn } else { U32.truncate(baseFnRaw as U64) }
         if isRootBaseFn(state, baseFnId) && cRow.isConcrete {
@@ -986,8 +1015,8 @@ pub fun planDevCodegenUnitsWithDigests(
             if (fnId as USize) < stableCount && state.bodyReuse.at(fnId as USize) == BodyReuse.Restored &&
                 (fnId as USize) < session.restoredBodyRowOfFn.len() {
                 let rowIdx = session.restoredBodyRowOfFn.at(fnId as USize)
-                if rowIdx != noIdx && rowIdx < session.hotBodies.len() {
-                    let row = session.hotBodies.at(rowIdx)
+                if rowIdx != noIdx && rowIdx < session.hotBodyLen() {
+                    let row = session.hotBodyAt(rowIdx)
                     for c in 0..row.calls.len() {
                         let cid = session.defIdToFn.get(row.calls.at(c).view())
                         if cid != noIdx {
@@ -1061,7 +1090,7 @@ pub fun planDevCodegenUnitsWithDigests(
         while instCursor < reachableInstIds.len() {
             let liveQ = liveMonoByInstId.get(reachableInstIds.at(instCursor).view())
             let cachedIdx = if liveQ == noIdx {
-                session.cachedInstIndex.get(reachableInstIds.at(instCursor).view())
+                session.findHotInstRow(reachableInstIds.at(instCursor).view())
             } else { noIdx }
             instCursor += 1
             if liveQ != noIdx {
@@ -1085,7 +1114,7 @@ pub fun planDevCodegenUnitsWithDigests(
                 continue
             }
             if cachedIdx != noIdx && cachedIdx < session.cachedInstValid.len() && session.cachedInstValid.at(cachedIdx) {
-                let row = session.hotInsts.at(cachedIdx)
+                let row = session.hotInstAt(cachedIdx)
                 for c in 0..row.calledDefIds.len() {
                     let cid = session.defIdToFn.get(row.calledDefIds.at(c).view())
                     if cid != noIdx {
@@ -1110,6 +1139,11 @@ pub fun planDevCodegenUnitsWithDigests(
     for _ in 0..stableCount {
         fnUnitFps.push(String.empty())
     }
+    var unitDirtyMask = Vec::<Bool>.withCapacity(unitCount)
+    for _ in 0..unitCount {
+        unitDirtyMask.push(false)
+    }
+    var reachableNonGenCount: USize = 0
     var mirRows = Vec::<CachedMirRow>.withCapacity(256)
     var usesStdEnv = upstreamLink.referencesStdEnv
 
@@ -1117,6 +1151,7 @@ pub fun planDevCodegenUnitsWithDigests(
         if !reachableNonGen.at(fi) {
             continue
         }
+        reachableNonGenCount += 1
         let fnId = U32.truncate(fi as U64)
         let func = state.hir.function(fnId)
         if func.qualifiedName.view().startsWith("std.env.") {
@@ -1132,8 +1167,13 @@ pub fun planDevCodegenUnitsWithDigests(
         if separatePackageLink && fnIsPrecompiledInUpstream(func, precompiledSymSet) {
             continue
         }
+        let fnModClean = func.moduleId < state.prevModClean.len() &&
+            state.prevModClean.at(func.moduleId)
         if !func.hasBody || func.isExtern {
             if func.abi != HirAbi.C && !func.llvmSymbol.view().startsWith("runtime.") {
+                if !fnModClean {
+                    let _ = unitDirtyMask.replaceAt(0, true)
+                }
                 let sigFp = session.signatureFingerprintByFn(state, fnId)
                 var entry = String.from("S:")
                 entry.push(func.defId.view())
@@ -1151,12 +1191,22 @@ pub fun planDevCodegenUnitsWithDigests(
         if state.bodyReuse.at(fi) == BodyReuse.Restored &&
             fi < session.restoredBodyRowOfFn.len() {
             let rowIdx = session.restoredBodyRowOfFn.at(fi)
-            if rowIdx != noIdx && rowIdx < session.hotBodies.len() &&
-                session.hotBodies.at(rowIdx).unitFp.len() > 0 {
-                hotFp = String.from(session.hotBodies.at(rowIdx).unitFp.view())
+            if rowIdx != noIdx && rowIdx < session.hotBodyLen() &&
+                session.hotBodyAt(rowIdx).unitFp.len() > 0 {
+                if session.hotBodyAt(rowIdx).inferredEffects == func.effects {
+                    hotFp = String.from(session.hotBodyAt(rowIdx).unitFp.view())
+                }
             }
         }
-        if hotFp.len() > 0 {
+        if hotFp.len() > 0 && fnModClean {
+            let _ = fnUnitFps.replaceAt(fi, String.from(hotFp.view()))
+            var entry = String.from("F:")
+            entry.push(func.defId.view())
+            entry.push("\t")
+            entry.push(hotFp.view())
+            unitEntries.atMut(u).push(move entry)
+        } else if hotFp.len() > 0 {
+            let _ = unitDirtyMask.replaceAt(u, true)
             let _ = fnUnitFps.replaceAt(fi, String.from(hotFp.view()))
             var entry = String.from("F:")
             entry.push(func.defId.view())
@@ -1164,6 +1214,7 @@ pub fun planDevCodegenUnitsWithDigests(
             entry.push(hotFp.view())
             unitEntries.atMut(u).push(move entry)
         } else if session.ensureFunctionSummary(state, package, stableCount, fnId, true) {
+            let _ = unitDirtyMask.replaceAt(u, true)
             match session.fnSummaries.at(fi) {
                 Some(fnSum) => {
                     let _ = fnUnitFps.replaceAt(fi, String.from(fnSum.hot.unitFp.view()))
@@ -1176,6 +1227,7 @@ pub fun planDevCodegenUnitsWithDigests(
                 None => {}
             }
         } else {
+            let _ = unitDirtyMask.replaceAt(u, true)
             // Fallback for non-cacheable edge functions: hash body + signature directly.
             let sigFp = session.signatureFingerprintByFn(state, fnId)
             let bHash = session.bodyHashForFn(package, state, fnId)
@@ -1196,6 +1248,7 @@ pub fun planDevCodegenUnitsWithDigests(
         }
         let func = state.hir.function(cFn)
         let u = unitForHirFnInPlan(state.hir, cFn, moduleFnCounts, unitCount, packageEmitName)
+        let _ = unitDirtyMask.replaceAt(u, true)
         if session.ensureFunctionSummary(state, package, stableCount, cFn, true) {
             match session.fnSummaries.at(cFn as USize) {
                 Some(fnSum) => {
@@ -1240,6 +1293,7 @@ pub fun planDevCodegenUnitsWithDigests(
                         if isShim {
                             let baseFn = state.hir.functions.at(baseFnIdx)
                             if baseFn.abi != HirAbi.C && !baseFn.llvmSymbol.view().startsWith("runtime.") {
+                                let _ = unitDirtyMask.replaceAt(0, true)
                                 var entry = String.from("MS:")
                                 entry.push(row.instanceId.view())
                                 entry.push("\t")
@@ -1248,6 +1302,7 @@ pub fun planDevCodegenUnitsWithDigests(
                             }
                         } else {
                             let u = unitForKeyInPlan(row.instanceId.view(), unitCount, packageEmitName)
+                            let _ = unitDirtyMask.replaceAt(u, true)
                             var entry = String.from("M:")
                             entry.push(row.instanceId.view())
                             entry.push("\t")
@@ -1261,10 +1316,10 @@ pub fun planDevCodegenUnitsWithDigests(
             continue
         }
         // Cached valid instance: read precomputed `unitFp` straight from Hot shard -> 0 Cold reads!
-        let cachedIdx = session.cachedInstIndex.get(instIdText)
+        let cachedIdx = session.findHotInstRow(instIdText)
         if cachedIdx != noIdx && cachedIdx < session.cachedInstValid.len() &&
             session.cachedInstValid.at(cachedIdx) {
-            let hRow = session.hotInsts.at(cachedIdx)
+            let hRow = session.hotInstAt(cachedIdx)
             let baseFnIdx = session.defIdToFn.get(hRow.baseDefId.view())
             let isShim = baseFnIdx != noIdx && baseFnIdx < state.hir.functions.len() &&
                 (!state.hir.functions.at(baseFnIdx).hasBody || state.hir.functions.at(baseFnIdx).isExtern)
@@ -1396,10 +1451,83 @@ pub fun planDevCodegenUnitsWithDigests(
         oomDesc.push("|")
         oomDesc.push(session.signatureFingerprintByFn(state, state.hir.oomHandler).view())
     }
+    var planKeyDig = Digest256.new()
+    planKeyDig.updateField("ZENO_UNIT_PLAN_VIEW_V1")
+    planKeyDig.updateField(cache)
+    planKeyDig.updateField(session.envFingerprint.view())
+    planKeyDig.updateField(packageEmitName)
+    planKeyDig.updateBool(separatePackageLink)
+    planKeyDig.updateU64(unitCount as U64)
+    planKeyDig.updateField(panicDesc.view())
+    planKeyDig.updateField(oomDesc.view())
+    planKeyDig.updateBool(usesStdEnv)
+    planKeyDig.updateU64(package.modules.len() as U64)
+    planKeyDig.updateU64(reachableNonGenCount as U64)
+    planKeyDig.updateU64(reachableInstIds.len() as U64)
+    planKeyDig.updateU64(upstreamLink.definedSymbols.len() as U64)
+    for mci in 0..moduleFnCounts.len() {
+        planKeyDig.updateU64(moduleFnCounts.at(mci) as U64)
+    }
+    let planKey = planKeyDig.finishHex()
+
+    // Check if any module owning globals/vtables/entry changed; if so mark unit 0 dirty.
+    if state.hir.entryFnId != noHirFn && (state.hir.entryFnId as USize) < state.hir.functions.len() {
+        let em = state.hir.function(state.hir.entryFnId).moduleId
+        if em >= state.prevModClean.len() || !state.prevModClean.at(em) {
+            let _ = unitDirtyMask.replaceAt(0, true)
+        }
+    }
+    for di in 0..state.hir.decls.len() {
+        let decl = state.hir.decls.at(di)
+        if decl.kind == HirDeclKind.Static &&
+            (decl.moduleId >= state.prevModClean.len() || !state.prevModClean.at(decl.moduleId)) {
+            let _ = unitDirtyMask.replaceAt(0, true)
+            break
+        }
+    }
+    for ii in 0..state.hir.impls.len() {
+        let rec = state.hir.impls.at(ii)
+        if rec.hasInterface && rec.methods.len() > 0 &&
+            (rec.moduleId >= state.prevModClean.len() || !state.prevModClean.at(rec.moduleId)) {
+            let _ = unitDirtyMask.replaceAt(0, true)
+            break
+        }
+    }
+
+    let prevPlanOpt: Option<Shared<ResidentUnitPlanView>> = match options.residentQueryPool {
+        Some(pool) => pool.getUnitPlanView(planKey.view())
+        None => None
+    }
     var unitContentHashes = Vec::<String>.withCapacity(unitCount)
+    var unitMemberCounts = Vec::<USize>.withCapacity(unitCount)
+    var unitMembersReplanned: USize = 0
+    var unitHashesRecomputed: USize = 0
     for u in 0..unitCount {
+        let mCount = unitEntries.at(u).len()
+        unitMemberCounts.push(mCount)
+        var reusedHash = String.empty()
+        if !unitDirtyMask.at(u) {
+            match prevPlanOpt {
+                Some(prevView) => {
+                    if prevView.unitCount == unitCount &&
+                        u < prevView.unitContentHashes.len() &&
+                        u < prevView.memberCounts.len() &&
+                        prevView.memberCounts.at(u) == mCount &&
+                        prevView.unitContentHashes.at(u).len() == 64 {
+                        reusedHash = String.from(prevView.unitContentHashes.at(u).view())
+                    }
+                }
+                None => {}
+            }
+        }
+        if reusedHash.len() == 64 {
+            unitContentHashes.push(move reusedHash)
+            continue
+        }
         var entriesMut = unitEntries.atMut(u)
         sortStringsInPlace(mut entriesMut)
+        unitMembersReplanned += entriesMut.len()
+        unitHashesRecomputed += 1
         var d = Digest256.new()
         d.updateField("ZENO_UNIT_V3")
         if separatePackageLink {
@@ -1422,9 +1550,10 @@ pub fun planDevCodegenUnitsWithDigests(
         unitContentHashes.push(d.finishHex())
     }
 
-    // 6. Probe objects-v1 for each unit content hash.
+    // 6. Probe objects-v1 for each unit content hash (pass bounded object retention budget).
     elapsed(options, "unit-hash", stageStart)
     stageStart = Instant.now()
+    let retainBudget = resolveObjectRetainBudget(options)
     var probe = probeUnitCacheKeysWithDigests(
         options,
         cache,
@@ -1433,7 +1562,7 @@ pub fun planDevCodegenUnitsWithDigests(
         unitContentHashes,
         precomputedCompilerDigest,
         precomputedClangDigest,
-        0,
+        retainBudget,
     )
     let forceManifestOnly = options.emitKind.view() == "ir-manifest"
     let needIrHashes = forceManifestOnly || options.hasIrManifest
@@ -1459,6 +1588,32 @@ pub fun planDevCodegenUnitsWithDigests(
             unitInputHash: String.from(unitContentHashes.at(u).view()),
             objectKey: String.from(probe.objectKeys.at(u).view()),
         })
+    }
+
+    // Publish immutable unit-plan snapshot into L2 ResidentQueryPool so subsequent
+    // local edits skip sorting & rehashing untouched clean units.
+    match options.residentQueryPool {
+        Some(pool) => {
+            var savedHashes = Vec::<String>.withCapacity(unitContentHashes.len())
+            for ui in 0..unitContentHashes.len() {
+                savedHashes.push(String.from(unitContentHashes.at(ui).view()))
+            }
+            var savedKeys = Vec::<String>.withCapacity(probe.objectKeys.len())
+            for ui in 0..probe.objectKeys.len() {
+                savedKeys.push(String.from(probe.objectKeys.at(ui).view()))
+            }
+            let estBytes = unitCount * 160 + 256
+            let view = Shared.new(ResidentUnitPlanView {
+                planKey: String.from(planKey.view()),
+                unitCount: unitCount,
+                unitContentHashes: move savedHashes,
+                objectKeys: move savedKeys,
+                memberCounts: move unitMemberCounts,
+                estimatedBytes: estBytes,
+            })
+            pool.putUnitPlanView(planKey.view(), view)
+        }
+        None => {}
     }
 
     elapsed(options, "unit-probe", stageStart)
@@ -1490,6 +1645,8 @@ pub fun planDevCodegenUnitsWithDigests(
         reachableMask: Vec::<Bool>.withCapacity(0),
         buildCacheDir: String.from(cache),
         fnUnitFps: move fnUnitFps,
+        unitMembersReplanned: unitMembersReplanned,
+        unitHashesRecomputed: unitHashesRecomputed,
     }
 }
 
@@ -1688,11 +1845,11 @@ pub fun materializeDirtyDevUnits(
         if plan.liveMonoByInstId.get(instIdText) != noIdx {
             continue
         }
-        let ci = session.cachedInstIndex.get(instIdText)
+        let ci = session.findHotInstRow(instIdText)
         if ci == noIdx || ci >= session.cachedInstValid.len() || !session.cachedInstValid.at(ci) {
             continue
         }
-        let baseDef = String.from(session.hotInsts.at(ci).baseDefId.view())
+        let baseDef = String.from(session.hotInstAt(ci).baseDefId.view())
         let baseFnId = session.defIdToFn.get(baseDef.view())
         if baseFnId == noIdx || baseFnId >= state.hir.functions.len() {
             if isClosureDefId(baseDef.view()) {

@@ -1,6 +1,6 @@
-//! P8.1 + P8.2 Overlapped Producer-Consumer LLVM IR Emission & Clang Compilation.
+//! Overlapped Producer-Consumer LLVM IR Emission & Clang Compilation.
 //!
-//! Orders dirty codegen units heaviest-first by P8.2 MIR cost estimation (plus
+//! Orders dirty codegen units heaviest-first by MIR cost estimation (plus
 //! optional historical Clang compile timings), emits each dirty unit's `.ll`
 //! into a bounded `BoundedQueue` on the coordinator, and immediately compiles it
 //! on the shared `BuildScheduler` Clang worker pool. Clean/cached unit object
@@ -11,7 +11,7 @@ use alloc.shared.Shared
 use core.mem.replace
 use core.traits.Ordering
 use std.env
-use std.fs.{createDirAll, removeFile}
+use std.fs.{createDirAll, removeFile, writeAtomic}
 use std.io.eprintln
 use std.path.PathBuf
 use std.sync.{AtomicBool, Mutex, MutexGuard}
@@ -32,11 +32,14 @@ use zeno.backend.linkPlan.{
     computeDevLinkInputFingerprint, persistZln3LinkPlan, verifyLinkOutputMatchesForSkip,
 }
 use zeno.backend.workerClient.{
-    WorkerBatchOutcome, WorkerIrJob, compileIrBatchViaWorker, resolveBackendWorkerPath,
-    shouldUseBackendWorker,
+    WorkerBatchOutcome, WorkerIrJob, WorkerUnitTiming, compileIrBatchViaWorker,
+    resolveBackendWorkerPath, shouldUseBackendWorker,
 }
-use zeno.backend.inprocBridge.{InprocBackendBridge, cloneInprocBridgeOpt}
-use zeno.driver.compileConfig.{CompileConfig, usesThinLto}
+use zeno.backend.inprocBridge.{
+    InprocBackendBridge, InprocMemIrJob, InprocMemIrResult, callInprocMemIrBatch,
+    cloneInprocBridgeOpt, defaultInprocMemIrBudgetBytes,
+}
+use zeno.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
 use zeno.cache.store.{
     VerifiedObject,
     canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, restoreObjectBlob, writeObjectIrHash,
@@ -46,7 +49,8 @@ use zeno.diag.{Diagnostic, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.emitLlvm.{
     emitUnitMeasured, forkUnitLane, joinUnitLane,
-    UnitLlvmSession, emitUnitIntoFileHashed, prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
+    UnitLlvmSession, emitUnitIntoFileHashed, emitUnitIntoMemoryHashed,
+    prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
 }
 use zeno.hir.HirModule
 use zeno.manifest.TargetProfile
@@ -603,6 +607,70 @@ async fun runProducerConsumerCodegen(
     })
 }
 
+fun optLevelTextForMemIr(compile: CompileConfig) -> Text {
+    match compile.optimization {
+        .O0 => return "O0"
+        .O1 => return "O1"
+        .O2 => return "O2"
+        .O3 => return "O3"
+        .Os => return "Os"
+        .Oz => return "Oz"
+    }
+    return "O0"
+}
+
+struct OverlappedInprocMemSlot {
+    bridge: InprocBackendBridge
+    jobs: Vec<InprocMemIrJob>
+}
+
+fun runSpawnedOverlappedInprocMem(slot: Shared<Mutex<OverlappedInprocMemSlot>>) -> WorkerBatchOutcome {
+    var g = slot.lock()
+    let memChan = g.bridge.memChan.clone()
+    let jobs = replace(mut g.jobs, Vec::<InprocMemIrJob>.withCapacity(0))
+    MutexGuard.unlock(move g)
+    let start = Instant.now()
+    match callInprocMemIrBatch(memChan, move jobs, 1) {
+        Some(resList) => {
+            var allOk = true
+            var firstErr = String.empty()
+            var totalCacheWrite: USize = 0
+            var units = Vec::<WorkerUnitTiming>.withCapacity(resList.len())
+            for i in 0..resList.len() {
+                let r = resList.at(i)
+                totalCacheWrite += r.cacheWritten
+                if !r.ok && allOk {
+                    allOk = false
+                    firstErr = String.from(r.error.view())
+                }
+                units.push(WorkerUnitTiming {
+                    unitId: r.unitId as USize,
+                    ok: r.ok,
+                    compileMicros: r.compileNanos / 1000,
+                    cacheWritten: r.cacheWritten,
+                    error: String.from(r.error.view()),
+                })
+            }
+            return WorkerBatchOutcome {
+                ok: allOk,
+                units: move units,
+                cacheWritten: totalCacheWrite,
+                wallNs: start.elapsed().nanos,
+                error: move firstErr,
+            }
+        }
+        None => {
+            return WorkerBatchOutcome {
+                ok: false,
+                units: Vec::<WorkerUnitTiming>.withCapacity(0),
+                cacheWritten: 0,
+                wallNs: start.elapsed().nanos,
+                error: String.from("in-process memory IR channel closed"),
+            }
+        }
+    }
+}
+
 struct OverlappedInprocSlot {
     workerPath: String
     bridge: Option<InprocBackendBridge>
@@ -688,10 +756,10 @@ fun failedStagedUnits(move diags: Vec<Diagnostic>, llvmNs: U64) -> StagedOverlap
     }
 }
 
-/// Phase A of root multi-unit compilation: runs P8.1 + P8.2 overlapped LLVM IR
+/// Phase A of root multi-unit compilation: runs overlapped LLVM IR
 /// emission, parallel Clang compilation, and cached root object restoration into
 /// a staging directory WITHOUT linking yet, so background upstream package
-/// `ObjectReady` jobs (P8.3) continue overlapping until `finishStagedOverlappedLink`.
+/// `ObjectReady` jobs continue overlapping until `finishStagedOverlappedLink`.
 pub fun runOverlappedUnitCodegen(
     scheduler: BuildScheduler,
     options: CliOptions,
@@ -830,7 +898,12 @@ pub fun runOverlappedUnitCodegen(
             let emitBc = usesThinLto(options.compile, triple)
             let pic = triple.contains("darwin") || triple.contains("apple") ||
                 (triple.contains("linux") && shouldUseDevDylib(options, .Hosted, triple))
+            let optText = optLevelTextForMemIr(options.compile)
             var workerJobs = Vec::<WorkerIrJob>.withCapacity(dirtyUnitIds.len())
+            var memJobs = Vec::<InprocMemIrJob>.withCapacity(dirtyUnitIds.len())
+            var memQueuedBytes: USize = 0
+            var memHandoffBytes: USize = 0
+            var tempIrFileBytes: USize = 0
             var unitIrHashes = Vec::<String>.withCapacity(count)
             var measuredMicros = Vec::<U64>.withCapacity(count)
             for _ in 0..count {
@@ -839,7 +912,8 @@ pub fun runOverlappedUnitCodegen(
             }
             var llvmEmitNs: U64 = 0
             var firstUnitHandle: Option<ThreadHandle<WorkerBatchOutcome>> = None
-            let overlapFirstInproc = options.inprocBridge.isSome() &&
+            let useInprocMem = options.inprocBridge.isSome()
+            let overlapFirstInproc = useInprocMem &&
                 scheduledOrder.len() >= 2 && scheduler.hasPool
             match move sessionOpt {
                 Some(rawSess) => {
@@ -847,24 +921,58 @@ pub fun runOverlappedUnitCodegen(
                     var cguArena = CodegenUnitArena.new(16384)
                     for si in 0..scheduledOrder.len() {
                         let uid = scheduledOrder.at(si)
-                        var irName = String.from("unit")
-                        irName.pushFormat(uid)
-                        irName.push(".ll")
-                        let irPath = pathJoin(tempDir.view(), irName.view())
                         var objName = String.from("obj")
                         objName.pushFormat(objOffset + uid)
                         objName.push(".o")
                         let objPath = pathJoin(tempDir.view(), objName.view())
                         let eStart = Instant.now()
                         var irHash = String.empty()
-                        let emittedOk = emitUnitIntoFileHashed(
-                            mut sess,
-                            uid,
-                            irPath.view(),
-                            mut cguArena.unitIrBuf,
-                            mut irHash,
-                        )
-                        cguArena.resetForNextUnit()
+                        var irBytesOpt: Option<Shared<Buffer>> = None
+                        var irPath = String.empty()
+                        var emittedOk = false
+                        if useInprocMem {
+                            emittedOk = emitUnitIntoMemoryHashed(
+                                mut sess,
+                                uid,
+                                mut cguArena.unitIrBuf,
+                                mut irHash,
+                            )
+                            if emittedOk && cguArena.unitIrBuf.len() > 0 {
+                                let rawSlice = cguArena.unitIrBuf.asBytes()
+                                if rawSlice.len() + memQueuedBytes <= defaultInprocMemIrBudgetBytes {
+                                    var irBuf = Buffer.withCapacity(rawSlice.len())
+                                    irBuf.extendFromSlice(rawSlice)
+                                    memQueuedBytes += rawSlice.len()
+                                    memHandoffBytes += rawSlice.len()
+                                    irBytesOpt = Some(Shared.new(move irBuf))
+                                } else {
+                                    // Oversized unit (> 64 MiB budget): safely fall back to temp file path.
+                                    var irName = String.from("unit")
+                                    irName.pushFormat(uid)
+                                    irName.push(".ll")
+                                    irPath = pathJoin(tempDir.view(), irName.view())
+                                    match writeAtomic(irPath.view(), rawSlice) {
+                                        Ok(_) => { tempIrFileBytes += rawSlice.len() }
+                                        Err(_) => { emittedOk = false }
+                                    }
+                                }
+                            }
+                            cguArena.resetForNextUnit()
+                        } else {
+                            var irName = String.from("unit")
+                            irName.pushFormat(uid)
+                            irName.push(".ll")
+                            irPath = pathJoin(tempDir.view(), irName.view())
+                            emittedOk = emitUnitIntoFileHashed(
+                                mut sess,
+                                uid,
+                                irPath.view(),
+                                mut cguArena.unitIrBuf,
+                                mut irHash,
+                            )
+                            tempIrFileBytes += cguArena.unitIrBuf.len()
+                            cguArena.resetForNextUnit()
+                        }
                         llvmEmitNs +%= eStart.elapsed().nanos
                         if !emittedOk {
                             cguArena.release()
@@ -882,36 +990,77 @@ pub fun runOverlappedUnitCodegen(
                             }
                             let _ = unitIrHashes.replaceAt(uid, move irHash)
                         }
-                        let unitJob = WorkerIrJob {
-                            unitId: uid,
-                            irPath: move irPath,
-                            outPath: move objPath,
-                            cacheDir: String.from(buildRoot),
-                            objectKey: String.from(objectKeys.at(uid).view()),
-                            emitBitcode: emitBc,
-                            removeIr: true,
-                        }
-                        if si == 0 && overlapFirstInproc {
-                            var firstJobs = Vec::<WorkerIrJob>.withCapacity(1)
-                            firstJobs.push(move unitJob)
-                            let jobSlot = Shared.new(Mutex.new(OverlappedInprocSlot {
-                                workerPath: String.from(workerPath.view()),
-                                bridge: cloneInprocBridgeOpt(options.inprocBridge),
-                                jobs: move firstJobs,
-                                triple: String.from(triple),
-                                compile: options.compile,
-                                pic: pic,
-                            }))
-                            match Thread.spawn(|| [move jobSlot] {
-                                runSpawnedOverlappedInproc(jobSlot)
-                            }) {
-                                Ok(handle) => {
-                                    firstUnitHandle = Some(move handle)
+                        match move irBytesOpt {
+                            Some(sharedIr) => {
+                                let mJob = InprocMemIrJob {
+                                    unitId: uid as U64,
+                                    irBytes: move sharedIr,
+                                    outPath: move objPath,
+                                    cacheDir: String.from(buildRoot),
+                                    objectKey: String.from(objectKeys.at(uid).view()),
+                                    triple: String.from(triple),
+                                    optLevel: String.from(optText),
+                                    thinLto: emitBc,
+                                    pic: pic,
+                                    emitBitcode: emitBc,
                                 }
-                                Err(_) => {}
+                                if si == 0 && overlapFirstInproc {
+                                    match cloneInprocBridgeOpt(options.inprocBridge) {
+                                        Some(b) => {
+                                            var firstMem = Vec::<InprocMemIrJob>.withCapacity(1)
+                                            firstMem.push(move mJob)
+                                            let memSlot = Shared.new(Mutex.new(OverlappedInprocMemSlot {
+                                                bridge: move b,
+                                                jobs: move firstMem,
+                                            }))
+                                            match Thread.spawn(|| [move memSlot] {
+                                                runSpawnedOverlappedInprocMem(memSlot)
+                                            }) {
+                                                Ok(handle) => {
+                                                    firstUnitHandle = Some(move handle)
+                                                }
+                                                Err(_) => {}
+                                            }
+                                        }
+                                        None => { memJobs.push(move mJob) }
+                                    }
+                                } else {
+                                    memJobs.push(move mJob)
+                                }
                             }
-                        } else {
-                            workerJobs.push(move unitJob)
+                            None => {
+                                let unitJob = WorkerIrJob {
+                                    unitId: uid,
+                                    irPath: move irPath,
+                                    outPath: move objPath,
+                                    cacheDir: String.from(buildRoot),
+                                    objectKey: String.from(objectKeys.at(uid).view()),
+                                    emitBitcode: emitBc,
+                                    removeIr: true,
+                                }
+                                if si == 0 && overlapFirstInproc {
+                                    var firstJobs = Vec::<WorkerIrJob>.withCapacity(1)
+                                    firstJobs.push(move unitJob)
+                                    let jobSlot = Shared.new(Mutex.new(OverlappedInprocSlot {
+                                        workerPath: String.from(workerPath.view()),
+                                        bridge: cloneInprocBridgeOpt(options.inprocBridge),
+                                        jobs: move firstJobs,
+                                        triple: String.from(triple),
+                                        compile: options.compile,
+                                        pic: pic,
+                                    }))
+                                    match Thread.spawn(|| [move jobSlot] {
+                                        runSpawnedOverlappedInproc(jobSlot)
+                                    }) {
+                                        Ok(handle) => {
+                                            firstUnitHandle = Some(move handle)
+                                        }
+                                        Err(_) => {}
+                                    }
+                                } else {
+                                    workerJobs.push(move unitJob)
+                                }
+                            }
                         }
                     }
                     cguArena.release()
@@ -1001,6 +1150,38 @@ pub fun runOverlappedUnitCodegen(
                     }
                 }
                 None => {}
+            }
+            if memJobs.len() > 0 {
+                match options.inprocBridge {
+                    Some(b) => {
+                        let memStart = Instant.now()
+                        match callInprocMemIrBatch(b.memChan.clone(), move memJobs, workers) {
+                            Some(resList) => {
+                                totalWorkerWallNs +%= memStart.elapsed().nanos
+                                for ri in 0..resList.len() {
+                                    let r = resList.at(ri)
+                                    totalWorkerCacheWritten += r.cacheWritten
+                                    if !r.ok {
+                                        var msg = String.from("zeno-daemon in-memory IR compile failed: ")
+                                        msg.push(r.error.view())
+                                        diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                                        return failedStagedUnits(move diagnostics, llvmEmitNs)
+                                    }
+                                    let uid = r.unitId as USize
+                                    let micros = r.compileNanos / 1000
+                                    if uid < measuredMicros.len() && micros > 0 {
+                                        let _ = measuredMicros.replaceAt(uid, micros)
+                                    }
+                                }
+                            }
+                            None => {
+                                diagnostics.push(makeToolchainDiagnostic("zeno-daemon in-memory IR channel closed"))
+                                return failedStagedUnits(move diagnostics, llvmEmitNs)
+                            }
+                        }
+                    }
+                    None => {}
+                }
             }
             if workerJobs.len() > 0 {
                 let batchOut = compileIrBatchViaWorker(
@@ -1289,7 +1470,7 @@ pub fun finishStagedOverlappedLink(
     }
 }
 
-/// Runs overlapped P8.1 + P8.2 multi-unit LLVM IR emission, parallel Clang
+/// Runs overlapped multi-unit LLVM IR emission, parallel Clang
 /// compilation, cached object restoration, and deterministic final linking
 /// for the root application on the shared `BuildScheduler`.
 pub fun runOverlappedUnitsAndLink(
@@ -1453,7 +1634,7 @@ pub fun runOverlappedUnitsAndLink(
     return finishStagedOverlappedLink(options, buildRoot, receipt, clangPath, move staged)
 }
 
-/// Runs overlapped P8.1 + P8.2 LLVM IR emission + parallel Clang compilation
+/// Runs overlapped LLVM IR emission + parallel Clang compilation
 /// for dirty units of an upstream library package into `<pkgStoreDir>/objects/`.
 pub fun compilePackageUnitsOverlapped(
     scheduler: BuildScheduler,
@@ -1565,62 +1746,156 @@ pub fun compilePackageUnitsOverlapped(
                 unitIrHashes.push(String.empty())
             }
             var workerJobs = Vec::<WorkerIrJob>.withCapacity(scheduledOrder.len())
+            var memJobs = Vec::<InprocMemIrJob>.withCapacity(scheduledOrder.len())
+            var memQueuedBytes: USize = 0
+            let useInprocMem = options.inprocBridge.isSome()
+            let optText = optLevelTextForMemIr(options.compile)
             let wallStart = Instant.now()
             for si in 0..scheduledOrder.len() {
                 let uid = scheduledOrder.at(si)
-                var irName = String.from("unit")
-                irName.pushFormat(uid)
-                irName.push(".ll")
-                let irPath = pathJoin(tempDir.view(), irName.view())
                 let eStart = Instant.now()
                 var irHash = String.empty()
-                let emittedOk = emitUnitIntoFileHashed(mut sess, uid, irPath.view(), mut irBuf, mut irHash)
-                llvmNs +%= eStart.elapsed().nanos
-                if !emittedOk {
-                    appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
-                    return failedOverlappedOutcome(move diagnostics, llvmNs)
-                }
-                if uid < unitIrHashes.len() {
-                    if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
-                        writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+                var emittedOk = false
+                if useInprocMem {
+                    emittedOk = emitUnitIntoMemoryHashed(mut sess, uid, mut irBuf, mut irHash)
+                    llvmNs +%= eStart.elapsed().nanos
+                    if !emittedOk {
+                        appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                        return failedOverlappedOutcome(move diagnostics, llvmNs)
                     }
-                    let _ = unitIrHashes.replaceAt(uid, move irHash)
+                    if uid < unitIrHashes.len() {
+                        if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
+                            writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+                        }
+                        let _ = unitIrHashes.replaceAt(uid, move irHash)
+                    }
+                    let rawSlice = irBuf.asBytes()
+                    if rawSlice.len() > 0 && rawSlice.len() + memQueuedBytes <= defaultInprocMemIrBudgetBytes {
+                        var ownedIr = Buffer.withCapacity(rawSlice.len())
+                        ownedIr.extendFromSlice(rawSlice)
+                        memQueuedBytes += rawSlice.len()
+                        memJobs.push(InprocMemIrJob {
+                            unitId: uid as U64,
+                            irBytes: Shared.new(move ownedIr),
+                            outPath: String.empty(),
+                            cacheDir: String.from(pkgStoreDir),
+                            objectKey: String.from(objectKeys.at(uid).view()),
+                            triple: String.from(triple),
+                            optLevel: String.from(optText),
+                            thinLto: emitBc,
+                            pic: pic,
+                            emitBitcode: emitBc,
+                        })
+                    } else {
+                        var irName = String.from("unit")
+                        irName.pushFormat(uid)
+                        irName.push(".ll")
+                        let irPath = pathJoin(tempDir.view(), irName.view())
+                        match writeAtomic(irPath.view(), rawSlice) {
+                            Ok(_) => {}
+                            Err(_) => {
+                                diagnostics.push(makeToolchainDiagnostic("cannot write oversized package IR fallback file"))
+                                return failedOverlappedOutcome(move diagnostics, llvmNs)
+                            }
+                        }
+                        workerJobs.push(WorkerIrJob {
+                            unitId: uid,
+                            irPath: move irPath,
+                            outPath: String.empty(),
+                            cacheDir: String.from(pkgStoreDir),
+                            objectKey: String.from(objectKeys.at(uid).view()),
+                            emitBitcode: emitBc,
+                            removeIr: true,
+                        })
+                    }
+                    irBuf.clear()
+                } else {
+                    var irName = String.from("unit")
+                    irName.pushFormat(uid)
+                    irName.push(".ll")
+                    let irPath = pathJoin(tempDir.view(), irName.view())
+                    emittedOk = emitUnitIntoFileHashed(mut sess, uid, irPath.view(), mut irBuf, mut irHash)
+                    llvmNs +%= eStart.elapsed().nanos
+                    if !emittedOk {
+                        appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                        return failedOverlappedOutcome(move diagnostics, llvmNs)
+                    }
+                    if uid < unitIrHashes.len() {
+                        if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
+                            writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+                        }
+                        let _ = unitIrHashes.replaceAt(uid, move irHash)
+                    }
+                    workerJobs.push(WorkerIrJob {
+                        unitId: uid,
+                        irPath: move irPath,
+                        outPath: String.empty(),
+                        cacheDir: String.from(pkgStoreDir),
+                        objectKey: String.from(objectKeys.at(uid).view()),
+                        emitBitcode: emitBc,
+                        removeIr: true,
+                    })
                 }
-                workerJobs.push(WorkerIrJob {
-                    unitId: uid,
-                    irPath: move irPath,
-                    outPath: String.empty(),
-                    cacheDir: String.from(pkgStoreDir),
-                    objectKey: String.from(objectKeys.at(uid).view()),
-                    emitBitcode: emitBc,
-                    removeIr: true,
-                })
             }
             var workers = scheduler.workers
             if workers > dirtyUnitIds.len() { workers = dirtyUnitIds.len() }
             if workers == 0 { workers = 1 }
-            let batchOut = compileIrBatchViaWorker(
-                workerPath.view(),
-                options.inprocBridge,
-                move workerJobs,
-                triple,
-                options.compile,
-                pic,
-                workers,
-            )
-            let wallNs = wallStart.elapsed().nanos
-            if !batchOut.ok {
-                var msg = String.from("zeno-daemon package compile failed: ")
-                msg.push(batchOut.error.view())
-                diagnostics.push(makeToolchainDiagnostic(msg.view()))
-                return failedOverlappedOutcome(move diagnostics, llvmNs)
-            }
-            for ui in 0..batchOut.units.len() {
-                let u = batchOut.units.at(ui)
-                if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
-                    let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+            var totalCacheWritten: USize = 0
+            if memJobs.len() > 0 {
+                match options.inprocBridge {
+                    Some(b) => {
+                        match callInprocMemIrBatch(b.memChan.clone(), move memJobs, workers) {
+                            Some(resList) => {
+                                for ri in 0..resList.len() {
+                                    let r = resList.at(ri)
+                                    totalCacheWritten += r.cacheWritten
+                                    if !r.ok {
+                                        var msg = String.from("zeno-daemon in-memory package IR compile failed: ")
+                                        msg.push(r.error.view())
+                                        diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                                        return failedOverlappedOutcome(move diagnostics, llvmNs)
+                                    }
+                                    let uid = r.unitId as USize
+                                    let micros = r.compileNanos / 1000
+                                    if uid < measuredMicros.len() && micros > 0 {
+                                        let _ = measuredMicros.replaceAt(uid, micros)
+                                    }
+                                }
+                            }
+                            None => {
+                                diagnostics.push(makeToolchainDiagnostic("zeno-daemon in-memory IR channel closed"))
+                                return failedOverlappedOutcome(move diagnostics, llvmNs)
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
+            if workerJobs.len() > 0 {
+                let batchOut = compileIrBatchViaWorker(
+                    workerPath.view(),
+                    options.inprocBridge,
+                    move workerJobs,
+                    triple,
+                    options.compile,
+                    pic,
+                    workers,
+                )
+                if !batchOut.ok {
+                    var msg = String.from("zeno-daemon package compile failed: ")
+                    msg.push(batchOut.error.view())
+                    diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                    return failedOverlappedOutcome(move diagnostics, llvmNs)
+                }
+                totalCacheWritten += batchOut.cacheWritten
+                for ui in 0..batchOut.units.len() {
+                    let u = batchOut.units.at(ui)
+                    if u.unitId < measuredMicros.len() && u.compileMicros > 0 {
+                        let _ = measuredMicros.replaceAt(u.unitId, u.compileMicros)
+                    }
+                }
+            }
+            let wallNs = wallStart.elapsed().nanos
             for uid in 0..count {
                 if unitIrHashes.at(uid).len() == 0 && pkgStoreDir.len() > 0 {
                     let cachedHash = readObjectIrHash(pkgStoreDir, objectKeys.at(uid).view())
@@ -1638,7 +1913,7 @@ pub fun compilePackageUnitsOverlapped(
                     compileNs: wallNs,
                     linkNs: 0,
                     cacheBytesRead: 0,
-                    cacheBytesWritten: batchOut.cacheWritten,
+                    cacheBytesWritten: totalCacheWritten,
                 },
                 llvmEmitNs: llvmNs,
                 verifiedReusedBytes: 0,

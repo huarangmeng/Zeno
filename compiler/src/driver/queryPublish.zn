@@ -16,9 +16,11 @@ use zeno.driver.depStore.{
     diffSortedDepEdges,
     emptyShardedDepIndex,
 }
+use zeno.driver.queryResident.{buildImmutableHotShard, cloneResidentQueryPoolOpt}
 use zeno.driver.queryStore.{
     ColdBodyRow,
     ColdInstanceRow,
+    DecodedHotShard,
     HotBodyRow,
     HotInstanceRow,
     QueryShardDirEntry,
@@ -181,11 +183,13 @@ pub fun executeStagedQueryPublish(move rawJob: StagedQueryPublishJob) -> Execute
         }
 
         var hotHash = String.empty()
+        var hotWrittenBytes: USize = 0
         var coldHash = String.empty()
         if sh.hotBodies.len() > 0 || sh.hotInsts.len() > 0 {
             match storeHotShard(job.cacheDir.view(), sh.hotBodies, sh.hotInsts) {
                 Some((hh, bw, reused)) => {
                     hotHash = move hh
+                    hotWrittenBytes = bw
                     chunkBytesWritten += bw
                     if reused {
                         chunksReused += 1
@@ -238,6 +242,7 @@ pub fun executeStagedQueryPublish(move rawJob: StagedQueryPublishJob) -> Execute
                 }
             }
         }
+        let pubHotHash = String.from(hotHash.view())
         newShardDirs.push(QueryShardDirEntry {
             hotHash: move hotHash,
             coldHash: move coldHash,
@@ -279,6 +284,22 @@ pub fun executeStagedQueryPublish(move rawJob: StagedQueryPublishJob) -> Execute
                     sh.coldInsts,
                 )
                 diffSortedDepEdges(oldEdges, newEdges, mut allRemovedEdges, mut allAddedEdges)
+            }
+        }
+        // Write-through dirty hot shard into L2 ResidentQueryPool so the next warm
+        // daemon request hits 100% resident shards (zero disk decode even for the edited shard).
+        if pubHotHash.len() > 0 {
+            match job.residentPool {
+                Some(pool) => {
+                    let movedBodies = replace(mut sh.hotBodies, Vec::<HotBodyRow>.withCapacity(0))
+                    let movedInsts = replace(mut sh.hotInsts, Vec::<HotInstanceRow>.withCapacity(0))
+                    let imm = buildImmutableHotShard(
+                        DecodedHotShard { bodies: move movedBodies, instances: move movedInsts },
+                        hotWrittenBytes,
+                    )
+                    pool.putHotShardShared(pubHotHash.view(), move imm)
+                }
+                None => {}
             }
         }
     }
@@ -701,13 +722,13 @@ impl QuerySession {
             } else {
                 noIdx
             }
-            if rowIdx == noIdx || rowIdx >= self.hotBodies.len() {
+            if rowIdx == noIdx || rowIdx >= self.hotBodyLen() {
                 continue
             }
-            let hb = self.hotBodies.at(rowIdx)
+            let hb = self.hotBodyAt(rowIdx)
             let s = shardBucketForKey(modulePathFromDefId(hb.defId.view()), shardCount)
             shardBodyFns.atMut(s).push(U32.truncate(id as U64))
-            if sameTopology && (hb.shardId as USize) == s &&
+            if sameTopology && self.hotBodyShardOf(rowIdx) == s &&
                 hb.inferredEffects == inferredEff && hb.unitFp.len() > 0 {
                 let _ = unchangedBodyCount.replaceAt(s, unchangedBodyCount.at(s) + 1)
             } else {
@@ -731,12 +752,12 @@ impl QuerySession {
                         let s = shardBucketForKey(modulePathFromDefId(row.baseDefId.view()), shardCount)
                         var identicalToPrev = false
                         var prevIdx = noIdx
-                        if sameTopology && self.hotInsts.len() > 0 {
-                            prevIdx = self.cachedInstIndex.get(row.instanceId.view())
+                        if sameTopology && self.hotInstLen() > 0 {
+                            prevIdx = self.findHotInstRow(row.instanceId.view())
                             if prevIdx != noIdx && prevIdx < self.cachedInstValid.len() &&
                                 self.cachedInstValid.at(prevIdx) {
-                                let prev = self.hotInsts.at(prevIdx)
-                                if (prev.shardId as USize) == s &&
+                                let prev = self.hotInstAt(prevIdx)
+                                if self.hotInstShardOf(prevIdx) == s &&
                                     prev.outputHash.view() == row.outputHash.view() &&
                                     prev.unitFp.view() == row.unitFp.view() &&
                                     prev.templateBodyHash.view() == row.templateBodyHash.view() &&
@@ -759,17 +780,17 @@ impl QuerySession {
                 None => {}
             }
         }
-        for i in 0..self.hotInsts.len() {
+        for i in 0..self.hotInstLen() {
             if !self.cachedInstValid.at(i) {
                 continue
             }
-            let hi = self.hotInsts.at(i)
+            let hi = self.hotInstAt(i)
             if seenLiveInsts.get(hi.instanceId.view()) != noIdx {
                 continue
             }
             let s = shardBucketForKey(modulePathFromDefId(hi.baseDefId.view()), shardCount)
             shardKeptInsts.atMut(s).push(i)
-            if sameTopology && (hi.shardId as USize) == s && hi.unitFp.len() > 0 {
+            if sameTopology && self.hotInstShardOf(i) == s && hi.unitFp.len() > 0 {
                 let _ = keptValidInstCount.replaceAt(s, keptValidInstCount.at(s) + 1)
             } else {
                 let _ = newOrChangedInstCount.replaceAt(s, newOrChangedInstCount.at(s) + 1)
@@ -922,12 +943,13 @@ impl QuerySession {
             }
             for ki in 0..keptList.len() {
                 let cachedIdx = keptList.at(ki)
-                if cachedIdx >= self.hotInsts.len() {
+                if cachedIdx >= self.hotInstLen() {
                     continue
                 }
                 match self.loadCachedInstanceColdSpec(cachedIdx) {
                     Some(coldSpec) => {
-                        var hCopy = cloneHotInstanceRow(self.hotInsts.at(cachedIdx))
+                        var hCopy = cloneHotInstanceRow(self.hotInstAt(cachedIdx))
+                        self.queryRowsCloned += 1
                         hCopy.shardId = U16.truncate(s as U64)
                         if hCopy.unitFp.len() == 0 {
                             let baseSig = self.signatureFingerprint(state, hCopy.baseDefId.view())
@@ -983,32 +1005,28 @@ impl QuerySession {
                 } else if prevDir.bodyCount == 0 && prevDir.instCount == 0 {
                     hasOldSnap = true
                 } else if self.ensureColdShardLoaded(s) {
-                    let oldBodyRows = self.shardBodyRowMap.at(s)
-                    oldHotB = Vec::<HotBodyRow>.withCapacity(oldBodyRows.len())
-                    for bi in 0..oldBodyRows.len() {
-                        let gIdx = oldBodyRows.at(bi)
-                        if gIdx < self.hotBodies.len() {
-                            oldHotB.push(cloneHotBodyRow(self.hotBodies.at(gIdx)))
-                        }
+                    let oldBodyStart = self.shardBodyStarts.at(s)
+                    let oldBodyCount = self.shardBodyStarts.at(s + 1) - oldBodyStart
+                    oldHotB = Vec::<HotBodyRow>.withCapacity(oldBodyCount)
+                    for bi in 0..oldBodyCount {
+                        oldHotB.push(cloneHotBodyRow(self.hotBodyAt(oldBodyStart + bi)))
                     }
-                    let oldInstRows = self.shardInstRowMap.at(s)
-                    oldHotI = Vec::<HotInstanceRow>.withCapacity(oldInstRows.len())
-                    for ii in 0..oldInstRows.len() {
-                        let gIdx = oldInstRows.at(ii)
-                        if gIdx < self.hotInsts.len() {
-                            oldHotI.push(cloneHotInstanceRow(self.hotInsts.at(gIdx)))
-                        }
+                    let oldInstStart = self.shardInstStarts.at(s)
+                    let oldInstCount = self.shardInstStarts.at(s + 1) - oldInstStart
+                    oldHotI = Vec::<HotInstanceRow>.withCapacity(oldInstCount)
+                    for ii in 0..oldInstCount {
+                        oldHotI.push(cloneHotInstanceRow(self.hotInstAt(oldInstStart + ii)))
                     }
-                    oldColdB = Vec::<ColdBodyRow>.withCapacity(oldBodyRows.len())
-                    for bi in 0..oldBodyRows.len() {
+                    oldColdB = Vec::<ColdBodyRow>.withCapacity(oldBodyCount)
+                    for bi in 0..oldBodyCount {
                         let idx = self.coldRowIndex(s, bi, false)
                         if idx == noIdx { needFullDepRebuild = true
                             break
                         }
                         oldColdB.push(cloneColdBodyRow(self.coldShards.at(s).bodies.at(idx)))
                     }
-                    oldColdI = Vec::<ColdInstanceRow>.withCapacity(oldInstRows.len())
-                    for ii in 0..oldInstRows.len() {
+                    oldColdI = Vec::<ColdInstanceRow>.withCapacity(oldInstCount)
+                    for ii in 0..oldInstCount {
                         let idx = self.coldRowIndex(s, ii, true)
                         if idx == noIdx { needFullDepRebuild = true
                             break
@@ -1176,6 +1194,7 @@ impl QuerySession {
             rootDecls: move rootDecls,
             rootEdges: move rootEdges,
             rootUnits: move rootUnits,
+            residentPool: cloneResidentQueryPoolOpt(self.residentPool),
         }
     }
 
