@@ -25,10 +25,11 @@ use zeno.driver.queryTypes.{
 }
 use zeno.driver.queryResident.ResidentUnitPlanView
 use zeno.driver.queryStore.ColdInstanceRow
+use zeno.ast.Visibility
 use zeno.hir.{
-    HirAbi, HirAnnotation, HirDecl, HirDeclId, HirDeclKind, HirEffectBits, HirExampleEntry, HirExprId,
+    HirAbi, HirAccessMode, HirAnnotation, HirDecl, HirDeclId, HirDeclKind, HirEffectBits, HirExampleEntry, HirExprId,
     HirFieldDecl, HirFnId, HirFunction, HirGenericArg, HirGenericArgKind, HirGenericParam,
-    HirModule, HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl,
+    HirGenericParamKind, HirModule, HirPrimitiveKind, HirReturnMode, HirTypeId, HirTypeKind, HirVariantDecl,
     HirViewKind, ModuleId, ModuleScope, PublicApiItem, ResolvedPackage, emptyQueryCapture, emptyQueryTarget,
     emptySemaTimings, hirCanonicalTypeText, hirCanonicalTypeTextRef, pushHirCanonicalTypeText, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirType,
 }
@@ -36,7 +37,8 @@ use zeno.manifest.zeroSpan
 use zeno.mir.emptyMirPrelowerCache
 use zeno.sema.comparisonEffects.recordResolvedCallEffects
 use zeno.sema.expr.materializePendingBodyByFnId
-use zeno.sema.hirReachability.instantiateDemandMonosForSeeds
+use zeno.sema.hirReachability.{instantiateDemandMonosForSeeds, materializeDemandTypesFrom}
+use zeno.sema.typeOps.materializeGenericMemberTypes
 use alloc.shared.Shared
 use zeno.sema.state.{
     BodyReuse, FnMeta, ImmutableSemaBase, MemberDeclInfo, MethodInfo, MonoRequest, MonoScratch,
@@ -287,6 +289,13 @@ fun parseCanonicalTypeDepth(
     if text == "_" {
         return Some(freshInferredType(mut state, span))
     }
+    if text == "Text" {
+        let textDecl = defIdToDecl.get("core::core.slice::struct:Text")
+        if textDecl != noIdx && textDecl < state.hir.decls.len() {
+            return Some(makeNamedType(mut state, U32.truncate(textDecl as U64), Vec::<HirGenericArg>.withCapacity(0), span))
+        }
+        return Some(primitiveHirTypeId(mut state, .Text, span))
+    }
     match parsePrimitiveKind(text) {
         Some(prim) => return Some(primitiveHirTypeId(mut state, prim, span))
         None => {}
@@ -295,6 +304,18 @@ fun parseCanonicalTypeDepth(
         let innerText = text.slice(6, text.len() - 1)
         match parseCanonicalTypeDepth(mut state, defIdToDecl, innerText, depth + 1) {
             Some(inner) => {
+                let sliceDecl = defIdToDecl.get("core::core.slice::struct:Slice")
+                if sliceDecl != noIdx && sliceDecl < state.hir.decls.len() {
+                    var sArgs = Vec::<HirGenericArg>.withCapacity(1)
+                    sArgs.push(HirGenericArg {
+                        kind: .Type,
+                        typeId: inner,
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.empty(),
+                    })
+                    return Some(makeNamedType(mut state, U32.truncate(sliceDecl as U64), sArgs, span))
+                }
                 var ty = makeTypeShell(span, .Slice)
                 ty.innerType = inner
                 ty.viewKind = .Shared
@@ -308,6 +329,18 @@ fun parseCanonicalTypeDepth(
         let innerText = text.slice(9, text.len() - 1)
         match parseCanonicalTypeDepth(mut state, defIdToDecl, innerText, depth + 1) {
             Some(inner) => {
+                let mutSliceDecl = defIdToDecl.get("core::core.slice::struct:MutSlice")
+                if mutSliceDecl != noIdx && mutSliceDecl < state.hir.decls.len() {
+                    var sArgs = Vec::<HirGenericArg>.withCapacity(1)
+                    sArgs.push(HirGenericArg {
+                        kind: .Type,
+                        typeId: inner,
+                        intValue: 0,
+                        boolValue: false,
+                        stringValue: String.empty(),
+                    })
+                    return Some(makeNamedType(mut state, U32.truncate(mutSliceDecl as U64), sArgs, span))
+                }
                 var ty = makeTypeShell(span, .MutSlice)
                 ty.innerType = inner
                 ty.viewKind = .Exclusive
@@ -453,10 +486,26 @@ fun parseCanonicalTypeDepth(
             None => return None
         }
     }
-    if isDyn {
-        return Some(dynHirTypeId(mut state, U32.truncate(declId as U64), args, span))
+    let declIdU32 = U32.truncate(declId as U64)
+    let genCount = state.hir.decl(declIdU32).genericParams.len()
+    var gi = args.len()
+    while gi < genCount {
+        let param = state.hir.decl(declIdU32).genericParams.at(gi)
+        if param.kind == HirGenericParamKind.Type && param.hasDefault && param.defaultType != noHirType {
+            args.push(HirGenericArg {
+                kind: .Type,
+                typeId: param.defaultType,
+                intValue: 0,
+                boolValue: false,
+                stringValue: String.empty(),
+            })
+        }
+        gi += 1
     }
-    return Some(makeNamedType(mut state, U32.truncate(declId as U64), args, span))
+    if isDyn {
+        return Some(dynHirTypeId(mut state, declIdU32, args, span))
+    }
+    return Some(makeNamedType(mut state, declIdU32, args, span))
 }
 
 pub fun parseCanonicalTypeToHir(
@@ -464,7 +513,16 @@ pub fun parseCanonicalTypeToHir(
     defIdToDecl: StringIndexTable,
     text: Text,
 ) -> Option<HirTypeId> {
-    return parseCanonicalTypeDepth(mut state, defIdToDecl, text, 0)
+    let beforeTypes = state.hir.typeCount()
+    match parseCanonicalTypeDepth(mut state, defIdToDecl, text, 0) {
+        Some(tid) => {
+            if state.hir.typeCount() > beforeTypes {
+                let _ = materializeGenericMemberTypes(mut state, beforeTypes)
+            }
+            return Some(tid)
+        }
+        None => return None
+    }
 }
 
 // ============================================================================
@@ -1918,6 +1976,7 @@ pub fun materializeDirtyDevUnits(
     // 2. For clean restored non-generic functions in dirty units, prefer restoring
     // position-independent `BodyMir` directly into `preloweredMir` (zero AST parse,
     // zero HIR re-check, zero MIR re-lower). Fall back to AST materialization on miss.
+    let preBodyMirTypes = state.hir.typeCount()
     let fnKeyToId = buildFnKeyIndex(state)
     let buildCacheDir = String.from(plan.buildCacheDir.view())
     for fi in 0..stableCount {
@@ -1985,6 +2044,9 @@ pub fun materializeDirtyDevUnits(
 
     // 3. Process only monomorphization requests reachable from newly materialized dirty seeds,
     // never touching uninstantiated mono requests left over from dead functions.
+    if state.hir.typeCount() > preBodyMirTypes {
+        materializeDemandTypesFrom(mut state, mut package, preBodyMirTypes)
+    }
     if dirtySeedFns.len() > 0 {
         instantiateDemandMonosForSeeds(
             mut state,
@@ -2093,6 +2155,7 @@ pub fun materializeDirtyDevUnits(
         }
     }
     // Ensure any newly discovered reachable body in a dirty unit is materialized.
+    let postBfsTypes = state.hir.typeCount()
     var extraSeedFns = Vec::<HirFnId>.withCapacity(8)
     for fi in 0..stableCount {
         if fi >= reachableMask.len() || !reachableMask.at(fi) {
@@ -2137,8 +2200,14 @@ pub fun materializeDirtyDevUnits(
             }
         }
     }
-    if extraSeedFns.len() > 0 {
-        instantiateDemandMonosForSeeds(mut state, mut package, extraSeedFns, Vec::<USize>.withCapacity(0))
+    let postBfsNewTypes = state.hir.typeCount() > postBfsTypes
+    if postBfsNewTypes {
+        materializeDemandTypesFrom(mut state, mut package, postBfsTypes)
+    }
+    if extraSeedFns.len() > 0 || postBfsNewTypes {
+        if extraSeedFns.len() > 0 {
+            instantiateDemandMonosForSeeds(mut state, mut package, extraSeedFns, Vec::<USize>.withCapacity(0))
+        }
         state.monoScratch.release()
         recordResolvedCallEffects(mut state)
         while reachableMask.len() < state.hir.functions.len() {
@@ -2146,6 +2215,20 @@ pub fun materializeDirtyDevUnits(
             reachableMask.push(true)
             lowerMask.push(false)
             bfsQueue.push(newId)
+        }
+        for i in 0..state.hir.typeDestructors.len() {
+            let tdFn = state.hir.typeDestructors.at(i).fnId
+            if (tdFn as USize) < reachableMask.len() && !reachableMask.at(tdFn as USize) {
+                let _ = reachableMask.replaceAt(tdFn as USize, true)
+                bfsQueue.push(tdFn)
+            }
+        }
+        for i in 0..state.hir.typeComparisons.len() {
+            let tcFn = state.hir.typeComparisons.at(i).fnId
+            if (tcFn as USize) < reachableMask.len() && !reachableMask.at(tcFn as USize) {
+                let _ = reachableMask.replaceAt(tcFn as USize, true)
+                bfsQueue.push(tcFn)
+            }
         }
         while cursor < bfsQueue.len() {
             let fnId = bfsQueue.at(cursor)
@@ -2347,6 +2430,107 @@ example canonicalTypeParserRoundTrip {
             None => {
                 expect false
             }
+        }
+    }
+
+    // Regression: parsing a generic type with nested generic fields (e.g. Vec<T, A> -> VecStorage<A>)
+    // must fill default generic args and transitively materialize `hir.typeMembers` so LLVM layout
+    // never falls back to unsubstituted `.Inferred` (`i8`) fields.
+    var allocDecl = HirDecl {
+        id: noHirDecl, span: span, moduleId: 0, symbolId: 0,
+        defId: String.from("demo::demo.main::struct:ZstAlloc"),
+        name: String.from("ZstAlloc"), qualifiedName: String.from("demo.ZstAlloc"),
+        visibility: .Public, kind: .Struct, fnId: noHirFn,
+        genericParams: Vec::<HirGenericParam>.withCapacity(0),
+        fields: Vec::<HirFieldDecl>.withCapacity(0),
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None, isCopy: true, builtinRole: .None, autoProjectValue: false,
+        layoutKind: .Auto, alignBytes: 0, hasDestroyFn: false, destroyFnId: noHirFn,
+        targetType: noHirType, initExpr: noHirExpr, annotations: Vec::<HirAnnotation>.withCapacity(0),
+    }
+    let allocDeclId = state.hir.addDecl(move allocDecl)
+    let _ = defIdToDecl.insert("demo::demo.main::struct:ZstAlloc", allocDeclId as USize)
+    let allocTy = makeNamedType(mut state, allocDeclId, Vec::<HirGenericArg>.withCapacity(0), span)
+
+    let innerParamTy = freshInferredType(mut state, span)
+    var innerParams = Vec::<HirGenericParam>.withCapacity(1)
+    innerParams.push(HirGenericParam {
+        span: span, name: String.from("A"), kind: .Type, hasType: false, typeId: innerParamTy,
+        hasDefault: false, defaultType: noHirType, bounds: Vec::<String>.withCapacity(0),
+        boundTypes: Vec::<HirTypeId>.withCapacity(0), fnSignatureType: noHirType,
+        fnParamAccess: Vec::<HirAccessMode>.withCapacity(0),
+    })
+    var innerFields = Vec::<HirFieldDecl>.withCapacity(1)
+    innerFields.push(HirFieldDecl {
+        span: span, name: String.from("alloc"), typeId: innerParamTy, index: 0, visibility: .Private,
+    })
+    var innerDecl = HirDecl {
+        id: noHirDecl, span: span, moduleId: 0, symbolId: 0,
+        defId: String.from("demo::demo.main::struct:InnerStorage"),
+        name: String.from("InnerStorage"), qualifiedName: String.from("demo.InnerStorage"),
+        visibility: .Public, kind: .Struct, fnId: noHirFn,
+        genericParams: move innerParams, fields: move innerFields,
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None, isCopy: false, builtinRole: .None, autoProjectValue: false,
+        layoutKind: .Auto, alignBytes: 0, hasDestroyFn: false, destroyFnId: noHirFn,
+        targetType: noHirType, initExpr: noHirExpr, annotations: Vec::<HirAnnotation>.withCapacity(0),
+    }
+    let innerDeclId = state.hir.addDecl(move innerDecl)
+    let _ = defIdToDecl.insert("demo::demo.main::struct:InnerStorage", innerDeclId as USize)
+
+    let outerT = freshInferredType(mut state, span)
+    let outerA = freshInferredType(mut state, span)
+    var storageArgs = Vec::<HirGenericArg>.withCapacity(1)
+    storageArgs.push(HirGenericArg {
+        kind: .Type, typeId: outerA, intValue: 0, boolValue: false, stringValue: String.empty(),
+    })
+    let templateStorageTy = makeNamedType(mut state, innerDeclId, storageArgs, span)
+    var outerParams = Vec::<HirGenericParam>.withCapacity(2)
+    outerParams.push(HirGenericParam {
+        span: span, name: String.from("T"), kind: .Type, hasType: false, typeId: outerT,
+        hasDefault: false, defaultType: noHirType, bounds: Vec::<String>.withCapacity(0),
+        boundTypes: Vec::<HirTypeId>.withCapacity(0), fnSignatureType: noHirType,
+        fnParamAccess: Vec::<HirAccessMode>.withCapacity(0),
+    })
+    outerParams.push(HirGenericParam {
+        span: span, name: String.from("A"), kind: .Type, hasType: false, typeId: outerA,
+        hasDefault: true, defaultType: allocTy, bounds: Vec::<String>.withCapacity(0),
+        boundTypes: Vec::<HirTypeId>.withCapacity(0), fnSignatureType: noHirType,
+        fnParamAccess: Vec::<HirAccessMode>.withCapacity(0),
+    })
+    var outerFields = Vec::<HirFieldDecl>.withCapacity(1)
+    outerFields.push(HirFieldDecl {
+        span: span, name: String.from("storage"), typeId: templateStorageTy, index: 0, visibility: .Private,
+    })
+    var outerDecl = HirDecl {
+        id: noHirDecl, span: span, moduleId: 0, symbolId: 0,
+        defId: String.from("demo::demo.main::struct:OuterVec"),
+        name: String.from("OuterVec"), qualifiedName: String.from("demo.OuterVec"),
+        visibility: .Public, kind: .Struct, fnId: noHirFn,
+        genericParams: move outerParams, fields: move outerFields,
+        variants: Vec::<HirVariantDecl>.withCapacity(0),
+        interfaceMethods: Vec::<HirFnId>.withCapacity(0),
+        supertraits: Vec::<HirDeclId>.withCapacity(0),
+        viewKind: .None, isCopy: false, builtinRole: .None, autoProjectValue: false,
+        layoutKind: .Auto, alignBytes: 0, hasDestroyFn: false, destroyFnId: noHirFn,
+        targetType: noHirType, initExpr: noHirExpr, annotations: Vec::<HirAnnotation>.withCapacity(0),
+    }
+    let outerDeclId = state.hir.addDecl(move outerDecl)
+    let _ = defIdToDecl.insert("demo::demo.main::struct:OuterVec", outerDeclId as USize)
+
+    match parseCanonicalTypeToHir(mut state, defIdToDecl, "demo::demo.main::struct:OuterVec<I32>") {
+        Some(outerTy) => {
+            expect state.hir.typeAt(outerTy).genericArgs.len() == 2
+            let concreteStorage = state.hir.typeMember(outerTy, templateStorageTy)
+            expect concreteStorage != noHirType
+            expect state.hir.typeMember(concreteStorage, innerParamTy) == allocTy
+        }
+        None => {
+            expect false
         }
     }
 }
