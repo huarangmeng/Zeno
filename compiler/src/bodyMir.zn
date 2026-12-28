@@ -10,7 +10,11 @@
 //! 100% position-independent and directly restorable into `MirPrelowerCache`
 //! without AST re-parsing, HIR re-checking, or MIR re-lowering.
 
+use alloc.shared.Shared
 use core.char.parseF64
+use core.mem.replace
+use std.sync.{Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
 use zeno.cache.codec.{
     BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk,
 }
@@ -31,7 +35,7 @@ use zeno.manifest.{OomStrategy, PanicStrategy, TargetProfile, zeroSpan}
 use zeno.mir.{
     MirAggregateKind, MirAggregatePayload, MirAwaitPayload, MirBasicBlock, MirBinaryPayload,
     MirBlockId, MirBuiltin, MirCallPayload, MirConstValue, MirDropFlag, MirDropPayload, MirFnId,
-    MirFunction, MirLocal, MirLocalId, MirLocalKind, MirOperand, MirOperandKind, MirOwnershipKind,
+    MirFunction, MirLocal, MirLocalId, MirLocalKind, MirModule, MirOperand, MirOperandKind, MirOwnershipKind,
     MirPanicPayload, MirPlace, MirProjection, MirProjectionKind, MirRvalueKind, MirStmt,
     MirStmtKind, MirSwitchPayload, MirSwitchTarget, MirTerminator, MirTerminatorKind,
     noMirBlock, noMirFn, noMirLocal, returnTerminatorId,
@@ -1267,6 +1271,229 @@ pub fun finishDecodeBodyMir(
         awaitPayloads: Vec::<MirAwaitPayload>.withCapacity(0),
         panicPayloads: move panicPayloads,
     })
+}
+
+pub struct PendingBodyMirBlob {
+    pub key: String
+    pub bytes: Buffer
+}
+
+struct BodyMirEncodeChunk {
+    hir: Shared<HirModule>
+    mir: Shared<MirModule>
+    items: Vec<(USize, String)>
+}
+
+struct BodyMirWriteSlot {
+    buildRoot: String
+    blobs: Vec<PendingBodyMirBlob>
+}
+
+/// Owning handle for background parallel BodyMir persistence overlapped with
+/// `llvm_emit -> compile_objects -> link`. Always joined before `compileProduct`
+/// returns so 100% of BodyMir entries are atomically committed before exit.
+pub struct PendingBodyMirPublish {
+    handles: Vec<ThreadHandle<USize>>
+    inlineBytes: USize
+}
+
+impl PendingBodyMirPublish {
+    pub fun empty() -> PendingBodyMirPublish {
+        return PendingBodyMirPublish {
+            handles: Vec::<ThreadHandle<USize>>.withCapacity(0),
+            inlineBytes: 0,
+        }
+    }
+
+    pub fun finish(mut self) -> USize {
+        var total = self.inlineBytes
+        self.inlineBytes = 0
+        let hs = replace(mut self.handles, Vec::<ThreadHandle<USize>>.withCapacity(0))
+        for h in (move hs).intoIter() {
+            match h.join() {
+                Ok(n) => { total += n }
+                Err(_) => {}
+            }
+        }
+        return total
+    }
+}
+
+fun runBodyMirEncodeChunk(chunk: BodyMirEncodeChunk) -> Vec<PendingBodyMirBlob> {
+    var out = Vec::<PendingBodyMirBlob>.withCapacity(chunk.items.len())
+    for i in 0..chunk.items.len() {
+        let (mi, key) = (chunk.items.at(i).0, chunk.items.at(i).1.view())
+        match encodeBodyMir(chunk.hir.value, chunk.mir.value.functions.at(mi)) {
+            Some(buf) => {
+                out.push(PendingBodyMirBlob {
+                    key: String.from(key),
+                    bytes: move buf,
+                })
+            }
+            None => {}
+        }
+    }
+    return move out
+}
+
+fun runBodyMirWriteSlot(slot: Shared<Mutex<BodyMirWriteSlot>>) -> USize {
+    var g = slot.lock()
+    let buildRoot = replace(mut g.buildRoot, String.empty())
+    let blobs = replace(mut g.blobs, Vec::<PendingBodyMirBlob>.withCapacity(0))
+    MutexGuard.unlock(move g)
+    var written: USize = 0
+    for b in (move blobs).intoIter() {
+        written += writeBodyMirBlob(buildRoot.view(), b.key.view(), b.bytes.view())
+    }
+    return written
+}
+
+/// Encodes freshly lowered concrete functions in parallel across CPU cores, then
+/// writes their `ZBM1` blobs concurrently in background threads overlapped with
+/// LLVM emission, object compilation, and linking.
+pub fun spawnParallelBodyMirPublish(
+    buildRoot: Text,
+    mut hir: HirModule,
+    mut mir: MirModule,
+    fnUnitFps: Vec<String>,
+    triple: Text,
+    panicStrat: PanicStrategy,
+    oomStrat: OomStrategy,
+    profile: TargetProfile,
+) -> PendingBodyMirPublish {
+    if buildRoot.len() == 0 || fnUnitFps.len() == 0 {
+        return PendingBodyMirPublish.empty()
+    }
+    var eligible = Vec::<(USize, String)>.withCapacity(mir.functions.len())
+    for mi in 0..mir.functions.len() {
+        let mf = mir.functions.at(mi)
+        let hIdx = mf.hirFn as USize
+        if hIdx >= hir.functions.len() || hIdx >= fnUnitFps.len() {
+            continue
+        }
+        let unitFp = fnUnitFps.at(hIdx).view()
+        if unitFp.len() == 0 || mf.isExtern || mf.isAsync || mf.blocks.len() == 0 {
+            continue
+        }
+        let hf = hir.function(mf.hirFn)
+        if !hf.hasBody || hf.abi == .BridgeC || hf.genericParams.len() > 0 ||
+            hf.name.view().startsWith("__closure_") {
+            continue
+        }
+        if hf.instanceId.len() > 0 && hf.instanceId.view() != hf.defId.view() {
+            continue
+        }
+        let bKey = bodyMirCacheKey(
+            unitFp,
+            triple,
+            panicStrat,
+            oomStrat,
+            profile,
+            hf.llvmSymbol.view(),
+        )
+        if bKey.len() >= 8 {
+            eligible.push((mi, move bKey))
+        }
+    }
+    if eligible.len() == 0 {
+        return PendingBodyMirPublish.empty()
+    }
+    if eligible.len() < 16 {
+        var bytes: USize = 0
+        for i in 0..eligible.len() {
+            let mi = eligible.at(i).0
+            let key = eligible.at(i).1.view()
+            bytes += saveBodyMirToCache(buildRoot, key, hir, mir.functions.at(mi))
+        }
+        return PendingBodyMirPublish {
+            handles: Vec::<ThreadHandle<USize>>.withCapacity(0),
+            inlineBytes: bytes,
+        }
+    }
+    // 1. Parallel encode all eligible BodyMir blobs in memory (zero Hir/Mir copies).
+    var encWorkers: USize = 6
+    if eligible.len() < encWorkers * 8 {
+        encWorkers = eligible.len() / 8
+    }
+    if encWorkers < 2 { encWorkers = 2 }
+    let movedHir = replace(mut hir, HirModule.new("", "", zeroSpan(0)))
+    let movedMir = replace(mut mir, MirModule.new("", zeroSpan(0)))
+    let sharedHir = Shared.new(move movedHir)
+    let sharedMir = Shared.new(move movedMir)
+    let perWorker = (eligible.len() + encWorkers - 1) / encWorkers
+    var encHandles = Vec::<ThreadHandle<Vec<PendingBodyMirBlob>>>.withCapacity(encWorkers)
+    var spawnedEnd: USize = 0
+    for w in 0..encWorkers {
+        let start = w * perWorker
+        if start >= eligible.len() { break }
+        var end = start + perWorker
+        if end > eligible.len() { end = eligible.len() }
+        var sub = Vec::<(USize, String)>.withCapacity(end - start)
+        for ei in start..end {
+            sub.push((eligible.at(ei).0, String.from(eligible.at(ei).1.view())))
+        }
+        let chunk = BodyMirEncodeChunk {
+            hir: sharedHir.clone(),
+            mir: sharedMir.clone(),
+            items: move sub,
+        }
+        match Thread.spawn(|| [move chunk] { runBodyMirEncodeChunk(chunk) }) {
+            Ok(h) => {
+                encHandles.push(move h)
+                spawnedEnd = end
+            }
+            Err(_) => { break }
+        }
+    }
+    var blobBatches = Vec::<Vec<PendingBodyMirBlob>>.withCapacity(encHandles.len() + 1)
+    for h in (move encHandles).intoIter() {
+        match h.join() {
+            Ok(b) => blobBatches.push(move b)
+            Err(_) => {}
+        }
+    }
+    match Shared.tryUnwrap(move sharedHir) {
+        Ok(rh) => { hir = move rh }
+        Err(_) => {}
+    }
+    match Shared.tryUnwrap(move sharedMir) {
+        Ok(rm) => { mir = move rm }
+        Err(_) => {}
+    }
+    if spawnedEnd < eligible.len() {
+        var tail = Vec::<PendingBodyMirBlob>.withCapacity(eligible.len() - spawnedEnd)
+        for ei in spawnedEnd..eligible.len() {
+            match encodeBodyMir(hir, mir.functions.at(eligible.at(ei).0)) {
+                Some(buf) => tail.push(PendingBodyMirBlob {
+                    key: String.from(eligible.at(ei).1.view()),
+                    bytes: move buf,
+                })
+                None => {}
+            }
+        }
+        if tail.len() > 0 { blobBatches.push(move tail) }
+    }
+    // 2. Spawn background parallel disk writers overlapped with LLVM emit + compile + link!
+    var writeHandles = Vec::<ThreadHandle<USize>>.withCapacity(blobBatches.len())
+    var inlineWritten: USize = 0
+    for batch in (move blobBatches).intoIter() {
+        if batch.len() == 0 { continue }
+        let slot = Shared.new(Mutex.new(BodyMirWriteSlot {
+            buildRoot: String.from(buildRoot),
+            blobs: move batch,
+        }))
+        let slotForThread = slot.clone()
+        match Thread.spawn(|| [move slotForThread] { runBodyMirWriteSlot(slotForThread) }) {
+            Ok(h) => writeHandles.push(move h)
+            Err(_) => {
+                inlineWritten += runBodyMirWriteSlot(slot)
+            }
+        }
+    }
+    return PendingBodyMirPublish {
+        handles: move writeHandles,
+        inlineBytes: inlineWritten,
+    }
 }
 
 pub fun saveBodyMirToCache(

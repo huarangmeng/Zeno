@@ -7,6 +7,10 @@
 //! Direct in-place aggregate construction, call retargeting (`sret`), enum payload
 //!   construction, and alias-free NRVO onto `returnLocal`.
 
+use alloc.shared.Shared
+use core.mem.replace
+use std.sync.{Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
 use zeno.arena.DropFlowScratch
 use zeno.diag.Span
 use zeno.hir.{
@@ -1947,6 +1951,117 @@ pub fun optimizeMirModule(hir: HirModule, mut module: MirModule) {
         fnItem.alreadyOptimized = true
     }
     flowScratch.release()
+}
+
+struct ParallelMirOptSlot {
+    hir: Shared<HirModule>
+    funcs: Vec<MirFunction>
+}
+
+fun runParallelMirOptSlot(slot: Shared<Mutex<ParallelMirOptSlot>>) -> Vec<MirFunction> {
+    var g = slot.lock()
+    let sharedHir = g.hir.clone()
+    var funcs = replace(mut g.funcs, Vec::<MirFunction>.withCapacity(0))
+    MutexGuard.unlock(move g)
+    var flowScratch = DropFlowScratch.new()
+    for i in 0..funcs.len() {
+        if funcs.at(i).alreadyOptimized {
+            continue
+        }
+        var fnItem = funcs.atMut(i)
+        optimizeMirFunctionWithScratch(sharedHir.value, mut fnItem, mut flowScratch)
+        fnItem.alreadyOptimized = true
+    }
+    flowScratch.release()
+    return move funcs
+}
+
+/// Parallel MIR optimization across functions using zero-copy `Shared<HirModule>`
+/// while preserving exact function ordering and bit-for-bit deterministic MIR.
+pub fun optimizeMirModuleParallel(mut hir: HirModule, mut module: MirModule) {
+    var unoptCount: USize = 0
+    for i in 0..module.functions.len() {
+        if !module.functions.at(i).alreadyOptimized {
+            unoptCount += 1
+        }
+    }
+    if unoptCount < 48 {
+        optimizeMirModule(hir, mut module)
+        return
+    }
+    var workers: USize = 6
+    if module.functions.len() < workers * 16 {
+        workers = module.functions.len() / 16
+    }
+    if workers < 2 {
+        optimizeMirModule(hir, mut module)
+        return
+    }
+    let totalFns = module.functions.len()
+    let movedHir = replace(mut hir, HirModule.new("", "", zeroSpan(0)))
+    let sharedHir = Shared.new(move movedHir)
+    let allFns = replace(mut module.functions, Vec::<MirFunction>.withCapacity(0))
+    let perWorker = (totalFns + workers - 1) / workers
+    var chunks = Vec::<Vec<MirFunction>>.withCapacity(workers)
+    for _ in 0..workers {
+        chunks.push(Vec::<MirFunction>.withCapacity(perWorker))
+    }
+    var idx: USize = 0
+    for f in (move allFns).intoIter() {
+        var w = idx / perWorker
+        if w >= workers { w = workers - 1 }
+        chunks.atMut(w).push(move f)
+        idx += 1
+    }
+    var handles = Vec::<Option<ThreadHandle<Vec<MirFunction>>>>.withCapacity(workers)
+    var slots = Vec::<Shared<Mutex<ParallelMirOptSlot>>>.withCapacity(workers)
+    for chunkFns in (move chunks).intoIter() {
+        let slot = Shared.new(Mutex.new(ParallelMirOptSlot {
+            hir: sharedHir.clone(),
+            funcs: move chunkFns,
+        }))
+        let slotForThread = slot.clone()
+        slots.push(move slot)
+        match Thread.spawn(|| [move slotForThread] {
+            runParallelMirOptSlot(slotForThread)
+        }) {
+            Ok(h) => handles.push(Some(move h))
+            Err(_) => handles.push(None)
+        }
+    }
+    var reassembled = Vec::<MirFunction>.withCapacity(totalFns)
+    for wi in 0..handles.len() {
+        let hOpt = handles.replaceAt(wi, None)
+        match move hOpt {
+            Some(h) => {
+                match h.join() {
+                    Ok(optFns) => {
+                        for f in (move optFns).intoIter() {
+                            reassembled.push(move f)
+                        }
+                    }
+                    Err(_) => {
+                        let fallback = runParallelMirOptSlot(slots.at(wi).clone())
+                        for f in (move fallback).intoIter() {
+                            reassembled.push(move f)
+                        }
+                    }
+                }
+            }
+            None => {
+                let fallback = runParallelMirOptSlot(slots.at(wi).clone())
+                for f in (move fallback).intoIter() {
+                    reassembled.push(move f)
+                }
+            }
+        }
+    }
+    slots.clear()
+    module.functions = move reassembled
+    match Shared.tryUnwrap(move sharedHir) {
+        Ok(restored) => { hir = move restored }
+        Err(_) => {}
+    }
 }
 
 // ============================================================================

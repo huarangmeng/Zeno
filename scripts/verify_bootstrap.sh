@@ -49,6 +49,7 @@ SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME_DIR="${ZENO_SEED_RUNTIME_DIR:-}"
 INSTALL_SEED=0
 RELEASE_MODE=0
+PGO_MODE=0
 SINGLE_GEN=0
 COMPARE_SPEC=0
 VERIFY_BINARY=0
@@ -269,6 +270,11 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --release)
+            RELEASE_MODE=1
+            shift
+            ;;
+        --pgo)
+            PGO_MODE=1
             RELEASE_MODE=1
             shift
             ;;
@@ -771,10 +777,49 @@ if [[ "$RUNTIME_SMOKES" != "none" ]]; then
 fi
 
 echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
-if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE" "$CLI2_CACHE_PERSIST"; then
-    if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
-    echo "FAIL: 独立 Zeno CLI 构建失败" >&2
-    exit 1
+if [[ "$PGO_MODE" -eq 1 ]]; then
+    LLVM_PROFDATA_BIN="$(dirname "$CLANG_BIN")/llvm-profdata"
+    if [[ ! -x "$LLVM_PROFDATA_BIN" ]]; then
+        LLVM_PROFDATA_BIN="$(command -v llvm-profdata 2>/dev/null || true)"
+    fi
+    if [[ -z "$LLVM_PROFDATA_BIN" || ! -x "$LLVM_PROFDATA_BIN" ]]; then
+        echo "FAIL: --pgo 需要 llvm-profdata，但未找到" >&2
+        exit 1
+    fi
+    PGO_DIR="$STAGES_PATH/pgo"
+    PGO_GEN_BIN="$PGO_DIR/cli-pgo-gen"
+    PGO_RAW_DIR="$PGO_DIR/raw"
+    PGO_PROF="$PGO_DIR/zeno.profdata"
+    rm -rf "$PGO_DIR"
+    mkdir -p "$PGO_RAW_DIR"
+    echo "==> [PGO 1/3] 构建带插桩的 Release CLI -> $PGO_GEN_BIN"
+    if ! (cd "$ROOT" && ZENO_PGO_GENERATE="$PGO_RAW_DIR" ZENO_DEBUG_DEV_STATIC=1 \
+        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build packages/cli --release \
+        --jobs "$SPEC_JOBS" --cache-dir "$PGO_DIR/cache-gen" -o "$PGO_GEN_BIN"); then
+        if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
+        echo "FAIL: PGO 插桩 CLI 构建失败" >&2
+        exit 1
+    fi
+    echo "==> [PGO 2/3] 用编译器自检与自编采集热路径 Profile"
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_DEBUG_BACKEND=clang \
+        "$PGO_GEN_BIN" build compiler --cache-dir "$PGO_DIR/cache-train-dev" -o "$PGO_DIR/train-out") >/dev/null
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_DEBUG_BACKEND=clang \
+        "$PGO_GEN_BIN" test compiler --cache-dir "$PGO_DIR/cache-train-test") >/dev/null
+    "$LLVM_PROFDATA_BIN" merge -o "$PGO_PROF" "$PGO_RAW_DIR"/*.profraw
+    echo "==> [PGO 3/3] 使用 Profile 构建 PGO+ThinLTO 优化 CLI -> $CLI2_BIN"
+    if ! (cd "$ROOT" && ZENO_PGO_USE="$PGO_PROF" ZENO_DEBUG_DEV_STATIC=1 \
+        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build packages/cli --release \
+        --jobs "$SPEC_JOBS" --cache-dir "$CLI2_CACHE" -o "$CLI2_BIN"); then
+        if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
+        echo "FAIL: PGO 优化 CLI 构建失败" >&2
+        exit 1
+    fi
+else
+    if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE" "$CLI2_CACHE_PERSIST"; then
+        if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
+        echo "FAIL: 独立 Zeno CLI 构建失败" >&2
+        exit 1
+    fi
 fi
 
 # 6. 零 C++ 链接 + 并行运行选定的运行时/FFI/编译器单测/端到端流水线门禁
@@ -854,7 +899,7 @@ if [[ "$CROSS_OS_MODE" != "none" ]]; then
             echo "==> check lib/zeno/std ($triple)"
             ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check lib/zeno/std
             ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
-            rm -rf "$t_cache" "$t_daemon"
+            rm -rf "$t_cache" "$t_daemon" 2>/dev/null || true
         ) >"$LOGS_DIR/cross_$triple.log" 2>&1 &
         CROSS_PIDS+=($!)
     done
@@ -1029,7 +1074,7 @@ if [[ "${#SPEC_TARGETS[@]}" -gt 1 && "$SPEC_JOBS" -ge 2 ]]; then
                 ${SPEC_EXTRA_ARGS[@]+"${SPEC_EXTRA_ARGS[@]}"} --report "$report"
             rc=$?
             ZENO_DAEMON_DIR="$spec_daemon" "$compiler" daemon stop >/dev/null 2>&1 || true
-            rm -rf "$spec_cache" "$spec_daemon"
+            rm -rf "$spec_cache" "$spec_daemon" 2>/dev/null || true
             exit "$rc"
         ) >"$LOGS_DIR/spec-$label.log" 2>&1 &
         SPEC_PIDS+=($!)

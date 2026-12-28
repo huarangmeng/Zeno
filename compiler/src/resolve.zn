@@ -2,6 +2,8 @@
 // Name-resolution facade: builds a ResolvedPackage from source modules (resolvePackage).
 // ============================================================================
 
+use alloc.shared.Shared
+use std.thread.{Thread, ThreadHandle}
 use std.time.Instant
 use core.mem.replace
 use zeno.session.sourceStage.SourceStage
@@ -46,6 +48,111 @@ use zeno.resolve.types.{
     parentDirectory, pathIsDirectory, quotedMessage, textContainsAt,
 }
 use zeno.resolve.verify.{ncIsPrimitiveName, validateAllModules}
+
+struct FileSummaryExtractChunk {
+    modules: Shared<Vec<ModuleEntry>>
+    indices: Vec<USize>
+    targetOs: U8
+}
+
+fun runExtractFileSummaryChunk(chunk: FileSummaryExtractChunk) -> Vec<(USize, FileSummary)> {
+    var out = Vec::<(USize, FileSummary)>.withCapacity(chunk.indices.len())
+    for i in 0..chunk.indices.len() {
+        let mi = chunk.indices.at(i)
+        let extracted = extractFileSummary(chunk.modules.at(mi).module, chunk.targetOs)
+        out.push((mi, move extracted))
+    }
+    return move out
+}
+
+fun extractFileSummariesParallel(mut modules: Vec<ModuleEntry>, targetOs: U8) {
+    var pending = Vec::<USize>.withCapacity(modules.len())
+    for mi in 0..modules.len() {
+        if modules.at(mi).module.parsed && !modules.at(mi).module.fileSummary.valid {
+            pending.push(mi)
+        }
+    }
+    if pending.len() == 0 {
+        return
+    }
+    if pending.len() < 16 {
+        for i in 0..pending.len() {
+            let mi = pending.at(i)
+            let extracted = extractFileSummary(modules.at(mi).module, targetOs)
+            modules.atMut(mi).module.fileSummary = move extracted
+        }
+        return
+    }
+    var workers: USize = 6
+    if pending.len() < workers * 4 {
+        workers = pending.len() / 4
+    }
+    if workers < 2 {
+        for i in 0..pending.len() {
+            let mi = pending.at(i)
+            let extracted = extractFileSummary(modules.at(mi).module, targetOs)
+            modules.atMut(mi).module.fileSummary = move extracted
+        }
+        return
+    }
+    let taken = replace(mut modules, Vec::<ModuleEntry>.withCapacity(0))
+    let sharedMods = Shared.new(move taken)
+    var handles = Vec::<ThreadHandle<Vec<(USize, FileSummary)>>>.withCapacity(workers)
+    let perWorker = (pending.len() + workers - 1) / workers
+    for w in 0..workers {
+        let start = w * perWorker
+        if start >= pending.len() {
+            break
+        }
+        var end = start + perWorker
+        if end > pending.len() {
+            end = pending.len()
+        }
+        var idxs = Vec::<USize>.withCapacity(end - start)
+        for pi in start..end {
+            idxs.push(pending.at(pi))
+        }
+        let chunk = FileSummaryExtractChunk {
+            modules: sharedMods.clone(),
+            indices: move idxs,
+            targetOs: targetOs,
+        }
+        match Thread.spawn(|| [move chunk] {
+            runExtractFileSummaryChunk(chunk)
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {}
+        }
+    }
+    var extractedBatches = Vec::<Vec<(USize, FileSummary)>>.withCapacity(handles.len())
+    for h in (move handles).intoIter() {
+        match h.join() {
+            Ok(res) => extractedBatches.push(move res)
+            Err(_) => {}
+        }
+    }
+    match Shared.tryUnwrap(move sharedMods) {
+        Ok(restored) => { modules = move restored }
+        Err(_) => return
+    }
+    for batch in (move extractedBatches).intoIter() {
+        for pair in (move batch).intoIter() {
+            let (mi, fs) = move pair
+            if mi < modules.len() {
+                modules.atMut(mi).module.fileSummary = move fs
+            }
+        }
+    }
+    // Safety net if any thread spawn failed: finish any remaining modules inline.
+    for i in 0..pending.len() {
+        let mi = pending.at(i)
+        if mi < modules.len() && modules.at(mi).module.parsed &&
+            !modules.at(mi).module.fileSummary.valid {
+            let extracted = extractFileSummary(modules.at(mi).module, targetOs)
+            modules.atMut(mi).module.fileSummary = move extracted
+        }
+    }
+}
 
 pub fun resolvePackage(request: ResolveRequest) -> ResolveResult {
     return resolvePackageWithStage(request, SourceStage.new(0))
@@ -336,16 +443,10 @@ pub fun resolveEditorRequestWithCaches(request: ResolveRequest, move stage: Sour
     // Drop declarations annotated for other operating systems before symbol resolution.
     filterModulesByTargetOs(mut modules, tripleText.view(), mut diagnostics)
 
-    // Extract fresh FileSummary for every newly parsed module (persisted if clean).
+    // Extract fresh FileSummary for every newly parsed module in parallel (persisted if clean).
     if !hasErrorDiagnostic(diagnostics) {
         let extractStart = Instant.now()
-        for mi in 0..modules.len() {
-            if modules.at(mi).module.parsed && !modules.at(mi).module.fileSummary.valid {
-                let extracted = extractFileSummary(modules.at(mi).module, finalTargetOs)
-                var entry = modules.atMut(mi)
-                entry.module.fileSummary = move extracted
-            }
-        }
+        extractFileSummariesParallel(mut modules, finalTargetOs)
         loadCtx.fileSummaryNanos += extractStart.elapsed().nanos
     }
 
@@ -359,7 +460,7 @@ pub fun resolveEditorRequestWithCaches(request: ResolveRequest, move stage: Sour
     buildSymbolTable(mut tables, modules, mut diagnostics)
     buildModuleScopes(mut tables, modules, mut diagnostics)
     resolveImplementationTargets(mut tables, modules, mut diagnostics)
-    let verifyRes = validateAllModules(tables, mut modules, tripleText.view(), mut diagnostics)
+    let verifyRes = validateAllModules(mut tables, mut modules, tripleText.view(), mut diagnostics)
     loadCtx.filesParsed += verifyRes.lazyFilesParsed
     loadCtx.lexParseNanos += verifyRes.lazyParseNanos
 

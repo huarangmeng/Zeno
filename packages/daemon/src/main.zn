@@ -25,14 +25,15 @@ use std.io.{eprint, eprintln, print, println, stdin}
 use std.process.processId
 use std.sync.{Mutex, MutexGuard}
 use std.task.{Executor, Task, TaskError, offload}
-use std.thread.Thread
+use std.thread.{Thread, ThreadHandle}
 use std.time.{Duration, Instant, SystemTime, sleep}
 use zeno.backend.inprocBridge.{
     InprocBackendBridge, InprocMemIrChannel, InprocMemIrJob, InprocMemIrResult, InprocRpcChannel,
     cloneInprocBackendBridge, closeInprocChannel, closeInprocMemIrChannel,
-    completeInprocMemIrBatch, completeInprocRequest, newInprocBackendBridge,
-    takeInprocMemIrBatch, takeInprocRequest,
+    completeInprocMemIrTicket, completeInprocRequest, newInprocBackendBridge,
+    takeInprocMemIrTicket, takeInprocRequest,
 }
+use zeno.scheduler.BuildScheduler
 use zeno.backend.workerClient.{
     emptyBackendWorkerSession, sendJsonRpcText, shutdownBackendWorker, spawnBackendWorker,
 }
@@ -56,8 +57,8 @@ use zeno.zmirWire.{
     ZMirWireBatch, ZMirWireLayout, backendModeDevLlvmFallback, encodeZMirWireBatch,
 }
 use zenoDaemon.llvmC.{
-    compileIrBufferToBytes, defaultTargetTripleText, initNativeLlvmTargets, isPidAlivePosix,
-    jitRunIrBufferIsolated, jitRunObjBufferIsolated, loadDynamicLibraryForJit,
+    LlvmCompileOutcome, compileIrBufferToBytes, defaultTargetTripleText, initNativeLlvmTargets,
+    isPidAlivePosix, jitRunIrBufferIsolated, jitRunObjBufferIsolated, loadDynamicLibraryForJit,
 }
 use zenoDaemon.zmirLower.{
     checkZMirBatchCapabilities, compileSsaBatchToObject, compileZMirWireToObject,
@@ -772,14 +773,35 @@ fun runJitServeLoop() -> I32 {
 }
 
 fun executeSingleMemIrJob(job: InprocMemIrJob) -> InprocMemIrResult {
-    let out = compileIrBufferToBytes(
-        job.irBytes.view(),
-        job.triple.view(),
-        job.optLevel.view(),
-        job.thinLto,
-        job.pic,
-        job.emitBitcode,
-    )
+    var out = LlvmCompileOutcome {
+        ok: false,
+        outputBytes: Buffer.empty(),
+        error: String.empty(),
+        compileNanos: 0,
+    }
+    var usedDirectSsa = false
+    match job.ssaBatch {
+        Some(batch) => {
+            if !job.emitBitcode && !job.thinLto && job.optLevel.view() == "O0" {
+                let directOut = compileSsaBatchToObject(batch, job.pic)
+                if directOut.ok {
+                    out = move directOut
+                    usedDirectSsa = true
+                }
+            }
+        }
+        None => {}
+    }
+    if !usedDirectSsa {
+        out = compileIrBufferToBytes(
+            job.irBytes.view(),
+            job.triple.view(),
+            job.optLevel.view(),
+            job.thinLto,
+            job.pic,
+            job.emitBitcode,
+        )
+    }
     if !out.ok {
         return InprocMemIrResult {
             unitId: job.unitId,
@@ -832,6 +854,7 @@ async fun runMemIrBatchAsync(move jobs: Vec<InprocMemIrJob>) -> Result<Vec<Inpro
         let copyJob = InprocMemIrJob {
             unitId: j.unitId,
             irBytes: j.irBytes.clone(),
+            ssaBatch: None,
             outPath: String.from(j.outPath.view()),
             cacheDir: String.from(j.cacheDir.view()),
             objectKey: String.from(j.objectKey.view()),
@@ -870,45 +893,14 @@ async fun runMemIrBatchAsync(move jobs: Vec<InprocMemIrJob>) -> Result<Vec<Inpro
     return Ok(move results)
 }
 
-fun runInprocMemIrLoop(chan: Shared<InprocMemIrChannel>) -> USize {
+fun runInprocMemIrWorkerLoop(chan: Shared<InprocMemIrChannel>) -> USize {
     loop {
-        let (jobs, reqWorkers) = match takeInprocMemIrBatch(chan.clone()) {
-            Some(pair) => move pair
+        let ticket = match takeInprocMemIrTicket(chan.clone()) {
+            Some(t) => move t
             None => break
         }
-        var results = Vec::<InprocMemIrResult>.withCapacity(jobs.len())
-        if jobs.len() <= 1 || reqWorkers <= 1 {
-            for i in 0..jobs.len() {
-                let j = jobs.at(i)
-                results.push(executeSingleMemIrJob(InprocMemIrJob {
-                    unitId: j.unitId,
-                    irBytes: j.irBytes.clone(),
-                    outPath: String.from(j.outPath.view()),
-                    cacheDir: String.from(j.cacheDir.view()),
-                    objectKey: String.from(j.objectKey.view()),
-                    triple: String.from(j.triple.view()),
-                    optLevel: String.from(j.optLevel.view()),
-                    thinLto: j.thinLto,
-                    pic: j.pic,
-                    emitBitcode: j.emitBitcode,
-                }))
-            }
-        } else {
-            var workers = reqWorkers
-            if workers > jobs.len() { workers = jobs.len() }
-            if workers > 32 { workers = 32 }
-            if workers == 0 { workers = 1 }
-            match Executor.withWorkerCounts(1, workers) {
-                Ok(pool) => {
-                    match pool.run(runMemIrBatchAsync(move jobs)) {
-                        Ok(Ok(resVec)) => { results = move resVec }
-                        _ => {}
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        completeInprocMemIrBatch(chan.clone(), move results)
+        let res = executeSingleMemIrJob(move ticket.job)
+        completeInprocMemIrTicket(move ticket.sink, ticket.slot, move res)
     }
     return 0
 }
@@ -1044,9 +1036,20 @@ pub fun main() -> I32 {
         }
         let cChan = bridge.compileChan.clone()
         let jChan = bridge.jitChan.clone()
-        let mChan = bridge.memChan.clone()
         let compileThread = Thread.spawn(|| [move cChan] { runInprocCompileLoop(cChan) })
-        let memThread = Thread.spawn(|| [move mChan] { runInprocMemIrLoop(mChan) })
+        // Spawn a persistent libLLVM worker pool once at daemon startup so parallel
+        // streaming emitters and background package jobs overlap with zero pool churn.
+        var memWorkerCount = BuildScheduler.new(0).workers
+        if memWorkerCount < 2 { memWorkerCount = 2 }
+        if memWorkerCount > 16 { memWorkerCount = 16 }
+        var memThreads = Vec::<ThreadHandle<USize>>.withCapacity(memWorkerCount)
+        for _ in 0..memWorkerCount {
+            let wChan = bridge.memChan.clone()
+            match Thread.spawn(|| [move wChan] { runInprocMemIrWorkerLoop(wChan) }) {
+                Ok(h) => memThreads.push(move h)
+                Err(_) => {}
+            }
+        }
         let jitSelf = String.from(selfPath.view())
         let jitThread = Thread.spawn(|| [move jitSelf, move jChan] { runInprocJitLoop(jitSelf, jChan) })
         let code = if mode == "stdio" {
@@ -1061,9 +1064,8 @@ pub fun main() -> I32 {
             Ok(h) => { let _ = h.join() }
             Err(_) => {}
         }
-        match move memThread {
-            Ok(h) => { let _ = h.join() }
-            Err(_) => {}
+        for h in (move memThreads).intoIter() {
+            let _ = h.join()
         }
         match move jitThread {
             Ok(h) => { let _ = h.join() }

@@ -12,7 +12,7 @@ use zeno.backend.linkConfig.{
     makeToolchainDiagnostic, requireRuntimeArtifactForLink, resolveClangPath,
     resolveRuntimeArtifact, shouldUseDevDylib,
 }
-use zeno.bodyMir.{bodyMirCacheKey, saveBodyMirToCache}
+use zeno.bodyMir.{PendingBodyMirPublish, bodyMirCacheKey, saveBodyMirToCache, spawnParallelBodyMirPublish}
 use std.fs.writeText
 use zeno.cli.options.{
     CliOptions, appendDiagnostics, ensureParentDirectory, isDevMonoEnabled,
@@ -301,6 +301,7 @@ pub fun compileMultiUnitProduct(
             telemetry.bodyMirRestored += 1
         }
     }
+    var bodyMirPublish = PendingBodyMirPublish.empty()
     if hasDirtyRootUnits {
         var mirOptions = defaultMirLowerOptions()
         mirOptions.buildTestHarness = false
@@ -319,45 +320,18 @@ pub fun compileMultiUnitProduct(
         if hasErrorDiagnostic(diagnostics) {
             return false
         }
-        // Persist position-independent BodyMir for freshly lowered
-        // concrete non-generic functions so future dirty-CGU edits skip re-materialization.
-        if plan.buildCacheDir.len() > 0 && plan.fnUnitFps.len() > 0 {
-            let panicStrat = package.rootManifest.panic.strategy
-            let oomStrat = package.rootManifest.oom.strategy
-            for mi in 0..lowered.module.functions.len() {
-                let mf = lowered.module.functions.at(mi)
-                let hIdx = mf.hirFn as USize
-                if hIdx >= lowered.hir.functions.len() || hIdx >= plan.fnUnitFps.len() {
-                    continue
-                }
-                let unitFp = plan.fnUnitFps.at(hIdx).view()
-                if unitFp.len() == 0 || mf.isExtern || mf.isAsync || mf.blocks.len() == 0 {
-                    continue
-                }
-                let hf = lowered.hir.function(mf.hirFn)
-                if !hf.hasBody || hf.abi == .BridgeC || hf.genericParams.len() > 0 ||
-                    hf.name.view().startsWith("__closure_") {
-                    continue
-                }
-                if hf.instanceId.len() > 0 && hf.instanceId.view() != hf.defId.view() {
-                    continue
-                }
-                let bKey = bodyMirCacheKey(
-                    unitFp,
-                    triple,
-                    panicStrat,
-                    oomStrat,
-                    profile,
-                    hf.llvmSymbol.view(),
-                )
-                telemetry.cacheBytesWritten += saveBodyMirToCache(
-                    plan.buildCacheDir.view(),
-                    bKey.view(),
-                    lowered.hir,
-                    mf,
-                )
-            }
-        }
+        // Encode position-independent BodyMir in parallel and persist blobs in background
+        // overlapped with LLVM IR emission, object compilation, and linking (joined before exit).
+        bodyMirPublish = spawnParallelBodyMirPublish(
+            plan.buildCacheDir.view(),
+            mut lowered.hir,
+            mut lowered.module,
+            plan.fnUnitFps,
+            triple,
+            package.rootManifest.panic.strategy,
+            package.rootManifest.oom.strategy,
+            profile,
+        )
         // FunctionArena phase release: HIR bodies/statements are no longer needed after MIR lowering.
         lowered.hir.releaseFunctionBodies()
         var emitOptions = defaultLlvmEmitOptions(triple)
@@ -391,6 +365,7 @@ pub fun compileMultiUnitProduct(
         )
         telemetry.llvmEmitNs += prepStart.elapsed().nanos
         if !session.valid {
+            let _ = bodyMirPublish.finish()
             appendDiagnostics(mut diagnostics, session.emitter.diagnostics)
             return false
         }
@@ -407,6 +382,7 @@ pub fun compileMultiUnitProduct(
                 printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
                 appendDiagnostics(mut diagnostics, manOut.diagnostics)
                 if !manOut.ok || hasErrorDiagnostic(diagnostics) {
+                    let _ = bodyMirPublish.finish()
                     if !pendingUpstream.isEmpty() {
                         var upBytes: USize = 0
                         let _ = pendingUpstream.waitAll(
@@ -438,6 +414,7 @@ pub fun compileMultiUnitProduct(
             telemetry.packageCompileNs += waitStart.elapsed().nanos
             elapsed(options, "package-objects-wait", waitStart)
             if !upOk {
+                let _ = bodyMirPublish.finish()
                 return false
             }
         }
@@ -449,6 +426,7 @@ pub fun compileMultiUnitProduct(
             pkgManifests,
             rootHashes,
         )
+        telemetry.cacheBytesWritten += bodyMirPublish.finish()
         if !writeOutputText(output, manifestText.view(), mut diagnostics) {
             return false
         }
@@ -468,6 +446,7 @@ pub fun compileMultiUnitProduct(
         triple,
     )
     if !requireRuntimeArtifactForLink(profile, options.compile, triple, runtimePath.view(), mut diagnostics) {
+        let _ = bodyMirPublish.finish()
         if !pendingUpstream.isEmpty() {
             var upBytes: USize = 0
             let _ = pendingUpstream.waitAll(
@@ -515,6 +494,7 @@ pub fun compileMultiUnitProduct(
             telemetry.packageCompileNs += waitStart.elapsed().nanos
             elapsed(options, "package-objects-wait", waitStart)
             if !upOk {
+                let _ = bodyMirPublish.finish()
                 return false
             }
         }
@@ -540,6 +520,7 @@ pub fun compileMultiUnitProduct(
         telemetry.verifiedObjectReusedBytes += pipeRes.verifiedReusedBytes
         telemetry.duplicateObjectReadBytes += pipeRes.duplicateReadBytes
         telemetry.objectBytesReread += pipeRes.duplicateReadBytes
+        telemetry.cacheBytesWritten += bodyMirPublish.finish()
         if !toolRes.ok || hasErrorDiagnostic(diagnostics) {
             return false
         }

@@ -15,7 +15,7 @@ use std.fs.{createDirAll, removeFile, writeAtomic}
 use std.io.eprintln
 use std.path.PathBuf
 use std.sync.{AtomicBool, Mutex, MutexGuard}
-use std.task.{Task, TaskError, offload, spawn}
+use std.task.{Task, TaskError, offload}
 use std.thread.{Thread, ThreadHandle}
 use std.temp.TempDir
 use std.time.Instant
@@ -36,8 +36,10 @@ use zeno.backend.workerClient.{
     resolveBackendWorkerPath, shouldUseBackendWorker,
 }
 use zeno.backend.inprocBridge.{
-    InprocBackendBridge, InprocMemIrJob, InprocMemIrResult, callInprocMemIrBatch,
-    cloneInprocBridgeOpt, defaultInprocMemIrBudgetBytes,
+    InprocBackendBridge, InprocMemIrJob, InprocMemIrResult, InprocMemIrStream,
+    callInprocMemIrBatch, cancelInprocMemIrSlots, cloneInprocBridgeOpt,
+    defaultInprocMemIrBudgetBytes, openInprocMemIrStream, submitInprocMemIrItem,
+    waitInprocMemIrStream,
 }
 use zeno.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
 use zeno.cache.store.{
@@ -48,10 +50,12 @@ use zeno.cli.options.{CliOptions, appendDiagnostics, emitToolStderr, ensureParen
 use zeno.diag.{Diagnostic, hasErrorDiagnostic}
 use zeno.driver.dependencyGraph.pathJoin
 use zeno.emitLlvm.{
-    emitUnitMeasured, forkUnitLane, joinUnitLane,
+    emitUnitMeasured, forkUnitLane, freezeUnitLlvmSession, joinUnitLane,
+    newFrozenUnitLlvmSession, tryBuildUnitSsaBatch,
     UnitLlvmSession, emitUnitIntoFileHashed, emitUnitIntoMemoryHashed,
     prepareUnitLlvmSession, scheduleDirtyUnitsForSession,
 }
+use zeno.llvm.state.LlvmTables
 use zeno.hir.HirModule
 use zeno.manifest.TargetProfile
 use zeno.mir.{LlvmEmitOptions, MirModule}
@@ -337,21 +341,111 @@ struct AsyncPipelineOutput {
     unitIrHashes: Vec<String>
 }
 
-struct LaneResult {
-    ok: Bool
-    bytes: USize
-    hash: String
+struct ParallelClangEmitState {
+    nextIdx: USize
+    unitIrHashes: Vec<String>
     diagnostics: Vec<Diagnostic>
 }
 
-async fun runSecondLane(move lane: UnitLlvmSession, uid: USize, move path: String) -> LaneResult {
-    var session = move lane
-    var buffer = String.withCapacity(16384)
-    var hash = String.empty()
-    var bytes: USize = 0
-    let wrote = emitUnitMeasured(mut session, uid, path.view(), mut buffer, mut hash, mut bytes)
-    return LaneResult { ok: wrote && !hasErrorDiagnostic(session.emitter.diagnostics),
-        bytes: bytes, hash: move hash, diagnostics: move session.emitter.diagnostics }
+struct ParallelClangEmitContext {
+    tables: Shared<LlvmTables>
+    scheduledOrder: Vec<USize>
+    objectKeys: Vec<String>
+    tempDir: String
+    cacheDir: String
+    objIndexOffset: USize
+    origin: Instant
+    traceUnits: Bool
+    queue: BoundedQueue<PipelineUnitJob>
+    aborted: Shared<AtomicBool>
+    state: Shared<Mutex<ParallelClangEmitState>>
+}
+
+fun runParallelClangEmitterWorker(ctx: Shared<ParallelClangEmitContext>) -> U64 {
+    var lane = newFrozenUnitLlvmSession(ctx.tables.clone())
+    var cguArena = CodegenUnitArena.new(16384)
+    var localNs: U64 = 0
+    loop {
+        if ctx.aborted.load() {
+            break
+        }
+        var g = ctx.state.lock()
+        if g.nextIdx >= ctx.scheduledOrder.len() {
+            MutexGuard.unlock(move g)
+            break
+        }
+        let si = g.nextIdx
+        g.nextIdx += 1
+        MutexGuard.unlock(move g)
+
+        let uid = ctx.scheduledOrder.at(si)
+        var irName = String.from("unit")
+        irName.pushFormat(uid)
+        irName.push(".ll")
+        let irPath = pathJoin(ctx.tempDir.view(), irName.view())
+        var objName = String.from("obj")
+        objName.pushFormat(ctx.objIndexOffset + uid)
+        objName.push(".o")
+        let objPath = pathJoin(ctx.tempDir.view(), objName.view())
+        let emitStart = Instant.now()
+        var irHash = String.empty()
+        var bytes: USize = 0
+        let emittedOk = emitUnitMeasured(
+            mut lane,
+            uid,
+            irPath.view(),
+            mut cguArena.unitIrBuf,
+            mut irHash,
+            mut bytes,
+        )
+        cguArena.resetForNextUnit()
+        localNs +%= emitStart.elapsed().nanos
+        if !emittedOk || ctx.aborted.load() {
+            ctx.aborted.store(true)
+            let _ = removeFile(irPath.view())
+            break
+        }
+        if ctx.cacheDir.len() > 0 && uid < ctx.objectKeys.len() {
+            writeObjectIrHash(ctx.cacheDir.view(), ctx.objectKeys.at(uid).view(), irHash.view())
+        }
+        var ug = ctx.state.lock()
+        if uid < ug.unitIrHashes.len() {
+            let _ = ug.unitIrHashes.replaceAt(uid, move irHash)
+        }
+        MutexGuard.unlock(move ug)
+        let readyNs = if ctx.traceUnits { ctx.origin.elapsed().nanos } else { 0 }
+        let pushed = ctx.queue.pushWeighted(PipelineUnitJob {
+            unitId: uid,
+            readyNs: readyNs,
+            verified: None,
+            key: String.from(ctx.objectKeys.at(uid).view()),
+            irPath: move irPath,
+            objPath: move objPath,
+            hit: false,
+            removeIr: true,
+        }, bytes)
+        if !pushed {
+            ctx.aborted.store(true)
+            let _ = removeFile(pathJoin(ctx.tempDir.view(), irName.view()).view())
+            break
+        }
+        if ctx.traceUnits {
+            let pushNs = ctx.origin.elapsed().nanos - readyNs
+            var line = String.from("zeno root-unit producer_id=")
+            line.pushFormat(uid)
+            line.push(" enqueue_ns=")
+            line.pushFormat(pushNs)
+            eprintln(line.view())
+        }
+    }
+    cguArena.release()
+    lane.emitter.ssaScratch.release()
+    if lane.emitter.diagnostics.len() > 0 {
+        var dg = ctx.state.lock()
+        appendDiagnostics(mut dg.diagnostics, lane.emitter.diagnostics)
+        MutexGuard.unlock(move dg)
+    }
+    return localNs
 }
 
 async fun runProducerConsumerCodegen(
@@ -425,120 +519,128 @@ async fun runProducerConsumerCodegen(
     }
     match move sessionOpt {
         Some(rawSession) => {
-            var session = move rawSession
-            var cguArena = CodegenUnitArena.new(16384)
-            var si: USize = 0
-            while si < scheduledDirtyOrder.len() {
-                if aborted.load() {
-                    break
+            if scheduledDirtyOrder.len() >= 2 && effWorkers > 1 {
+                let emitWallStart = Instant.now()
+                let sharedTables = freezeUnitLlvmSession(move rawSession, scheduledDirtyOrder)
+                var schedCopy = Vec::<USize>.withCapacity(scheduledDirtyOrder.len())
+                for si in 0..scheduledDirtyOrder.len() { schedCopy.push(scheduledDirtyOrder.at(si)) }
+                var keysCopy = Vec::<String>.withCapacity(objectKeys.len())
+                for ki in 0..objectKeys.len() { keysCopy.push(String.from(objectKeys.at(ki).view())) }
+                var initHashes = Vec::<String>.withCapacity(totalUnits)
+                for _ in 0..totalUnits { initHashes.push(String.empty()) }
+                let pState = Shared.new(Mutex.new(ParallelClangEmitState {
+                    nextIdx: 0,
+                    unitIrHashes: move initHashes,
+                    diagnostics: Vec::<Diagnostic>.withCapacity(0),
+                }))
+                let pCtx = Shared.new(ParallelClangEmitContext {
+                    tables: move sharedTables,
+                    scheduledOrder: move schedCopy,
+                    objectKeys: move keysCopy,
+                    tempDir: String.from(tempDir.view()),
+                    cacheDir: String.from(cacheDir.view()),
+                    objIndexOffset: objIndexOffset,
+                    origin: origin,
+                    traceUnits: traceUnits,
+                    queue: queue.share(),
+                    aborted: aborted.clone(),
+                    state: pState.clone(),
+                })
+                var emitWorkers = effWorkers
+                if emitWorkers > scheduledDirtyOrder.len() { emitWorkers = scheduledDirtyOrder.len() }
+                if emitWorkers > 6 { emitWorkers = 6 }
+                if emitWorkers < 2 { emitWorkers = 2 }
+                var emitHandles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
+                for _ in 0..emitWorkers {
+                    let wCtx = pCtx.clone()
+                    match Thread.spawn(|| [move wCtx] {
+                        runParallelClangEmitterWorker(wCtx)
+                    }) {
+                        Ok(h) => emitHandles.push(move h)
+                        Err(_) => {}
+                    }
                 }
-                let uid = scheduledDirtyOrder.at(si)
-                let emitStart = Instant.now()
-                si += 1
-                let two = paired && si < scheduledDirtyOrder.len()
-                var other: USize = 0
-                var pending: Option<Task<LaneResult>> = None
-                var otherPath = String.empty()
-                if two {
-                    other = scheduledDirtyOrder.at(si)
+                for eh in (move emitHandles).intoIter() {
+                    let _ = eh.join()
+                }
+                llvmEmitNs = emitWallStart.elapsed().nanos
+                var sg = pState.lock()
+                for uid in 0..totalUnits {
+                    if uid < sg.unitIrHashes.len() && sg.unitIrHashes.at(uid).len() > 0 {
+                        let hStr = String.from(sg.unitIrHashes.at(uid).view())
+                        let _ = unitIrHashes.replaceAt(uid, move hStr)
+                    }
+                }
+                emitDiagnostics = replace(mut sg.diagnostics, Vec::<Diagnostic>.withCapacity(0))
+                MutexGuard.unlock(move sg)
+            } else {
+                var session = move rawSession
+                var cguArena = CodegenUnitArena.new(16384)
+                var si: USize = 0
+                while si < scheduledDirtyOrder.len() {
+                    if aborted.load() {
+                        break
+                    }
+                    let uid = scheduledDirtyOrder.at(si)
+                    let emitStart = Instant.now()
                     si += 1
-                    var name = String.from("unit")
-                    name.pushFormat(other)
-                    name.push(".ll")
-                    otherPath = pathJoin(tempDir.view(), name.view())
-                    let ownedPath = String.from(otherPath.view())
-                    let lane = forkUnitLane(mut session, uid, other)
-                    let id = other
-                    let task = spawn(runSecondLane(move lane, id, move ownedPath))
-                    pending = Some(move task)
-                }
-                var irName = String.from("unit")
-                irName.pushFormat(uid)
-                irName.push(".ll")
-                let irPath = pathJoin(tempDir.view(), irName.view())
-                var objName = String.from("obj")
-                objName.pushFormat(objIndexOffset + uid)
-                objName.push(".o")
-                let objPath = pathJoin(tempDir.view(), objName.view())
-                var irHash = String.empty()
-                var bytes: USize = 0
-                let emittedOk = emitUnitMeasured(
-                    mut session,
-                    uid,
-                    irPath.view(),
-                    mut cguArena.unitIrBuf,
-                    mut irHash, mut bytes,
-                )
-                cguArena.resetForNextUnit()
-                // Drain a started lane before handling any error or dropping
-                // the shared tables. No task can outlive its staging directory.
-                var extra = LaneResult { ok: false, bytes: 0, hash: String.empty(), diagnostics: Vec::<Diagnostic>.empty() }
-                match move pending {
-                    Some(t) => {
-                        var task = move t
-                        match await task {
-                            Ok(result) => { extra = move result }
-                            Err(_) => {}
-                        }
-                        session.emitter.diagnostics.append(move extra.diagnostics)
-                        if !joinUnitLane(mut session, uid, other) || !extra.ok { aborted.store(true) }
-                    }
-                    None => {}
-                }
-                llvmEmitNs +%= emitStart.elapsed().nanos
-                if !emittedOk || aborted.load() {
-                    aborted.store(true)
-                    break
-                }
-                if uid < unitIrHashes.len() {
-                    if cacheDir.len() > 0 && uid < objectKeys.len() {
-                        writeObjectIrHash(cacheDir.view(), objectKeys.at(uid).view(), irHash.view())
-                    }
-                    let _ = unitIrHashes.replaceAt(uid, move irHash)
-                }
-                let readyNs = if traceUnits { origin.elapsed().nanos } else { 0 }
-                let pushed = queue.pushWeighted(PipelineUnitJob {
-                    unitId: uid,
-                    readyNs: readyNs,
-                    verified: None,
-                    key: String.from(objectKeys.at(uid).view()),
-                    irPath: move irPath,
-                    objPath: move objPath,
-                    hit: false,
-                    removeIr: true,
-                }, bytes)
-                if !pushed {
-                    let _ = removeFile(pathJoin(tempDir.view(), irName.view()).view())
-                    break
-                }
-                if two {
-                    if cacheDir.len() > 0 {
-                        writeObjectIrHash(cacheDir.view(), objectKeys.at(other).view(), extra.hash.view())
-                    }
-                    let _ = unitIrHashes.replaceAt(other, move extra.hash)
-                    var obj = String.from("obj")
-                    obj.pushFormat(objIndexOffset + other)
-                    obj.push(".o")
-                    if !queue.pushWeighted(PipelineUnitJob { unitId: other,
-                        readyNs: if traceUnits { origin.elapsed().nanos } else { 0 },
-                        verified: None, key: String.from(objectKeys.at(other).view()),
-                        irPath: move otherPath, objPath: pathJoin(tempDir.view(), obj.view()), hit: false, removeIr: true }, extra.bytes) {
+                    var irName = String.from("unit")
+                    irName.pushFormat(uid)
+                    irName.push(".ll")
+                    let irPath = pathJoin(tempDir.view(), irName.view())
+                    var objName = String.from("obj")
+                    objName.pushFormat(objIndexOffset + uid)
+                    objName.push(".o")
+                    let objPath = pathJoin(tempDir.view(), objName.view())
+                    var irHash = String.empty()
+                    var bytes: USize = 0
+                    let emittedOk = emitUnitMeasured(
+                        mut session,
+                        uid,
+                        irPath.view(),
+                        mut cguArena.unitIrBuf,
+                        mut irHash, mut bytes,
+                    )
+                    cguArena.resetForNextUnit()
+                    llvmEmitNs +%= emitStart.elapsed().nanos
+                    if !emittedOk || aborted.load() {
                         aborted.store(true)
                         break
                     }
+                    if uid < unitIrHashes.len() {
+                        if cacheDir.len() > 0 && uid < objectKeys.len() {
+                            writeObjectIrHash(cacheDir.view(), objectKeys.at(uid).view(), irHash.view())
+                        }
+                        let _ = unitIrHashes.replaceAt(uid, move irHash)
+                    }
+                    let readyNs = if traceUnits { origin.elapsed().nanos } else { 0 }
+                    let pushed = queue.pushWeighted(PipelineUnitJob {
+                        unitId: uid,
+                        readyNs: readyNs,
+                        verified: None,
+                        key: String.from(objectKeys.at(uid).view()),
+                        irPath: move irPath,
+                        objPath: move objPath,
+                        hit: false,
+                        removeIr: true,
+                    }, bytes)
+                    if !pushed {
+                        let _ = removeFile(pathJoin(tempDir.view(), irName.view()).view())
+                        break
+                    }
+                    if traceUnits {
+                        let pushNs = origin.elapsed().nanos - readyNs
+                        var line = String.from("zeno root-unit producer_id=")
+                        line.pushFormat(uid)
+                        line.push(" enqueue_ns=")
+                        line.pushFormat(pushNs)
+                        eprintln(line.view())
+                    }
                 }
-                if traceUnits {
-                    let pushNs = origin.elapsed().nanos - readyNs
-                    var line = String.from("zeno root-unit producer_id=")
-                    line.pushFormat(uid)
-                    line.push(" enqueue_ns=")
-                    line.pushFormat(pushNs)
-                    eprintln(line.view())
-                }
+                cguArena.release()
+                session.emitter.ssaScratch.release()
+                emitDiagnostics = move session.emitter.diagnostics
             }
-            cguArena.release()
-            session.emitter.ssaScratch.release()
-            emitDiagnostics = move session.emitter.diagnostics
         }
         None => {}
     }
@@ -669,6 +771,170 @@ fun runSpawnedOverlappedInprocMem(slot: Shared<Mutex<OverlappedInprocMemSlot>>) 
             }
         }
     }
+}
+
+struct ParallelEmitState {
+    nextIdx: USize
+    unitIrHashes: Vec<String>
+    fallbackJobs: Vec<WorkerIrJob>
+    diagnostics: Vec<Diagnostic>
+    failed: Bool
+}
+
+struct ParallelEmitContext {
+    tables: Shared<LlvmTables>
+    scheduledOrder: Vec<USize>
+    objectKeys: Vec<String>
+    tempDir: String
+    cacheDir: String
+    triple: String
+    optText: String
+    emitOutPaths: Bool
+    objOffset: USize
+    emitBitcode: Bool
+    pic: Bool
+    allowDirectSsa: Bool
+    stream: InprocMemIrStream
+    state: Shared<Mutex<ParallelEmitState>>
+}
+
+fun runParallelMemIrEmitterWorker(ctx: Shared<ParallelEmitContext>) -> U64 {
+    var lane = newFrozenUnitLlvmSession(ctx.tables.clone())
+    var cguArena = CodegenUnitArena.new(16384)
+    var localEmitNs: U64 = 0
+    loop {
+        var g = ctx.state.lock()
+        if g.failed || g.nextIdx >= ctx.scheduledOrder.len() {
+            MutexGuard.unlock(move g)
+            break
+        }
+        let si = g.nextIdx
+        g.nextIdx += 1
+        MutexGuard.unlock(move g)
+
+        let uid = ctx.scheduledOrder.at(si)
+        var objPath = String.empty()
+        if ctx.emitOutPaths {
+            var objName = String.from("obj")
+            objName.pushFormat(ctx.objOffset + uid)
+            objName.push(".o")
+            objPath = pathJoin(ctx.tempDir.view(), objName.view())
+        }
+        let eStart = Instant.now()
+        if ctx.allowDirectSsa && !ctx.emitBitcode && ctx.optText.view() == "O0" && uid > 0 {
+            match tryBuildUnitSsaBatch(ctx.tables.value, uid) {
+                Some(ssaBatch) => {
+                    localEmitNs +%= eStart.elapsed().nanos
+                    let mJob = InprocMemIrJob {
+                        unitId: uid as U64,
+                        irBytes: Shared.new(Buffer.withCapacity(0)),
+                        ssaBatch: Some(move ssaBatch),
+                        outPath: move objPath,
+                        cacheDir: String.from(ctx.cacheDir.view()),
+                        objectKey: String.from(ctx.objectKeys.at(uid).view()),
+                        triple: String.from(ctx.triple.view()),
+                        optLevel: String.from(ctx.optText.view()),
+                        thinLto: false,
+                        pic: ctx.pic,
+                        emitBitcode: false,
+                    }
+                    if !submitInprocMemIrItem(ctx.stream, si, move mJob) {
+                        var fg = ctx.state.lock()
+                        fg.failed = true
+                        fg.diagnostics.push(makeToolchainDiagnostic("zeno-daemon in-memory SSA channel closed"))
+                        MutexGuard.unlock(move fg)
+                        break
+                    }
+                    continue
+                }
+                None => {}
+            }
+        }
+        var irHash = String.empty()
+        let emittedOk = emitUnitIntoMemoryHashed(mut lane, uid, mut cguArena.unitIrBuf, mut irHash)
+        localEmitNs +%= eStart.elapsed().nanos
+        if !emittedOk {
+            cancelInprocMemIrSlots(ctx.stream, 1)
+            var fg = ctx.state.lock()
+            fg.failed = true
+            appendDiagnostics(mut fg.diagnostics, lane.emitter.diagnostics)
+            MutexGuard.unlock(move fg)
+            break
+        }
+        if ctx.cacheDir.len() > 0 && uid < ctx.objectKeys.len() {
+            writeObjectIrHash(ctx.cacheDir.view(), ctx.objectKeys.at(uid).view(), irHash.view())
+        }
+        let rawLen = cguArena.unitIrBuf.len()
+        if rawLen > 0 && rawLen <= defaultInprocMemIrBudgetBytes {
+            var irBuf = Buffer.withCapacity(rawLen)
+            irBuf.extendFromSlice(cguArena.unitIrBuf.asBytes())
+            cguArena.resetForNextUnit()
+            let mJob = InprocMemIrJob {
+                unitId: uid as U64,
+                irBytes: Shared.new(move irBuf),
+                ssaBatch: None,
+                outPath: move objPath,
+                cacheDir: String.from(ctx.cacheDir.view()),
+                objectKey: String.from(ctx.objectKeys.at(uid).view()),
+                triple: String.from(ctx.triple.view()),
+                optLevel: String.from(ctx.optText.view()),
+                thinLto: ctx.emitBitcode,
+                pic: ctx.pic,
+                emitBitcode: ctx.emitBitcode,
+            }
+            if !submitInprocMemIrItem(ctx.stream, si, move mJob) {
+                var fg = ctx.state.lock()
+                fg.failed = true
+                fg.diagnostics.push(makeToolchainDiagnostic("zeno-daemon in-memory IR channel closed"))
+                MutexGuard.unlock(move fg)
+                break
+            }
+        } else {
+            // Oversized unit (> 64 MiB): spill to temp file and skip memory stream slot.
+            var irName = String.from("unit")
+            irName.pushFormat(uid)
+            irName.push(".ll")
+            let irPath = pathJoin(ctx.tempDir.view(), irName.view())
+            let writeOk = match writeAtomic(irPath.view(), cguArena.unitIrBuf.asBytes()) {
+                Ok(_) => true
+                Err(_) => false
+            }
+            cguArena.resetForNextUnit()
+            cancelInprocMemIrSlots(ctx.stream, 1)
+            if !writeOk {
+                var fg = ctx.state.lock()
+                fg.failed = true
+                fg.diagnostics.push(makeToolchainDiagnostic("cannot write oversized IR fallback file"))
+                MutexGuard.unlock(move fg)
+                break
+            }
+            let wJob = WorkerIrJob {
+                unitId: uid,
+                irPath: move irPath,
+                outPath: move objPath,
+                cacheDir: String.from(ctx.cacheDir.view()),
+                objectKey: String.from(ctx.objectKeys.at(uid).view()),
+                emitBitcode: ctx.emitBitcode,
+                removeIr: true,
+            }
+            var fg = ctx.state.lock()
+            fg.fallbackJobs.push(move wJob)
+            MutexGuard.unlock(move fg)
+        }
+        var ug = ctx.state.lock()
+        if uid < ug.unitIrHashes.len() {
+            let _ = ug.unitIrHashes.replaceAt(uid, move irHash)
+        }
+        MutexGuard.unlock(move ug)
+    }
+    cguArena.release()
+    lane.emitter.ssaScratch.release()
+    if lane.emitter.diagnostics.len() > 0 {
+        var dg = ctx.state.lock()
+        appendDiagnostics(mut dg.diagnostics, lane.emitter.diagnostics)
+        MutexGuard.unlock(move dg)
+    }
+    return localEmitNs
 }
 
 struct OverlappedInprocSlot {
@@ -912,166 +1178,230 @@ pub fun runOverlappedUnitCodegen(
             }
             var llvmEmitNs: U64 = 0
             var firstUnitHandle: Option<ThreadHandle<WorkerBatchOutcome>> = None
+            var parallelStreamOpt: Option<InprocMemIrStream> = None
+            var parallelEmitHandles = Vec::<ThreadHandle<U64>>.withCapacity(0)
+            var parallelEmitStateOpt: Option<Shared<Mutex<ParallelEmitState>>> = None
             let useInprocMem = options.inprocBridge.isSome()
-            let overlapFirstInproc = useInprocMem &&
+            let useParallelStreaming = useInprocMem && scheduledOrder.len() >= 2 && workers > 1
+            let overlapFirstInproc = useInprocMem && !useParallelStreaming &&
                 scheduledOrder.len() >= 2 && scheduler.hasPool
+            let emitWallStart = Instant.now()
             match move sessionOpt {
                 Some(rawSess) => {
-                    var sess = move rawSess
-                    var cguArena = CodegenUnitArena.new(16384)
-                    for si in 0..scheduledOrder.len() {
-                        let uid = scheduledOrder.at(si)
-                        var objName = String.from("obj")
-                        objName.pushFormat(objOffset + uid)
-                        objName.push(".o")
-                        let objPath = pathJoin(tempDir.view(), objName.view())
-                        let eStart = Instant.now()
-                        var irHash = String.empty()
-                        var irBytesOpt: Option<Shared<Buffer>> = None
-                        var irPath = String.empty()
-                        var emittedOk = false
-                        if useInprocMem {
-                            emittedOk = emitUnitIntoMemoryHashed(
-                                mut sess,
-                                uid,
-                                mut cguArena.unitIrBuf,
-                                mut irHash,
-                            )
-                            if emittedOk && cguArena.unitIrBuf.len() > 0 {
-                                let rawSlice = cguArena.unitIrBuf.asBytes()
-                                if rawSlice.len() + memQueuedBytes <= defaultInprocMemIrBudgetBytes {
-                                    var irBuf = Buffer.withCapacity(rawSlice.len())
-                                    irBuf.extendFromSlice(rawSlice)
-                                    memQueuedBytes += rawSlice.len()
-                                    memHandoffBytes += rawSlice.len()
-                                    irBytesOpt = Some(Shared.new(move irBuf))
-                                } else {
-                                    // Oversized unit (> 64 MiB budget): safely fall back to temp file path.
-                                    var irName = String.from("unit")
-                                    irName.pushFormat(uid)
-                                    irName.push(".ll")
-                                    irPath = pathJoin(tempDir.view(), irName.view())
-                                    match writeAtomic(irPath.view(), rawSlice) {
-                                        Ok(_) => { tempIrFileBytes += rawSlice.len() }
-                                        Err(_) => { emittedOk = false }
+                    if useParallelStreaming {
+                        match options.inprocBridge {
+                            Some(b) => {
+                                match openInprocMemIrStream(b.memChan.clone(), scheduledOrder.len()) {
+                                    Some(stream) => {
+                                        let sharedTables = freezeUnitLlvmSession(move rawSess, scheduledOrder)
+                                        var schedCopy = Vec::<USize>.withCapacity(scheduledOrder.len())
+                                        for si in 0..scheduledOrder.len() { schedCopy.push(scheduledOrder.at(si)) }
+                                        var keysCopy = Vec::<String>.withCapacity(objectKeys.len())
+                                        for ki in 0..objectKeys.len() { keysCopy.push(String.from(objectKeys.at(ki).view())) }
+                                        var initHashes = Vec::<String>.withCapacity(count)
+                                        for _ in 0..count { initHashes.push(String.empty()) }
+                                        let pState = Shared.new(Mutex.new(ParallelEmitState {
+                                            nextIdx: 0,
+                                            unitIrHashes: move initHashes,
+                                            fallbackJobs: Vec::<WorkerIrJob>.withCapacity(0),
+                                            diagnostics: Vec::<Diagnostic>.withCapacity(0),
+                                            failed: false,
+                                        }))
+                                        let pCtx = Shared.new(ParallelEmitContext {
+                                            tables: move sharedTables,
+                                            scheduledOrder: move schedCopy,
+                                            objectKeys: move keysCopy,
+                                            tempDir: String.from(tempDir.view()),
+                                            cacheDir: String.from(buildRoot),
+                                            triple: String.from(triple),
+                                            optText: String.from(optText),
+                                            emitOutPaths: true,
+                                            objOffset: objOffset,
+                                            emitBitcode: emitBc,
+                                            pic: pic,
+                                            allowDirectSsa: !options.hasIrManifest && options.emitKind.view() == "bin",
+                                            stream: stream.share(),
+                                            state: pState.clone(),
+                                        })
+                                        var emitWorkers = workers
+                                        if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
+                                        if emitWorkers > 6 { emitWorkers = 6 }
+                                        if emitWorkers < 2 { emitWorkers = 2 }
+                                        for _ in 0..emitWorkers {
+                                            let wCtx = pCtx.clone()
+                                            match Thread.spawn(|| [move wCtx] {
+                                                runParallelMemIrEmitterWorker(wCtx)
+                                            }) {
+                                                Ok(h) => parallelEmitHandles.push(move h)
+                                                Err(_) => {}
+                                            }
+                                        }
+                                        parallelEmitStateOpt = Some(move pState)
+                                        parallelStreamOpt = Some(move stream)
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    } else {
+                        var sess = move rawSess
+                        var cguArena = CodegenUnitArena.new(16384)
+                        for si in 0..scheduledOrder.len() {
+                            let uid = scheduledOrder.at(si)
+                            var objName = String.from("obj")
+                            objName.pushFormat(objOffset + uid)
+                            objName.push(".o")
+                            let objPath = pathJoin(tempDir.view(), objName.view())
+                            let eStart = Instant.now()
+                            var irHash = String.empty()
+                            var irBytesOpt: Option<Shared<Buffer>> = None
+                            var irPath = String.empty()
+                            var emittedOk = false
+                            if useInprocMem {
+                                emittedOk = emitUnitIntoMemoryHashed(
+                                    mut sess,
+                                    uid,
+                                    mut cguArena.unitIrBuf,
+                                    mut irHash,
+                                )
+                                if emittedOk && cguArena.unitIrBuf.len() > 0 {
+                                    let rawSlice = cguArena.unitIrBuf.asBytes()
+                                    if rawSlice.len() + memQueuedBytes <= defaultInprocMemIrBudgetBytes {
+                                        var irBuf = Buffer.withCapacity(rawSlice.len())
+                                        irBuf.extendFromSlice(rawSlice)
+                                        memQueuedBytes += rawSlice.len()
+                                        memHandoffBytes += rawSlice.len()
+                                        irBytesOpt = Some(Shared.new(move irBuf))
+                                    } else {
+                                        // Oversized unit (> 64 MiB budget): safely fall back to temp file path.
+                                        var irName = String.from("unit")
+                                        irName.pushFormat(uid)
+                                        irName.push(".ll")
+                                        irPath = pathJoin(tempDir.view(), irName.view())
+                                        match writeAtomic(irPath.view(), rawSlice) {
+                                            Ok(_) => { tempIrFileBytes += rawSlice.len() }
+                                            Err(_) => { emittedOk = false }
+                                        }
+                                    }
+                                }
+                                cguArena.resetForNextUnit()
+                            } else {
+                                var irName = String.from("unit")
+                                irName.pushFormat(uid)
+                                irName.push(".ll")
+                                irPath = pathJoin(tempDir.view(), irName.view())
+                                emittedOk = emitUnitIntoFileHashed(
+                                    mut sess,
+                                    uid,
+                                    irPath.view(),
+                                    mut cguArena.unitIrBuf,
+                                    mut irHash,
+                                )
+                                tempIrFileBytes += cguArena.unitIrBuf.len()
+                                cguArena.resetForNextUnit()
+                            }
+                            llvmEmitNs +%= eStart.elapsed().nanos
+                            if !emittedOk {
+                                cguArena.release()
+                                sess.emitter.ssaScratch.release()
+                                match move firstUnitHandle {
+                                    Some(h) => { let _ = h.join() }
+                                    None => {}
+                                }
+                                appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                                return failedStagedUnits(move diagnostics, llvmEmitNs)
+                            }
+                            if uid < unitIrHashes.len() {
+                                if buildRoot.len() > 0 && uid < objectKeys.len() {
+                                    writeObjectIrHash(buildRoot, objectKeys.at(uid).view(), irHash.view())
+                                }
+                                let _ = unitIrHashes.replaceAt(uid, move irHash)
+                            }
+                            match move irBytesOpt {
+                                Some(sharedIr) => {
+                                    let mJob = InprocMemIrJob {
+                                        unitId: uid as U64,
+                                        irBytes: move sharedIr,
+                                        ssaBatch: None,
+                                        outPath: move objPath,
+                                        cacheDir: String.from(buildRoot),
+                                        objectKey: String.from(objectKeys.at(uid).view()),
+                                        triple: String.from(triple),
+                                        optLevel: String.from(optText),
+                                        thinLto: emitBc,
+                                        pic: pic,
+                                        emitBitcode: emitBc,
+                                    }
+                                    if si == 0 && overlapFirstInproc {
+                                        match cloneInprocBridgeOpt(options.inprocBridge) {
+                                            Some(b) => {
+                                                var firstMem = Vec::<InprocMemIrJob>.withCapacity(1)
+                                                firstMem.push(move mJob)
+                                                let memSlot = Shared.new(Mutex.new(OverlappedInprocMemSlot {
+                                                    bridge: move b,
+                                                    jobs: move firstMem,
+                                                }))
+                                                match Thread.spawn(|| [move memSlot] {
+                                                    runSpawnedOverlappedInprocMem(memSlot)
+                                                }) {
+                                                    Ok(handle) => {
+                                                        firstUnitHandle = Some(move handle)
+                                                    }
+                                                    Err(_) => {}
+                                                }
+                                            }
+                                            None => { memJobs.push(move mJob) }
+                                        }
+                                    } else {
+                                        memJobs.push(move mJob)
+                                    }
+                                }
+                                None => {
+                                    let unitJob = WorkerIrJob {
+                                        unitId: uid,
+                                        irPath: move irPath,
+                                        outPath: move objPath,
+                                        cacheDir: String.from(buildRoot),
+                                        objectKey: String.from(objectKeys.at(uid).view()),
+                                        emitBitcode: emitBc,
+                                        removeIr: true,
+                                    }
+                                    if si == 0 && overlapFirstInproc {
+                                        var firstJobs = Vec::<WorkerIrJob>.withCapacity(1)
+                                        firstJobs.push(move unitJob)
+                                        let jobSlot = Shared.new(Mutex.new(OverlappedInprocSlot {
+                                            workerPath: String.from(workerPath.view()),
+                                            bridge: cloneInprocBridgeOpt(options.inprocBridge),
+                                            jobs: move firstJobs,
+                                            triple: String.from(triple),
+                                            compile: options.compile,
+                                            pic: pic,
+                                        }))
+                                        match Thread.spawn(|| [move jobSlot] {
+                                            runSpawnedOverlappedInproc(jobSlot)
+                                        }) {
+                                            Ok(handle) => {
+                                                firstUnitHandle = Some(move handle)
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    } else {
+                                        workerJobs.push(move unitJob)
                                     }
                                 }
                             }
-                            cguArena.resetForNextUnit()
-                        } else {
-                            var irName = String.from("unit")
-                            irName.pushFormat(uid)
-                            irName.push(".ll")
-                            irPath = pathJoin(tempDir.view(), irName.view())
-                            emittedOk = emitUnitIntoFileHashed(
-                                mut sess,
-                                uid,
-                                irPath.view(),
-                                mut cguArena.unitIrBuf,
-                                mut irHash,
-                            )
-                            tempIrFileBytes += cguArena.unitIrBuf.len()
-                            cguArena.resetForNextUnit()
                         }
-                        llvmEmitNs +%= eStart.elapsed().nanos
-                        if !emittedOk {
-                            cguArena.release()
-                            sess.emitter.ssaScratch.release()
+                        cguArena.release()
+                        sess.emitter.ssaScratch.release()
+                        appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                        if hasErrorDiagnostic(diagnostics) {
                             match move firstUnitHandle {
                                 Some(h) => { let _ = h.join() }
                                 None => {}
                             }
-                            appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
                             return failedStagedUnits(move diagnostics, llvmEmitNs)
                         }
-                        if uid < unitIrHashes.len() {
-                            if buildRoot.len() > 0 && uid < objectKeys.len() {
-                                writeObjectIrHash(buildRoot, objectKeys.at(uid).view(), irHash.view())
-                            }
-                            let _ = unitIrHashes.replaceAt(uid, move irHash)
-                        }
-                        match move irBytesOpt {
-                            Some(sharedIr) => {
-                                let mJob = InprocMemIrJob {
-                                    unitId: uid as U64,
-                                    irBytes: move sharedIr,
-                                    outPath: move objPath,
-                                    cacheDir: String.from(buildRoot),
-                                    objectKey: String.from(objectKeys.at(uid).view()),
-                                    triple: String.from(triple),
-                                    optLevel: String.from(optText),
-                                    thinLto: emitBc,
-                                    pic: pic,
-                                    emitBitcode: emitBc,
-                                }
-                                if si == 0 && overlapFirstInproc {
-                                    match cloneInprocBridgeOpt(options.inprocBridge) {
-                                        Some(b) => {
-                                            var firstMem = Vec::<InprocMemIrJob>.withCapacity(1)
-                                            firstMem.push(move mJob)
-                                            let memSlot = Shared.new(Mutex.new(OverlappedInprocMemSlot {
-                                                bridge: move b,
-                                                jobs: move firstMem,
-                                            }))
-                                            match Thread.spawn(|| [move memSlot] {
-                                                runSpawnedOverlappedInprocMem(memSlot)
-                                            }) {
-                                                Ok(handle) => {
-                                                    firstUnitHandle = Some(move handle)
-                                                }
-                                                Err(_) => {}
-                                            }
-                                        }
-                                        None => { memJobs.push(move mJob) }
-                                    }
-                                } else {
-                                    memJobs.push(move mJob)
-                                }
-                            }
-                            None => {
-                                let unitJob = WorkerIrJob {
-                                    unitId: uid,
-                                    irPath: move irPath,
-                                    outPath: move objPath,
-                                    cacheDir: String.from(buildRoot),
-                                    objectKey: String.from(objectKeys.at(uid).view()),
-                                    emitBitcode: emitBc,
-                                    removeIr: true,
-                                }
-                                if si == 0 && overlapFirstInproc {
-                                    var firstJobs = Vec::<WorkerIrJob>.withCapacity(1)
-                                    firstJobs.push(move unitJob)
-                                    let jobSlot = Shared.new(Mutex.new(OverlappedInprocSlot {
-                                        workerPath: String.from(workerPath.view()),
-                                        bridge: cloneInprocBridgeOpt(options.inprocBridge),
-                                        jobs: move firstJobs,
-                                        triple: String.from(triple),
-                                        compile: options.compile,
-                                        pic: pic,
-                                    }))
-                                    match Thread.spawn(|| [move jobSlot] {
-                                        runSpawnedOverlappedInproc(jobSlot)
-                                    }) {
-                                        Ok(handle) => {
-                                            firstUnitHandle = Some(move handle)
-                                        }
-                                        Err(_) => {}
-                                    }
-                                } else {
-                                    workerJobs.push(move unitJob)
-                                }
-                            }
-                        }
-                    }
-                    cguArena.release()
-                    sess.emitter.ssaScratch.release()
-                    appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
-                    if hasErrorDiagnostic(diagnostics) {
-                        match move firstUnitHandle {
-                            Some(h) => { let _ = h.join() }
-                            None => {}
-                        }
-                        return failedStagedUnits(move diagnostics, llvmEmitNs)
                     }
                 }
                 None => {}
@@ -1124,6 +1454,69 @@ pub fun runOverlappedUnitCodegen(
             }
             var totalWorkerCacheWritten: USize = 0
             var totalWorkerWallNs: U64 = 0
+            if parallelEmitHandles.len() > 0 {
+                for eh in (move parallelEmitHandles).intoIter() {
+                    let _ = eh.join()
+                }
+                llvmEmitNs = emitWallStart.elapsed().nanos
+                var emitFailed = false
+                match move parallelEmitStateOpt {
+                    Some(pState) => {
+                        var sg = pState.lock()
+                        emitFailed = sg.failed
+                        appendDiagnostics(mut diagnostics, sg.diagnostics)
+                        for uid in 0..count {
+                            if uid < sg.unitIrHashes.len() && sg.unitIrHashes.at(uid).len() > 0 {
+                                let hStr = String.from(sg.unitIrHashes.at(uid).view())
+                                let _ = unitIrHashes.replaceAt(uid, move hStr)
+                            }
+                        }
+                        let fb = replace(mut sg.fallbackJobs, Vec::<WorkerIrJob>.withCapacity(0))
+                        MutexGuard.unlock(move sg)
+                        for j in (move fb).intoIter() {
+                            workerJobs.push(move j)
+                        }
+                    }
+                    None => {}
+                }
+                let waitStart = Instant.now()
+                match move parallelStreamOpt {
+                    Some(stream) => {
+                        match waitInprocMemIrStream(stream) {
+                            Some(optList) => {
+                                totalWorkerWallNs +%= waitStart.elapsed().nanos
+                                for item in (move optList).intoIter() {
+                                    match move item {
+                                        Some(r) => {
+                                            totalWorkerCacheWritten += r.cacheWritten
+                                            if !r.ok {
+                                                var msg = String.from("zeno-daemon in-memory IR compile failed: ")
+                                                msg.push(r.error.view())
+                                                diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                                                return failedStagedUnits(move diagnostics, llvmEmitNs)
+                                            }
+                                            let uid = r.unitId as USize
+                                            let micros = r.compileNanos / 1000
+                                            if uid < measuredMicros.len() && micros > 0 {
+                                                let _ = measuredMicros.replaceAt(uid, micros)
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                            None => {
+                                diagnostics.push(makeToolchainDiagnostic("zeno-daemon in-memory IR stream aborted"))
+                                return failedStagedUnits(move diagnostics, llvmEmitNs)
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                if emitFailed || hasErrorDiagnostic(diagnostics) {
+                    return failedStagedUnits(move diagnostics, llvmEmitNs)
+                }
+            }
             match move firstUnitHandle {
                 Some(h) => {
                     match h.join() {
@@ -1745,58 +2138,198 @@ pub fun compilePackageUnitsOverlapped(
                 measuredMicros.push(0)
                 unitIrHashes.push(String.empty())
             }
+            var workers = scheduler.workers
+            if workers > dirtyUnitIds.len() { workers = dirtyUnitIds.len() }
+            if workers == 0 { workers = 1 }
             var workerJobs = Vec::<WorkerIrJob>.withCapacity(scheduledOrder.len())
             var memJobs = Vec::<InprocMemIrJob>.withCapacity(scheduledOrder.len())
             var memQueuedBytes: USize = 0
             let useInprocMem = options.inprocBridge.isSome()
+            let useParallelPkgStreaming = useInprocMem && scheduledOrder.len() >= 2 && workers > 1
             let optText = optLevelTextForMemIr(options.compile)
             let wallStart = Instant.now()
-            for si in 0..scheduledOrder.len() {
-                let uid = scheduledOrder.at(si)
-                let eStart = Instant.now()
-                var irHash = String.empty()
-                var emittedOk = false
-                if useInprocMem {
-                    emittedOk = emitUnitIntoMemoryHashed(mut sess, uid, mut irBuf, mut irHash)
-                    llvmNs +%= eStart.elapsed().nanos
-                    if !emittedOk {
-                        appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
-                        return failedOverlappedOutcome(move diagnostics, llvmNs)
-                    }
-                    if uid < unitIrHashes.len() {
-                        if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
-                            writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+            var totalCacheWritten: USize = 0
+            if useParallelPkgStreaming {
+                match options.inprocBridge {
+                    Some(b) => {
+                        match openInprocMemIrStream(b.memChan.clone(), scheduledOrder.len()) {
+                            Some(stream) => {
+                                let emitWallStart = Instant.now()
+                                let sharedTables = freezeUnitLlvmSession(move sess, scheduledOrder)
+                                var schedCopy = Vec::<USize>.withCapacity(scheduledOrder.len())
+                                for si in 0..scheduledOrder.len() { schedCopy.push(scheduledOrder.at(si)) }
+                                var keysCopy = Vec::<String>.withCapacity(objectKeys.len())
+                                for ki in 0..objectKeys.len() { keysCopy.push(String.from(objectKeys.at(ki).view())) }
+                                var initHashes = Vec::<String>.withCapacity(count)
+                                for _ in 0..count { initHashes.push(String.empty()) }
+                                let pState = Shared.new(Mutex.new(ParallelEmitState {
+                                    nextIdx: 0,
+                                    unitIrHashes: move initHashes,
+                                    fallbackJobs: Vec::<WorkerIrJob>.withCapacity(0),
+                                    diagnostics: Vec::<Diagnostic>.withCapacity(0),
+                                    failed: false,
+                                }))
+                                let pCtx = Shared.new(ParallelEmitContext {
+                                    tables: move sharedTables,
+                                    scheduledOrder: move schedCopy,
+                                    objectKeys: move keysCopy,
+                                    tempDir: String.from(tempDir.view()),
+                                    cacheDir: String.from(pkgStoreDir),
+                                    triple: String.from(triple),
+                                    optText: String.from(optText),
+                                    emitOutPaths: false,
+                                    objOffset: 0,
+                                    emitBitcode: emitBc,
+                                    pic: pic,
+                                    allowDirectSsa: !options.hasIrManifest,
+                                    stream: stream.share(),
+                                    state: pState.clone(),
+                                })
+                                var emitWorkers = workers
+                                if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
+                                if emitWorkers > 4 { emitWorkers = 4 }
+                                if emitWorkers < 2 { emitWorkers = 2 }
+                                var handles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
+                                for _ in 0..emitWorkers {
+                                    let wCtx = pCtx.clone()
+                                    match Thread.spawn(|| [move wCtx] {
+                                        runParallelMemIrEmitterWorker(wCtx)
+                                    }) {
+                                        Ok(h) => handles.push(move h)
+                                        Err(_) => {}
+                                    }
+                                }
+                                for h in (move handles).intoIter() {
+                                    let _ = h.join()
+                                }
+                                llvmNs +%= emitWallStart.elapsed().nanos
+                                var emitFailed = false
+                                var sg = pState.lock()
+                                emitFailed = sg.failed
+                                appendDiagnostics(mut diagnostics, sg.diagnostics)
+                                for uid in 0..count {
+                                    if uid < sg.unitIrHashes.len() && sg.unitIrHashes.at(uid).len() > 0 {
+                                        let hStr = String.from(sg.unitIrHashes.at(uid).view())
+                                        let _ = unitIrHashes.replaceAt(uid, move hStr)
+                                    }
+                                }
+                                let fb = replace(mut sg.fallbackJobs, Vec::<WorkerIrJob>.withCapacity(0))
+                                MutexGuard.unlock(move sg)
+                                for j in (move fb).intoIter() {
+                                    workerJobs.push(move j)
+                                }
+                                match waitInprocMemIrStream(stream) {
+                                    Some(optList) => {
+                                        for item in (move optList).intoIter() {
+                                            match move item {
+                                                Some(r) => {
+                                                    totalCacheWritten += r.cacheWritten
+                                                    if !r.ok {
+                                                        var msg = String.from("zeno-daemon in-memory package IR compile failed: ")
+                                                        msg.push(r.error.view())
+                                                        diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                                                        return failedOverlappedOutcome(move diagnostics, llvmNs)
+                                                    }
+                                                    let uid = r.unitId as USize
+                                                    let micros = r.compileNanos / 1000
+                                                    if uid < measuredMicros.len() && micros > 0 {
+                                                        let _ = measuredMicros.replaceAt(uid, micros)
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        diagnostics.push(makeToolchainDiagnostic("zeno-daemon in-memory package IR stream aborted"))
+                                        return failedOverlappedOutcome(move diagnostics, llvmNs)
+                                    }
+                                }
+                                if emitFailed || hasErrorDiagnostic(diagnostics) {
+                                    return failedOverlappedOutcome(move diagnostics, llvmNs)
+                                }
+                            }
+                            None => {}
                         }
-                        let _ = unitIrHashes.replaceAt(uid, move irHash)
                     }
-                    let rawSlice = irBuf.asBytes()
-                    if rawSlice.len() > 0 && rawSlice.len() + memQueuedBytes <= defaultInprocMemIrBudgetBytes {
-                        var ownedIr = Buffer.withCapacity(rawSlice.len())
-                        ownedIr.extendFromSlice(rawSlice)
-                        memQueuedBytes += rawSlice.len()
-                        memJobs.push(InprocMemIrJob {
-                            unitId: uid as U64,
-                            irBytes: Shared.new(move ownedIr),
-                            outPath: String.empty(),
-                            cacheDir: String.from(pkgStoreDir),
-                            objectKey: String.from(objectKeys.at(uid).view()),
-                            triple: String.from(triple),
-                            optLevel: String.from(optText),
-                            thinLto: emitBc,
-                            pic: pic,
-                            emitBitcode: emitBc,
-                        })
+                    None => {}
+                }
+            } else {
+                for si in 0..scheduledOrder.len() {
+                    let uid = scheduledOrder.at(si)
+                    let eStart = Instant.now()
+                    var irHash = String.empty()
+                    var emittedOk = false
+                    if useInprocMem {
+                        emittedOk = emitUnitIntoMemoryHashed(mut sess, uid, mut irBuf, mut irHash)
+                        llvmNs +%= eStart.elapsed().nanos
+                        if !emittedOk {
+                            appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                            return failedOverlappedOutcome(move diagnostics, llvmNs)
+                        }
+                        if uid < unitIrHashes.len() {
+                            if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
+                                writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
+                            }
+                            let _ = unitIrHashes.replaceAt(uid, move irHash)
+                        }
+                        let rawSlice = irBuf.asBytes()
+                        if rawSlice.len() > 0 && rawSlice.len() + memQueuedBytes <= defaultInprocMemIrBudgetBytes {
+                            var ownedIr = Buffer.withCapacity(rawSlice.len())
+                            ownedIr.extendFromSlice(rawSlice)
+                            memQueuedBytes += rawSlice.len()
+                            memJobs.push(InprocMemIrJob {
+                                unitId: uid as U64,
+                                irBytes: Shared.new(move ownedIr),
+                                ssaBatch: None,
+                                outPath: String.empty(),
+                                cacheDir: String.from(pkgStoreDir),
+                                objectKey: String.from(objectKeys.at(uid).view()),
+                                triple: String.from(triple),
+                                optLevel: String.from(optText),
+                                thinLto: emitBc,
+                                pic: pic,
+                                emitBitcode: emitBc,
+                            })
+                        } else {
+                            var irName = String.from("unit")
+                            irName.pushFormat(uid)
+                            irName.push(".ll")
+                            let irPath = pathJoin(tempDir.view(), irName.view())
+                            match writeAtomic(irPath.view(), rawSlice) {
+                                Ok(_) => {}
+                                Err(_) => {
+                                    diagnostics.push(makeToolchainDiagnostic("cannot write oversized package IR fallback file"))
+                                    return failedOverlappedOutcome(move diagnostics, llvmNs)
+                                }
+                            }
+                            workerJobs.push(WorkerIrJob {
+                                unitId: uid,
+                                irPath: move irPath,
+                                outPath: String.empty(),
+                                cacheDir: String.from(pkgStoreDir),
+                                objectKey: String.from(objectKeys.at(uid).view()),
+                                emitBitcode: emitBc,
+                                removeIr: true,
+                            })
+                        }
+                        irBuf.clear()
                     } else {
                         var irName = String.from("unit")
                         irName.pushFormat(uid)
                         irName.push(".ll")
                         let irPath = pathJoin(tempDir.view(), irName.view())
-                        match writeAtomic(irPath.view(), rawSlice) {
-                            Ok(_) => {}
-                            Err(_) => {
-                                diagnostics.push(makeToolchainDiagnostic("cannot write oversized package IR fallback file"))
-                                return failedOverlappedOutcome(move diagnostics, llvmNs)
+                        emittedOk = emitUnitIntoFileHashed(mut sess, uid, irPath.view(), mut irBuf, mut irHash)
+                        llvmNs +%= eStart.elapsed().nanos
+                        if !emittedOk {
+                            appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
+                            return failedOverlappedOutcome(move diagnostics, llvmNs)
+                        }
+                        if uid < unitIrHashes.len() {
+                            if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
+                                writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
                             }
+                            let _ = unitIrHashes.replaceAt(uid, move irHash)
                         }
                         workerJobs.push(WorkerIrJob {
                             unitId: uid,
@@ -1808,39 +2341,8 @@ pub fun compilePackageUnitsOverlapped(
                             removeIr: true,
                         })
                     }
-                    irBuf.clear()
-                } else {
-                    var irName = String.from("unit")
-                    irName.pushFormat(uid)
-                    irName.push(".ll")
-                    let irPath = pathJoin(tempDir.view(), irName.view())
-                    emittedOk = emitUnitIntoFileHashed(mut sess, uid, irPath.view(), mut irBuf, mut irHash)
-                    llvmNs +%= eStart.elapsed().nanos
-                    if !emittedOk {
-                        appendDiagnostics(mut diagnostics, sess.emitter.diagnostics)
-                        return failedOverlappedOutcome(move diagnostics, llvmNs)
-                    }
-                    if uid < unitIrHashes.len() {
-                        if pkgStoreDir.len() > 0 && uid < objectKeys.len() {
-                            writeObjectIrHash(pkgStoreDir, objectKeys.at(uid).view(), irHash.view())
-                        }
-                        let _ = unitIrHashes.replaceAt(uid, move irHash)
-                    }
-                    workerJobs.push(WorkerIrJob {
-                        unitId: uid,
-                        irPath: move irPath,
-                        outPath: String.empty(),
-                        cacheDir: String.from(pkgStoreDir),
-                        objectKey: String.from(objectKeys.at(uid).view()),
-                        emitBitcode: emitBc,
-                        removeIr: true,
-                    })
                 }
             }
-            var workers = scheduler.workers
-            if workers > dirtyUnitIds.len() { workers = dirtyUnitIds.len() }
-            if workers == 0 { workers = 1 }
-            var totalCacheWritten: USize = 0
             if memJobs.len() > 0 {
                 match options.inprocBridge {
                     Some(b) => {

@@ -10,7 +10,7 @@ use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.backend.layoutTable.LayoutTable
 use zeno.diag.{Diagnostic, makeError}
 use zeno.hir.{
-    HirAnnotation, HirBodyId, HirDeclKind, HirFnId, HirFunction, HirGenericParam,
+    HirAbi, HirAnnotation, HirBodyId, HirConstKind, HirDeclKind, HirFnId, HirFunction, HirGenericParam,
     HirLocalInfo, HirModule, HirParam, HirSourcePath, HirStmt, HirTypeId, HirTypeKind, effectNone,
     emptyHirConstValue, makePrimitiveHirType, noHirBody, noHirDecl, noHirExpr, noHirFn,
     noHirPattern, noHirType,
@@ -22,9 +22,12 @@ use zeno.llvm.state.{LlvmTables,
 use zeno.lowerMir.lowerHirToMir
 use zeno.manifest.zeroSpan
 use zeno.mir.{
-    LlvmEmitOptions, LlvmEmitResult, MirFnId, MirModule, defaultLlvmEmitOptions,
-    defaultMirLowerOptions, noMirBlock, noMirFn, noMirLocal,
+    LlvmEmitOptions, LlvmEmitResult, MirFnId, MirFunction, MirModule, MirOperand, MirOperandKind,
+    MirRvalueKind, MirStmtKind, MirTerminatorKind, defaultLlvmEmitOptions, defaultMirLowerOptions,
+    noMirBlock, noMirFn, noMirLocal,
 }
+use zeno.ssaMir.{SsaMirFunction, SsaValueType, lowerMirToSsaMir, verifySsaMir}
+use zeno.zmirWire.{ZMirWireBatch, ZMirWireLayout, backendModeDevLlvmFallback}
 use zeno.polyGeneric.emptyPolyGenericStats
 use zeno.packageArtifactTypes.PackageLayoutEntry
 use zeno.stableId.{Digest256, fastDigestBytes, hash256ToHex}
@@ -212,6 +215,197 @@ pub fun joinUnitLane(mut primary: UnitLlvmSession, first: USize, second: USize) 
     releaseUnitBodies(mut primary.emitter, first)
     releaseUnitBodies(mut primary.emitter, second)
     return true
+}
+
+/// Freezes `session.emitter.building` into a lock-free `Shared<LlvmTables>` after
+/// deterministically ordering all `dirtyUnits` bodies so N worker threads can emit
+/// disjoint codegen units in parallel with bit-for-bit identical LLVM IR.
+pub fun freezeUnitLlvmSession(
+    move session: UnitLlvmSession,
+    dirtyUnits: Vec<USize>,
+) -> Shared<LlvmTables> {
+    var s = move session
+    for i in 0..dirtyUnits.len() {
+        s.emitter.orderUnitBodies(dirtyUnits.at(i))
+    }
+    return Shared.new(move s.emitter.building)
+}
+
+/// Creates a lightweight thread-local `UnitLlvmSession` backed by immutable
+/// `Shared<LlvmTables>` for parallel CGU emission.
+pub fun newFrozenUnitLlvmSession(tables: Shared<LlvmTables>) -> UnitLlvmSession {
+    var lane = newUnitLlvmEmitter(
+        HirModule.new("", "", zeroSpan(0)),
+        MirModule.new("", zeroSpan(0)),
+        defaultLlvmEmitOptions(""),
+    )
+    lane.frozen.push(tables.clone())
+    return UnitLlvmSession { valid: true, emitter: move lane }
+}
+
+fun isSsaOperandDirectEligible(fnItem: MirFunction, op: MirOperand) -> Bool {
+    match op.kind {
+        .Copy | .Move => return op.place.projectionCount() == 0
+        .Const => {
+            let cv = fnItem.constValue(op.payloadId)
+            return cv.kind == HirConstKind.Int || cv.kind == HirConstKind.Bool || cv.kind == HirConstKind.Unit
+        }
+        .Function => return false
+    }
+    return false
+}
+
+fun isMirFnDirectSsaEligible(
+    tables: LlvmTables,
+    mirFn: MirFunction,
+    ownedHirFns: Vec<HirFnId>,
+) -> Bool {
+    if mirFn.isExtern || mirFn.isAsync || mirFn.blocks.len() == 0 || mirFn.dropFlags.len() > 0 {
+        return false
+    }
+    let hfId = mirFn.hirFn
+    if hfId == noHirFn || (hfId as USize) >= tables.hir.functions.len() {
+        return false
+    }
+    let hf = tables.hir.function(hfId)
+    if hf.abi != HirAbi.Zeno || hf.hasExportedSymbol || hf.genericParams.len() > 0 ||
+        hf.isInterfaceMethod || hf.isDestroy || hf.isExtern || hf.isAsync {
+        return false
+    }
+    let fi = hfId as USize
+    if fi < tables.directInlineSkippedFns.len() && tables.directInlineSkippedFns.at(fi) {
+        return false
+    }
+    if fi < tables.sharedSymbolByFn.len() && tables.sharedSymbolByFn.at(fi).len() > 0 {
+        return false
+    }
+    if fi < tables.polyThunkTargetByFn.len() && tables.polyThunkTargetByFn.at(fi).len() > 0 {
+        return false
+    }
+    for li in 0..mirFn.locals.len() {
+        let loc = mirFn.locals.at(li)
+        if loc.passByPtr || loc.hasDropFlag {
+            return false
+        }
+    }
+    for bi in 0..mirFn.blocks.len() {
+        let bb = mirFn.blocks.at(bi)
+        if bb.isCleanup {
+            return false
+        }
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            if st.kind == MirStmtKind.Nop {
+                continue
+            }
+            if st.kind != MirStmtKind.Assign || st.destination.projectionCount() > 0 {
+                return false
+            }
+            match st.rvalueKind {
+                .Use | .Unary => {
+                    if !isSsaOperandDirectEligible(mirFn, mirFn.operandAt(st.payloadId)) {
+                        return false
+                    }
+                }
+                .Binary => {
+                    let bp = mirFn.binaryPayload(st.payloadId)
+                    if !isSsaOperandDirectEligible(mirFn, mirFn.operandAt(bp.lhs)) ||
+                        !isSsaOperandDirectEligible(mirFn, mirFn.operandAt(bp.rhs)) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        let term = bb.terminator
+        match term.kind {
+            .Return | .Goto | .Unreachable => {}
+            .SwitchInt => {
+                let sp = mirFn.switchPayload(term.payloadId)
+                if !isSsaOperandDirectEligible(mirFn, mirFn.operandAt(sp.discriminant)) {
+                    return false
+                }
+            }
+            .Call => {
+                let cp = mirFn.callPayload(term.payloadId)
+                if cp.hasDestination && cp.destination.projectionCount() > 0 {
+                    return false
+                }
+                if cp.callee == noHirFn {
+                    return false
+                }
+                var inUnit = false
+                for oi in 0..ownedHirFns.len() {
+                    if ownedHirFns.at(oi) == cp.callee {
+                        inUnit = true
+                        break
+                    }
+                }
+                if !inUnit {
+                    return false
+                }
+                for ai in 0..cp.argLen {
+                    let aOp = mirFn.operandAt(cp.argStart + ai)
+                    if !isSsaOperandDirectEligible(mirFn, aOp) {
+                        return false
+                    }
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+/// Attempts to build a self-contained in-memory `ZMirWireBatch` directly from unit
+/// `uid`'s MIR functions so `zeno-daemon` can compile it straight via LLVM-C Builder
+/// with zero text LLVM IR formatting or parsing. Returns `None` if any function in
+/// `uid` requires the full text-IR emitter (e.g. aggregates, drops, externs, strings).
+pub fun tryBuildUnitSsaBatch(tables: LlvmTables, uid: USize) -> Option<ZMirWireBatch> {
+    if uid == 0 || uid >= tables.unitMirFunctions.len() {
+        return None
+    }
+    let bucket = tables.unitMirFunctions.at(uid)
+    if bucket.len() == 0 {
+        return None
+    }
+    var ownedHirFns = Vec::<HirFnId>.withCapacity(bucket.len())
+    for bi in 0..bucket.len() {
+        let mirIdx = bucket.at(bi)
+        if mirIdx == tables.mir.entryFn || (mirIdx as USize) >= tables.mir.functions.len() {
+            return None
+        }
+        ownedHirFns.push(tables.mir.functions.at(mirIdx as USize).hirFn)
+    }
+    var ssaFns = Vec::<SsaMirFunction>.withCapacity(bucket.len())
+    for bi in 0..bucket.len() {
+        let mirIdx = bucket.at(bi)
+        let mf = tables.mir.functions.at(mirIdx as USize)
+        if !isMirFnDirectSsaEligible(tables, mf, ownedHirFns) {
+            return None
+        }
+        let ssaFn = lowerMirToSsaMir(tables.hir, tables.layout, mf)
+        if ssaFn.returnsSret || (verifySsaMir(ssaFn) is Err(_)) {
+            return None
+        }
+        for vi in 0..ssaFn.valueTypes.len() {
+            match ssaFn.valueTypes.at(vi) {
+                .FatSlice | .MemSlot => return None
+                _ => {}
+            }
+        }
+        ssaFns.push(move ssaFn)
+    }
+    return Some(ZMirWireBatch {
+        targetTriple: String.from(tables.options.targetTriple.view()),
+        backendMode: backendModeDevLlvmFallback,
+        optLevel: 0,
+        unitId: U32.truncate(uid as U64),
+        unitCount: U32.truncate(tables.options.unitCount as U64),
+        typeLayouts: Vec::<ZMirWireLayout>.withCapacity(0),
+        externSymbols: Vec::<String>.withCapacity(0),
+        functions: move ssaFns,
+    })
 }
 
 pub fun prepareUnitLlvmSession(

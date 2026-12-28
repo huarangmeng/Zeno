@@ -2,6 +2,9 @@
 // Name and visibility verification (E0201/E0202).
 // ============================================================================
 
+use alloc.shared.Shared
+use core.mem.replace
+use std.thread.{Thread, ThreadHandle}
 use zeno.ast.{
     AssociatedType, AstArena, BinaryExpr, BlockId, CallExpr, CastExpr, ClosureExpr, EnumDecl, ExprList,
     FieldExpr, FunctionDecl, GenericArgument, GenericArgumentKind, GenericParameter, Identifier, IfExpr,
@@ -10,7 +13,11 @@ use zeno.ast.{
     noBlock, noNode, noPattern, noStmt, noType,
 }
 use zeno.diag.{Diagnostic, Span, makeError}
-use zeno.hir.{ResolvedSymbolKind, SymbolId, noModule, noSymbol}
+use zeno.hir.{
+    ModuleScope, ResolvedImpl, ResolvedSymbol, ResolvedSymbolKind, ScopeBinding, SymbolId,
+    noModule, noSymbol,
+}
+use zeno.intern.CompilerInterners
 use zeno.resolve.fileSummary.ensureLoadedModuleParsed
 use zeno.resolve.imports.containsStringValue
 use zeno.resolve.loader.pushDiagnostic
@@ -18,7 +25,8 @@ use zeno.resolve.symbols.{
     findEnumVariantSymbol, findLocalBinding, findScopeBindingIn, visibilityRank,
 }
 use zeno.resolve.types.{
-    ExprRef, ExprRefKind, ModuleEntry, NameState, ResolveTables, unknownExprRef,
+    ExprRef, ExprRefKind, ImplementationExtra, MemberEntry, ModuleEntry, NameState, PreludeEntry,
+    ResolveTables, SyntheticEntry, VariantEntry, unknownExprRef,
 }
 use zeno.stableId.Digest256
 
@@ -1571,8 +1579,32 @@ pub struct VerifyModulesResult {
     pub depsHashes: Vec<String>
 }
 
+struct VerifyChunkJob {
+    tables: Shared<ResolveTables>
+    modules: Shared<Vec<ModuleEntry>>
+    indices: Vec<USize>
+}
+
+fun runVerifyChunkJob(job: VerifyChunkJob) -> Vec<Diagnostic> {
+    var localDiags = Vec::<Diagnostic>.withCapacity(4)
+    for i in 0..job.indices.len() {
+        let moduleId = job.indices.at(i)
+        var state = NameState {
+            moduleId: moduleId,
+            modulePath: String.from(job.modules.at(moduleId).module.modulePath.view()),
+            packageName: String.from(job.modules.at(moduleId).module.packageName.view()),
+            genericParams: Vec::<String>.withCapacity(4),
+            scopes: Vec::<Vec<String>>.withCapacity(4),
+        }
+        let arena = job.modules.value.at(moduleId).module.arena
+        let source = job.modules.value.at(moduleId).module.ast
+        ncModule(job.tables.value, mut localDiags, mut state, arena, source)
+    }
+    return move localDiags
+}
+
 pub fun validateAllModules(
-    tables: ResolveTables,
+    mut tables: ResolveTables,
     mut modules: Vec<ModuleEntry>,
     triple: Text,
     mut diagnostics: Vec<Diagnostic>,
@@ -1580,6 +1612,7 @@ pub fun validateAllModules(
     let globalHash = computeGlobalSurfaceHash(tables, modules)
     let surfaceHashes = computeModuleSurfaceHashes(tables, modules)
     var depsHashes = Vec::<String>.withCapacity(modules.len())
+    var pendingIds = Vec::<USize>.withCapacity(modules.len())
     var resolvedCount: USize = 0
     var reusedCount: USize = 0
     var lazyParsed: USize = 0
@@ -1616,18 +1649,112 @@ pub fun validateAllModules(
                 mut lazyNanos,
             )
         }
+        pendingIds.push(moduleId)
+        resolvedCount += 1
+        moduleId += 1
+    }
+    if pendingIds.len() >= 16 {
+        var workers: USize = 6
+        if pendingIds.len() < workers * 4 {
+            workers = pendingIds.len() / 4
+        }
+        if workers >= 2 {
+            let emptyTbl = ResolveTables {
+                interners: CompilerInterners.new(),
+                symbols: Vec::<ResolvedSymbol>.withCapacity(0),
+                impls: Vec::<ResolvedImpl>.withCapacity(0),
+                implExtras: Vec::<ImplementationExtra>.withCapacity(0),
+                moduleSymbols: Vec::<SymbolId>.withCapacity(0),
+                localBindings: Vec::<Vec<ScopeBinding>>.withCapacity(0),
+                members: Vec::<MemberEntry>.withCapacity(0),
+                variants: Vec::<VariantEntry>.withCapacity(0),
+                synthetic: Vec::<SyntheticEntry>.withCapacity(0),
+                prelude: Vec::<PreludeEntry>.withCapacity(0),
+                moduleScopes: Vec::<ModuleScope>.withCapacity(0),
+            }
+            let movedTables = replace(mut tables, move emptyTbl)
+            let movedMods = replace(mut modules, Vec::<ModuleEntry>.withCapacity(0))
+            let sharedTables = Shared.new(move movedTables)
+            let sharedMods = Shared.new(move movedMods)
+            var handles = Vec::<ThreadHandle<Vec<Diagnostic>>>.withCapacity(workers)
+            let perWorker = (pendingIds.len() + workers - 1) / workers
+            var spawnedEnd: USize = 0
+            for w in 0..workers {
+                let start = w * perWorker
+                if start >= pendingIds.len() { break }
+                var end = start + perWorker
+                if end > pendingIds.len() { end = pendingIds.len() }
+                var idxs = Vec::<USize>.withCapacity(end - start)
+                for pi in start..end {
+                    idxs.push(pendingIds.at(pi))
+                }
+                let job = VerifyChunkJob {
+                    tables: sharedTables.clone(),
+                    modules: sharedMods.clone(),
+                    indices: move idxs,
+                }
+                match Thread.spawn(|| [move job] { runVerifyChunkJob(job) }) {
+                    Ok(h) => {
+                        handles.push(move h)
+                        spawnedEnd = end
+                    }
+                    Err(_) => { break }
+                }
+            }
+            var diagBatches = Vec::<Vec<Diagnostic>>.withCapacity(handles.len())
+            for h in (move handles).intoIter() {
+                match h.join() {
+                    Ok(d) => diagBatches.push(move d)
+                    Err(_) => {}
+                }
+            }
+            match Shared.tryUnwrap(move sharedTables) {
+                Ok(rt) => { tables = move rt }
+                Err(_) => {}
+            }
+            match Shared.tryUnwrap(move sharedMods) {
+                Ok(rm) => { modules = move rm }
+                Err(_) => {}
+            }
+            for batch in (move diagBatches).intoIter() {
+                for d in (move batch).intoIter() {
+                    diagnostics.push(move d)
+                }
+            }
+            for pi in spawnedEnd..pendingIds.len() {
+                let mId = pendingIds.at(pi)
+                var state = NameState {
+                    moduleId: mId,
+                    modulePath: String.from(modules.at(mId).module.modulePath.view()),
+                    packageName: String.from(modules.at(mId).module.packageName.view()),
+                    genericParams: Vec::<String>.withCapacity(4),
+                    scopes: Vec::<Vec<String>>.withCapacity(4),
+                }
+                let arena = modules.at(mId).module.arena
+                let source = modules.at(mId).module.ast
+                ncModule(tables, mut diagnostics, mut state, arena, source)
+            }
+            return VerifyModulesResult {
+                modulesResolved: resolvedCount,
+                modulesSummaryReused: reusedCount,
+                lazyFilesParsed: lazyParsed,
+                lazyParseNanos: lazyNanos,
+                depsHashes: move depsHashes,
+            }
+        }
+    }
+    for pi in 0..pendingIds.len() {
+        let mId = pendingIds.at(pi)
         var state = NameState {
-            moduleId: moduleId,
-            modulePath: String.from(modules.at(moduleId).module.modulePath.view()),
-            packageName: String.from(modules.at(moduleId).module.packageName.view()),
+            moduleId: mId,
+            modulePath: String.from(modules.at(mId).module.modulePath.view()),
+            packageName: String.from(modules.at(mId).module.packageName.view()),
             genericParams: Vec::<String>.withCapacity(4),
             scopes: Vec::<Vec<String>>.withCapacity(4),
         }
-        let arena = modules.at(moduleId).module.arena
-        let source = modules.at(moduleId).module.ast
+        let arena = modules.at(mId).module.arena
+        let source = modules.at(mId).module.ast
         ncModule(tables, mut diagnostics, mut state, arena, source)
-        resolvedCount += 1
-        moduleId += 1
     }
     return VerifyModulesResult {
         modulesResolved: resolvedCount,
