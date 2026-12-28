@@ -98,7 +98,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 
 ```sh
 zeno benchmark <pkg>... [--list] [--filter <pattern>] [--exact] [--quick] \
-  [--samples <N>] [--warmup-ms <N>] [--target-ms <N>] [--save <dir>] [--json] \
+  [--samples <N>] [--replicates <N>] [--warmup-ms <N>] [--target-ms <N>] [--save <dir>] [--json] \
   [--jobs <N>] [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
   [-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]
 zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
@@ -110,7 +110,7 @@ zeno benchmark promote <run-dir> <baseline-dir> [--force]
 ```
 
 - `<pkg>...` 默认以 Release（`-O3` + ThinLTO）构建：当包存在 `benchmark/` 目录时自动走 `build-benchmark` 并由编译器合成基准 harness（无需 `main.zn` 与外部 `packages/bench` 依赖，常规 `build`/`check`/`test` 不加载 `benchmark/`）；无 `benchmark/` 目录时兼容构建独立 `application` 基准包。`--dev` 切换为 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 覆盖优化选项，`--jobs <N>` 控制编译并发度。传入多个包路径时自动采用**并行编译 + 严格串行采样**流水线（多包模式不接受 `--out`）。`--build-only` 仅构建并输出可执行文件路径。
-- 常用运行参数（`--list`、`--filter`、`--exact`、`--quick`、`--samples`、`--warmup-ms`、`--target-ms`、`--save`/`--output-dir`、`--json`）可直接传递无需 `--`；终端直接输出对齐的中位数、MAD 与吞吐表，`--save <dir>` 写出 `zeno.bench.report/1` 目录供 `compare` / `promote` 离线分析；`--` 后的额外参数仍原样透传给底层 runner。
+- 常用运行参数（`--list`、`--filter`、`--exact`、`--quick`、`--samples`、`--replicates`、`--warmup-ms`、`--target-ms`、`--save`/`--output-dir`、`--json`）可直接传递无需 `--`；终端直接输出对齐的中位数、MAD 与吞吐表，`--save <dir>` 写出 `zeno.bench.report/1` 目录供 `compare` / `promote` 离线分析（未显式指定 `--replicates` 时，`--save` 自动采集 3 轮独立 replicate 以满足 `compare` 配对统计要求）；`--` 后的额外参数仍原样透传给底层 runner。
 - 驱动将实际编译配置通过 `ZENO_BENCH_OPTIMIZE`（如 `O2`、`Oz`）与 `ZENO_BENCH_LTO`（`off`/`thin`）传给 runner，用于 `run.json` 的构建元数据与跨配置比较。
 - `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
 - `promote` 只接受完整且校验通过的 run；目标基线已存在时必须显式 `--force`，否则拒绝覆盖。

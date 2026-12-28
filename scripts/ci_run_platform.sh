@@ -48,7 +48,15 @@ if [[ "$BUILD_TOOLCHAIN" == "true" ]]; then
         if [[ -n "$PACKAGE_TARGETS" ]]; then BOOT_ARGS+=(--spec-packages "$PACKAGE_TARGETS"); fi
         if [[ "$SPEC_EXAMPLES" != "true" ]]; then BOOT_ARGS+=(--spec-no-examples); fi
     fi
-    exec scripts/verify_bootstrap.sh "${BOOT_ARGS[@]}"
+    scripts/verify_bootstrap.sh "${BOOT_ARGS[@]}"
+    if [[ -n "${ZENO_CI_CACHE_DIR:-}" && -x out/bootstrap/zeno ]]; then
+        for sub in cli2 compiler-test; do
+            if [[ -d "$ZENO_CI_CACHE_DIR/$sub" ]]; then
+                out/bootstrap/zeno cache prune --scope all --max-mb 512 --cache-dir "$ZENO_CI_CACHE_DIR/$sub" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+    exit 0
 fi
 
 echo "==> Production sources unchanged: reusing verified seed ($SEED_DIR) for scoped checks"

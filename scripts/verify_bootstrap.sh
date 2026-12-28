@@ -473,6 +473,11 @@ COMP2_LL="$STAGES_PATH/compiler2.ll"
 COMP3_LL="$STAGES_PATH/compiler3.ll"
 CLI2_BIN="$STAGES_PATH/cli2"
 CLI2_CACHE="$STAGES_PATH/cli-cache2"
+CLI2_CACHE_PERSIST=0
+if [[ "$SINGLE_GEN" -eq 1 && -n "${ZENO_CI_CACHE_DIR:-}" ]]; then
+    CLI2_CACHE="$ZENO_CI_CACHE_DIR/cli2"
+    CLI2_CACHE_PERSIST=1
+fi
 CLI3_BIN="$STAGES_PATH/cli3"
 CLI3_CACHE="$STAGES_PATH/cli-cache3"
 FINAL_BIN="$OUT_PATH/zeno"
@@ -740,8 +745,11 @@ build_standalone_cli() {
     local runtime_dir="$2"
     local output="$3"
     local cache="$4"
-    rm -rf "$cache"
-    mkdir -p "$(dirname "$output")"
+    local keep_cache="${5:-0}"
+    if [[ "$keep_cache" -ne 1 ]]; then
+        rm -rf "$cache"
+    fi
+    mkdir -p "$cache" "$(dirname "$output")"
     (
         cd "$ROOT"
         ZENO_DEBUG_DEV_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
@@ -763,7 +771,7 @@ if [[ "$RUNTIME_SMOKES" != "none" ]]; then
 fi
 
 echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
-if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE"; then
+if ! build_standalone_cli "$ZENO2_BIN" "$RT2_DIR" "$CLI2_BIN" "$CLI2_CACHE" "$CLI2_CACHE_PERSIST"; then
     if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
     echo "FAIL: 独立 Zeno CLI 构建失败" >&2
     exit 1
@@ -784,8 +792,36 @@ if [[ "$SKIP_FFI" -eq 0 ]]; then
 fi
 PID_CTEST=""
 if [[ "$SKIP_COMPILER_TEST" -eq 0 ]]; then
-    (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS") >"$LOGS_DIR/compiler_test.log" 2>&1 &
+    (
+        cd "$ROOT"
+        if [[ "$SINGLE_GEN" -eq 1 && -n "${ZENO_CI_CACHE_DIR:-}" ]]; then
+            mkdir -p "$ZENO_CI_CACHE_DIR/compiler-test"
+            ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$ZENO_CI_CACHE_DIR/compiler-test" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS"
+        else
+            ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS"
+        fi
+    ) >"$LOGS_DIR/compiler_test.log" 2>&1 &
     PID_CTEST=$!
+fi
+PID_CHECK_BENCH=""
+if [[ "$CHECK_BENCHMARKS" != "none" && -n "$CHECK_BENCHMARKS" ]]; then
+    (
+        set -euo pipefail
+        cd "$ROOT"
+        b_cache="$STAGES_PATH/bench-check-cache"
+        b_daemon="$STAGES_PATH/bench-check-daemon"
+        mkdir -p "$b_cache" "$b_daemon"
+        IFS=',' read -r -a CHECK_BENCH_PKGS <<<"$CHECK_BENCHMARKS"
+        echo "==> 检查受影响包的 benchmark/ 编译语义 (${CHECK_BENCH_PKGS[*]})"
+        for bpkg in "${CHECK_BENCH_PKGS[@]}"; do
+            [[ -n "$bpkg" ]] || continue
+            echo "  -> zeno check $bpkg --benchmark"
+            ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$b_cache" ZENO_DAEMON_DIR="$b_daemon" "$CLI2_BIN" check "$bpkg" --benchmark
+        done
+        ZENO_DAEMON_DIR="$b_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
+        rm -rf "$b_cache" "$b_daemon"
+    ) >"$LOGS_DIR/check_benchmarks.log" 2>&1 &
+    PID_CHECK_BENCH=$!
 fi
 PID_PIPE=""
 if [[ "$SKIP_PIPELINE" -eq 0 ]]; then
@@ -862,6 +898,7 @@ wait_suite() {
 wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试 ($RUNTIME_SMOKES)" "$LOGS_DIR/runtime_smoke.log"
 wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
 wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
+wait_suite "$PID_CHECK_BENCH" "受影响包 benchmark/ 编译检查 ($CHECK_BENCHMARKS)" "$LOGS_DIR/check_benchmarks.log"
 wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
 wait_suite "$PID_CROSS_OS" "跨平台语义检查 ($CROSS_OS_MODE: Darwin/Linux/Windows-gnu/Windows-msvc)" "$LOGS_DIR/cross_os_check.log"
 if [[ "$STAGE6_FAIL" -ne 0 ]]; then
@@ -873,15 +910,6 @@ if [[ "$STAGE6_FAIL" -ne 0 ]]; then
     done
     echo "FAIL: 阶段 6 失败项: ${STAGE6_FAILED_SUITES[*]}" >&2
     exit 1
-fi
-if [[ "$CHECK_BENCHMARKS" != "none" && -n "$CHECK_BENCHMARKS" ]]; then
-    IFS=',' read -r -a CHECK_BENCH_PKGS <<<"$CHECK_BENCHMARKS"
-    echo "==> 检查受影响包的 benchmark/ 编译语义 (${CHECK_BENCH_PKGS[*]})"
-    for bpkg in "${CHECK_BENCH_PKGS[@]}"; do
-        [[ -n "$bpkg" ]] || continue
-        echo "  -> zeno check $bpkg --benchmark"
-        (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" check "$bpkg" --benchmark)
-    done
 fi
 if [[ "$RUNTIME_BENCHES" != "none" ]]; then
     echo "==> 运行时基准门禁 (安静窗口串行执行: $RUNTIME_BENCHES)"

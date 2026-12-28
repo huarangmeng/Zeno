@@ -57,6 +57,7 @@ static metricTimerPoolMisses: U64 = 0u64
 // write-heavy `poolNextRoundRobin` onto distinct 64-byte cache lines).
 const poolShardCount: ISize = 0
 const poolWakeFn: ISize = 8
+const poolInline: ISize = 16
 const poolStop: ISize = 64
 const poolNextRoundRobin: ISize = 128
 const poolHeaderSize: USize = 192
@@ -291,6 +292,7 @@ fun reactorPoolCreateInternal(shardCount: USize, wakeFn: CPointer<U8>, spawnThre
     }
     ptrWriteBytes(pool, 0, totalBytes)
     writeWord(pool, poolShardCount, count as U64)
+    writeWord(pool, poolInline, if spawnThreads { 0u64 } else { 1u64 })
     writeWord(pool, poolStop, 0u64)
     writeWord(pool, poolNextRoundRobin, 0u64)
     writeWord(pool, poolWakeFn, ptrAddr::<U8>(wakeFn) as U64)
@@ -702,6 +704,49 @@ fun readMonotonicNow() -> U64 {
     return now
 }
 
+@NoAlloc @NoPanic @Total
+fun isShardInline(shard: CPointer<U8>) -> Bool {
+    let poolWord = readWord(shard, shardPool)
+    if poolWord == 0u64 {
+        return false
+    }
+    return readWord(ptrFromAddr::<U8>(poolWord as USize), poolInline) != 0u64
+}
+
+@NoAlloc @NoPanic
+fun removeTimerFromHeap(timer: CPointer<U8>) {
+    let shardWord = readWord(timer, timerShard)
+    if shardWord == 0u64 {
+        return
+    }
+    let shard = ptrFromAddr::<U8>(shardWord as USize)
+    let inlineMode = isShardInline(shard)
+    let timerLock = ptrByteAdd(shard, shardTimerLock)
+    if !inlineMode && lockMutex(timerLock) != syncOk {
+        return
+    }
+    let idx = readSignedWord(timer, timerHeapIndex)
+    var removedHeapRef = false
+    if idx >= 0i64 {
+        removeHeapIndexLocked(shard, idx as USize)
+        removedHeapRef = true
+        let len = readWord(shard, shardHeapLen) as USize
+        if len == 0 {
+            writeAtomicWord(shard, shardNextDeadline, infiniteWaitNanos)
+        } else {
+            let top = heapEntryAt(heapPtr(shard), 0)
+            writeAtomicWord(shard, shardNextDeadline, readWord(top, timerDeadline))
+        }
+    }
+    if !inlineMode {
+        let _ = unlockMutex(timerLock)
+    }
+    if removedHeapRef {
+        let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
+        releaseTimerEntryRef(timer)
+    }
+}
+
 /// Schedules a one-shot timer on `pool` expiring after `delayNanos`.
 ///
 /// `wakerToken` is the task token to wake on expiry (`0` allowed if updated via `reactorTimerPoll`).
@@ -711,7 +756,8 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
     if isNull::<U8>(pool) || readAtomicWord(pool, poolStop) != 0u64 {
         return nullPtr::<U8>()
     }
-    let shardIdx: USize = if delayNanos == 0u64 { 0 as USize } else { reactorPoolNextShard(pool) }
+    let inlineMode = readWord(pool, poolInline) != 0u64
+    let shardIdx: USize = if delayNanos == 0u64 || inlineMode { 0 as USize } else { reactorPoolNextShard(pool) }
     let entry = allocTimerEntry(shardIdx)
     if isNull::<U8>(entry) {
         return nullPtr::<U8>()
@@ -741,18 +787,22 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
     writeSignedWord(entry, timerHeapIndex, -1i64)
 
     let timerLock = ptrByteAdd(shard, shardTimerLock)
-    if lockMutex(timerLock) != syncOk {
+    if !inlineMode && lockMutex(timerLock) != syncOk {
         freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
     if readAtomicWord(pool, poolStop) != 0u64 {
-        let _ = unlockMutex(timerLock)
+        if !inlineMode {
+            let _ = unlockMutex(timerLock)
+        }
         freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
     let curLen = readWord(shard, shardHeapLen) as USize
     if !ensureTimerHeapCapacity(shard, curLen +% 1) {
-        let _ = unlockMutex(timerLock)
+        if !inlineMode {
+            let _ = unlockMutex(timerLock)
+        }
         freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
@@ -765,8 +815,10 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
     let minEntry = heapEntryAt(entries, 0)
     let minDeadline = readWord(minEntry, timerDeadline)
     writeAtomicWord(shard, shardNextDeadline, minDeadline)
-    let shouldWake = (readAtomicWord(shard, shardSleeping) != 0u64) && (minDeadline == deadline)
-    let _ = unlockMutex(timerLock)
+    let shouldWake = !inlineMode && (readAtomicWord(shard, shardSleeping) != 0u64) && (minDeadline == deadline)
+    if !inlineMode {
+        let _ = unlockMutex(timerLock)
+    }
 
     if shouldWake {
         let _ = wakeReactor(shardHandle(shard))
@@ -790,7 +842,10 @@ pkg fun reactorTimerPoll(timer: CPointer<U8>, wakerToken: U64) -> I32 {
         return 0
     }
     if readMonotonicNow() >= readWord(timer, timerDeadline) {
-        let _ = atomicCompareExchangeU64(fieldSlot(timer, timerState), timerScheduled, timerFired)
+        let cas = atomicCompareExchangeU64(fieldSlot(timer, timerState), timerScheduled, timerFired)
+        if cas.0 {
+            removeTimerFromHeap(timer)
+        }
         return 1
     }
     writeAtomicWord(timer, timerWaker, wakerToken)
@@ -798,7 +853,10 @@ pkg fun reactorTimerPoll(timer: CPointer<U8>, wakerToken: U64) -> I32 {
         return 1
     }
     if readMonotonicNow() >= readWord(timer, timerDeadline) {
-        let _ = atomicCompareExchangeU64(fieldSlot(timer, timerState), timerScheduled, timerFired)
+        let cas = atomicCompareExchangeU64(fieldSlot(timer, timerState), timerScheduled, timerFired)
+        if cas.0 {
+            removeTimerFromHeap(timer)
+        }
         return 1
     }
     return 0
@@ -815,33 +873,7 @@ pkg fun reactorTimerCancel(timer: CPointer<U8>) {
     if !cas.0 {
         return
     }
-    let shardWord = readWord(timer, timerShard)
-    if shardWord == 0u64 {
-        return
-    }
-    let shard = ptrFromAddr::<U8>(shardWord as USize)
-    let timerLock = ptrByteAdd(shard, shardTimerLock)
-    if lockMutex(timerLock) != syncOk {
-        return
-    }
-    let idx = readSignedWord(timer, timerHeapIndex)
-    var removedHeapRef = false
-    if idx >= 0i64 {
-        removeHeapIndexLocked(shard, idx as USize)
-        removedHeapRef = true
-        let len = readWord(shard, shardHeapLen) as USize
-        if len == 0 {
-            writeAtomicWord(shard, shardNextDeadline, infiniteWaitNanos)
-        } else {
-            let top = heapEntryAt(heapPtr(shard), 0)
-            writeAtomicWord(shard, shardNextDeadline, readWord(top, timerDeadline))
-        }
-    }
-    let _ = unlockMutex(timerLock)
-    if removedHeapRef {
-        let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
-        releaseTimerEntryRef(timer)
-    }
+    removeTimerFromHeap(timer)
 }
 
 /// Cancels `timer` if still active and releases the caller's owned reference.
@@ -874,6 +906,7 @@ fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> (U64, Bool) {
         return (knownNext, false)
     }
     var firedAny = false
+    let inlineMode = isShardInline(shard)
     let timerLock = ptrByteAdd(shard, shardTimerLock)
     while true {
         var batchTokens: Array<U64, 64> = [
@@ -886,7 +919,7 @@ fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> (U64, Bool) {
         var nextDeadline: U64 = infiniteWaitNanos
         var moreDue = false
 
-        if lockMutex(timerLock) != syncOk {
+        if !inlineMode && lockMutex(timerLock) != syncOk {
             return (infiniteWaitNanos, firedAny)
         }
         let now = readMonotonicNow()
@@ -922,7 +955,9 @@ fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> (U64, Bool) {
             nextDeadline = infiniteWaitNanos
         }
         writeAtomicWord(shard, shardNextDeadline, nextDeadline)
-        let _ = unlockMutex(timerLock)
+        if !inlineMode {
+            let _ = unlockMutex(timerLock)
+        }
 
         var i: USize = 0
         while i < batchCount {
