@@ -8,7 +8,7 @@
 - **常驻后端构建 `build_daemon.sh`**：构建纯 Zeno 统一常驻服务 `packages/daemon`（`out/dev/zeno-daemon`，进程内直调 `libLLVM-23` 与独占 MCJIT）并执行 `--probe` 自检。
 - **常驻服务回归 `test_daemon.py`**：一站式验证 `zeno-daemon` 单实例多工作区 LRU 复用、进程内 `libLLVM` 编译、Dev 多包动态库拆分、独占 fork 隔离 MCJIT、Dev 多态泛型四模式等价、实时 stderr 流式回传、快照失效与 `stdio` 覆盖层会话。
 - **自举门禁 `verify_bootstrap.sh`**：从种子编译器出发重建运行时与后续各代编译器，验证运行时/编译器的字节级不动点、零 C++ 依赖和运行时 ABI，再通过全量规格、包测试、示例和构建流水线回归，最后发布引导产物。
-- **验收驱动 `run_spec_tests.py`**：按 CLI 契约驱动任意一代编译器运行规格用例、原生包测试（含 `packages/cli` 与 `packages/bench`）和示例，汇总通过率，并可比较两代编译器的诊断输出。
+- **验收驱动 `run_spec_tests.py`**：按 CLI 契约驱动任意一代编译器运行规格用例、原生包测试（含 `packages/cli`）和示例，汇总通过率，并可比较两代编译器的诊断输出。
 - **构建流水线与增量回归 `test_build_pipeline.py` / `test_compiler_incremental_ir.py` / `test_compiled_package.py` / `test_ai_maintenance.py`**：验证真实项目的增量编译、构建复用、多单元 IR 清单一致性、`.zpkg` 编译包分发与 AI 维护工具协议。
 - **编译遥测**：分阶段耗时与计数器由编译器原生采集并落盘，脚本只负责触发或读取。
 

@@ -1048,6 +1048,9 @@ fi
 if [[ -n "$SPEC_PACKAGES_CSV" ]]; then
     SPEC_EXTRA_ARGS+=(--packages "$SPEC_PACKAGES_CSV")
 fi
+if [[ "$SKIP_COMPILER_TEST" -eq 0 && "$COMPARE_SPEC" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
+    SPEC_EXTRA_ARGS+=(--exclude-packages compiler)
+fi
 if [[ "$SPEC_NO_EXAMPLES" -eq 1 ]]; then
     SPEC_EXTRA_ARGS+=(--no-examples)
 fi

@@ -18,8 +18,8 @@ class ClassifyChangesTest(unittest.TestCase):
         self.assertIn("runtime", pkgs)
         self.assertIn("alloc", pkgs)
         self.assertIn("std", pkgs)
-        self.assertIn("bench", pkgs)
         self.assertIn("cli", pkgs)
+        self.assertNotIn("bench", pkgs)
         self.assertTrue(pkgs["std"].has_benchmark_dir)
         self.assertTrue(pkgs["alloc"].has_benchmark_dir)
 

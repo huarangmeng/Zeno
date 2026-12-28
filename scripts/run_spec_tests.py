@@ -80,7 +80,6 @@ PACKAGE_TEST_PACKAGES: tuple[tuple[str, str], ...] = (
     ("alloc", "lib/zeno/alloc"),
     ("std", "lib/zeno/std"),
     ("cli", "packages/cli"),
-    ("bench", "packages/bench"),
 )
 
 
@@ -1325,6 +1324,7 @@ def discover_cases(
     excludes: Sequence[str],
     categories: Sequence[str] = (),
     packages: Sequence[str] = (),
+    exclude_packages: Sequence[str] = (),
 ) -> list[CaseSpec]:
     cases: list[CaseSpec] = []
     for category, shape, mode in SPEC_CATEGORIES:
@@ -1405,10 +1405,18 @@ def discover_cases(
             cleaned = item.strip().lower()
             if cleaned and cleaned != "all":
                 allowed_packages.add(cleaned)
+    excluded_packages: set[str] = set()
+    for raw_pkg in exclude_packages:
+        for item in raw_pkg.split(","):
+            cleaned = item.strip().lower()
+            if cleaned:
+                excluded_packages.add(cleaned)
     default_spec_root = (ROOT / "tests" / "spec").resolve()
     if spec_root.resolve() == default_spec_root:
         for package_name, relative_root in PACKAGE_TEST_PACKAGES:
             if allowed_packages and package_name.lower() not in allowed_packages:
+                continue
+            if package_name.lower() in excluded_packages:
                 continue
             package_path = ROOT / relative_root
             if not (package_path / "Zeno.toml").is_file():
@@ -1496,12 +1504,34 @@ def run_suite(
     # workers are available so `std` / `compiler` do not tail-stall on 1 core.
     package_test_jobs = min(4, max(2, jobs // 2)) if jobs >= 2 else 1
 
+    # Categories that test cold-vs-edit incremental state get a clean per-case cache;
+    # all other categories reuse one persistent ZENO_CACHE_DIR per worker thread so
+    # `core`/`alloc`/`std` summaries and package artifacts are compiled once per worker
+    # instead of 150+ times from cold cache.
+    isolated_cache_categories = {
+        "incremental-pass",
+        "incremental-fail",
+        "context-query",
+        "patch-preview",
+    }
+    worker_local = threading.local()
+    worker_caches: list[str] = []
+    worker_caches_lock = threading.Lock()
+
+    def get_worker_cache() -> str:
+        cache = getattr(worker_local, "cache_dir", None)
+        if cache is None:
+            cache = tempfile.mkdtemp(prefix="worker-", dir=cache_root)
+            worker_local.cache_dir = cache
+            with worker_caches_lock:
+                worker_caches.append(cache)
+        return cache
+
     def run_group(group: list[tuple[int, CaseSpec]]) -> list[tuple[int, CaseResult]]:
         results: list[tuple[int, CaseResult]] = []
         for index, case in group:
-            # Compiler generations and concurrent cases must never publish
-            # into one incremental cache at the same time.
-            cache = tempfile.mkdtemp(prefix="case-", dir=cache_root)
+            ephemeral = case.category in isolated_cache_categories
+            cache = tempfile.mkdtemp(prefix="case-", dir=cache_root) if ephemeral else get_worker_cache()
             CASE_ENV.env = {**os.environ, "ZENO_CACHE_DIR": cache}
             try:
                 results.append(
@@ -1518,23 +1548,35 @@ def run_suite(
                 )
             finally:
                 del CASE_ENV.env
-                for _ in range(3):
-                    try:
-                        shutil.rmtree(cache)
-                        break
-                    except OSError:
-                        time.sleep(0.1)
-                else:
-                    shutil.rmtree(cache, ignore_errors=True)
+                if ephemeral:
+                    for _ in range(3):
+                        try:
+                            shutil.rmtree(cache)
+                            break
+                        except OSError:
+                            time.sleep(0.1)
+                    else:
+                        shutil.rmtree(cache, ignore_errors=True)
         return results
 
     # Longest-Processing-Time (LPT) scheduling: launch the heaviest package
     # suites (`std`, `compiler`, `alloc`, `core`, ...) first so smaller spec
     # cases backfill the remaining workers while they compile and run.
     ordered = sorted(groups, key=lambda key: package_priority.get(key, 100))
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        indexed = [result for group in pool.map(run_group, (groups[key] for key in ordered)) for result in group]
-    indexed.extend(run_group(unknown_packages))
+    try:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            indexed = [result for group in pool.map(run_group, (groups[key] for key in ordered)) for result in group]
+        indexed.extend(run_group(unknown_packages))
+    finally:
+        for wcache in worker_caches:
+            for _ in range(3):
+                try:
+                    shutil.rmtree(wcache)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                shutil.rmtree(wcache, ignore_errors=True)
     return [result for _, result in sorted(indexed, key=lambda item: item[0])]
 
 
@@ -1746,9 +1788,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=[],
         metavar="NAMES",
         help=(
-            "过滤 package-tests 的包名（compiler/runtime/core/alloc/std/cli/bench 或 all），"
+            "过滤 package-tests 的包名（compiler/runtime/core/alloc/std/cli 或 all），"
             "可重复指定或逗号分隔"
         ),
+    )
+    parser.add_argument(
+        "--exclude-packages",
+        action="append",
+        default=[],
+        metavar="NAMES",
+        help="从 package-tests 中排除指定包名（例如已单独运行过 compiler 测试时传 compiler）",
     )
     parser.add_argument(
         "--timeout",
@@ -1826,6 +1875,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         excludes=args.exclude,
         categories=args.category,
         packages=args.packages,
+        exclude_packages=args.exclude_packages,
     )
     if not cases:
         print("错误: 没有发现可运行的规格/示例用例（检查 --spec-root/--examples-root/--filter）", file=sys.stderr)

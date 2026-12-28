@@ -21,7 +21,7 @@
 #   scripts/dev_verify.sh --check-only                      # L0：仅用种子快速 check compiler
 #   scripts/dev_verify.sh --self-build                      # L2：额外让 out/dev/zeno 发射自身 LLVM IR 验 codegen
 #   scripts/dev_verify.sh --test packages/cli               # L1/L2：构建并定向运行 CLI 包测试
-#   scripts/dev_verify.sh --test packages/bench --filter coldStart  # 按过滤条件定向跑基准库测试
+#   scripts/dev_verify.sh --test packages/cli --filter bench      # 按过滤条件定向跑 CLI 基准分析测试
 #   scripts/dev_verify.sh --spec --category compile-pass    # 构建并跑指定分类 spec
 #   scripts/dev_verify.sh --with-runtime                    # 先重建运行时归档，再构建 CLI 并用新 CLI 重验运行时
 

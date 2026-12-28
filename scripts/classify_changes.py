@@ -49,7 +49,6 @@ PACKAGE_DIR_PREFIXES = (
     "lib/zeno/alloc",
     "lib/zeno/std",
     "compiler",
-    "packages/bench",
     "packages/cli",
 )
 
@@ -263,8 +262,6 @@ def classify_paths(
                 full_reason = f"spec infrastructure changed ({path})"
         elif path.startswith("examples/"):
             has_examples = True
-        elif path.startswith("packages/bench/examples/"):
-            bench_only_pkgs.add("bench")
         elif path.startswith(".github/workflows/") or path.startswith("scripts/"):
             full_reason = f"CI/bootstrap script changed ({path})"
         else:

@@ -3,8 +3,9 @@
 
 use core.ffi.{CConstPointer, CPointer}
 use core.raw.{
-    addressOfMut, constPtrAddr, isNull, nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrByteAdd, ptrCast,
-    ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite, ptrWriteBytes,
+    addressOfMut, atomicLoadU64, atomicStoreU64, constPtrAddr, isNull, nullPtr, ptrAdd, ptrAddr,
+    ptrAsConst, ptrByteAdd, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut,
+    ptrWrite, ptrWriteBytes,
 }
 
 use runtime.sys.error.lastError
@@ -33,6 +34,21 @@ const linuxEpollEt: U32 = 0x80000000
 const linuxEfdNonblock: I32 = 0x800
 const linuxEfdCloexec: I32 = 0x80000
 const linuxMsgNosignal: I32 = 0x4000
+const linuxSysEpollPwait2: I64 = 441
+
+// 0 = unprobed, 1 = supported (nanosecond timeouts), 2 = unsupported (fallback to epoll_wait)
+static epollPwait2State: U64 = 0u64
+
+@Export("syscall")
+trust extern "C" fun cLinuxSyscall6(
+    num: I64,
+    a1: I64,
+    a2: I64,
+    a3: I64,
+    a4: I64,
+    a5: I64,
+    a6: I64,
+) -> I64
 
 @Export("epoll_create1")
 trust extern "C" fun cEpollCreate1(flags: I32) -> I32
@@ -742,7 +758,45 @@ impl ReactorBackend for OsPosixReactor {
         if maxEvents < cap {
             cap = maxEvents
         }
-        let n: I32 = trust { cEpollWait(epfd, scratch, I32.truncate(cap), epollTimeoutMillis(timeoutNanos)) }
+        var n: I32 = -1
+        let pwait2Mode = atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut epollPwait2State)))
+        if timeoutNanos != 18446744073709551615u64 && pwait2Mode != 2u64 {
+            var ts: Array<I64, 2> = [
+                (timeoutNanos / 1000000000u64) as I64,
+                (timeoutNanos % 1000000000u64) as I64,
+            ]
+            let rc64: I64 = trust {
+                cLinuxSyscall6(
+                    linuxSysEpollPwait2,
+                    epfd as I64,
+                    ptrAddr::<U8>(scratch) as I64,
+                    cap as I64,
+                    ptrAddr::<I64>(addressOfMut::<I64>(mut ts[0])) as I64,
+                    0i64,
+                    8i64,
+                )
+            }
+            if rc64 >= 0i64 {
+                if pwait2Mode == 0u64 {
+                    atomicStoreU64(addressOfMut::<U64>(mut epollPwait2State), 1u64)
+                }
+                n = I32.truncate(rc64)
+            } else {
+                let err = lastError()
+                if err == 38 || err == 1 {
+                    // ENOSYS (older kernel) or EPERM (seccomp): latch fallback to epoll_wait.
+                    atomicStoreU64(addressOfMut::<U64>(mut epollPwait2State), 2u64)
+                    n = trust { cEpollWait(epfd, scratch, I32.truncate(cap), epollTimeoutMillis(timeoutNanos)) }
+                } else {
+                    if err == 4 {
+                        return statusOk
+                    }
+                    return OsPosixNet.socketStatusFromErrno(err)
+                }
+            }
+        } else {
+            n = trust { cEpollWait(epfd, scratch, I32.truncate(cap), epollTimeoutMillis(timeoutNanos)) }
+        }
         if n < 0 {
             let err = lastError()
             if err == 4 {
@@ -802,6 +856,14 @@ impl ReactorBackend for OsPosixReactor {
         let _ = nativeSocket
         let _ = overlapped
         return statusOk
+    }
+
+    fun submitRead(nativeSocket: U64, buf: CPointer<U8>, len: U32, overlapped: CPointer<U8>) -> I32 {
+        let _ = nativeSocket
+        let _ = buf
+        let _ = len
+        let _ = overlapped
+        return statusUnsupported
     }
 
     fun submitAccept(

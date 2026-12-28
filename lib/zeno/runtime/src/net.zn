@@ -31,7 +31,7 @@ use runtime.sys.net.{
 use runtime.sys.pal.contract.ReactorEvent
 use runtime.sys.reactor.{
     cancelIo, finishAccept, finishConnect, resolveOverlappedError, submitAccept, submitConnect,
-    submitReadReady, submitRecvFrom, submitSendTo, submitWrite,
+    submitRead, submitReadReady, submitRecvFrom, submitSendTo, submitWrite,
 }
 use runtime.sys.status.{
     statusBrokenPipe, statusClosed, statusInvalidArgument, statusMessageTooLarge, statusOk,
@@ -115,6 +115,8 @@ const opAuxCap: ISize = 48
 const opAddrLen: ISize = 56
 const opOverlapped: ISize = 64
 const opSockaddrBuf: ISize = 96
+const opStreamBufOff: ISize = 96
+const opStreamBufLen: ISize = 104
 const opSize: USize = 224
 
 const sockStateOpen: U64 = 0u64
@@ -544,6 +546,13 @@ fun finishIocpCompletion(sock: CPointer<U8>, op: CPointer<U8>, ev: ReactorEvent)
             if acc != 0u64 {
                 let _ = closeSocket(acc)
             }
+            if readWord(op, opAddrLen) == 1u64 {
+                writeWord(op, opAddrLen, 0u64)
+                if st == statusOk && ev.bytesTransferred > 0u32 && readWord(sock, sockKind) != 3u64 {
+                    writeWord(op, opStreamBufOff, 0u64)
+                    writeWord(op, opStreamBufLen, ev.bytesTransferred as U64)
+                }
+            }
             let cas = atomicCompareExchangeU64(flagsSlot, opCancelling, opIdle)
             if cas.0 {
                 wakeOp(op)
@@ -558,6 +567,41 @@ fun finishIocpCompletion(sock: CPointer<U8>, op: CPointer<U8>, ev: ReactorEvent)
         }
     }
     return atomicFetchSubU64(fieldSlot(sock, sockTotalRefs), 1u64) == 1u64
+}
+
+@NoAlloc @NoPanic
+fun drainStreamAuxRead(
+    rop: CPointer<U8>,
+    buf: CPointer<U8>,
+    len: USize,
+    flags: U32,
+    outRead: CPointer<USize>,
+) -> Bool {
+    let rem = readWord(rop, opStreamBufLen) as USize
+    if rem == 0 {
+        return false
+    }
+    let off = readWord(rop, opStreamBufOff) as USize
+    let auxWord = readWord(rop, opAuxBuf)
+    var take = rem
+    if take > len {
+        take = len
+    }
+    if take > 0 && auxWord != 0u64 && !isNull::<U8>(buf) {
+        ptrCopyNonOverlapping::<U8>(
+            ptrAsConst(ptrByteAdd(ptrFromAddr::<U8>(auxWord as USize), off as ISize)),
+            buf,
+            take,
+        )
+    }
+    if (flags & 1u32) == 0u32 {
+        let newRem = rem -% take
+        let newOff = if newRem == 0 { 0usize } else { off +% take }
+        writeWord(rop, opStreamBufOff, newOff as U64)
+        writeWord(rop, opStreamBufLen, newRem as U64)
+    }
+    ptrWrite::<USize>(outRead, take)
+    return true
 }
 
 fun socketEventDispatcher(evPtr: CPointer<U8>) {
@@ -918,6 +962,11 @@ pub fun netSocketRead(
     let handle = readAtomicWord(socket, sockHandle)
     if handle == 0u64 {
         return statusClosed
+    }
+    if reactorIsCompletionBased() && readWord(socket, sockKind) != 3u64 {
+        if drainStreamAuxRead(readOpPtr(socket), buf, len, flags, outRead) {
+            return statusOk
+        }
     }
     return recvSocket(handle, buf, len, flags, outRead)
 }
@@ -1307,7 +1356,7 @@ pub fun netSocketPollRead(
     if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
         return statusClosed
     }
-    let handle = readAtomicWord(socket, sockHandle)
+    let handle = readWord(socket, sockHandle)
     if handle == 0u64 {
         return statusClosed
     }
@@ -1315,6 +1364,10 @@ pub fun netSocketPollRead(
     let rop = readOpPtr(socket)
     if reactorIsCompletionBased() {
         let isDgram = readWord(socket, sockKind) == 3u64
+        // Drain any leftover bytes buffered from a prior overlapped stream WSARecv.
+        if !isDgram && drainStreamAuxRead(rop, buf, len, flags, outRead) {
+            return statusOk
+        }
         let state = readAtomicWord(rop, opFlags)
         if state == opCancelling {
             writeAtomicWord(rop, opWaker, wakerToken)
@@ -1349,6 +1402,33 @@ pub fun netSocketPollRead(
                 ptrWrite::<USize>(outRead, copyLen)
                 return finalSt
             }
+            if readWord(rop, opAddrLen) == 1u64 {
+                writeWord(rop, opAddrLen, 0u64)
+                let ioSt = I32.truncate(readWord(rop, opIoStatus))
+                let tx = readWord(rop, opBytesTx) as USize
+                if ioSt != statusOk {
+                    return ioSt
+                }
+                if tx == 0 {
+                    ptrWrite::<USize>(outRead, 0)
+                    return statusOk
+                }
+                let auxWord = readWord(rop, opAuxBuf)
+                var copyLen = tx
+                if copyLen > len {
+                    copyLen = len
+                }
+                if copyLen > 0 && auxWord != 0u64 && !isNull::<U8>(buf) {
+                    ptrCopyNonOverlapping::<U8>(ptrAsConst(ptrFromAddr::<U8>(auxWord as USize)), buf, copyLen)
+                }
+                if tx > copyLen {
+                    let rem = tx -% copyLen
+                    writeWord(rop, opStreamBufOff, copyLen as U64)
+                    writeWord(rop, opStreamBufLen, rem as U64)
+                }
+                ptrWrite::<USize>(outRead, copyLen)
+                return statusOk
+            }
         }
         let fastSt = recvSocket(handle, buf, len, flags, outRead)
         if fastSt != statusWouldBlock {
@@ -1375,13 +1455,29 @@ pub fun netSocketPollRead(
                 ptrCast::<U8, I32>(ptrByteAdd(rop, opAddrLen)),
                 ptrByteAdd(rop, opOverlapped),
             )
+        } else if flags == 0u32 && len > 0 {
+            var reqLen = len
+            if reqLen > winStreamAuxSize {
+                reqLen = winStreamAuxSize
+            }
+            let aux = ensureAuxBuffer(rop, winStreamAuxSize)
+            if isNull::<U8>(aux) {
+                return statusOutOfMemory
+            }
+            writeWord(rop, opAddrLen, 1u64)
+            writeAtomicWord(rop, opWaker, wakerToken)
+            writeAtomicWord(rop, opFlags, opPending)
+            retainTotalSocketRef(socket)
+            subSt = submitRead(handle, aux, U32.truncate(reqLen), ptrByteAdd(rop, opOverlapped))
         } else {
+            writeWord(rop, opAddrLen, 0u64)
             writeAtomicWord(rop, opWaker, wakerToken)
             writeAtomicWord(rop, opFlags, opPending)
             retainTotalSocketRef(socket)
             subSt = submitReadReady(handle, ptrByteAdd(rop, opOverlapped))
         }
         if subSt != statusOk {
+            writeWord(rop, opAddrLen, 0u64)
             writeAtomicWord(rop, opFlags, opIdle)
             writeAtomicWord(rop, opWaker, 0u64)
             releaseTotalSocketRef(socket)
@@ -1443,7 +1539,7 @@ pub fun netSocketPollWrite(
     if isNull::<U8>(socket) || readAtomicWord(socket, sockState) != sockStateOpen {
         return statusClosed
     }
-    let handle = readAtomicWord(socket, sockHandle)
+    let handle = readWord(socket, sockHandle)
     if handle == 0u64 {
         return statusClosed
     }
@@ -2147,6 +2243,7 @@ pub fun netSocketPollRecvFrom(
             ptrByteAdd(rop, opOverlapped),
         )
         if subSt != statusOk {
+            writeWord(rop, opAddrLen, 0u64)
             writeAtomicWord(rop, opFlags, opIdle)
             writeAtomicWord(rop, opWaker, 0u64)
             releaseTotalSocketRef(socket)
@@ -2347,6 +2444,15 @@ pub fun netSocketCancelOp(socket: CPointer<U8>, isWrite: I32) {
                 let acc = atomicExchangeU64(fieldSlot(op, opAcceptHandle), 0u64)
                 if acc != 0u64 {
                     let _ = closeSocket(acc)
+                }
+                if isWrite == 0 && readWord(op, opAddrLen) == 1u64 {
+                    writeWord(op, opAddrLen, 0u64)
+                    if I32.truncate(readWord(op, opIoStatus)) == statusOk &&
+                        readWord(op, opBytesTx) > 0u64 &&
+                        readWord(socket, sockKind) != 3u64 {
+                        writeWord(op, opStreamBufOff, 0u64)
+                        writeWord(op, opStreamBufLen, readWord(op, opBytesTx))
+                    }
                 }
                 return
             }

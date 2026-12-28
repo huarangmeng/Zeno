@@ -76,10 +76,27 @@ const shardHeapLen: ISize = 72
 const shardHeapCap: ISize = 80
 const shardEventBuf: ISize = 88
 const shardPalScratch: ISize = 96
+const shardWheel: ISize = 104
 const shardTimerLock: ISize = 128
 const shardSize: USize = 256
 
-// TimerEntry layout (64 bytes, refcounted across user handle and reactor heap).
+// 2-level Hashed Timing Wheel layout per shard (4176 bytes, allocated lazily on
+// first medium-horizon timer in [2ms, 64s); sub-2ms and >= 64s timers use the min-heap).
+// Level 0: 256 slots * 2^20 ns (~1.05ms/tick = ~268ms horizon)
+// Level 1: 256 slots * 2^28 ns (~268.4ms/slot = ~68.7s horizon)
+const wheelTickShift: U64 = 20u64
+const wheelL1Shift: U64 = 28u64
+const wheelMinDelayNanos: U64 = 2097152u64
+const wheelMaxDelayNanos: U64 = 64424509440u64
+const wheelBaseTick: ISize = 0
+const wheelCount: ISize = 8
+const wheelL0Mask: ISize = 16
+const wheelL1Mask: ISize = 48
+const wheelL0Heads: ISize = 80
+const wheelL1Heads: ISize = 2128
+const wheelSize: USize = 4176
+
+// TimerEntry layout (80 bytes, refcounted across user handle and reactor heap/wheel).
 const timerDeadline: ISize = 0
 const timerWaker: ISize = 8
 const timerState: ISize = 16
@@ -87,7 +104,10 @@ const timerRefs: ISize = 24
 const timerShard: ISize = 32
 const timerHeapIndex: ISize = 40
 const timerBucket: ISize = 48
-const timerEntrySize: USize = 64
+const timerPrev: ISize = 56
+const timerNext: ISize = 64
+const timerWheelSlot: ISize = 72
+const timerEntrySize: USize = 80
 
 const timerScheduled: U64 = 0u64
 const timerCancelled: U64 = 1u64
@@ -456,6 +476,29 @@ pkg fun reactorPoolDestroy(pool: CPointer<U8>) {
                 writeWord(shard, shardHeapLen, 0u64)
                 writeWord(shard, shardHeapCap, 0u64)
             }
+            let wheelWord = readWord(shard, shardWheel)
+            if wheelWord != 0u64 {
+                let wheel = ptrFromAddr::<U8>(wheelWord as USize)
+                var wSlot: USize = 0
+                while wSlot < 512 {
+                    let headOff = wheelSlotHeadOffset(wSlot)
+                    var curWord = readWord(wheel, headOff)
+                    while curWord != 0u64 {
+                        let cur = ptrFromAddr::<U8>(curWord as USize)
+                        let nextWord = readWord(cur, timerNext)
+                        writeWord(cur, timerPrev, 0u64)
+                        writeWord(cur, timerNext, 0u64)
+                        writeSignedWord(cur, timerWheelSlot, -1i64)
+                        writeWord(cur, timerShard, 0u64)
+                        let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
+                        releaseTimerEntryRef(cur)
+                        curWord = nextWord
+                    }
+                    wSlot += 1
+                }
+                freeBytes(wheel)
+                writeWord(shard, shardWheel, 0u64)
+            }
             let _ = unlockMutex(timerLock)
         }
         let handle = shardHandle(shard)
@@ -713,6 +756,349 @@ fun isShardInline(shard: CPointer<U8>) -> Bool {
     return readWord(ptrFromAddr::<U8>(poolWord as USize), poolInline) != 0u64
 }
 
+@Pure @NoAlloc @NoPanic @Total
+fun wheelSlotHeadOffset(slot: USize) -> ISize {
+    if slot < 256 {
+        return wheelL0Heads +% ((slot *% 8) as ISize)
+    }
+    return wheelL1Heads +% (((slot -% 256) *% 8) as ISize)
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun wheelMaskOffset(slot: USize) -> ISize {
+    if slot < 256 {
+        return wheelL0Mask +% (((slot >> 6) *% 8) as ISize)
+    }
+    return wheelL1Mask +% ((((slot -% 256) >> 6) *% 8) as ISize)
+}
+
+@NoAlloc @NoPanic
+fun wheelSetMaskBit(wheel: CPointer<U8>, slot: USize) {
+    let off = wheelMaskOffset(slot)
+    let bit = 1u64 << ((slot & 63) as U64)
+    writeWord(wheel, off, readWord(wheel, off) | bit)
+}
+
+@NoAlloc @NoPanic
+fun wheelClearMaskBit(wheel: CPointer<U8>, slot: USize) {
+    let off = wheelMaskOffset(slot)
+    let bit = 1u64 << ((slot & 63) as U64)
+    writeWord(wheel, off, readWord(wheel, off) & (~bit))
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun lowestBitIndex64(word: U64) -> USize {
+    var v = word
+    var idx: USize = 0
+    if (v & 0xFFFFFFFFu64) == 0u64 {
+        v = v >> 32
+        idx +%= 32
+    }
+    if (v & 0xFFFFu64) == 0u64 {
+        v = v >> 16
+        idx +%= 16
+    }
+    if (v & 0xFFu64) == 0u64 {
+        v = v >> 8
+        idx +%= 8
+    }
+    if (v & 0xFu64) == 0u64 {
+        v = v >> 4
+        idx +%= 4
+    }
+    if (v & 0x3u64) == 0u64 {
+        v = v >> 2
+        idx +%= 2
+    }
+    if (v & 0x1u64) == 0u64 {
+        idx +%= 1
+    }
+    return idx
+}
+
+@NoAlloc @NoPanic
+fun wheelFindNextSet(wheel: CPointer<U8>, maskBase: ISize, startSlot: USize) -> I64 {
+    var scanned: USize = 0
+    var cur = startSlot & 255
+    while scanned < 256 {
+        let wordIdx = cur >> 6
+        let bitOff = cur & 63
+        let w = readWord(wheel, maskBase +% ((wordIdx *% 8) as ISize))
+        let shifted = w >> (bitOff as U64)
+        if shifted != 0u64 {
+            let delta = lowestBitIndex64(shifted)
+            let total = scanned +% delta
+            if total < 256 {
+                return total as I64
+            }
+            return -1i64
+        }
+        let step = 64 -% bitOff
+        scanned +%= step
+        cur = (cur +% step) & 255
+    }
+    return -1i64
+}
+
+fun ensureShardWheelLocked(shard: CPointer<U8>, now: U64) -> CPointer<U8> {
+    let existing = readWord(shard, shardWheel)
+    if existing != 0u64 {
+        return ptrFromAddr::<U8>(existing as USize)
+    }
+    let mem = allocBytes(wheelSize)
+    if isNull::<U8>(mem) {
+        return nullPtr::<U8>()
+    }
+    ptrWriteBytes(mem, 0, wheelSize)
+    writeWord(mem, wheelBaseTick, now >> wheelTickShift)
+    writeWord(shard, shardWheel, ptrAddr::<U8>(mem) as U64)
+    return mem
+}
+
+@NoAlloc @NoPanic
+fun wheelInsertEntryLocked(wheel: CPointer<U8>, slot: USize, entry: CPointer<U8>) {
+    let headOff = wheelSlotHeadOffset(slot)
+    let oldHeadWord = readWord(wheel, headOff)
+    writeWord(entry, timerPrev, 0u64)
+    writeWord(entry, timerNext, oldHeadWord)
+    writeSignedWord(entry, timerWheelSlot, slot as I64)
+    if oldHeadWord != 0u64 {
+        let oldHead = ptrFromAddr::<U8>(oldHeadWord as USize)
+        writeWord(oldHead, timerPrev, ptrAddr::<U8>(entry) as U64)
+    } else {
+        wheelSetMaskBit(wheel, slot)
+    }
+    writeWord(wheel, headOff, ptrAddr::<U8>(entry) as U64)
+    writeWord(wheel, wheelCount, readWord(wheel, wheelCount) +% 1u64)
+}
+
+@NoAlloc @NoPanic
+fun wheelUnlinkEntryLocked(wheel: CPointer<U8>, entry: CPointer<U8>) -> Bool {
+    let slotSigned = readSignedWord(entry, timerWheelSlot)
+    if slotSigned < 0i64 || slotSigned >= 512i64 {
+        return false
+    }
+    let slot = slotSigned as USize
+    let prevWord = readWord(entry, timerPrev)
+    let nextWord = readWord(entry, timerNext)
+    if prevWord != 0u64 {
+        writeWord(ptrFromAddr::<U8>(prevWord as USize), timerNext, nextWord)
+    } else {
+        let headOff = wheelSlotHeadOffset(slot)
+        writeWord(wheel, headOff, nextWord)
+        if nextWord == 0u64 {
+            wheelClearMaskBit(wheel, slot)
+        }
+    }
+    if nextWord != 0u64 {
+        writeWord(ptrFromAddr::<U8>(nextWord as USize), timerPrev, prevWord)
+    }
+    writeWord(entry, timerPrev, 0u64)
+    writeWord(entry, timerNext, 0u64)
+    writeSignedWord(entry, timerWheelSlot, -1i64)
+    let cnt = readWord(wheel, wheelCount)
+    if cnt > 0u64 {
+        writeWord(wheel, wheelCount, cnt -% 1u64)
+    }
+    return true
+}
+
+@NoAlloc @NoPanic
+fun computeNextDeadlineLocked(shard: CPointer<U8>) -> U64 {
+    var best = infiniteWaitNanos
+    let heapLen = readWord(shard, shardHeapLen) as USize
+    if heapLen > 0 {
+        best = readWord(heapEntryAt(heapPtr(shard), 0), timerDeadline)
+    }
+    let wheelWord = readWord(shard, shardWheel)
+    if wheelWord != 0u64 {
+        let wheel = ptrFromAddr::<U8>(wheelWord as USize)
+        if readWord(wheel, wheelCount) > 0u64 {
+            let baseTick = readWord(wheel, wheelBaseTick)
+            let d0 = wheelFindNextSet(wheel, wheelL0Mask, (baseTick & 255u64) as USize)
+            if d0 >= 0i64 {
+                let cand = (baseTick +% (d0 as U64)) << wheelTickShift
+                if cand < best {
+                    best = cand
+                }
+            } else {
+                let baseL1 = baseTick >> 8u64
+                let d1 = wheelFindNextSet(wheel, wheelL1Mask, (baseL1 & 255u64) as USize)
+                if d1 >= 0i64 {
+                    let cand = (baseL1 +% (d1 as U64)) << wheelL1Shift
+                    if cand < best {
+                        best = cand
+                    }
+                }
+            }
+        }
+    }
+    return best
+}
+
+fun pushEntryToHeapLocked(shard: CPointer<U8>, entry: CPointer<U8>) -> Bool {
+    let curLen = readWord(shard, shardHeapLen) as USize
+    if !ensureTimerHeapCapacity(shard, curLen +% 1) {
+        return false
+    }
+    let entries = heapPtr(shard)
+    setHeapEntryAt(entries, curLen, entry)
+    writeWord(shard, shardHeapLen, (curLen +% 1) as U64)
+    heapSiftUp(entries, curLen)
+    return true
+}
+
+fun promoteOrFireWheelSlotLocked(
+    shard: CPointer<U8>,
+    wheel: CPointer<U8>,
+    slot: USize,
+    now: U64,
+    outTokens: CPointer<U64>,
+    mut batchCount: USize,
+    mut firedAny: Bool,
+) -> (USize, Bool) {
+    let headOff = wheelSlotHeadOffset(slot)
+    var curWord = readWord(wheel, headOff)
+    if curWord == 0u64 {
+        return (batchCount, firedAny)
+    }
+    writeWord(wheel, headOff, 0u64)
+    wheelClearMaskBit(wheel, slot)
+    let targetTick = (now >> wheelTickShift) +% 1u64
+    let baseTick = readWord(wheel, wheelBaseTick)
+    while curWord != 0u64 {
+        let entry = ptrFromAddr::<U8>(curWord as USize)
+        let nextWord = readWord(entry, timerNext)
+        writeWord(entry, timerPrev, 0u64)
+        writeWord(entry, timerNext, 0u64)
+        writeSignedWord(entry, timerWheelSlot, -1i64)
+        let cnt = readWord(wheel, wheelCount)
+        if cnt > 0u64 {
+            writeWord(wheel, wheelCount, cnt -% 1u64)
+        }
+        let dl = readWord(entry, timerDeadline)
+        if dl <= now {
+            if batchCount < 64 {
+                let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
+                let cas = atomicCompareExchangeU64(fieldSlot(entry, timerState), timerScheduled, timerFired)
+                if cas.0 {
+                    firedAny = true
+                    let tok = atomicExchangeU64(fieldSlot(entry, timerWaker), 0u64)
+                    if tok != 0u64 {
+                        ptrWrite::<U64>(ptrAdd(outTokens, batchCount), tok)
+                        batchCount += 1
+                    }
+                }
+                releaseTimerEntryRef(entry)
+            } else {
+                // Overflow batch capacity: push due entry into heap for immediate next pass.
+                if !pushEntryToHeapLocked(shard, entry) {
+                    let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
+                    releaseTimerEntryRef(entry)
+                }
+            }
+        } else if (dl >> wheelTickShift) <= targetTick {
+            // Within ~1ms of firing: promote to sub-ms min-heap for exact nanosecond accuracy.
+            if !pushEntryToHeapLocked(shard, entry) {
+                let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
+                releaseTimerEntryRef(entry)
+            }
+        } else if (dl >> wheelTickShift) < baseTick +% 256u64 {
+            let l0Slot = ((dl >> wheelTickShift) & 255u64) as USize
+            wheelInsertEntryLocked(wheel, l0Slot, entry)
+        } else {
+            let l1Slot = 256 +% (((dl >> wheelL1Shift) & 255u64) as USize)
+            wheelInsertEntryLocked(wheel, l1Slot, entry)
+        }
+        curWord = nextWord
+    }
+    return (batchCount, firedAny)
+}
+
+fun advanceWheelLocked(
+    shard: CPointer<U8>,
+    now: U64,
+    outTokens: CPointer<U64>,
+    mut batchCount: USize,
+    mut firedAny: Bool,
+) -> (USize, Bool) {
+    let wheelWord = readWord(shard, shardWheel)
+    if wheelWord == 0u64 {
+        return (batchCount, firedAny)
+    }
+    let wheel = ptrFromAddr::<U8>(wheelWord as USize)
+    if readWord(wheel, wheelCount) == 0u64 {
+        writeWord(wheel, wheelBaseTick, now >> wheelTickShift)
+        return (batchCount, firedAny)
+    }
+    let targetTick = (now >> wheelTickShift) +% 1u64
+    var baseTick = readWord(wheel, wheelBaseTick)
+    if baseTick > targetTick {
+        return (batchCount, firedAny)
+    }
+    // Fast-forward large idle jumps in bounded <= 256 steps per level via occupancy bitmaps.
+    if targetTick -% baseTick >= 256u64 {
+        var s0: USize = 0
+        while s0 < 256 {
+            let d0 = wheelFindNextSet(wheel, wheelL0Mask, s0)
+            if d0 < 0i64 {
+                break
+            }
+            let slot = (s0 +% (d0 as USize)) & 255
+            let res = promoteOrFireWheelSlotLocked(shard, wheel, slot, now, outTokens, mut batchCount, mut firedAny)
+            batchCount = res.0
+            firedAny = res.1
+            s0 = slot +% 1
+        }
+        let startL1 = baseTick >> 8u64
+        let endL1 = targetTick >> 8u64
+        let l1Span = endL1 -% startL1
+        if l1Span >= 256u64 {
+            var s1: USize = 0
+            while s1 < 256 {
+                let d1 = wheelFindNextSet(wheel, wheelL1Mask, s1)
+                if d1 < 0i64 {
+                    break
+                }
+                let l1Slot = (s1 +% (d1 as USize)) & 255
+                writeWord(wheel, wheelBaseTick, targetTick)
+                let res = promoteOrFireWheelSlotLocked(shard, wheel, 256 +% l1Slot, now, outTokens, mut batchCount, mut firedAny)
+                batchCount = res.0
+                firedAny = res.1
+                s1 = l1Slot +% 1
+            }
+        } else {
+            var curL1 = startL1
+            while curL1 <= endL1 {
+                writeWord(wheel, wheelBaseTick, curL1 << 8u64)
+                let l1Slot = (curL1 & 255u64) as USize
+                let res = promoteOrFireWheelSlotLocked(shard, wheel, 256 +% l1Slot, now, outTokens, mut batchCount, mut firedAny)
+                batchCount = res.0
+                firedAny = res.1
+                curL1 +%= 1u64
+            }
+        }
+        baseTick = targetTick & (~255u64)
+        writeWord(wheel, wheelBaseTick, baseTick)
+    }
+    while baseTick <= targetTick {
+        if (baseTick & 255u64) == 0u64 {
+            let l1Slot = ((baseTick >> 8u64) & 255u64) as USize
+            writeWord(wheel, wheelBaseTick, baseTick)
+            let res1 = promoteOrFireWheelSlotLocked(shard, wheel, 256 +% l1Slot, now, outTokens, mut batchCount, mut firedAny)
+            batchCount = res1.0
+            firedAny = res1.1
+        }
+        let l0Slot = (baseTick & 255u64) as USize
+        let res0 = promoteOrFireWheelSlotLocked(shard, wheel, l0Slot, now, outTokens, mut batchCount, mut firedAny)
+        batchCount = res0.0
+        firedAny = res0.1
+        baseTick +%= 1u64
+        writeWord(wheel, wheelBaseTick, baseTick)
+    }
+    return (batchCount, firedAny)
+}
+
 @NoAlloc @NoPanic
 fun removeTimerFromHeap(timer: CPointer<U8>) {
     let shardWord = readWord(timer, timerShard)
@@ -725,23 +1111,27 @@ fun removeTimerFromHeap(timer: CPointer<U8>) {
     if !inlineMode && lockMutex(timerLock) != syncOk {
         return
     }
-    let idx = readSignedWord(timer, timerHeapIndex)
-    var removedHeapRef = false
-    if idx >= 0i64 {
-        removeHeapIndexLocked(shard, idx as USize)
-        removedHeapRef = true
-        let len = readWord(shard, shardHeapLen) as USize
-        if len == 0 {
-            writeAtomicWord(shard, shardNextDeadline, infiniteWaitNanos)
-        } else {
-            let top = heapEntryAt(heapPtr(shard), 0)
-            writeAtomicWord(shard, shardNextDeadline, readWord(top, timerDeadline))
+    var removedRef = false
+    let wSlot = readSignedWord(timer, timerWheelSlot)
+    if wSlot >= 0i64 {
+        let wheelWord = readWord(shard, shardWheel)
+        if wheelWord != 0u64 {
+            removedRef = wheelUnlinkEntryLocked(ptrFromAddr::<U8>(wheelWord as USize), timer)
         }
+    } else {
+        let idx = readSignedWord(timer, timerHeapIndex)
+        if idx >= 0i64 {
+            removeHeapIndexLocked(shard, idx as USize)
+            removedRef = true
+        }
+    }
+    if removedRef {
+        writeAtomicWord(shard, shardNextDeadline, computeNextDeadlineLocked(shard))
     }
     if !inlineMode {
         let _ = unlockMutex(timerLock)
     }
-    if removedHeapRef {
+    if removedRef {
         let _ = atomicFetchSubU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
         releaseTimerEntryRef(timer)
     }
@@ -772,11 +1162,12 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
     }
     writeWord(entry, timerDeadline, deadline)
     writeWord(entry, timerWaker, wakerToken)
+    writeSignedWord(entry, timerHeapIndex, -1i64)
+    writeSignedWord(entry, timerWheelSlot, -1i64)
 
     if delayNanos == 0u64 {
         writeWord(entry, timerState, timerFired)
         writeWord(entry, timerRefs, 1u64)
-        writeSignedWord(entry, timerHeapIndex, -1i64)
         return entry
     }
 
@@ -784,7 +1175,6 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
     writeWord(entry, timerState, timerScheduled)
     writeWord(entry, timerRefs, 2u64)
     writeWord(entry, timerShard, ptrAddr::<U8>(shard) as U64)
-    writeSignedWord(entry, timerHeapIndex, -1i64)
 
     let timerLock = ptrByteAdd(shard, shardTimerLock)
     if !inlineMode && lockMutex(timerLock) != syncOk {
@@ -798,24 +1188,41 @@ pkg fun reactorTimerCreate(pool: CPointer<U8>, delayNanos: U64, wakerToken: U64)
         freeTimerEntry(entry)
         return nullPtr::<U8>()
     }
-    let curLen = readWord(shard, shardHeapLen) as USize
-    if !ensureTimerHeapCapacity(shard, curLen +% 1) {
-        if !inlineMode {
-            let _ = unlockMutex(timerLock)
+    var inserted = false
+    if delayNanos >= wheelMinDelayNanos && delayNanos < wheelMaxDelayNanos {
+        let wheel = ensureShardWheelLocked(shard, now)
+        if !isNull::<U8>(wheel) {
+            if readWord(wheel, wheelCount) == 0u64 {
+                writeWord(wheel, wheelBaseTick, now >> wheelTickShift)
+            }
+            let baseTick = readWord(wheel, wheelBaseTick)
+            let entryTick = deadline >> wheelTickShift
+            if entryTick >= baseTick && entryTick < baseTick +% 256u64 {
+                let l0Slot = (entryTick & 255u64) as USize
+                wheelInsertEntryLocked(wheel, l0Slot, entry)
+                inserted = true
+            } else if entryTick >= baseTick +% 256u64 && ((entryTick >> 8u64) -% (baseTick >> 8u64)) < 250u64 {
+                let l1Slot = 256 +% (((entryTick >> 8u64) & 255u64) as USize)
+                wheelInsertEntryLocked(wheel, l1Slot, entry)
+                inserted = true
+            }
         }
-        freeTimerEntry(entry)
-        return nullPtr::<U8>()
     }
-    let entries = heapPtr(shard)
-    setHeapEntryAt(entries, curLen, entry)
-    writeWord(shard, shardHeapLen, (curLen +% 1) as U64)
+    if !inserted {
+        if !pushEntryToHeapLocked(shard, entry) {
+            if !inlineMode {
+                let _ = unlockMutex(timerLock)
+            }
+            freeTimerEntry(entry)
+            return nullPtr::<U8>()
+        }
+    }
     let _ = atomicFetchAddU64(addressOfMut::<U64>(mut metricActiveTimers), 1u64)
-    heapSiftUp(entries, curLen)
 
-    let minEntry = heapEntryAt(entries, 0)
-    let minDeadline = readWord(minEntry, timerDeadline)
+    let prevNext = readAtomicWord(shard, shardNextDeadline)
+    let minDeadline = computeNextDeadlineLocked(shard)
     writeAtomicWord(shard, shardNextDeadline, minDeadline)
-    let shouldWake = !inlineMode && (readAtomicWord(shard, shardSleeping) != 0u64) && (minDeadline == deadline)
+    let shouldWake = !inlineMode && (readAtomicWord(shard, shardSleeping) != 0u64) && (minDeadline < prevNext)
     if !inlineMode {
         let _ = unlockMutex(timerLock)
     }
@@ -923,18 +1330,25 @@ fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> (U64, Bool) {
             return (infiniteWaitNanos, firedAny)
         }
         let now = readMonotonicNow()
+        let adv = advanceWheelLocked(
+            shard,
+            now,
+            addressOfMut::<U64>(mut batchTokens[0]),
+            mut batchCount,
+            mut firedAny,
+        )
+        batchCount = adv.0
+        firedAny = adv.1
         var len = readWord(shard, shardHeapLen) as USize
         let entries = heapPtr(shard)
         while len > 0 {
             let top = heapEntryAt(entries, 0)
             let dl = readWord(top, timerDeadline)
             if dl > now {
-                nextDeadline = dl
                 break
             }
             if batchCount >= 64 {
                 moreDue = true
-                nextDeadline = dl
                 break
             }
             removeHeapIndexLocked(shard, 0)
@@ -951,9 +1365,7 @@ fun fireDueTimers(shard: CPointer<U8>, wakeFn: CPointer<U8>) -> (U64, Bool) {
             }
             releaseTimerEntryRef(top)
         }
-        if len == 0 {
-            nextDeadline = infiniteWaitNanos
-        }
+        nextDeadline = computeNextDeadlineLocked(shard)
         writeAtomicWord(shard, shardNextDeadline, nextDeadline)
         if !inlineMode {
             let _ = unlockMutex(timerLock)

@@ -1,6 +1,6 @@
 # Zeno Benchmark：库、执行协议与性能比较的顶层设计
 
-**状态：层次 A 已实现并合入主干；层次 B/C/D 的库模块与 `zeno benchmark` CLI 驱动已实现，硬件计数器与远程目标目前按能力协商显式报告为不受支持。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前已经实现的是 `benchmark/**/*.zn`、`[benchmark.dependencies]`、`zeno check <pkg> --benchmark`，以及 `packages/bench/` 中的作者库、本机同步/异步、冷启动与 allocator 适配器、子进程隔离 runner、版本化样本/报告读写、离线比较、基线提升和门禁策略（层次 A/B/C/D 核心能力）。`iterBatched` 的 fixture 目前通过 `Mutex<T>` 独占租借适配现行可调用签名，校验在停表后逐批执行。独立 Zeno CLI（`packages/cli`）负责使用编译器构建并启动标准 runner；离线比较与基线提升由 `zeno benchmark compare` / `zeno benchmark promote` 直接复用 `packages/bench` 实现。代码示意表达调用和所有权契约，不是现行 Zeno 可编译示例。
+**状态：已收敛为语言一等 `benchmark` 声明 + 内建 `std.bench` + `packages/cli` 内置离线比较/基线提升（原独立 `packages/bench` 包已整合移除）。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前实现包含：一等上下文语法 `benchmark name(mut b: Bencher) { ... }`、`benchmark/**/*.zn` 单元与 `[benchmark.dependencies]`、`zeno check <pkg> --benchmark`、内建 `std.bench`（`Bencher` / 实时终端表 / `--save <dir>` 写出 `zeno.bench.report/1`）、以及 `packages/cli/src/bench/` 中的版本化报告读写、配对 bootstrap 比较、基线提升和门禁策略（由 `zeno benchmark` / `compare` / `promote` 直接驱动）。常规 `build`/`check`/`test` 完全不扫描、不加载 `benchmark/` 目录。代码示意表达调用和所有权契约，部分早先草图已按最终方案演进。
 
 ## 1. 总决策：把“如何测”与“如何作出结论”分开
 
