@@ -115,14 +115,14 @@ fun cloneAtoms(src: Vec<LinearAtom>) -> Vec<LinearAtom> {
 
 fun canonicalAtomKey(arena: VcArena, id: VcTermId, eqs: Vec<EqPair>, depth: USize) -> String {
     let raw = formatVcTerm(arena, id, 0)
-    if depth > 8 {
+    if depth > 8 || eqs.len() == 0 {
         return move raw
     }
     // Apply congruence closure representative lookup (lexicographically smallest equal key).
     var best = String.from(raw.view())
     var changed = true
     var steps: USize = 0
-    while changed && steps < 8 {
+    while changed && steps < 4 {
         changed = false
         steps += 1
         for i in 0..eqs.len() {
@@ -453,7 +453,20 @@ fun assumeCmp(arena: VcArena, op: VcCmpOp, lhsId: VcTermId, rhsId: VcTermId, mut
             if isAtomicForCongruence(arena, lhsId) && isAtomicForCongruence(arena, rhsId) {
                 let lk = formatVcTerm(arena, lhsId, 0)
                 let rk = formatVcTerm(arena, rhsId, 0)
-                ctx.equalities.push(EqPair { lhsKey: move lk, rhsKey: move rk, lhsId: lhsId, rhsId: rhsId })
+                if lk.view() != rk.view() && ctx.equalities.len() < 128 {
+                    var dupEq = false
+                    for ei in 0..ctx.equalities.len() {
+                        let ex = ctx.equalities.at(ei)
+                        if (ex.lhsKey.view() == lk.view() && ex.rhsKey.view() == rk.view()) ||
+                            (ex.lhsKey.view() == rk.view() && ex.rhsKey.view() == lk.view()) {
+                            dupEq = true
+                            break
+                        }
+                    }
+                    if !dupEq {
+                        ctx.equalities.push(EqPair { lhsKey: move lk, rhsKey: move rk, lhsId: lhsId, rhsId: rhsId })
+                    }
+                }
             }
             pushLeqUnique(mut ctx.leqs, subtractLinearForms(l, r, 0))
             pushLeqUnique(mut ctx.leqs, subtractLinearForms(r, l, 0))
@@ -1088,6 +1101,155 @@ pub fun areAssumptionsContradictory(arena: VcArena, assumptions: Vec<VcPropId>, 
     return false
 }
 
+fun isLeqDirectHit(leqs: Vec<LinearLeq>, target: LinearLeq) -> Bool {
+    if target.atoms.len() == 0 {
+        return target.constant <= 0
+    }
+    for i in 0..leqs.len() {
+        let ex = leqs.at(i)
+        if ex.atoms.len() == target.atoms.len() {
+            var same = true
+            for k in 0..ex.atoms.len() {
+                if ex.atoms.at(k).coeff != target.atoms.at(k).coeff ||
+                    ex.atoms.at(k).key.view() != target.atoms.at(k).key.view() {
+                    same = false
+                    break
+                }
+            }
+            if same && ex.constant >= target.constant {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Fast, non-closing check used inside modus-ponens saturation so large functions stay O(N).
+fun fastCheckPropInContext(arena: VcArena, goal: VcPropId, ctx: SolverContext, depth: USize) -> ProofStatus {
+    if goal == noVcProp || (goal as USize) >= arena.props.len() || depth > 8 {
+        return .Unknown
+    }
+    for i in 0..ctx.trueProps.len() {
+        if propsSyntacticallyEqual(arena, ctx.trueProps.at(i), goal) {
+            return .Proved
+        }
+    }
+    for i in 0..ctx.falseProps.len() {
+        if propsSyntacticallyEqual(arena, ctx.falseProps.at(i), goal) {
+            return .Refuted
+        }
+    }
+    let p = arena.props.at(goal as USize)
+    match p.kind {
+        .BoolConst => return if p.boolVal { .Proved } else { .Refuted }
+        .Not => {
+            let inner = fastCheckPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            if inner == .Proved { return .Refuted }
+            if inner == .Refuted { return .Proved }
+            return .Unknown
+        }
+        .And => {
+            let l = fastCheckPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            if l == .Refuted { return .Refuted }
+            let r = fastCheckPropInContext(arena, p.rhsProp, ctx, depth + 1)
+            if r == .Refuted { return .Refuted }
+            if l == .Proved && r == .Proved { return .Proved }
+            return .Unknown
+        }
+        .Or => {
+            let l = fastCheckPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            if l == .Proved { return .Proved }
+            let r = fastCheckPropInContext(arena, p.rhsProp, ctx, depth + 1)
+            if r == .Proved { return .Proved }
+            if l == .Refuted && r == .Refuted { return .Refuted }
+            return .Unknown
+        }
+        .IsVariant => {
+            let tk = canonicalAtomKey(arena, p.lhsTerm, ctx.equalities, 0)
+            for i in 0..ctx.variants.len() {
+                let pair = ctx.variants.at(i)
+                if pair.0.view() == tk.view() {
+                    if leafVariantName(pair.1.view()) == leafVariantName(p.variantName.view()) {
+                        return .Proved
+                    }
+                    if variantsMutuallyExclusive(pair.1.view(), p.variantName.view()) {
+                        return .Refuted
+                    }
+                }
+            }
+            return .Unknown
+        }
+        .Cmp => {
+            let l = toLinearForm(arena, p.lhsTerm, ctx.equalities, 0)
+            let r = toLinearForm(arena, p.rhsTerm, ctx.equalities, 0)
+            if l.valid && r.valid {
+                match p.cmpOp {
+                    .Le => {
+                        let t = subtractLinearForms(l, r, 0)
+                        if isLeqDirectHit(ctx.leqs, t) { return .Proved }
+                        if isLeqDirectHit(ctx.leqs, negateLeq(t, 1)) { return .Refuted }
+                    }
+                    .Lt => {
+                        let t = subtractLinearForms(l, r, 1)
+                        if isLeqDirectHit(ctx.leqs, t) { return .Proved }
+                        if isLeqDirectHit(ctx.leqs, negateLeq(t, 1)) { return .Refuted }
+                    }
+                    .Ge => {
+                        let t = subtractLinearForms(r, l, 0)
+                        if isLeqDirectHit(ctx.leqs, t) { return .Proved }
+                        if isLeqDirectHit(ctx.leqs, negateLeq(t, 1)) { return .Refuted }
+                    }
+                    .Gt => {
+                        let t = subtractLinearForms(r, l, 1)
+                        if isLeqDirectHit(ctx.leqs, t) { return .Proved }
+                        if isLeqDirectHit(ctx.leqs, negateLeq(t, 1)) { return .Refuted }
+                    }
+                    .Eq => {
+                        let d1 = subtractLinearForms(l, r, 0)
+                        let d2 = subtractLinearForms(r, l, 0)
+                        if isLeqDirectHit(ctx.leqs, d1) && isLeqDirectHit(ctx.leqs, d2) { return .Proved }
+                        if isLeqDirectHit(ctx.leqs, subtractLinearForms(l, r, 1)) ||
+                            isLeqDirectHit(ctx.leqs, subtractLinearForms(r, l, 1)) {
+                            return .Refuted
+                        }
+                    }
+                    .Ne => {
+                        if isLeqDirectHit(ctx.leqs, subtractLinearForms(l, r, 1)) ||
+                            isLeqDirectHit(ctx.leqs, subtractLinearForms(r, l, 1)) {
+                            return .Proved
+                        }
+                    }
+                }
+            }
+            return .Unknown
+        }
+        _ => return .Unknown
+    }
+}
+
+fun tightenNeqsFast(mut ctx: SolverContext) -> Bool {
+    var added = false
+    for ni in 0..ctx.neqs.len() {
+        let neq = ctx.neqs.at(ni)
+        let leZero = LinearLeq { constant: neq.constant, atoms: cloneAtoms(neq.atoms) }
+        if isLeqDirectHit(ctx.leqs, leZero) {
+            let before = ctx.leqs.len()
+            pushLeqUnique(mut ctx.leqs, LinearLeq {
+                constant: neq.constant +% 1,
+                atoms: cloneAtoms(neq.atoms),
+            })
+            if ctx.leqs.len() > before { added = true }
+        }
+        let geZero = negateLeq(neq, 0)
+        if isLeqDirectHit(ctx.leqs, geZero) {
+            let before = ctx.leqs.len()
+            pushLeqUnique(mut ctx.leqs, negateLeq(neq, 1))
+            if ctx.leqs.len() > before { added = true }
+        }
+    }
+    return added
+}
+
 /// Main entry point of the deterministic built-in verification kernel.
 pub fun solveObligationDeterministic(
     arena: VcArena,
@@ -1106,35 +1268,42 @@ pub fun solveObligationDeterministic(
     collectDomainBoundsForProp(arena, goal, mut ctx, 0)
     closeLinearInequalities(mut ctx.leqs)
     // Tighten integer inequalities using disequalities (`a >= b && a != b ==> a >= b + 1`).
-    for ni in 0..ctx.neqs.len() {
-        let neq = ctx.neqs.at(ni)
-        let leZero = LinearLeq { constant: neq.constant, atoms: cloneAtoms(neq.atoms) }
-        if isLeqEntailed(ctx.leqs, leZero) {
-            pushLeqUnique(mut ctx.leqs, LinearLeq {
-                constant: neq.constant +% 1,
-                atoms: cloneAtoms(neq.atoms),
-            })
-        }
-        let geZero = negateLeq(neq, 0)
-        if isLeqEntailed(ctx.leqs, geZero) {
-            pushLeqUnique(mut ctx.leqs, negateLeq(neq, 1))
-        }
+    if tightenNeqsFast(mut ctx) {
+        closeLinearInequalities(mut ctx.leqs)
     }
-    closeLinearInequalities(mut ctx.leqs)
-    // Modus ponens saturation (bounded to 4 iterations for determinism).
+    // Fast modus ponens + contrapositive saturation (bounded to 2 iterations & fired-tracked for O(N) speed).
+    let rawImpCount = ctx.implications.len()
+    let impCap: USize = if rawImpCount > 48 { 48 } else { rawImpCount }
+    var fired = Vec::<Bool>.withCapacity(impCap)
+    for _ in 0..impCap { fired.push(false) }
     var mpStep: USize = 0
-    while mpStep < 4 {
-        let prevLen = ctx.trueProps.len() + ctx.leqs.len()
-        let impCount = ctx.implications.len()
-        for ii in 0..impCount {
+    while mpStep < 2 && impCap > 0 {
+        var changed = false
+        let leqsBefore = ctx.leqs.len()
+        for ii in 0..impCap {
+            if fired.at(ii) { continue }
             let pair = ctx.implications.at(ii)
-            let antOut = checkPropInContext(arena, pair.0, ctx, 0)
-            if antOut.status == .Proved {
+            let antSt = fastCheckPropInContext(arena, pair.0, ctx, 0)
+            if antSt == .Proved {
+                let _ = fired.replaceAt(ii, true)
                 assumeProp(arena, pair.1, true, mut ctx, 0)
+                changed = true
+            } else {
+                let conSt = fastCheckPropInContext(arena, pair.1, ctx, 0)
+                if conSt == .Refuted {
+                    let _ = fired.replaceAt(ii, true)
+                    assumeProp(arena, pair.0, false, mut ctx, 0)
+                    changed = true
+                }
             }
         }
-        closeLinearInequalities(mut ctx.leqs)
-        if ctx.trueProps.len() + ctx.leqs.len() == prevLen {
+        if tightenNeqsFast(mut ctx) {
+            changed = true
+        }
+        if ctx.leqs.len() > leqsBefore {
+            closeLinearInequalities(mut ctx.leqs)
+        }
+        if !changed {
             break
         }
         mpStep += 1

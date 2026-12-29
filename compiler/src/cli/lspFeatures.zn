@@ -1,0 +1,839 @@
+//! High-level IDE features powered by the resident `LspEngineState`:
+//! - Hover markdown, DocumentSymbol, WorkspaceSymbol (`workspace/symbol`)
+//! - Go-to-Implementation (`textDocument/implementation`)
+//! - SignatureHelp (`textDocument/signatureHelp`)
+//! - Safe Rename (`textDocument/prepareRename` & `textDocument/rename`)
+//! - Chained & incomplete-syntax Completion with smart auto-import placement
+//! - Range-filtered InlayHint (inferred local `: Type` + `@May(...)` effects)
+//! - CodeLens (`example` runners + bare `requires`/`ensures` contract verifiers)
+
+use zeno.cache.store.canonicalPathOrRaw
+use zeno.cli.lspEngine.{
+    LspEngineState, LspLocation, LspRootSnapshot, LspTarget, LspTargetKind,
+    buildFunctionTarget, declKindLabel, ensureSnapshotIndexForFile, extractIdentAtByte,
+    findEnclosingFnAtByte, findModuleIndexForFile, findReferencesAcrossEngine, getDocText,
+    pushUniqueLocation, resolveCursorTarget, resolveReceiverDeclAtByte, resolveSpanAbsPath,
+    resolveTargetAtByte, sortLocations, spanToLspRange,
+}
+use zeno.cli.lspText.{
+    LspPos, LspRange, byteOffsetToLineCol, findAutoImportInsertLine, findEnclosingCallSite,
+    headerHasContractClause, isIdentByte, lineColToByteOffset, lineLenInEncoding, lineTextAt0,
+    rangesIntersect, zeroRange,
+}
+use zeno.hir.{
+    HirDeclKind, HirFnId, ResolvedImpl, ResolvedSymbolKind, noHirDecl, noHirFn, noHirType,
+    noSymbol,
+}
+use zeno.sema.expr.materializePendingBodyByFnId
+use zeno.sema.querySearch.queryGenericNames
+use zeno.sema.signatures.{appendType, functionSignatureUsing, inferredEffects}
+
+pub struct LspSymbolInfo {
+    pub name: String
+    pub detail: String
+    pub kind: U64
+    pub range: LspRange
+    pub selectionRange: LspRange
+}
+
+pub struct LspWorkspaceSymbolInfo {
+    pub name: String
+    pub containerName: String
+    pub kind: U64
+    pub absPath: String
+    pub range: LspRange
+}
+
+pub struct LspInlayInfo {
+    pub line0: U64
+    pub char0: U64
+    pub label: String
+    /// LSP InlayHintKind: 1 = Type, 2 = Parameter
+    pub kind: U64
+}
+
+pub struct LspCodeLensInfo {
+    pub line0: U64
+    pub endChar0: U64
+    pub title: String
+    pub command: String
+    pub arg1: String
+    pub arg2: String
+}
+
+pub struct LspCompletionItem {
+    pub label: String
+    pub kind: U64
+    pub detail: String
+    pub autoImport: String
+    pub autoImportLine0: U64
+}
+
+pub struct LspSignatureHelpInfo {
+    pub found: Bool
+    pub label: String
+    pub params: Vec<String>
+    pub activeParameter: U64
+}
+
+pub struct LspTextEdit {
+    pub absPath: String
+    pub range: LspRange
+    pub newText: String
+}
+
+pub struct LspPrepareRenameInfo {
+    pub ok: Bool
+    pub range: LspRange
+    pub placeholder: String
+    pub errorMessage: String
+}
+
+pub fun asciiContainsIgnoreCase(haystack: Text, needle: Text) -> Bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        var matched = true
+        for j in 0..needle.len() {
+            var a = haystack.byteAt(i + j)
+            var b = needle.byteAt(j)
+            if a >= b'A' && a <= b'Z' { a += 32 }
+            if b >= b'A' && b <= b'Z' { b += 32 }
+            if a != b {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    return false
+}
+
+pub fun formatHoverMarkdown(target: LspTarget) -> String {
+    if target.kind == .None {
+        return String.empty()
+    }
+    var md = String.withCapacity(256)
+    md.push("```zeno\n")
+    md.push(if target.signature.len() > 0 { target.signature.view() } else { target.label.view() })
+    md.push("\n```")
+    if target.label.len() > 0 && target.label.view() != target.signature.view() {
+        md.push("\n\n`")
+        md.push(target.label.view())
+        md.pushChar('`')
+    }
+    if target.detail.len() > 0 {
+        md.push("\n\n")
+        md.push(target.detail.view())
+    }
+    return move md
+}
+
+pub fun collectDocumentSymbols(snap: LspRootSnapshot, workspace: Text, canonFile: Text) -> Vec<LspSymbolInfo> {
+    var out = Vec::<LspSymbolInfo>.withCapacity(16)
+    if !snap.valid { return move out }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return move out,
+    }
+    let fileId = snap.package.modules.at(modIdx).fileId
+    let modId = snap.package.modules.at(modIdx).id
+    for di in 0..snap.state.hir.declCount() {
+        let d = snap.state.hir.decl(U32.truncate(di as U64))
+        if d.moduleId != modId || d.span.file != fileId || d.kind == .Function { continue }
+        let kindNum: U64 = match d.kind {
+            .Struct => 23
+            .Enum => 10
+            .Interface => 11
+            .Const | .Static => 14
+            _ => 5
+        }
+        let r = spanToLspRange(snap, workspace, d.span)
+        out.push(LspSymbolInfo {
+            name: String.from(d.name.view()),
+            detail: String.from(declKindLabel(d.kind)),
+            kind: kindNum,
+            range: r,
+            selectionRange: r,
+        })
+    }
+    for fi in 0..snap.state.hir.functionCount() {
+        let f = snap.state.hir.function(U32.truncate(fi as U64))
+        if f.moduleId != modId || f.span.file != fileId { continue }
+        if f.name.view().startsWith("__closure_") { continue }
+        let r = spanToLspRange(snap, workspace, f.span)
+        let sig = functionSignatureUsing(snap.state, f, queryGenericNames(snap.state.hir, f.id))
+        out.push(LspSymbolInfo {
+            name: String.from(f.name.view()),
+            detail: move sig,
+            kind: if f.isMethod { 6 } else { 12 },
+            range: r,
+            selectionRange: r,
+        })
+    }
+    return move out
+}
+
+/// Implements `workspace/symbol`: searches non-builtin declarations and functions across all
+/// loaded warm snapshots (or loads the default workspace if no snapshots are warm yet).
+pub fun collectWorkspaceSymbols(mut engine: LspEngineState, query: Text) -> Vec<LspWorkspaceSymbolInfo> {
+    var out = Vec::<LspWorkspaceSymbolInfo>.withCapacity(32)
+    if engine.snapshots.len() == 0 && engine.workspace.len() > 0 {
+        let _ = ensureSnapshotIndexForFile(mut engine, engine.workspace.view())
+    }
+    let ws = String.from(engine.workspace.view())
+    for si in 0..engine.snapshots.len() {
+        let snap = engine.snapshots.at(si)
+        if !snap.valid { continue }
+        for di in 0..snap.state.hir.declCount() {
+            let d = snap.state.hir.decl(U32.truncate(di as U64))
+            if d.kind == .Function || d.moduleId >= snap.package.modules.len() { continue }
+            let m = snap.package.modules.at(d.moduleId)
+            if m.builtin || m.osExcluded { continue }
+            if !asciiContainsIgnoreCase(d.name.view(), query) && !asciiContainsIgnoreCase(d.qualifiedName.view(), query) {
+                continue
+            }
+            let kindNum: U64 = match d.kind {
+                .Struct => 23
+                .Enum => 10
+                .Interface => 11
+                .Const | .Static => 14
+                _ => 5
+            }
+            out.push(LspWorkspaceSymbolInfo {
+                name: String.from(d.name.view()),
+                containerName: String.from(m.modulePath.view()),
+                kind: kindNum,
+                absPath: resolveSpanAbsPath(snap, ws.view(), d.span.file),
+                range: spanToLspRange(snap, ws.view(), d.span),
+            })
+            if out.len() >= 100 { return move out }
+        }
+        for fi in 0..snap.state.hir.functionCount() {
+            let f = snap.state.hir.function(U32.truncate(fi as U64))
+            if f.isExample || f.name.view().startsWith("__closure_") { continue }
+            if (f.id as USize) < snap.state.fnMetas.len() {
+                let fm = snap.state.fnMetas.at(f.id as USize)
+                if fm.instanceId.len() > 0 && fm.instanceId.view() != fm.defId.view() { continue }
+            }
+            if f.moduleId >= snap.package.modules.len() { continue }
+            let m = snap.package.modules.at(f.moduleId)
+            if m.builtin || m.osExcluded { continue }
+            if !asciiContainsIgnoreCase(f.name.view(), query) && !asciiContainsIgnoreCase(f.qualifiedName.view(), query) {
+                continue
+            }
+            out.push(LspWorkspaceSymbolInfo {
+                name: String.from(f.name.view()),
+                containerName: String.from(m.modulePath.view()),
+                kind: if f.isMethod { 6 } else { 12 },
+                absPath: resolveSpanAbsPath(snap, ws.view(), f.span.file),
+                range: spanToLspRange(snap, ws.view(), f.span),
+            })
+            if out.len() >= 100 { return move out }
+        }
+    }
+    return move out
+}
+
+fun implRecordLocation(snap: LspRootSnapshot, workspace: Text, rec: ResolvedImpl) -> Option<LspLocation> {
+    if rec.methods.len() > 0 {
+        let mSym = rec.methods.at(0)
+        if mSym != noSymbol && (mSym as USize) < snap.package.symbols.len() {
+            let sp = snap.package.symbols.at(mSym as USize).span
+            return Some(LspLocation {
+                absPath: resolveSpanAbsPath(snap, workspace, sp.file),
+                range: spanToLspRange(snap, workspace, sp),
+            })
+        }
+    }
+    if rec.targetSymbol != noSymbol && (rec.targetSymbol as USize) < snap.package.symbols.len() {
+        let sp = snap.package.symbols.at(rec.targetSymbol as USize).span
+        return Some(LspLocation {
+            absPath: resolveSpanAbsPath(snap, workspace, sp.file),
+            range: spanToLspRange(snap, workspace, sp),
+        })
+    }
+    return None
+}
+
+/// Implements `textDocument/implementation`:
+/// - Interface -> all concrete `impl Interface for Type` blocks (and implementing type decls)
+/// - Interface method -> all concrete impl methods implementing that interface method
+/// - Struct/Enum type -> all `impl` blocks (inherent and interface) for that type
+pub fun findImplementationsForTarget(snap: LspRootSnapshot, workspace: Text, target: LspTarget) -> Vec<LspLocation> {
+    var out = Vec::<LspLocation>.withCapacity(8)
+    if !snap.valid || target.kind == .None { return move out }
+
+    if target.kind == .Decl && target.declId != noHirDecl && (target.declId as USize) < snap.state.hir.declCount() {
+        let decl = snap.state.hir.decl(target.declId)
+        if decl.kind == .Interface {
+            for ii in 0..snap.package.impls.len() {
+                let rec = snap.package.impls.at(ii)
+                if !rec.hasInterface { continue }
+                if rec.interfaceSymbol == decl.symbolId {
+                    match implRecordLocation(snap, workspace, rec) {
+                        Some(loc) => pushUniqueLocation(mut out, move loc)
+                        None => {}
+                    }
+                }
+            }
+        } else {
+            for ii in 0..snap.package.impls.len() {
+                let rec = snap.package.impls.at(ii)
+                if rec.targetSymbol == decl.symbolId || rec.targetName.view() == decl.name.view() {
+                    match implRecordLocation(snap, workspace, rec) {
+                        Some(loc) => pushUniqueLocation(mut out, move loc)
+                        None => {}
+                    }
+                }
+            }
+        }
+    } else if target.kind == .Function && target.fnId != noHirFn && (target.fnId as USize) < snap.state.hir.functionCount() {
+        let f = snap.state.hir.function(target.fnId)
+        if f.isInterfaceMethod {
+            let ifaceDecl = if (target.fnId as USize) < snap.state.fnMetas.len() {
+                snap.state.fnMetas.at(target.fnId as USize).ownerDecl
+            } else {
+                noHirDecl
+            }
+            for mi in 0..snap.state.methods.len() {
+                let m = snap.state.methods.at(mi)
+                if m.interfaceDecl == ifaceDecl && m.name.view() == f.name.view() &&
+                    (m.fnId as USize) < snap.state.hir.functionCount() {
+                    let mf = snap.state.hir.function(m.fnId)
+                    pushUniqueLocation(mut out, LspLocation {
+                        absPath: resolveSpanAbsPath(snap, workspace, mf.span.file),
+                        range: spanToLspRange(snap, workspace, mf.span),
+                    })
+                }
+            }
+        }
+    }
+
+    sortLocations(mut out)
+    return move out
+}
+
+/// Implements `textDocument/signatureHelp`: resolves the callee immediately before the
+/// enclosing `(` and returns its full signature, individual parameter labels, and active parameter index.
+pub fun collectSignatureHelp(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    canonFile: Text,
+    docText: Text,
+    line0: U64,
+    char0: U64,
+) -> LspSignatureHelpInfo {
+    var empty = LspSignatureHelpInfo {
+        found: false,
+        label: String.empty(),
+        params: Vec::<String>.withCapacity(0),
+        activeParameter: 0,
+    }
+    if !snap.valid { return move empty }
+    let byteOff = lineColToByteOffset(docText, line0, char0, snap.useUtf8)
+    let (calleeByte, activeParam) = match findEnclosingCallSite(docText, byteOff) {
+        Some(pair) => pair
+        None => return move empty,
+    }
+    let target = resolveTargetAtByte(mut snap, workspace, canonFile, docText, calleeByte)
+    if target.kind != .Function || target.fnId == noHirFn || (target.fnId as USize) >= snap.state.hir.functionCount() {
+        return move empty
+    }
+    let func = snap.state.hir.function(target.fnId)
+    let sig = functionSignatureUsing(snap.state, func, queryGenericNames(snap.state.hir, target.fnId))
+    var paramLabels = Vec::<String>.withCapacity(func.params.len())
+    let startIdx: USize = if func.isMethod && func.params.len() > 0 && func.params.at(0).name.view() == "self" { 1 } else { 0 }
+    for pi in startIdx..func.params.len() {
+        let p = func.params.at(pi)
+        var pl = String.from(p.name.view())
+        pl.push(": ")
+        appendType(mut pl, snap.state, p.typeId, func.genericParams)
+        paramLabels.push(move pl)
+    }
+    let clampedActive = if paramLabels.len() == 0 {
+        0u64
+    } else if (activeParam as USize) >= paramLabels.len() {
+        (paramLabels.len() - 1) as U64
+    } else {
+        activeParam
+    }
+    return LspSignatureHelpInfo {
+        found: true,
+        label: move sig,
+        params: move paramLabels,
+        activeParameter: clampedActive,
+    }
+}
+
+/// Validates whether the symbol under cursor can be safely renamed (`textDocument/prepareRename`).
+pub fun prepareRenameTarget(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    canonFile: Text,
+    docText: Text,
+    line0: U64,
+    char0: U64,
+) -> LspPrepareRenameInfo {
+    let byteOff = lineColToByteOffset(docText, line0, char0, snap.useUtf8)
+    let (ident, identStart, identEnd) = extractIdentAtByte(docText, byteOff)
+    if ident.len() == 0 {
+        return LspPrepareRenameInfo {
+            ok: false,
+            range: zeroRange(),
+            placeholder: String.empty(),
+            errorMessage: String.from("No renameable identifier at cursor"),
+        }
+    }
+    let target = resolveTargetAtByte(mut snap, workspace, canonFile, docText, byteOff)
+    if target.kind == .None || target.kind == .Module {
+        return LspPrepareRenameInfo {
+            ok: false,
+            range: zeroRange(),
+            placeholder: String.empty(),
+            errorMessage: String.from("Symbol at cursor cannot be renamed"),
+        }
+    }
+    if target.moduleId < snap.package.modules.len() && snap.package.modules.at(target.moduleId).builtin {
+        return LspPrepareRenameInfo {
+            ok: false,
+            range: zeroRange(),
+            placeholder: String.empty(),
+            errorMessage: String.from("Cannot rename builtin or external library symbol"),
+        }
+    }
+    return LspPrepareRenameInfo {
+        ok: true,
+        range: LspRange {
+            start: byteOffsetToLineCol(docText, identStart, snap.useUtf8),
+            end: byteOffsetToLineCol(docText, identEnd, snap.useUtf8),
+        },
+        placeholder: move ident,
+        errorMessage: String.empty(),
+    }
+}
+
+/// Computes exact workspace edits for `textDocument/rename`, narrowing each call-site or
+/// declaration span down to the exact old identifier token so signatures and arguments stay intact.
+pub fun computeRenameEdits(
+    mut engine: LspEngineState,
+    snapIdx: USize,
+    canonFile: Text,
+    docText: Text,
+    line0: U64,
+    char0: U64,
+    newName: Text,
+) -> Vec<LspTextEdit> {
+    var edits = Vec::<LspTextEdit>.withCapacity(16)
+    if newName.len() == 0 || snapIdx >= engine.snapshots.len() { return move edits }
+    let useUtf8 = engine.snapshots.at(snapIdx).useUtf8
+    let byteOff = lineColToByteOffset(docText, line0, char0, useUtf8)
+    let (oldIdent, _, _) = extractIdentAtByte(docText, byteOff)
+    if oldIdent.len() == 0 { return move edits }
+    let ws = String.from(engine.workspace.view())
+    var snap = engine.snapshots.atMut(snapIdx)
+    let target = resolveTargetAtByte(mut snap, ws.view(), canonFile, docText, byteOff)
+    if target.kind == .None || target.kind == .Module { return move edits }
+    if target.moduleId < snap.package.modules.len() && snap.package.modules.at(target.moduleId).builtin {
+        return move edits
+    }
+    let locs = findReferencesAcrossEngine(mut engine, snapIdx, target, true)
+    let nLen = oldIdent.len()
+    for i in 0..locs.len() {
+        let loc = locs.at(i)
+        // Read file text to narrow the edit span to the exact `oldIdent` token inside `loc.range`.
+        let fileText = if loc.absPath.view() == canonFile {
+            String.from(docText)
+        } else {
+            getDocText(engine, loc.absPath.view())
+        }
+        if fileText.len() == 0 { continue }
+        let startB = lineColToByteOffset(fileText.view(), loc.range.start.line0, loc.range.start.char0, useUtf8)
+        let endB = lineColToByteOffset(fileText.view(), loc.range.end.line0, loc.range.end.char0, useUtf8)
+        let searchEnd = if endB > startB && endB <= fileText.len() { endB } else { fileText.len() }
+        var pos = startB
+        while pos + nLen <= searchEnd {
+            if fileText.view().slice(pos, pos + nLen) == oldIdent.view() {
+                let leftOk = pos == 0 || !isIdentByte(fileText.view().byteAt(pos - 1))
+                let rightOk = pos + nLen == fileText.len() || !isIdentByte(fileText.view().byteAt(pos + nLen))
+                if leftOk && rightOk {
+                    edits.push(LspTextEdit {
+                        absPath: String.from(loc.absPath.view()),
+                        range: LspRange {
+                            start: byteOffsetToLineCol(fileText.view(), pos, useUtf8),
+                            end: byteOffsetToLineCol(fileText.view(), pos + nLen, useUtf8),
+                        },
+                        newText: String.from(newName),
+                    })
+                    break
+                }
+            }
+            pos += 1
+        }
+    }
+    return move edits
+}
+
+/// Implements `textDocument/inlayHint` filtered to `viewportRange`:
+/// 1. Inferred local variable type hints (`: Type`) for `let x = ...` / `var x = ...` without explicit annotation
+/// 2. Effect hints (`@May(...)`) at the end of function signature lines
+pub fun collectInlayHints(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    canonFile: Text,
+    docText: Text,
+    hasViewport: Bool,
+    viewportRange: LspRange,
+) -> Vec<LspInlayInfo> {
+    var out = Vec::<LspInlayInfo>.withCapacity(16)
+    if !snap.valid { return move out }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return move out,
+    }
+    let fileId = snap.package.modules.at(modIdx).fileId
+    let modId = snap.package.modules.at(modIdx).id
+    let useUtf8 = snap.useUtf8
+
+    // Collect functions in this file intersecting the viewport.
+    var visibleFns = Vec::<HirFnId>.withCapacity(16)
+    for fi in 0..snap.state.hir.functionCount() {
+        let f = snap.state.hir.function(U32.truncate(fi as U64))
+        if f.moduleId != modId || f.span.file != fileId || f.isExample { continue }
+        if f.name.view().startsWith("__closure_") { continue }
+        let r = spanToLspRange(snap, workspace, f.span)
+        if hasViewport && !rangesIntersect(r, viewportRange) { continue }
+        visibleFns.push(f.id)
+    }
+
+    for vi in 0..visibleFns.len() {
+        let fnId = visibleFns.at(vi)
+        if snap.state.hir.function(fnId).hasBody {
+            let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, fnId)
+        }
+        let f = snap.state.hir.function(fnId)
+        // 1. Inferred effect hint on function header line.
+        var effs = Vec::<String>.withCapacity(4)
+        inferredEffects(f.effects, mut effs)
+        if effs.len() > 0 {
+            var label = String.from("@May(")
+            for i in 0..effs.len() {
+                if i > 0 { label.push(", ") }
+                label.push(effs.at(i).view())
+            }
+            label.pushChar(')')
+            let r = spanToLspRange(snap, workspace, f.span)
+            let lineText = lineTextAt0(docText, r.start.line0)
+            out.push(LspInlayInfo {
+                line0: r.start.line0,
+                char0: lineLenInEncoding(lineText.view(), useUtf8),
+                label: move label,
+                kind: 1,
+            })
+        }
+        // 2. Inferred local variable type hints (`let x = ...` / `var x = ...`).
+        for li in 0..f.locals.len() {
+            let loc = f.locals.at(li)
+            if loc.isParam || loc.typeId == noHirType || loc.name.len() == 0 { continue }
+            if loc.name.view() == "_" || loc.name.view().startsWith("__") { continue }
+            if loc.span.file != fileId || loc.span.begin.byte >= docText.len() { continue }
+            let locRange = spanToLspRange(snap, workspace, loc.span)
+            if hasViewport && !rangesIntersect(locRange, viewportRange) { continue }
+            // Check if source already has an explicit `: Type` after the local name on the same line.
+            let lineText = lineTextAt0(docText, locRange.start.line0)
+            let nameEndByte = loc.span.begin.byte + loc.name.len()
+            var hasExplicitType = false
+            if nameEndByte <= docText.len() {
+                var p = nameEndByte
+                while p < docText.len() && (docText.byteAt(p) == b' ' || docText.byteAt(p) == b'\t') {
+                    p += 1
+                }
+                if p < docText.len() && docText.byteAt(p) == b':' {
+                    hasExplicitType = true
+                }
+            }
+            if hasExplicitType { continue }
+            var tyLabel = String.from(": ")
+            appendType(mut tyLabel, snap.state, loc.typeId, f.genericParams)
+            if tyLabel.len() <= 2 || tyLabel.view() == ": Unit" || tyLabel.view() == ": <error>" {
+                continue
+            }
+            let hintPos = byteOffsetToLineCol(docText, nameEndByte, useUtf8)
+            out.push(LspInlayInfo {
+                line0: hintPos.line0,
+                char0: hintPos.char0,
+                label: move tyLabel,
+                kind: 1,
+            })
+        }
+    }
+    return move out
+}
+
+/// Implements `textDocument/codeLens`:
+/// - `Run example` on every `example <name>` block
+/// - `Verify contracts` on functions with bare `requires`/`ensures`/`decreases`/`writes` clauses
+///   or `@Pure`/`@Total` annotations
+pub fun collectCodeLenses(snap: LspRootSnapshot, workspace: Text, canonFile: Text, docText: Text) -> Vec<LspCodeLensInfo> {
+    var out = Vec::<LspCodeLensInfo>.withCapacity(8)
+    var lineNum: U64 = 0
+    var start: USize = 0
+    let len = docText.len()
+    var pos: USize = 0
+    while pos <= len {
+        if pos == len || docText.byteAt(pos) == b'\n' {
+            let line = docText.slice(start, pos).trim()
+            if line.startsWith("example ") {
+                let rest = line.dropFirst(8).trim()
+                var endName: USize = 0
+                while endName < rest.len() && isIdentByte(rest.byteAt(endName)) {
+                    endName += 1
+                }
+                if endName > 0 {
+                    out.push(LspCodeLensInfo {
+                        line0: lineNum,
+                        endChar0: endName as U64,
+                        title: String.from("Run example"),
+                        command: String.from("zeno.runExample"),
+                        arg1: String.from(canonFile),
+                        arg2: String.from(rest.slice(0, endName)),
+                    })
+                }
+            }
+            lineNum += 1
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if snap.valid {
+        match findModuleIndexForFile(snap, canonFile) {
+            Some(modIdx) => {
+                let fileId = snap.package.modules.at(modIdx).fileId
+                let modId = snap.package.modules.at(modIdx).id
+                for fi in 0..snap.state.hir.functionCount() {
+                    let f = snap.state.hir.function(U32.truncate(fi as U64))
+                    if f.moduleId != modId || f.span.file != fileId || f.isExample { continue }
+                    if f.name.view().startsWith("__closure_") { continue }
+                    var hasContract = false
+                    for ai in 0..f.annotations.len() {
+                        let an = f.annotations.at(ai).name.view()
+                        if an == "Pure" || an == "Total" {
+                            hasContract = true
+                            break
+                        }
+                    }
+                    if !hasContract && (f.id as USize) < snap.state.fnMetas.len() {
+                        let meta = snap.state.fnMetas.at(f.id as USize)
+                        let hStart = meta.span.begin.byte
+                        let hEnd = if meta.bodyStartByte > hStart && meta.bodyStartByte <= docText.len() {
+                            meta.bodyStartByte
+                        } else if meta.span.end.byte > hStart && meta.span.end.byte <= docText.len() {
+                            meta.span.end.byte
+                        } else {
+                            hStart
+                        }
+                        if hEnd > hStart && headerHasContractClause(docText.slice(hStart, hEnd)) {
+                            hasContract = true
+                        }
+                    }
+                    if !hasContract { continue }
+                    let r = spanToLspRange(snap, workspace, f.span)
+                    out.push(LspCodeLensInfo {
+                        line0: r.start.line0,
+                        endChar0: 1,
+                        title: String.from("Verify contracts"),
+                        command: String.from("zeno.verifyFunction"),
+                        arg1: String.from(canonFile),
+                        arg2: String.from(f.qualifiedName.view()),
+                    })
+                }
+            }
+            None => {}
+        }
+    }
+    return move out
+}
+
+/// Implements `textDocument/completion`:
+/// - Chained dot-completion (`a.b.c.`, `vec.at(i).`, `foo().`, `Type.`) powered by `resolveReceiverDeclAtByte`
+/// - Works mid-keystroke even when current file has incomplete syntax (reusing warm LKG snapshot!)
+/// - Top-level completion with local scope bindings + public package symbols with smart auto-import placement
+pub fun collectCompletions(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    canonFile: Text,
+    docText: Text,
+    line0: U64,
+    char0: U64,
+) -> Vec<LspCompletionItem> {
+    var out = Vec::<LspCompletionItem>.withCapacity(24)
+    if !snap.valid { return move out }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return move out,
+    }
+    let modId = snap.package.modules.at(modIdx).id
+    let byteOff = lineColToByteOffset(docText, line0, char0, snap.useUtf8)
+    var prefixStart = byteOff
+    while prefixStart > 0 && isIdentByte(docText.byteAt(prefixStart - 1)) {
+        prefixStart -= 1
+    }
+    let prefix = docText.slice(prefixStart, byteOff)
+    let isDot = prefixStart > 0 && docText.byteAt(prefixStart - 1) == b'.'
+
+    if isDot && prefixStart >= 2 {
+        let (recvDeclId, isStaticType) = resolveReceiverDeclAtByte(mut snap, workspace, canonFile, docText, prefixStart - 2)
+        if recvDeclId != noHirDecl && (recvDeclId as USize) < snap.state.hir.declCount() {
+            let decl = snap.state.hir.decl(recvDeclId)
+            if isStaticType && decl.kind == .Enum {
+                for vi in 0..decl.variants.len() {
+                    let v = decl.variants.at(vi)
+                    if !asciiContainsIgnoreCase(v.name.view(), prefix) { continue }
+                    out.push(LspCompletionItem {
+                        label: String.from(v.name.view()),
+                        kind: 20,
+                        detail: String.from(decl.name.view()),
+                        autoImport: String.empty(),
+                        autoImportLine0: 0,
+                    })
+                }
+            }
+            if !isStaticType {
+                for fi in 0..decl.fields.len() {
+                    let fld = decl.fields.at(fi)
+                    if !asciiContainsIgnoreCase(fld.name.view(), prefix) { continue }
+                    var ft = String.empty()
+                    appendType(mut ft, snap.state, fld.typeId, decl.genericParams)
+                    out.push(LspCompletionItem {
+                        label: String.from(fld.name.view()),
+                        kind: 5,
+                        detail: move ft,
+                        autoImport: String.empty(),
+                        autoImportLine0: 0,
+                    })
+                }
+            }
+            for mi in 0..snap.state.methods.len() {
+                let m = snap.state.methods.at(mi)
+                if m.ownerDecl != recvDeclId { continue }
+                if !asciiContainsIgnoreCase(m.name.view(), prefix) { continue }
+                var sig = String.empty()
+                if (m.fnId as USize) < snap.state.hir.functionCount() {
+                    let mf = snap.state.hir.function(m.fnId)
+                    sig = functionSignatureUsing(snap.state, mf, queryGenericNames(snap.state.hir, m.fnId))
+                }
+                out.push(LspCompletionItem {
+                    label: String.from(m.name.view()),
+                    kind: 2,
+                    detail: move sig,
+                    autoImport: String.empty(),
+                    autoImportLine0: 0,
+                })
+                if out.len() >= 50 { return move out }
+            }
+        }
+        return move out
+    }
+
+    // Top-level completion: local variables in enclosing function first, then module scope, then public symbols with smart auto-import!
+    let fileId = snap.package.modules.at(modIdx).fileId
+    let enclosingFn = findEnclosingFnAtByte(snap, fileId, byteOff)
+    if enclosingFn != noHirFn && (enclosingFn as USize) < snap.state.hir.functionCount() {
+        if snap.state.hir.function(enclosingFn).hasBody {
+            let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, enclosingFn)
+        }
+        let f = snap.state.hir.function(enclosingFn)
+        for li in 0..f.locals.len() {
+            let loc = f.locals.at(li)
+            if loc.name.len() == 0 || loc.name.view() == "_" || loc.name.view().startsWith("__") { continue }
+            if !asciiContainsIgnoreCase(loc.name.view(), prefix) { continue }
+            var tyText = String.empty()
+            appendType(mut tyText, snap.state, loc.typeId, f.genericParams)
+            out.push(LspCompletionItem {
+                label: String.from(loc.name.view()),
+                kind: 6,
+                detail: move tyText,
+                autoImport: String.empty(),
+                autoImportLine0: 0,
+            })
+        }
+    }
+
+    if modId < snap.package.moduleScopes.len() {
+        let scope = snap.package.moduleScopes.at(modId)
+        // Pass 1: prioritize non-builtin scope bindings (root & imported symbols).
+        for pass in 0..2 {
+            for i in 0..scope.bindings.len() {
+                let b = scope.bindings.at(i)
+                let name = snap.package.scopeBindingName(b)
+                if !asciiContainsIgnoreCase(name, prefix) { continue }
+                var kindNum: U64 = 6
+                var detail = String.empty()
+                var isBuiltinSym = false
+                if b.symbolId != noSymbol && (b.symbolId as USize) < snap.package.symbols.len() {
+                    let s = snap.package.symbols.at(b.symbolId as USize)
+                    detail = String.from(s.qualifiedName.view())
+                    isBuiltinSym = detail.view().startsWith("builtin.") || detail.view().startsWith("core.")
+                    kindNum = match s.kind {
+                        .Function => 3
+                        .Method => 2
+                        .Record => 22
+                        .Enum => 13
+                        .Interface => 8
+                        .Const | .Static => 21
+                        .Module => 9
+                        _ => 6
+                    }
+                }
+                if (pass == 0 && isBuiltinSym) || (pass == 1 && !isBuiltinSym) { continue }
+                out.push(LspCompletionItem {
+                    label: String.from(name),
+                    kind: kindNum,
+                    detail: move detail,
+                    autoImport: String.empty(),
+                    autoImportLine0: 0,
+                })
+                if out.len() >= 40 { break }
+            }
+            if out.len() >= 40 { break }
+        }
+    }
+
+    let importLine0 = findAutoImportInsertLine(docText)
+    for si in 0..snap.package.symbols.len() {
+        let s = snap.package.symbols.at(si)
+        if s.visibility != .Public || s.moduleId == modId { continue }
+        if s.moduleId >= snap.package.modules.len() { continue }
+        let sm = snap.package.modules.at(s.moduleId)
+        if sm.osExcluded || sm.packageName.view() != snap.package.rootPackage.view() { continue }
+        if !asciiContainsIgnoreCase(s.name.view(), prefix) { continue }
+        var dup = false
+        for oi in 0..out.len() {
+            if out.at(oi).label.view() == s.name.view() {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+        var importEdit = String.from("use ")
+        importEdit.push(s.qualifiedName.view())
+        importEdit.pushChar('\n')
+        let kindNum: U64 = match s.kind {
+            .Function => 3
+            .Record => 22
+            .Enum => 13
+            .Interface => 8
+            _ => 6
+        }
+        out.push(LspCompletionItem {
+            label: String.from(s.name.view()),
+            kind: kindNum,
+            detail: String.from(s.qualifiedName.view()),
+            autoImport: move importEdit,
+            autoImportLine0: importLine0,
+        })
+        if out.len() >= 60 { break }
+    }
+    return move out
+}

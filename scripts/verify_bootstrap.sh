@@ -874,6 +874,21 @@ if [[ "$SKIP_PIPELINE" -eq 0 ]]; then
         "$PYTHON_BIN" "$SCRIPT_DIR/test_build_pipeline.py" --compiler "$CLI2_BIN" --jobs "$SPEC_JOBS") >"$LOGS_DIR/pipeline.log" 2>&1 &
     PID_PIPE=$!
 fi
+PID_FV=""
+if [[ "$SKIP_COMPILER_TEST" -eq 0 || "$SKIP_PIPELINE" -eq 0 ]]; then
+    (
+        set -euo pipefail
+        cd "$ROOT"
+        fv_cache="$STAGES_PATH/fv-cache"
+        fv_daemon="$STAGES_PATH/fv-daemon"
+        mkdir -p "$fv_cache" "$fv_daemon"
+        ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
+            ZENO_CACHE_DIR="$fv_cache" ZENO_DAEMON_DIR="$fv_daemon" ZENO_DAEMON_NESTED=1 \
+            "$PYTHON_BIN" "$SCRIPT_DIR/test_formal_verification.py" --compiler "$CLI2_BIN"
+        rm -rf "$fv_cache" "$fv_daemon" 2>/dev/null || true
+    ) >"$LOGS_DIR/formal_verification.log" 2>&1 &
+    PID_FV=$!
+fi
 PID_CROSS_OS=""
 if [[ "$CROSS_OS_MODE" != "none" ]]; then
 (
@@ -943,6 +958,7 @@ wait_suite() {
 wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试 ($RUNTIME_SMOKES)" "$LOGS_DIR/runtime_smoke.log"
 wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
 wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
+wait_suite "$PID_FV" "形式化验证、LLVM 检查消除与零 Trust / 零误反驳门禁" "$LOGS_DIR/formal_verification.log"
 wait_suite "$PID_CHECK_BENCH" "受影响包 benchmark/ 编译检查 ($CHECK_BENCHMARKS)" "$LOGS_DIR/check_benchmarks.log"
 wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
 wait_suite "$PID_CROSS_OS" "跨平台语义检查 ($CROSS_OS_MODE: Darwin/Linux/Windows-gnu/Windows-msvc)" "$LOGS_DIR/cross_os_check.log"
