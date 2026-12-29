@@ -1,25 +1,41 @@
-//! Language Server Protocol (LSP) JSON-RPC 2.0 adapter (`zeno lsp [workspace]`).
+//! Language Server Protocol (LSP) JSON-RPC 2.0 server (`zeno lsp [workspace]`).
 //!
-//! Speaks standard `Content-Length` framed JSON-RPC 2.0 over stdin/stdout and
-//! delegates all semantic operations directly to the warm in-memory IDE engine
-//! (`zeno.cli.lspEngine`):
-//! - Per-file nearest-`Zeno.toml` root discovery (multi-package monorepo ready)
-//! - Warm per-root `(ResolvedPackage, SemaState)` snapshot cache (<10 ms navigation)
-//! - Exact cursor symbol resolution for `use` imports, declarations, params/locals,
-//!   typed HIR calls/fields/types, and module-scope bindings
-//! - `publishDiagnostics`, `hover`, `definition`, `references`, `documentSymbol`,
-//!   `codeAction`, `completion`, `inlayHint`, and `codeLens`.
+//! Architecture:
+//! - Dedicated stdin reader thread (`Thread.spawn` + `Mutex`/`Condvar`) that continuously
+//!   drains `Content-Length` frames, coalesces back-to-back `didChange` notifications for the
+//!   same URI, intercepts `$/cancelRequest` IDs, and exits cleanly on `exit` or EOF.
+//! - Direct warm in-memory semantic engine (`zeno.cli.lspEngine` + `zeno.cli.lspFeatures`):
+//!   - Automatic per-file nearest-`Zeno.toml` discovery + 4-root LRU warm snapshots with O(1) indexes
+//!   - Fast body-only single-function recheck (< 20 ms) + Last-Known-Good syntax-error preservation
+//!   - Negotiated UTF-8 / UTF-16 position encoding + full RFC 3986 URI percent-encoding
+//!   - Complete IDE capability set: `publishDiagnostics`, `hover`, `definition`,
+//!     `implementation`, `references` (semantic-exact + cross-package), `documentSymbol`,
+//!     `workspace/symbol`, `codeAction` (range-filtered), `completion` (chained + LKG + smart
+//!     auto-import), `signatureHelp`, `inlayHint` (range-filtered local types + effects),
+//!     `codeLens`, `formatting`, `prepareRename`, `rename`, and `didChangeWatchedFiles`.
 
+use alloc.deque.VecDeque
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use alloc.shared.Shared
 use core.char.parseUSize
 use std.buffered.BufReader
 use std.io.{Stdin, stdin, writeStdout}
+use std.sync.{Condvar, Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
 use zeno.cache.store.canonicalPathOrRaw
+use zeno.cli.formatCmd.formatSourcePure
 use zeno.cli.lspEngine.{
-    LspEngineState, LspRange, LspRootSnapshot, collectCodeLenses, collectCompletions,
-    collectDocumentSymbols, collectInlayHints, ensureSnapshotIndexForFile,
-    findReferencesForTarget, formatHoverMarkdown, getDocText, isFileUnchangedInWarmSnapshot,
-    resolveCursorTarget, resolveSpanAbsPath, spanToLspRange,
+    LspEngineState, LspRootSnapshot, ensureSnapshotIndexForFile, findReferencesAcrossEngine,
+    getDocText, invalidateSnapshotsForPath, isFileUnchangedInWarmSnapshot, resolveCursorTarget,
+    resolveSpanAbsPath, spanToLspRange, tryFastUpdateOnDidChange,
+}
+use zeno.cli.lspFeatures.{
+    collectCodeLenses, collectCompletions, collectDocumentSymbols, collectInlayHints,
+    collectSignatureHelp, collectWorkspaceSymbols, computeRenameEdits,
+    findImplementationsForTarget, formatHoverMarkdown, prepareRenameTarget,
+}
+use zeno.cli.lspText.{
+    LspPos, LspRange, absPathToUri, byteOffsetToLineCol, rangesIntersect, uriToPath, zeroRange,
 }
 use zeno.cli.options.{CliOptions, cloneCliOptions}
 use zeno.daemon.protocol.{jsonTextField, jsonU64Field}
@@ -29,30 +45,16 @@ use zeno.hir.SourceOverlay
 use zeno.resolve.fileSummary.emptyFileSummaryCache
 use zeno.resolve.moduleSummary.emptyModuleSummaryCache
 
-fun uriToPath(uri: Text) -> String {
-    if uri.startsWith("file://") {
-        let raw = uri.dropFirst(7)
-        var out = String.withCapacity(raw.len())
-        var i: USize = 0
-        while i < raw.len() {
-            if raw.byteAt(i) == b'%' && i + 2 < raw.len() &&
-                raw.byteAt(i + 1) == b'2' && raw.byteAt(i + 2) == b'0' {
-                out.pushChar(' ')
-                i += 3
-            } else {
-                out.push(raw.slice(i, i + 1))
-                i += 1
-            }
-        }
-        return canonicalPathOrRaw(out.view())
-    }
-    return canonicalPathOrRaw(uri)
+struct QueuedLspMessage {
+    method: String
+    changeUri: String
+    body: String
 }
 
-fun absPathToUri(absPath: Text) -> String {
-    var out = String.from("file://")
-    out.push(absPath)
-    return move out
+struct LspInbox {
+    messages: VecDeque<QueuedLspMessage>
+    cancelledIds: Vec<String>
+    eof: Bool
 }
 
 fun sendLspMessage(body: Text) {
@@ -62,6 +64,28 @@ fun sendLspMessage(body: Text) {
     frame.push("\r\n\r\n")
     frame.push(body)
     let _ = writeStdout(frame.view())
+}
+
+fun idKeyOf(msg: JsonValue) -> Option<String> {
+    let obj = match msg.asObject() { Some(o) => o, None => return None }
+    let idx = match obj.indexOf("id") { Some(i) => i, None => return None }
+    let idVal = obj.at(idx)
+    match idVal.asI64() {
+        Some(n) => {
+            var s = String.from("i:")
+            s.pushFormat(n)
+            return Some(move s)
+        }
+        None => {}
+    }
+    match idVal.asString() {
+        Some(st) => {
+            var s = String.from("s:")
+            s.push(st)
+            return Some(move s)
+        }
+        None => return None,
+    }
 }
 
 fun writeIdField(mut w: JsonTextWriter, msg: JsonValue) {
@@ -91,6 +115,20 @@ fun sendNullResult(msg: JsonValue) {
     w.putString("jsonrpc", "2.0")
     writeIdField(mut w, msg)
     w.putNull("result")
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun sendErrorResult(msg: JsonValue, code: I64, message: Text) {
+    var w = JsonTextWriter.compact(128)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("error")
+    w.beginObject()
+    w.putI64("code", code)
+    w.putString("message", message)
+    w.endObject()
     w.endObject()
     sendLspMessage(w.finish().view())
 }
@@ -160,6 +198,41 @@ fun extractPosition0(params: JsonValue) -> Option<(U64, U64)> {
     return Some((line0, char0))
 }
 
+fun extractRangeField(params: JsonValue) -> Option<LspRange> {
+    let obj = match params.asObject() { Some(o) => o, None => return None }
+    let rIdx = match obj.indexOf("range") { Some(i) => i, None => return None }
+    let rObj = match obj.at(rIdx).asObject() { Some(o) => o, None => return None }
+    let sIdx = match rObj.indexOf("start") { Some(i) => i, None => return None }
+    let eIdx = match rObj.indexOf("end") { Some(i) => i, None => return None }
+    let sl = match jsonU64Field(rObj.at(sIdx), "line") { Some(v) => v, None => return None }
+    let sc = match jsonU64Field(rObj.at(sIdx), "character") { Some(v) => v, None => return None }
+    let el = match jsonU64Field(rObj.at(eIdx), "line") { Some(v) => v, None => return None }
+    let ec = match jsonU64Field(rObj.at(eIdx), "character") { Some(v) => v, None => return None }
+    return Some(LspRange {
+        start: LspPos { line0: sl, char0: sc },
+        end: LspPos { line0: el, char0: ec },
+    })
+}
+
+fun clientSupportsUtf8Encoding(params: JsonValue) -> Bool {
+    let obj = match params.asObject() { Some(o) => o, None => return false }
+    let cIdx = match obj.indexOf("capabilities") { Some(i) => i, None => return false }
+    let cObj = match obj.at(cIdx).asObject() { Some(o) => o, None => return false }
+    let gIdx = match cObj.indexOf("general") { Some(i) => i, None => return false }
+    let gObj = match cObj.at(gIdx).asObject() { Some(o) => o, None => return false }
+    let peIdx = match gObj.indexOf("positionEncodings") { Some(i) => i, None => return false }
+    let arr = match gObj.at(peIdx).asArray() { Some(a) => a, None => return false }
+    for i in 0..arr.len() {
+        match arr.at(i).asString() {
+            Some(s) => {
+                if s == "utf-8" { return true }
+            }
+            None => {}
+        }
+    }
+    return false
+}
+
 fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonPath: Text) {
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath)
     let snap = state.snapshots.at(snapIdx)
@@ -172,25 +245,43 @@ fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonP
     notif.putString("uri", targetUri)
     notif.field("diagnostics")
     notif.beginArray()
-    for i in 0..snap.diagnostics.len() {
-        let diag = snap.diagnostics.at(i)
-        let diagAbs = resolveSpanAbsPath(snap, state.workspace.view(), diag.primarySpan.file)
-        if diagAbs.view() != canonPath {
-            continue
+    // If the file currently has fast mid-keystroke syntax diagnostics, publish those immediately.
+    if snap.syntaxErrorFile.view() == canonPath && snap.syntaxDiagnostics.len() > 0 {
+        let docText = getDocText(state, canonPath)
+        for i in 0..snap.syntaxDiagnostics.len() {
+            let diag = snap.syntaxDiagnostics.at(i)
+            let sp = diag.primarySpan
+            let sPos = byteOffsetToLineCol(docText.view(), sp.begin.byte, snap.useUtf8)
+            let endByte = if sp.end.byte > sp.begin.byte { sp.end.byte } else { sp.begin.byte + 1 }
+            let ePos = byteOffsetToLineCol(docText.view(), endByte, snap.useUtf8)
+            notif.beginObject()
+            notif.field("range")
+            writeLspRange(mut notif, LspRange { start: sPos, end: ePos })
+            notif.putU64("severity", 1)
+            notif.putString("code", diag.code.text())
+            notif.putString("source", "zeno")
+            notif.putString("message", diag.message.view())
+            notif.endObject()
         }
-        let sevNum: U64 = match diag.severity {
-            .Warning => 2
-            .Note => 3
-            .Error => 1
+    } else {
+        for i in 0..snap.diagnostics.len() {
+            let diag = snap.diagnostics.at(i)
+            let diagAbs = resolveSpanAbsPath(snap, state.workspace.view(), diag.primarySpan.file)
+            if diagAbs.view() != canonPath { continue }
+            let sevNum: U64 = match diag.severity {
+                .Warning => 2
+                .Note => 3
+                .Error => 1
+            }
+            notif.beginObject()
+            notif.field("range")
+            writeLspRange(mut notif, spanToLspRange(snap, state.workspace.view(), diag.primarySpan))
+            notif.putU64("severity", sevNum)
+            notif.putString("code", diag.code.text())
+            notif.putString("source", "zeno")
+            notif.putString("message", diag.message.view())
+            notif.endObject()
         }
-        notif.beginObject()
-        notif.field("range")
-        writeLspRange(mut notif, spanToLspRange(snap, state.workspace.view(), diag.primarySpan))
-        notif.putU64("severity", sevNum)
-        notif.putString("code", diag.code.text())
-        notif.putString("source", "zeno")
-        notif.putString("message", diag.message.view())
-        notif.endObject()
     }
     notif.endArray()
     notif.endObject()
@@ -280,6 +371,48 @@ fun handleDefinition(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     sendLspMessage(w.finish().view())
 }
 
+fun handleImplementation(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let (line0, char0) = match extractPosition0(params) {
+        Some(p) => p
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    let docText = getDocText(state, canonPath.view())
+    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
+    let ws = String.from(state.workspace.view())
+    var snap = state.snapshots.atMut(snapIdx)
+    let target = resolveCursorTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    let locs = findImplementationsForTarget(snap, ws.view(), target)
+    var w = JsonTextWriter.compact(384)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginArray()
+    for i in 0..locs.len() {
+        let loc = locs.at(i)
+        let furi = absPathToUri(loc.absPath.view())
+        w.beginObject()
+        w.putString("uri", furi.view())
+        w.field("range")
+        writeLspRange(mut w, loc.range)
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
 fun handleReferences(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
     let uri = match extractTextDocumentUri(params) {
         Some(u) => move u
@@ -326,7 +459,7 @@ fun handleReferences(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     let ws = String.from(state.workspace.view())
     var snap = state.snapshots.atMut(snapIdx)
     let target = resolveCursorTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
-    let locs = findReferencesForTarget(mut snap, ws.view(), target, includeDecl)
+    let locs = findReferencesAcrossEngine(mut state, snapIdx, target, includeDecl)
     var w = JsonTextWriter.compact(512)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
@@ -381,6 +514,37 @@ fun handleDocumentSymbol(mut state: LspEngineState, msg: JsonValue, params: Json
     sendLspMessage(w.finish().view())
 }
 
+fun handleWorkspaceSymbol(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let query = jsonTextField(params, "query").unwrapOr(String.empty())
+    let syms = collectWorkspaceSymbols(mut state, query.view())
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginArray()
+    for i in 0..syms.len() {
+        let s = syms.at(i)
+        let furi = absPathToUri(s.absPath.view())
+        w.beginObject()
+        w.putString("name", s.name.view())
+        w.putU64("kind", s.kind)
+        if s.containerName.len() > 0 {
+            w.putString("containerName", s.containerName.view())
+        }
+        w.field("location")
+        w.beginObject()
+        w.putString("uri", furi.view())
+        w.field("range")
+        writeLspRange(mut w, s.range)
+        w.endObject()
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
 fun handleCodeAction(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
     let uri = match extractTextDocumentUri(params) {
         Some(u) => move u
@@ -389,6 +553,7 @@ fun handleCodeAction(mut state: LspEngineState, msg: JsonValue, params: JsonValu
             return
         }
     }
+    let reqRangeOpt = extractRangeField(params)
     let canonPath = uriToPath(uri.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let snap = state.snapshots.at(snapIdx)
@@ -402,6 +567,13 @@ fun handleCodeAction(mut state: LspEngineState, msg: JsonValue, params: JsonValu
         let diag = snap.diagnostics.at(i)
         let diagAbs = resolveSpanAbsPath(snap, state.workspace.view(), diag.primarySpan.file)
         if diagAbs.view() != canonPath.view() { continue }
+        let diagRange = spanToLspRange(snap, state.workspace.view(), diag.primarySpan)
+        match reqRangeOpt {
+            Some(reqRange) => {
+                if !rangesIntersect(diagRange, reqRange) { continue }
+            }
+            None => {}
+        }
         for si in 0..diag.suggestions.len() {
             let sug = diag.suggestions.at(si)
             if sug.edits.len() == 0 { continue }
@@ -472,18 +644,10 @@ fun handleCompletion(mut state: LspEngineState, msg: JsonValue, params: JsonValu
             w.beginArray()
             w.beginObject()
             w.field("range")
-            w.beginObject()
-            w.field("start")
-            w.beginObject()
-            w.putU64("line", 0)
-            w.putU64("character", 0)
-            w.endObject()
-            w.field("end")
-            w.beginObject()
-            w.putU64("line", 0)
-            w.putU64("character", 0)
-            w.endObject()
-            w.endObject()
+            writeLspRange(mut w, LspRange {
+                start: LspPos { line0: it.autoImportLine0, char0: 0 },
+                end: LspPos { line0: it.autoImportLine0, char0: 0 },
+            })
             w.putString("newText", it.autoImport.view())
             w.endObject()
             w.endArray()
@@ -491,6 +655,58 @@ fun handleCompletion(mut state: LspEngineState, msg: JsonValue, params: JsonValu
         w.endObject()
     }
     w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun handleSignatureHelp(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let (line0, char0) = match extractPosition0(params) {
+        Some(p) => p
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    let docText = getDocText(state, canonPath.view())
+    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
+    let ws = String.from(state.workspace.view())
+    var snap = state.snapshots.atMut(snapIdx)
+    let info = collectSignatureHelp(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    if !info.found {
+        sendNullResult(msg)
+        return
+    }
+    var w = JsonTextWriter.compact(384)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginObject()
+    w.field("signatures")
+    w.beginArray()
+    w.beginObject()
+    w.putString("label", info.label.view())
+    w.field("parameters")
+    w.beginArray()
+    for i in 0..info.params.len() {
+        w.beginObject()
+        w.putString("label", info.params.at(i).view())
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    w.endArray()
+    w.putU64("activeSignature", 0)
+    w.putU64("activeParameter", info.activeParameter)
+    w.endObject()
     w.endObject()
     sendLspMessage(w.finish().view())
 }
@@ -503,11 +719,17 @@ fun handleInlayHint(mut state: LspEngineState, msg: JsonValue, params: JsonValue
             return
         }
     }
+    let (hasViewport, viewport) = match extractRangeField(params) {
+        Some(r) => (true, r)
+        None => (false, zeroRange()),
+    }
     let canonPath = uriToPath(uri.view())
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
-    let hints = collectInlayHints(state.snapshots.at(snapIdx), state.workspace.view(), canonPath.view(), docText.view())
-    var w = JsonTextWriter.compact(384)
+    let ws = String.from(state.workspace.view())
+    var snap = state.snapshots.atMut(snapIdx)
+    let hints = collectInlayHints(mut snap, ws.view(), canonPath.view(), docText.view(), hasViewport, viewport)
+    var w = JsonTextWriter.compact(512)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
     writeIdField(mut w, msg)
@@ -522,8 +744,8 @@ fun handleInlayHint(mut state: LspEngineState, msg: JsonValue, params: JsonValue
         w.putU64("character", h.char0)
         w.endObject()
         w.putString("label", h.label.view())
-        w.putU64("kind", 1)
-        w.putBool("paddingLeft", true)
+        w.putU64("kind", h.kind)
+        w.putBool("paddingLeft", h.label.view().startsWith("@"))
         w.endObject()
     }
     w.endArray()
@@ -553,18 +775,10 @@ fun handleCodeLens(mut state: LspEngineState, msg: JsonValue, params: JsonValue)
         let l = lenses.at(i)
         w.beginObject()
         w.field("range")
-        w.beginObject()
-        w.field("start")
-        w.beginObject()
-        w.putU64("line", l.line0)
-        w.putU64("character", 0)
-        w.endObject()
-        w.field("end")
-        w.beginObject()
-        w.putU64("line", l.line0)
-        w.putU64("character", l.endChar0)
-        w.endObject()
-        w.endObject()
+        writeLspRange(mut w, LspRange {
+            start: LspPos { line0: l.line0, char0: 0 },
+            end: LspPos { line0: l.line0, char0: l.endChar0 },
+        })
         w.field("command")
         w.beginObject()
         w.putString("title", l.title.view())
@@ -574,6 +788,153 @@ fun handleCodeLens(mut state: LspEngineState, msg: JsonValue, params: JsonValue)
         w.endObject()
     }
     w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun handleFormatting(state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    let docText = getDocText(state, canonPath.view())
+    let formatted = match formatSourcePure(docText.view()) {
+        Some(f) => move f
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginArray()
+    if formatted.view() != docText.view() {
+        let endPos = byteOffsetToLineCol(docText.view(), docText.len(), state.useUtf8)
+        w.beginObject()
+        w.field("range")
+        writeLspRange(mut w, LspRange {
+            start: LspPos { line0: 0, char0: 0 },
+            end: endPos,
+        })
+        w.putString("newText", formatted.view())
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun handlePrepareRename(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let (line0, char0) = match extractPosition0(params) {
+        Some(p) => p
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    let docText = getDocText(state, canonPath.view())
+    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
+    let ws = String.from(state.workspace.view())
+    var snap = state.snapshots.atMut(snapIdx)
+    let prep = prepareRenameTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    if !prep.ok {
+        sendErrorResult(msg, -32602, prep.errorMessage.view())
+        return
+    }
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginObject()
+    w.field("range")
+    writeLspRange(mut w, prep.range)
+    w.putString("placeholder", prep.placeholder.view())
+    w.endObject()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun handleRename(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let (line0, char0) = match extractPosition0(params) {
+        Some(p) => p
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let newName = match jsonTextField(params, "newName") {
+        Some(n) => move n
+        None => {
+            sendErrorResult(msg, -32602, "Missing newName parameter")
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    let docText = getDocText(state, canonPath.view())
+    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
+    let edits = computeRenameEdits(mut state, snapIdx, canonPath.view(), docText.view(), line0, char0, newName.view())
+    // Group edits by unique file path.
+    var uniqueFiles = Vec::<String>.withCapacity(4)
+    for i in 0..edits.len() {
+        let p = edits.at(i).absPath.view()
+        var seen = false
+        for fi in 0..uniqueFiles.len() {
+            if uniqueFiles.at(fi).view() == p {
+                seen = true
+                break
+            }
+        }
+        if !seen { uniqueFiles.push(String.from(p)) }
+    }
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginObject()
+    w.field("changes")
+    w.beginObject()
+    for fi in 0..uniqueFiles.len() {
+        let fPath = uniqueFiles.at(fi).view()
+        let fUri = absPathToUri(fPath)
+        w.field(fUri.view())
+        w.beginArray()
+        for ei in 0..edits.len() {
+            let ed = edits.at(ei)
+            if ed.absPath.view() != fPath { continue }
+            w.beginObject()
+            w.field("range")
+            writeLspRange(mut w, ed.range)
+            w.putString("newText", ed.newText.view())
+            w.endObject()
+        }
+        w.endArray()
+    }
+    w.endObject()
+    w.endObject()
     w.endObject()
     sendLspMessage(w.finish().view())
 }
@@ -626,6 +987,155 @@ fun readLspMessage(mut reader: BufReader<Stdin>) -> Option<String> {
     }
 }
 
+fun coalesceDidChangeInQueue(mut msgs: VecDeque<QueuedLspMessage>, changeUri: Text, newBody: Text) -> Bool {
+    var hitIdx: Option<USize> = None
+    for qi in 0..msgs.len() {
+        if msgs.at(qi).method.view() == "textDocument/didChange" &&
+            msgs.at(qi).changeUri.view() == changeUri {
+            hitIdx = Some(qi)
+            break
+        }
+    }
+    match hitIdx {
+        Some(idx) => {
+            var qMut = msgs.atMut(idx)
+            qMut.body = String.from(newBody)
+            return true
+        }
+        None => return false,
+    }
+}
+
+/// Dedicated background stdin reader loop:
+/// - Never blocks on compiler analysis
+/// - Coalesces consecutive queued `didChange` notifications for the same URI
+/// - Records `$/cancelRequest` IDs immediately for prompt cancellation
+/// - Exits cleanly on `exit` or EOF so `ThreadHandle.join()` never hangs
+fun lspReaderLoop(inboxMutex: Shared<Mutex<LspInbox>>, inboxCv: Shared<Condvar>) {
+    var reader = BufReader.new(stdin())
+    loop {
+        let body = match readLspMessage(mut reader) {
+            Some(s) => move s
+            None => {
+                var guard = inboxMutex.lock()
+                guard.eof = true
+                MutexGuard.unlock(move guard)
+                let _ = inboxCv.notifyOne()
+                break
+            }
+        }
+        var method = String.empty()
+        var changeUri = String.empty()
+        var cancelKey: Option<String> = None
+        match parseJson(body.view()) {
+            Ok(parsed) => {
+                method = jsonTextField(parsed, "method").unwrapOr(String.empty())
+                let m = method.view()
+                if m == "$/cancelRequest" {
+                    match parsed.asObject() {
+                        Some(o) => {
+                            match o.indexOf("params") {
+                                Some(pi) => {
+                                    cancelKey = idKeyOf(o.at(pi))
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                } else if m == "textDocument/didChange" {
+                    match parsed.asObject() {
+                        Some(o) => {
+                            match o.indexOf("params") {
+                                Some(pi) => {
+                                    changeUri = extractTextDocumentUri(o.at(pi)).unwrapOr(String.empty())
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        let isExit = method.view() == "exit"
+        let isCancel = method.view() == "$/cancelRequest"
+        var guard = inboxMutex.lock()
+        if isCancel {
+            match move cancelKey {
+                Some(ck) => {
+                    guard.cancelledIds.push(move ck)
+                }
+                None => {}
+            }
+        } else if method.view() == "textDocument/didChange" && changeUri.len() > 0 {
+            // Coalesce with any already-queued `didChange` for the exact same URI!
+            if !coalesceDidChangeInQueue(mut guard.messages, changeUri.view(), body.view()) {
+                guard.messages.pushBack(QueuedLspMessage {
+                    method: move method,
+                    changeUri: move changeUri,
+                    body: move body,
+                })
+            }
+        } else {
+            guard.messages.pushBack(QueuedLspMessage {
+                method: move method,
+                changeUri: move changeUri,
+                body: move body,
+            })
+        }
+        MutexGuard.unlock(move guard)
+        let _ = inboxCv.notifyOne()
+        if isExit {
+            break
+        }
+    }
+}
+
+fun popNextMessage(inboxMutex: Shared<Mutex<LspInbox>>, inboxCv: Shared<Condvar>) -> Option<(QueuedLspMessage, Bool)> {
+    var guard = inboxMutex.lock()
+    loop {
+        match guard.messages.popFront() {
+            Some(item) => {
+                // Check if this request ID was cancelled while queued.
+                var cancelled = false
+                match parseJson(item.body.view()) {
+                    Ok(parsed) => {
+                        match idKeyOf(parsed) {
+                            Some(k) => {
+                                for ci in 0..guard.cancelledIds.len() {
+                                    if guard.cancelledIds.at(ci).view() == k.view() {
+                                        cancelled = true
+                                        break
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(_) => {}
+                }
+                MutexGuard.unlock(move guard)
+                return Some((move item, cancelled))
+            }
+            None => {
+                if guard.eof {
+                    MutexGuard.unlock(move guard)
+                    return None
+                }
+                match inboxCv.wait(mut guard) {
+                    Ok(_) => {}
+                    Err(_) => {
+                        MutexGuard.unlock(move guard)
+                        return None
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fun runLspCommand(options: CliOptions) -> I32 {
     var baseOpts = cloneCliOptions(options)
     if baseOpts.residentQueryPool.isNone() {
@@ -634,6 +1144,7 @@ pub fun runLspCommand(options: CliOptions) -> I32 {
     var state = LspEngineState {
         workspace: if options.hasInput { canonicalPathOrRaw(options.input.view()) } else { canonicalPathOrRaw(".") },
         baseOptions: move baseOpts,
+        useUtf8: false,
         openDocs: Vec::<SourceOverlay>.withCapacity(8),
         overlayRevision: 1,
         memo: emptyFileSummaryCache(),
@@ -641,117 +1152,159 @@ pub fun runLspCommand(options: CliOptions) -> I32 {
         snapshots: Vec::<LspRootSnapshot>.withCapacity(4),
         shutdownRequested: false,
     }
-    var reader = BufReader.new(stdin())
-    loop {
-        let body = match readLspMessage(mut reader) {
-            Some(s) => move s
-            None => break
-        }
-        let msg = match parseJson(body.view()) {
-            Ok(v) => move v
-            Err(_) => continue
-        }
-        let method = jsonTextField(msg, "method").unwrapOr(String.empty())
-        let m = method.view()
-        let obj = match msg.asObject() { Some(o) => o, None => continue }
-        let hasParams = obj.indexOf("params").isSome()
-        if m == "initialize" {
-            if hasParams {
-                let p = obj.at(obj.indexOf("params").unwrapOr(0))
-                match jsonTextField(p, "rootUri") {
-                    Some(ruri) => {
-                        if ruri.len() > 0 { state.workspace = uriToPath(ruri.view()) }
-                    }
-                    None => {
-                        match jsonTextField(p, "rootPath") {
-                            Some(rp) => { if rp.len() > 0 { state.workspace = canonicalPathOrRaw(rp.view()) } }
-                            None => {}
+
+    let inboxMutex = Shared.new(Mutex.new(LspInbox {
+        messages: VecDeque::<QueuedLspMessage>.withCapacity(16),
+        cancelledIds: Vec::<String>.withCapacity(8),
+        eof: false,
+    }))
+    let inboxCvOpt: Option<Shared<Condvar>> = match Condvar.new() {
+        Ok(cv) => Some(Shared.new(move cv))
+        Err(_) => None
+    }
+    var readerHandleOpt: Option<ThreadHandle<Unit>> = None
+    match inboxCvOpt {
+        Some(cv) => {
+            let mForThread = inboxMutex.clone()
+            let cvForThread = cv.clone()
+            match Thread.spawn(|| [move mForThread, move cvForThread] { lspReaderLoop(mForThread, cvForThread) }) {
+                Ok(h) => { readerHandleOpt = Some(move h) }
+                Err(_) => {}
+            }
+            var exitCode: I32 = 0
+            loop {
+                let (queued, wasCancelled) = match popNextMessage(inboxMutex.clone(), cv.clone()) {
+                    Some(pair) => move pair
+                    None => break
+                }
+                let msg = match parseJson(queued.body.view()) {
+                    Ok(v) => move v
+                    Err(_) => continue
+                }
+                if wasCancelled {
+                    sendErrorResult(msg, -32800, "Request cancelled")
+                    continue
+                }
+                let method = jsonTextField(msg, "method").unwrapOr(String.empty())
+                let m = method.view()
+                let obj = match msg.asObject() { Some(o) => o, None => continue }
+                let hasParams = obj.indexOf("params").isSome()
+                if m == "initialize" {
+                    if hasParams {
+                        let p = obj.at(obj.indexOf("params").unwrapOr(0))
+                        state.useUtf8 = clientSupportsUtf8Encoding(p)
+                        match jsonTextField(p, "rootUri") {
+                            Some(ruri) => {
+                                if ruri.len() > 0 { state.workspace = uriToPath(ruri.view()) }
+                            }
+                            None => {
+                                match jsonTextField(p, "rootPath") {
+                                    Some(rp) => { if rp.len() > 0 { state.workspace = canonicalPathOrRaw(rp.view()) } }
+                                    None => {}
+                                }
+                            }
                         }
                     }
-                }
-            }
-            var w = JsonTextWriter.compact(512)
-            w.beginObject()
-            w.putString("jsonrpc", "2.0")
-            writeIdField(mut w, msg)
-            w.field("result")
-            w.beginObject()
-            w.field("capabilities")
-            w.beginObject()
-            w.putU64("textDocumentSync", 1)
-            w.putBool("hoverProvider", true)
-            w.putBool("definitionProvider", true)
-            w.putBool("referencesProvider", true)
-            w.putBool("documentSymbolProvider", true)
-            w.putBool("codeActionProvider", true)
-            w.field("completionProvider")
-            w.beginObject()
-            w.putStringSlice("triggerCharacters", ["."].view())
-            w.putBool("resolveProvider", false)
-            w.endObject()
-            w.putBool("inlayHintProvider", true)
-            w.field("codeLensProvider")
-            w.beginObject()
-            w.putBool("resolveProvider", false)
-            w.endObject()
-            w.endObject()
-            w.field("serverInfo")
-            w.beginObject()
-            w.putString("name", "zeno-lsp")
-            w.putString("version", "0.3.0")
-            w.endObject()
-            w.endObject()
-            w.endObject()
-            sendLspMessage(w.finish().view())
-        } else if m == "initialized" {
-            // Ready.
-        } else if m == "shutdown" {
-            state.shutdownRequested = true
-            sendNullResult(msg)
-        } else if m == "exit" {
-            return if state.shutdownRequested { 0 } else { 1 }
-        } else if m == "textDocument/didOpen" && hasParams {
-            let p = obj.at(obj.indexOf("params").unwrapOr(0))
-            match p.asObject() {
-                Some(po) => {
-                    match po.indexOf("textDocument") {
-                        Some(ti) => {
-                            let td = po.at(ti)
-                            let uri = jsonTextField(td, "uri").unwrapOr(String.empty())
-                            let text = jsonTextField(td, "text").unwrapOr(String.empty())
-                            if uri.len() > 0 {
-                                let fp = uriToPath(uri.view())
-                                let unchanged = isFileUnchangedInWarmSnapshot(state, fp.view(), text.view())
-                                let changed = upsertOpenDoc(mut state, fp.view(), text.view())
-                                if changed && !unchanged {
-                                    state.overlayRevision += 1
+                    var w = JsonTextWriter.compact(768)
+                    w.beginObject()
+                    w.putString("jsonrpc", "2.0")
+                    writeIdField(mut w, msg)
+                    w.field("result")
+                    w.beginObject()
+                    w.field("capabilities")
+                    w.beginObject()
+                    w.putString("positionEncoding", if state.useUtf8 { "utf-8" } else { "utf-16" })
+                    w.putU64("textDocumentSync", 1)
+                    w.putBool("hoverProvider", true)
+                    w.putBool("definitionProvider", true)
+                    w.putBool("implementationProvider", true)
+                    w.putBool("referencesProvider", true)
+                    w.putBool("documentSymbolProvider", true)
+                    w.putBool("workspaceSymbolProvider", true)
+                    w.putBool("codeActionProvider", true)
+                    w.putBool("documentFormattingProvider", true)
+                    w.field("renameProvider")
+                    w.beginObject()
+                    w.putBool("prepareProvider", true)
+                    w.endObject()
+                    w.field("completionProvider")
+                    w.beginObject()
+                    w.putStringSlice("triggerCharacters", ["."].view())
+                    w.putBool("resolveProvider", false)
+                    w.endObject()
+                    w.field("signatureHelpProvider")
+                    w.beginObject()
+                    w.putStringSlice("triggerCharacters", ["(", ","].view())
+                    w.endObject()
+                    w.putBool("inlayHintProvider", true)
+                    w.field("codeLensProvider")
+                    w.beginObject()
+                    w.putBool("resolveProvider", false)
+                    w.endObject()
+                    w.endObject()
+                    w.field("serverInfo")
+                    w.beginObject()
+                    w.putString("name", "zeno-lsp")
+                    w.putString("version", "0.4.0")
+                    w.endObject()
+                    w.endObject()
+                    w.endObject()
+                    sendLspMessage(w.finish().view())
+                } else if m == "initialized" {
+                    // Ready.
+                } else if m == "shutdown" {
+                    state.shutdownRequested = true
+                    sendNullResult(msg)
+                } else if m == "exit" {
+                    exitCode = if state.shutdownRequested { 0 } else { 1 }
+                    break
+                } else if m == "textDocument/didOpen" && hasParams {
+                    let p = obj.at(obj.indexOf("params").unwrapOr(0))
+                    match p.asObject() {
+                        Some(po) => {
+                            match po.indexOf("textDocument") {
+                                Some(ti) => {
+                                    let td = po.at(ti)
+                                    let uri = jsonTextField(td, "uri").unwrapOr(String.empty())
+                                    let text = jsonTextField(td, "text").unwrapOr(String.empty())
+                                    if uri.len() > 0 {
+                                        let fp = uriToPath(uri.view())
+                                        let unchanged = isFileUnchangedInWarmSnapshot(state, fp.view(), text.view())
+                                        let changed = upsertOpenDoc(mut state, fp.view(), text.view())
+                                        if changed && !unchanged {
+                                            state.overlayRevision += 1
+                                        }
+                                        publishDiagnosticsForFile(mut state, uri.view(), fp.view())
+                                    }
                                 }
-                                publishDiagnosticsForFile(mut state, uri.view(), fp.view())
+                                None => {}
                             }
                         }
                         None => {}
                     }
-                }
-                None => {}
-            }
-        } else if m == "textDocument/didChange" && hasParams {
-            let p = obj.at(obj.indexOf("params").unwrapOr(0))
-            let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
-            if uri.len() > 0 {
-                match p.asObject() {
-                    Some(po) => {
-                        match po.indexOf("contentChanges") {
-                            Some(ci) => {
-                                match po.at(ci).asArray() {
-                                    Some(arr) => {
-                                        if arr.len() > 0 {
-                                            let last = arr.at(arr.len() - 1)
-                                            let text = jsonTextField(last, "text").unwrapOr(String.empty())
-                                            let fp = uriToPath(uri.view())
-                                            if upsertOpenDoc(mut state, fp.view(), text.view()) {
-                                                state.overlayRevision += 1
+                } else if m == "textDocument/didChange" && hasParams {
+                    let p = obj.at(obj.indexOf("params").unwrapOr(0))
+                    let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
+                    if uri.len() > 0 {
+                        match p.asObject() {
+                            Some(po) => {
+                                match po.indexOf("contentChanges") {
+                                    Some(ci) => {
+                                        match po.at(ci).asArray() {
+                                            Some(arr) => {
+                                                if arr.len() > 0 {
+                                                    let last = arr.at(arr.len() - 1)
+                                                    let text = jsonTextField(last, "text").unwrapOr(String.empty())
+                                                    let fp = uriToPath(uri.view())
+                                                    if upsertOpenDoc(mut state, fp.view(), text.view()) {
+                                                        state.overlayRevision += 1
+                                                        // Try <20ms single-function body-only recheck or <2ms syntax-error LKG path first!
+                                                        let _ = tryFastUpdateOnDidChange(mut state, fp.view(), text.view())
+                                                    }
+                                                    publishDiagnosticsForFile(mut state, uri.view(), fp.view())
+                                                }
                                             }
-                                            publishDiagnosticsForFile(mut state, uri.view(), fp.view())
+                                            None => {}
                                         }
                                     }
                                     None => {}
@@ -760,46 +1313,90 @@ pub fun runLspCommand(options: CliOptions) -> I32 {
                             None => {}
                         }
                     }
-                    None => {}
+                } else if m == "textDocument/didSave" && hasParams {
+                    let p = obj.at(obj.indexOf("params").unwrapOr(0))
+                    let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
+                    if uri.len() > 0 {
+                        let fp = uriToPath(uri.view())
+                        let _ = removeOpenDoc(mut state, fp.view())
+                        invalidateSnapshotsForPath(mut state, fp.view())
+                        state.overlayRevision += 1
+                        publishDiagnosticsForFile(mut state, uri.view(), fp.view())
+                    }
+                } else if m == "textDocument/didClose" && hasParams {
+                    let p = obj.at(obj.indexOf("params").unwrapOr(0))
+                    let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
+                    if uri.len() > 0 {
+                        let fp = uriToPath(uri.view())
+                        if removeOpenDoc(mut state, fp.view()) {
+                            state.overlayRevision += 1
+                        }
+                    }
+                } else if m == "workspace/didChangeWatchedFiles" && hasParams {
+                    let p = obj.at(obj.indexOf("params").unwrapOr(0))
+                    match p.asObject() {
+                        Some(po) => {
+                            match po.indexOf("changes") {
+                                Some(ci) => {
+                                    match po.at(ci).asArray() {
+                                        Some(arr) => {
+                                            for ei in 0..arr.len() {
+                                                match jsonTextField(arr.at(ei), "uri") {
+                                                    Some(u) => {
+                                                        let fp = uriToPath(u.view())
+                                                        invalidateSnapshotsForPath(mut state, fp.view())
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            state.overlayRevision += 1
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                } else if m == "textDocument/hover" && hasParams {
+                    handleHover(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/definition" && hasParams {
+                    handleDefinition(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/implementation" && hasParams {
+                    handleImplementation(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/references" && hasParams {
+                    handleReferences(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/documentSymbol" && hasParams {
+                    handleDocumentSymbol(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "workspace/symbol" && hasParams {
+                    handleWorkspaceSymbol(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/codeAction" && hasParams {
+                    handleCodeAction(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/completion" && hasParams {
+                    handleCompletion(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/signatureHelp" && hasParams {
+                    handleSignatureHelp(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/inlayHint" && hasParams {
+                    handleInlayHint(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/codeLens" && hasParams {
+                    handleCodeLens(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/formatting" && hasParams {
+                    handleFormatting(state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/prepareRename" && hasParams {
+                    handlePrepareRename(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if m == "textDocument/rename" && hasParams {
+                    handleRename(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+                } else if obj.indexOf("id").isSome() {
+                    sendNullResult(msg)
                 }
             }
-        } else if m == "textDocument/didSave" && hasParams {
-            let p = obj.at(obj.indexOf("params").unwrapOr(0))
-            let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
-            if uri.len() > 0 {
-                let fp = uriToPath(uri.view())
-                let _ = removeOpenDoc(mut state, fp.view())
-                state.overlayRevision += 1
-                publishDiagnosticsForFile(mut state, uri.view(), fp.view())
+            match move readerHandleOpt {
+                Some(h) => { let _ = h.join() }
+                None => {}
             }
-        } else if m == "textDocument/didClose" && hasParams {
-            let p = obj.at(obj.indexOf("params").unwrapOr(0))
-            let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
-            if uri.len() > 0 {
-                let fp = uriToPath(uri.view())
-                if removeOpenDoc(mut state, fp.view()) {
-                    state.overlayRevision += 1
-                }
-            }
-        } else if m == "textDocument/hover" && hasParams {
-            handleHover(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/definition" && hasParams {
-            handleDefinition(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/references" && hasParams {
-            handleReferences(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/documentSymbol" && hasParams {
-            handleDocumentSymbol(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/codeAction" && hasParams {
-            handleCodeAction(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/completion" && hasParams {
-            handleCompletion(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/inlayHint" && hasParams {
-            handleInlayHint(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if m == "textDocument/codeLens" && hasParams {
-            handleCodeLens(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
-        } else if obj.indexOf("id").isSome() {
-            sendNullResult(msg)
+            return exitCode
         }
+        None => return 1
     }
-    return 0
 }
