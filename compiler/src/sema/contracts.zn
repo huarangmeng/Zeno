@@ -13,14 +13,24 @@ use zeno.ast.{
     noNode,
     noStmt,
 }
+use zeno.diag.FileId
 use zeno.hir.{
+    HirBinaryOp,
+    HirExprKind,
+    HirModule,
+    HirPrimitiveKind,
+    HirTypeId,
+    HirTypeKind,
     LoadedModule,
     ModuleId,
     ResolvedPackage,
+    noHirExpr,
+    noHirFn,
+    noHirType,
 }
 use zeno.sema.annotations.hasAnnotationKind
-use zeno.verify.mirVcGen.verifyResolvedPackage
-use zeno.verify.vcIr.{ObligationKind, ProofStatus, obligationKindText}
+use zeno.verify.mirVcGen.{hirFnRequiresOnlyIdxLtSelfLen, verifyResolvedPackage}
+use zeno.verify.vcIr.{ObligationKind, ProofStatus, VerificationReport, obligationKindText}
 use zeno.sema.contractFacts.{
     ContractConsts,
     ContractFact,
@@ -973,7 +983,7 @@ pub fun moduleUsesFormalSpecSyntax(m: LoadedModule, rootPackage: Text) -> Bool {
     return false
 }
 
-fun packageUsesFormalSpecSyntax(package: ResolvedPackage) -> Bool {
+pub fun packageUsesFormalSpecSyntax(package: ResolvedPackage) -> Bool {
     for mi in 0..package.modules.len() {
         if moduleUsesFormalSpecSyntax(package.modules.at(mi), package.rootPackage.view()) {
             return true
@@ -982,19 +992,180 @@ fun packageUsesFormalSpecSyntax(package: ResolvedPackage) -> Bool {
     return false
 }
 
-pub fun checkContracts(mut state: SemaState, package: ResolvedPackage, skipFormalVcErrors: Bool) {
+copy struct VerifiedSpanSlot {
+    occupied: Bool
+    file: FileId
+    beginByte: USize
+    endByte: USize
+    allProved: Bool
+    kindMask: U8
+}
+
+fun verifiedSpanHash(file: FileId, beginByte: USize, endByte: USize) -> U64 {
+    var h = (file as U64) *% 0x9e3779b97f4a7c15
+    h = (h ^ (beginByte as U64)) *% 0xbf58476d1ce4e5b9
+    h = (h ^ (endByte as U64)) *% 0x94d049bb133111eb
+    return h ^ (h >> 31)
+}
+
+fun isUnsignedHirType(hir: HirModule, tyId: HirTypeId) -> Bool {
+    if tyId == noHirType || (tyId as USize) >= hir.types.len() {
+        return false
+    }
+    let ty = hir.types.at(tyId as USize)
+    if ty.kind != HirTypeKind.Primitive {
+        return false
+    }
+    match ty.primitive {
+        .U8 | .U16 | .U32 | .U64 | .USize => return true
+        _ => return false
+    }
+}
+
+/// Applies deterministically proved check eliminations from `report` onto newly lowered HIR expressions:
+/// - Bounds-checked calls whose ONLY `requires` is `idx < self.len()`: clears `expr.third` runtime check.
+/// - Unsigned subtraction whose `lhs >= rhs` underflow obligation is proved: sets `expr.mutableFlag = true` (`sub nuw`).
+/// - Unsigned division/remainder whose `rhs != 0` obligation is proved: sets `expr.mutableFlag = true` (no zero guard).
+/// Soundness: only eliminates when EVERY obligation at that exact source span has `ProofStatus.Proved`.
+pub fun applyVerifiedCheckEliminations(mut state: SemaState, report: VerificationReport) {
+    let obCount = report.obligations.len()
+    if obCount == 0 || state.hir.exprs.len() == 0 {
+        return
+    }
+    var cap: USize = 64
+    while cap < obCount * 4 {
+        cap = cap * 2
+    }
+    let mask = cap - 1
+    var table = Vec::<VerifiedSpanSlot>.withCapacity(cap)
+    for _ in 0..cap {
+        table.push(VerifiedSpanSlot {
+            occupied: false,
+            file: 0,
+            beginByte: 0,
+            endByte: 0,
+            allProved: true,
+            kindMask: 0,
+        })
+    }
+    var anyProvedElidable = false
+    for oi in 0..obCount {
+        let ob = report.obligations.at(oi)
+        let kBit: U8 = match ob.kind {
+            .BoundsCheck => 1
+            .ArithmeticOverflow => 2
+            .DivisionByZero => 4
+            _ => 0
+        }
+        let sp = ob.span
+        var slot = (verifiedSpanHash(sp.file, sp.begin.byte, sp.end.byte) as USize) & mask
+        while true {
+            let cur = table.at(slot)
+            if !cur.occupied {
+                let proved = ob.status == ProofStatus.Proved
+                if proved && kBit != 0 { anyProvedElidable = true }
+                let _ = table.replaceAt(slot, VerifiedSpanSlot {
+                    occupied: true,
+                    file: sp.file,
+                    beginByte: sp.begin.byte,
+                    endByte: sp.end.byte,
+                    allProved: proved,
+                    kindMask: kBit,
+                })
+                break
+            }
+            if cur.file == sp.file && cur.beginByte == sp.begin.byte && cur.endByte == sp.end.byte {
+                let nextAll = cur.allProved && (ob.status == ProofStatus.Proved)
+                let nextMask = cur.kindMask | kBit
+                if nextAll && nextMask != 0 { anyProvedElidable = true }
+                let _ = table.replaceAt(slot, VerifiedSpanSlot {
+                    occupied: true,
+                    file: sp.file,
+                    beginByte: sp.begin.byte,
+                    endByte: sp.end.byte,
+                    allProved: nextAll,
+                    kindMask: nextMask,
+                })
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    if !anyProvedElidable {
+        return
+    }
+    let fnCount = state.hir.functions.len()
+    var fnOnlyIdxLt = Vec::<Bool>.withCapacity(fnCount)
+    for fi in 0..fnCount {
+        fnOnlyIdxLt.push(hirFnRequiresOnlyIdxLtSelfLen(state.hir, state.hir.functions.at(fi)))
+    }
+    let baseExpr = state.hir.baseExprCount
+    let localExprCount = state.hir.exprs.len()
+    for ei in 0..localExprCount {
+        let he = state.hir.exprs.at(ei)
+        let isCallCheck = he.kind == HirExprKind.Call && he.third != noHirExpr
+        let isUnsignedSub = he.kind == HirExprKind.Binary && he.binaryOp == HirBinaryOp.Subtract &&
+            isUnsignedHirType(state.hir, he.typeId)
+        let isUnsignedDiv = he.kind == HirExprKind.Binary &&
+            (he.binaryOp == HirBinaryOp.Divide || he.binaryOp == HirBinaryOp.Remainder) &&
+            isUnsignedHirType(state.hir, he.typeId)
+        if !isCallCheck && !isUnsignedSub && !isUnsignedDiv {
+            continue
+        }
+        let eid = U32.truncate((baseExpr + ei) as U64)
+        let sp = state.hir.exprSpan(eid)
+        var slot = (verifiedSpanHash(sp.file, sp.begin.byte, sp.end.byte) as USize) & mask
+        while true {
+            let cur = table.at(slot)
+            if !cur.occupied {
+                break
+            }
+            if cur.file == sp.file && cur.beginByte == sp.begin.byte && cur.endByte == sp.end.byte {
+                if cur.allProved {
+                    if isCallCheck && (cur.kindMask & 1) != 0 &&
+                        he.fnId != noHirFn && (he.fnId as USize) < fnCount &&
+                        fnOnlyIdxLt.at(he.fnId as USize) {
+                        var updated = he
+                        updated.third = noHirExpr
+                        let _ = state.hir.exprs.replaceAt(ei, updated)
+                    } else if isUnsignedSub && (cur.kindMask & 2) != 0 {
+                        var updated = he
+                        updated.mutableFlag = true
+                        let _ = state.hir.exprs.replaceAt(ei, updated)
+                    } else if isUnsignedDiv && (cur.kindMask & 4) != 0 {
+                        var updated = he
+                        updated.mutableFlag = true
+                        let _ = state.hir.exprs.replaceAt(ei, updated)
+                    }
+                }
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+}
+
+pub fun checkContracts(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    skipFormalVcErrors: Bool,
+    move precomputedReport: Option<VerificationReport>,
+) {
     if skipFormalVcErrors {
         return
     }
     let runFormalVc = packageUsesFormalSpecSyntax(package)
     var vcProvedPostFns = Vec::<String>.withCapacity(0)
     if runFormalVc {
-        let report = verifyResolvedPackage(
-            package,
-            state.hir,
-            package.rootManifest.target.triple.view(),
-            "",
-        )
+        let report = match move precomputedReport {
+            Some(r) => move r
+            None => verifyResolvedPackage(
+                package,
+                state.hir,
+                package.rootManifest.target.triple.view(),
+                "",
+            )
+        }
         // Track functions whose Postcondition obligations were ALL proved by the deterministic VC solver.
         var fnNamesWithPost = Vec::<String>.withCapacity(8)
         var fnNamesAllProved = Vec::<Bool>.withCapacity(8)

@@ -13,10 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run_cmd(cmd, cwd=ROOT, check=False, timeout=120):
+def run_cmd(cmd, cwd=ROOT, check=False, timeout=180):
+    env = os.environ.copy()
+    env.setdefault("ZENO_DAEMON_NESTED", "1")
     res = subprocess.run(
         cmd,
         cwd=str(cwd),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -190,24 +193,158 @@ def test_context_and_check_audit_trust(compiler: str):
     print("  [ok] zeno context --function --json verification summary & zeno check --audit-trust")
 
 
-def test_stdlib_and_compiler_verify(compiler: str):
-    # Verify lib/zeno/core runs cleanly without crashes or refuted obligations.
-    core_res = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/core"), "--json"], check=True)
-    core_data = json.loads(core_res.stdout)
-    assert core_data["summary"]["refuted"] == 0
-    # Verify compiler/src/verify self-checks cleanly with ZERO trust entries!
+def test_interprocedural_ensures_instantiation(compiler: str, tmpdir: Path):
+    src = tmpdir / "interproc_ensures.zn"
+    src.write_text(
+        "use alloc.vec.Vec\n"
+        "\n"
+        "fun pickValidIndex(n: USize) -> USize\n"
+        "    requires n > 0\n"
+        "    ensures result < n\n"
+        "{\n"
+        "    return n - 1\n"
+        "}\n"
+        "\n"
+        "pub fun callerUsesCalleeEnsures(s: Slice<U64>) -> U64\n"
+        "    requires s.len() > 0\n"
+        "{\n"
+        "    let idx = pickValidIndex(s.len())\n"
+        "    return s.at(idx)\n"
+        "}\n"
+        "\n"
+        "pub fun callerUsesPushAndIsEmpty(mut v: Vec<U64>, x: U64) -> U64 {\n"
+        "    v.clear()\n"
+        "    v.push(x)\n"
+        "    let first = v.at(0)\n"
+        "    if !v.isEmpty() {\n"
+        "        return v.at(0) +% first\n"
+        "    }\n"
+        "    return first\n"
+        "}\n"
+        "\n"
+        "pub fun callerUsesShortCircuitAnd(s: Slice<U64>, i: USize) -> Bool {\n"
+        "    if i < s.len() && s.at(i) > 0 {\n"
+        "        return true\n"
+        "    }\n"
+        "    return false\n"
+        "}\n"
+    )
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    data = json.loads(res.stdout)
+    assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
+    assert data["summary"]["unknown"] == 0, f"expected all interprocedural checks proved: {data}"
+    assert data["summary"]["proved"] >= 5, f"expected >= 5 proved obligations, got {data['summary']}"
+    print("  [ok] interprocedural ensures instantiation, isEmpty contrapositive, and && short-circuit proofs")
+
+
+def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
+    src = tmpdir / "check_elim.zn"
+    src.write_text(
+        "use alloc.vec.Vec\n"
+        "\n"
+        "pub fun verifiedSafe(s: Slice<U64>, i: USize, a: U64, b: U64, d: U64) -> U64\n"
+        "    requires i < s.len()\n"
+        "    requires a >= b\n"
+        "    requires d > 0\n"
+        "{\n"
+        "    let elem = s.at(i)\n"
+        "    let diff = a - b\n"
+        "    let quot = a / d\n"
+        "    return elem +% diff +% quot\n"
+        "}\n"
+        "\n"
+        "pub fun unverifiedGuard(s: Slice<U64>, i: USize, a: U64, b: U64, d: U64) -> U64 {\n"
+        "    let elem = s.at(i)\n"
+        "    let diff = a - b\n"
+        "    let quot = a / d\n"
+        "    return elem +% diff +% quot\n"
+        "}\n"
+        "\n"
+        "pub fun main() {\n"
+        "    var v = Vec::<U64>.withCapacity(2)\n"
+        "    v.push(10)\n"
+        "    v.push(20)\n"
+        "    let s = v.view()\n"
+        "    let _ = verifiedSafe(s, 0, 10, 3, 2)\n"
+        "    let _ = unverifiedGuard(s, 1, 10, 3, 2)\n"
+        "}\n"
+    )
+    ir_out = tmpdir / "check_elim.ll"
+    run_cmd([compiler, "build", str(src), "--emit", "llvm-ir", "-o", str(ir_out)], check=True)
+    ir_text = ir_out.read_text()
+
+    def extract_fn_body(ir: str, needle: str) -> str:
+        for chunk in ir.split("\ndefine "):
+            first_line = chunk.split("\n", 1)[0]
+            if needle in first_line:
+                return chunk.split("\n}\n", 1)[0]
+        raise AssertionError(f"function containing {needle!r} not found in emitted LLVM IR")
+
+    verified_ir = extract_fn_body(ir_text, "verifiedSafe")
+    unverified_ir = extract_fn_body(ir_text, "unverifiedGuard")
+
+    # Verified function must have eliminated all 3 runtime panic guards:
+    assert "usub.with.overflow" not in verified_ir, f"expected usub overflow check elided:\n{verified_ir}"
+    assert "sub nuw i64" in verified_ir, f"expected unchecked `sub nuw i64`:\n{verified_ir}"
+    assert "arith.fail." not in verified_ir, f"expected division-by-zero guard elided:\n{verified_ir}"
+    assert "udiv i64" in verified_ir, f"expected direct `udiv i64`:\n{verified_ir}"
+    assert "panic" not in verified_ir.lower(), f"expected collection bounds panic elided:\n{verified_ir}"
+
+    # Unverified sibling must still retain its runtime safety checks:
+    assert "usub.with.overflow" in unverified_ir, f"unverified sub must keep overflow guard:\n{unverified_ir}"
+    assert "arith.fail." in unverified_ir, f"unverified div must keep zero guard:\n{unverified_ir}"
+    assert "panic" in unverified_ir.lower(), f"unverified at() must keep bounds panic:\n{unverified_ir}"
+    print("  [ok] proved bounds, unsigned-sub, and unsigned-div checks eliminated in LLVM IR")
+
+
+def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
+    # Gate 1: stdlib core / alloc / std must have 0 refuted obligations and meet proof floors.
+    core_json_1 = ""
+    for rel, min_proved in (
+        ("lib/zeno/core", 470),
+        ("lib/zeno/alloc", 185),
+        ("lib/zeno/std", 130),
+    ):
+        res = run_cmd([compiler, "verify", str(ROOT / rel), "--json"], check=True)
+        if rel == "lib/zeno/core":
+            core_json_1 = res.stdout
+        data = json.loads(res.stdout)
+        summary = data["summary"]
+        assert summary["refuted"] == 0, f"{rel} has refuted obligations: {summary}"
+        assert summary["proved"] >= min_proved, f"{rel} proof count regressed: {summary}"
+
+    # Gate 2: deterministic repeatability on lib/zeno/core & offline ledger check on proved pilots.
+    core_json_2 = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/core"), "--json"], check=True).stdout
+    assert core_json_1 == core_json_2, "verify output for lib/zeno/core was not deterministic across repeat runs"
+    pilots_ledger = tmpdir / "pilots_ledger.json"
+    pilots_target = ROOT / "tests/spec/compile-pass/formalVerificationPilots.zn"
+    run_cmd(
+        [compiler, "verify", str(pilots_target), "--solver=none", "--strict", f"--emit-ledger={pilots_ledger}"],
+        check=True,
+    )
+    chk = run_cmd(
+        [compiler, "verify", str(pilots_target), "--solver=none", f"--check-ledger={pilots_ledger}"],
+        check=True,
+    )
+    assert "ledger check: ok" in chk.stdout
+
+    # Gate 3: full compiler package must have 0 refuted, >= 6500 proved, and ZERO trust entries!
     comp_res = run_cmd(
-        [compiler, "verify", str(ROOT / "compiler"), "--filter", "zeno.verify", "--audit-trust", "--json"],
+        [compiler, "verify", str(ROOT / "compiler"), "--audit-trust", "--json"],
         check=True,
     )
     comp_data = json.loads(comp_res.stdout)
-    assert comp_data["summary"]["refuted"] == 0
-    assert comp_data["summary"]["proved"] >= 50
+    comp_summary = comp_data["summary"]
+    assert comp_summary["refuted"] == 0, f"compiler has refuted obligations: {comp_summary}"
+    assert comp_summary["proved"] >= 6500, f"compiler proof count regressed: {comp_summary}"
     non_extern_trust = [
         t for t in comp_data["trustLedger"] if t["kind"] in ("trust-block", "trust-assume")
     ]
     assert len(non_extern_trust) == 0, f"compiler/ must stay zero-trust, found: {non_extern_trust}"
-    print("  [ok] lib/zeno/core & compiler/src/verify self-verification + zero-trust audit")
+    print(
+        f"  [ok] stdlib & full compiler verify gates (core/alloc/std/compiler 0 refuted, "
+        f"compiler {comp_summary['proved']} proved, 0 trust, deterministic ledger)"
+    )
 
 
 def main():
@@ -224,11 +361,13 @@ def main():
         tmpdir = Path(tmp)
         test_deterministic_and_json_verify(compiler)
         test_binary_search_and_bitset_pilots(compiler)
+        test_interprocedural_ensures_instantiation(compiler, tmpdir)
+        test_llvm_ir_check_elimination(compiler, tmpdir)
         test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler, tmpdir)
         test_contract_clauses_and_fmt(compiler, tmpdir)
         test_preview_writes_and_trust_compatibility(compiler, tmpdir)
         test_context_and_check_audit_trust(compiler)
-        test_stdlib_and_compiler_verify(compiler)
+        test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")
     return 0
 

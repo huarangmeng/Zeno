@@ -16,9 +16,9 @@ use zeno.ast.{
 }
 use zeno.diag.{FileId, Span}
 use zeno.hir.{
-    HirAccessMode, HirAnnotationKind, HirDeclKind, HirExprKind, HirFnId, HirFunction, HirModule,
-    HirPrimitiveKind, HirTrustLevel, HirTypeId, HirTypeKind, ModuleId, ResolvedPackage,
-    noHirFn, noHirType,
+    HirAccessMode, HirAnnotationKind, HirDeclId, HirDeclKind, HirExprKind, HirFnId, HirFunction,
+    HirModule, HirPrimitiveKind, HirStmtKind, HirTrustLevel, HirTypeId, HirTypeKind, ModuleId,
+    ResolvedPackage, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirType,
 }
 use zeno.manifest.zeroSpan
 use zeno.sema.annotations.{hasAnnotationKind, renderContractExpr}
@@ -48,9 +48,23 @@ struct WriteRule {
 copy struct ResolvedCallInfo {
     beginByte: USize
     endByte: USize
+    fnId: HirFnId
     isReadOnlyReceiver: Bool
     preservesSelfLen: Bool
     requiresIdxLtLen: Bool
+    returnWidth: VcIntWidth
+}
+
+struct HirFnSummary {
+    ownerDeclId: HirDeclId
+    paramNames: Vec<String>
+    ensuresClauses: Vec<String>
+}
+
+struct GetterFieldMapping {
+    ownerDeclId: HirDeclId
+    methodName: String
+    fieldName: String
     returnWidth: VcIntWidth
 }
 
@@ -61,6 +75,9 @@ struct ResolvedEnumInit {
 }
 
 struct HirMethodTable {
+    fnNames: Vec<String>
+    fnSummaries: Vec<HirFnSummary>
+    getterFields: Vec<GetterFieldMapping>
     readOnlyNames: Vec<String>
     lenPreservingNames: Vec<String>
     idxLtLenNames: Vec<String>
@@ -156,6 +173,7 @@ fun vcWidthForAstType(ast: AstArena, tyId: TypeId) -> VcIntWidth {
                 if nm == "I64" { return .I64 }
                 if nm == "ISize" { return .ISize }
                 if nm == "Int" { return .MathInt }
+                if nm == "F32" || nm == "F64" { return .Opaque }
             }
         }
         _ => {}
@@ -701,8 +719,122 @@ fun hirFnRequiresIdxLtSelfLen(hir: HirModule, hf: HirFunction) -> Bool {
     return false
 }
 
+/// Returns `true` iff `hf`'s ONLY `requires` precondition is `<param1> < self.len()` (or `.length`),
+/// so a verified `BoundsCheck` obligation completely covers its runtime precondition check.
+pub fun hirFnRequiresOnlyIdxLtSelfLen(hir: HirModule, hf: HirFunction) -> Bool {
+    if hf.params.len() != 2 || !hf.params.at(0).isSelf {
+        return false
+    }
+    let idxParam = hf.params.at(1)
+    if !isIntegerWidth(vcWidthForHirType(hir, idxParam.typeId)) {
+        return false
+    }
+    var pat1 = String.from(idxParam.name.view())
+    pat1.push("<self.len()")
+    var pat2 = String.from(idxParam.name.view())
+    pat2.push("<self.length")
+    var reqCount: USize = 0
+    var matched = false
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind != HirAnnotationKind.Requires { continue }
+        for k in 0..ann.arguments.len() {
+            let compact = stripWs(ann.arguments.at(k).view())
+            if compact.len() == 0 { continue }
+            reqCount += 1
+            if reqCount > 1 || compact.view().contains("&&") || compact.view().contains("||") {
+                return false
+            }
+            if compact.view() == pat1.view() || compact.view() == pat2.view() {
+                matched = true
+            }
+        }
+    }
+    return reqCount == 1 && matched
+}
+
+fun hirOwnerDeclIdOfType(hir: HirModule, tyIdInit: HirTypeId) -> HirDeclId {
+    var tyId = tyIdInit
+    var hops: USize = 0
+    while tyId != noHirType && (tyId as USize) < hir.types.len() && hops < 8 {
+        let ty = hir.types.at(tyId as USize)
+        if ty.declId != noHirDecl {
+            return ty.declId
+        }
+        if ty.innerType != noHirType && ty.innerType != tyId {
+            tyId = ty.innerType
+            hops += 1
+        } else {
+            break
+        }
+    }
+    return noHirDecl
+}
+
+fun hirGetterFieldName(hir: HirModule, hf: HirFunction) -> String {
+    if hf.params.len() != 1 || !hf.params.at(0).isSelf || !hirFnReceiverIsReadOnly(hf) || hf.name.len() == 0 {
+        return String.empty()
+    }
+    // 1) Check `ensures result == self.<field>` (works even across compiled packages without bodies).
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind != HirAnnotationKind.Ensures { continue }
+        for k in 0..ann.arguments.len() {
+            let compact = stripWs(ann.arguments.at(k).view())
+            let body: Text = if compact.view().startsWith("true==>") {
+                compact.view().dropFirst(7)
+            } else {
+                compact.view()
+            }
+            if body.startsWith("result==self.") && body.len() > 13 {
+                let tail = body.dropFirst(13)
+                var simple = true
+                for ci in 0..tail.len() {
+                    if !ensIsIdentCont(tail.byteAt(ci)) {
+                        simple = false
+                        break
+                    }
+                }
+                if simple { return String.from(tail) }
+            }
+        }
+    }
+    // 2) Check single-statement HIR body `return self.<field>`.
+    if hf.hasBody && hf.bodyId != noHirBody && hir.bodyStmtCount(hf.bodyId) == 1 {
+        let st = hir.bodyStmtAt(hf.bodyId, 0)
+        if st.kind == HirStmtKind.Expr && st.expr != noHirExpr {
+            let retExpr = hir.expr(st.expr)
+            if retExpr.kind == HirExprKind.Return && retExpr.lhs != noHirExpr {
+                let valExpr = hir.expr(retExpr.lhs)
+                if valExpr.kind == HirExprKind.Field && valExpr.lhs != noHirExpr {
+                    let objExpr = hir.expr(valExpr.lhs)
+                    if objExpr.kind == HirExprKind.Local && objExpr.localId == 0 {
+                        let fName = hir.resolveSymbol(valExpr.nameId)
+                        if fName.len() > 0 {
+                            return String.from(fName)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return String.empty()
+}
+
+fun stripMonoSuffix(raw: Text) -> Text {
+    for i in 0..raw.len() {
+        if raw.byteAt(i) == b'$' {
+            return raw.slice(0, i)
+        }
+    }
+    return raw
+}
+
 fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
     let fnCount = hir.functions.len()
+    var fnNames = Vec::<String>.withCapacity(fnCount)
+    var fnSummaries = Vec::<HirFnSummary>.withCapacity(fnCount)
+    var getterFields = Vec::<GetterFieldMapping>.withCapacity(16)
     var fnReadOnly = Vec::<Bool>.withCapacity(fnCount)
     var fnPreservesLen = Vec::<Bool>.withCapacity(fnCount)
     var fnRequiresIdxLt = Vec::<Bool>.withCapacity(fnCount)
@@ -721,17 +853,73 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
 
     for fi in 0..fnCount {
         let hf = hir.functions.at(fi)
+        let baseName = stripMonoSuffix(hf.name.view())
+        fnNames.push(String.from(baseName))
+        var ensuresClauses = Vec::<String>.withCapacity(0)
+        for ai in 0..hf.annotations.len() {
+            let ann = hf.annotations.at(ai)
+            if ann.kind == HirAnnotationKind.Ensures {
+                for k in 0..ann.arguments.len() {
+                    let argTxt = ann.arguments.at(k).view()
+                    if argTxt.len() > 0 {
+                        ensuresClauses.push(String.from(argTxt))
+                    }
+                }
+            }
+        }
+        var pNames = Vec::<String>.withCapacity(if ensuresClauses.len() > 0 { hf.params.len() } else { 0 })
+        if ensuresClauses.len() > 0 {
+            for pi in 0..hf.params.len() {
+                let p = hf.params.at(pi)
+                if p.isSelf {
+                    pNames.push(String.from("self"))
+                } else {
+                    pNames.push(String.from(p.name.view()))
+                }
+            }
+        }
+        let ownerDeclId: HirDeclId = if hf.params.len() > 0 && hf.params.at(0).isSelf {
+            hirOwnerDeclIdOfType(hir, hf.params.at(0).typeId)
+        } else {
+            noHirDecl
+        }
+        fnSummaries.push(HirFnSummary {
+            ownerDeclId: ownerDeclId,
+            paramNames: move pNames,
+            ensuresClauses: move ensuresClauses,
+        })
         let ro = hirFnReceiverIsReadOnly(hf)
         let pl = hirFnPreservesSelfLen(hf)
         let il = hirFnRequiresIdxLtSelfLen(hir, hf)
         let rw = vcWidthForHirType(hir, hf.returnType)
+        if ownerDeclId != noHirDecl && baseName.len() > 0 {
+            let gf = hirGetterFieldName(hir, hf)
+            if gf.len() > 0 {
+                var dup = false
+                for gi in 0..getterFields.len() {
+                    let existing = getterFields.at(gi)
+                    if existing.ownerDeclId == ownerDeclId && existing.methodName.view() == baseName {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    getterFields.push(GetterFieldMapping {
+                        ownerDeclId: ownerDeclId,
+                        methodName: String.from(baseName),
+                        fieldName: move gf,
+                        returnWidth: rw,
+                    })
+                }
+            }
+        }
         fnReadOnly.push(ro)
         fnPreservesLen.push(pl)
         fnRequiresIdxLt.push(il)
         fnRetWidths.push(rw)
 
-        if hf.params.len() > 0 && hf.params.at(0).isSelf && hf.name.len() > 0 {
-            let mName = hf.name.view()
+        if hf.params.len() > 0 && hf.params.at(0).isSelf && baseName.len() > 0 {
+            let mName = baseName
             var idx: USize = 18446744073709551615
             for si in 0..seenMethodNames.len() {
                 if seenMethodNames.at(si).view() == mName {
@@ -810,6 +998,7 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
             calls.push(ResolvedCallInfo {
                 beginByte: sp.begin.byte,
                 endByte: sp.end.byte,
+                fnId: he.fnId,
                 isReadOnlyReceiver: fnReadOnly.at(fi),
                 preservesSelfLen: fnPreservesLen.at(fi),
                 requiresIdxLtLen: fnRequiresIdxLt.at(fi),
@@ -831,6 +1020,9 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
     }
 
     return HirMethodTable {
+        fnNames: move fnNames,
+        fnSummaries: move fnSummaries,
+        getterFields: move getterFields,
         readOnlyNames: move readOnlyNames,
         lenPreservingNames: move lenPreservingNames,
         idxLtLenNames: move idxLtLenNames,
@@ -874,39 +1066,51 @@ fun lookupResolvedEnumInit(env: FnVerifyEnv, sp: Span) -> Option<Text> {
     return None
 }
 
-fun lookupResolvedCall(env: FnVerifyEnv, sp: Span) -> Option<ResolvedCallInfo> {
-    for i in 0..env.resolvedCalls.len() {
+fun lookupResolvedCall(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, expectedName: Text) -> Option<ResolvedCallInfo> {
+    var fallback: Option<ResolvedCallInfo> = None
+    var i = env.resolvedCalls.len()
+    while i > 0 {
+        i -= 1
         let rc = env.resolvedCalls.at(i)
         if rc.beginByte == sp.begin.byte && rc.endByte == sp.end.byte {
-            return Some(rc)
+            if expectedName.len() == 0 {
+                return Some(rc)
+            }
+            if rc.fnId != noHirFn && (rc.fnId as USize) < hirTable.fnNames.len() &&
+                hirTable.fnNames.at(rc.fnId as USize).view() == expectedName {
+                return Some(rc)
+            }
+            if fallback.isNone() {
+                fallback = Some(rc)
+            }
         }
     }
-    return None
+    return fallback
 }
 
 fun callReceiverIsReadOnly(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> Bool {
-    match lookupResolvedCall(env, sp) {
+    match lookupResolvedCall(env, hirTable, sp, mName) {
         Some(rc) => return rc.isReadOnlyReceiver
         None => return listHasName(hirTable.readOnlyNames, mName)
     }
 }
 
 fun callPreservesSelfLen(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> Bool {
-    match lookupResolvedCall(env, sp) {
+    match lookupResolvedCall(env, hirTable, sp, mName) {
         Some(rc) => return rc.preservesSelfLen
         None => return listHasName(hirTable.lenPreservingNames, mName)
     }
 }
 
 fun callRequiresIdxLtSelfLen(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> Bool {
-    match lookupResolvedCall(env, sp) {
+    match lookupResolvedCall(env, hirTable, sp, mName) {
         Some(rc) => return rc.requiresIdxLtLen
         None => return listHasName(hirTable.idxLtLenNames, mName)
     }
 }
 
 fun callReturnWidth(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> VcIntWidth {
-    match lookupResolvedCall(env, sp) {
+    match lookupResolvedCall(env, hirTable, sp, leafSegment(mName)) {
         Some(rc) => {
             if isIntegerWidth(rc.returnWidth) { return rc.returnWidth }
             return .MathInt
@@ -1250,6 +1454,714 @@ fun blockContainsBreak(ast: AstArena, blockId: BlockId, depth: USize) -> Bool {
     return false
 }
 
+fun ensSkipWs(s: Text, posInit: USize) -> USize {
+    var pos = posInit
+    while pos < s.len() {
+        let b = s.byteAt(pos)
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    return pos
+}
+
+fun ensIsIdentStart(b: U8) -> Bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fun ensIsIdentCont(b: U8) -> Bool {
+    return ensIsIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+fun ensStartsAt(s: Text, pos: USize, tok: Text) -> Bool {
+    if pos + tok.len() > s.len() { return false }
+    for i in 0..tok.len() {
+        if s.byteAt(pos + i) != tok.byteAt(i) { return false }
+    }
+    return true
+}
+
+fun ensMethodReturnWidth(hirTable: HirMethodTable, mName: Text) -> VcIntWidth {
+    for i in 0..hirTable.retWidthNames.len() {
+        if hirTable.retWidthNames.at(i).view() == mName {
+            return hirTable.retWidths.at(i)
+        }
+    }
+    return .MathInt
+}
+
+fun ensParsePrimaryTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    pos = ensSkipWs(s, pos)
+    if pos >= s.len() { return noVcTerm }
+    let ch = s.byteAt(pos)
+    if ch == b'(' {
+        pos += 1
+        let inner = ensParseAddTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        pos = ensSkipWs(s, pos)
+        if inner == noVcTerm || pos >= s.len() || s.byteAt(pos) != b')' {
+            return noVcTerm
+        }
+        pos += 1
+        return ensParsePostfixTerm(s, mut pos, inner, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    }
+    if ch >= b'0' && ch <= b'9' {
+        let start = pos
+        while pos < s.len() {
+            let b = s.byteAt(pos)
+            if (b >= b'0' && b <= b'9') || b == b'_' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        match parseIntLiteralText(s.slice(start, pos)) {
+            Some(v) => return vc.addConstInt(v, .MathInt)
+            None => return noVcTerm
+        }
+    }
+    if ensIsIdentStart(ch) {
+        let start = pos
+        while pos < s.len() && ensIsIdentCont(s.byteAt(pos)) {
+            pos += 1
+        }
+        let ident = s.slice(start, pos)
+        if ident == "true" { return vc.addConstBool(true) }
+        if ident == "false" { return vc.addConstBool(false) }
+        if ident == "old" {
+            let p2 = ensSkipWs(s, pos)
+            if p2 < s.len() && s.byteAt(p2) == b'(' {
+                pos = p2 + 1
+                let inner = ensParseAddTerm(s, mut pos, hirTable, postB, preB, true, resultTerm, mut vc, depth + 1)
+                pos = ensSkipWs(s, pos)
+                if inner == noVcTerm || pos >= s.len() || s.byteAt(pos) != b')' {
+                    return noVcTerm
+                }
+                pos += 1
+                return ensParsePostfixTerm(s, mut pos, inner, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+            }
+        }
+        var baseTerm = noVcTerm
+        if ident == "result" {
+            if resultTerm == noVcTerm { return noVcTerm }
+            baseTerm = resultTerm
+        } else {
+            let active = if useOld { preB } else { postB }
+            match lookupBinding(active, ident) {
+                Some(b) => { baseTerm = b.termId }
+                None => return noVcTerm
+            }
+        }
+        return ensParsePostfixTerm(s, mut pos, baseTerm, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    }
+    return noVcTerm
+}
+
+fun ensParsePostfixTerm(
+    s: Text,
+    mut pos: USize,
+    baseInit: VcTermId,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    var base = baseInit
+    if depth > 24 || base == noVcTerm { return noVcTerm }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if p >= s.len() || s.byteAt(p) != b'.' {
+            break
+        }
+        if p + 1 < s.len() && s.byteAt(p + 1) == b'.' {
+            break
+        }
+        pos = ensSkipWs(s, p + 1)
+        if pos >= s.len() || !ensIsIdentStart(s.byteAt(pos)) {
+            return noVcTerm
+        }
+        let mStart = pos
+        while pos < s.len() && ensIsIdentCont(s.byteAt(pos)) {
+            pos += 1
+        }
+        let member = s.slice(mStart, pos)
+        let p2 = ensSkipWs(s, pos)
+        if p2 < s.len() && s.byteAt(p2) == b'(' {
+            pos = ensSkipWs(s, p2 + 1)
+            var mArgs = Vec::<VcTermId>.withCapacity(2)
+            mArgs.push(base)
+            if pos < s.len() && s.byteAt(pos) != b')' {
+                while true {
+                    let argT = ensParseAddTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+                    if argT == noVcTerm { return noVcTerm }
+                    mArgs.push(argT)
+                    pos = ensSkipWs(s, pos)
+                    if pos < s.len() && s.byteAt(pos) == b',' {
+                        pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            pos = ensSkipWs(s, pos)
+            if pos >= s.len() || s.byteAt(pos) != b')' {
+                return noVcTerm
+            }
+            pos += 1
+            var callName = String.from(".")
+            callName.push(member)
+            let rw = ensMethodReturnWidth(hirTable, member)
+            base = vc.addCall(callName.view(), move mArgs, rw)
+        } else {
+            base = vc.addField(base, member, .MathInt)
+        }
+    }
+    return base
+}
+
+fun ensParseUnaryTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    pos = ensSkipWs(s, pos)
+    if pos < s.len() && s.byteAt(pos) == b'-' {
+        pos += 1
+        let sub = ensParseUnaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        if sub == noVcTerm { return noVcTerm }
+        return vc.addUnary(.Neg, sub, .MathInt)
+    }
+    return ensParsePrimaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+}
+
+fun ensParseMulTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    var lhs = ensParseUnaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    if lhs == noVcTerm { return noVcTerm }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if p >= s.len() { break }
+        let ch = s.byteAt(p)
+        var kind = VcTermKind.Mul
+        var matched = false
+        if ch == b'*' {
+            matched = true
+            kind = .Mul
+            pos = p + 1
+            if pos < s.len() && s.byteAt(pos) == b'%' { pos += 1 }
+        } else if ch == b'/' {
+            matched = true
+            kind = .Div
+            pos = p + 1
+        } else if ch == b'%' {
+            matched = true
+            kind = .Mod
+            pos = p + 1
+        }
+        if !matched { break }
+        let rhs = ensParseUnaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        if rhs == noVcTerm { return noVcTerm }
+        lhs = vc.addBinary(kind, lhs, rhs, .MathInt)
+    }
+    return lhs
+}
+
+fun ensParseAddTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    var lhs = ensParseMulTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    if lhs == noVcTerm { return noVcTerm }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if p >= s.len() { break }
+        let ch = s.byteAt(p)
+        var kind = VcTermKind.Add
+        var matched = false
+        if ch == b'+' {
+            matched = true
+            kind = .Add
+            pos = p + 1
+            if pos < s.len() && s.byteAt(pos) == b'%' { pos += 1 }
+        } else if ch == b'-' {
+            matched = true
+            kind = .Sub
+            pos = p + 1
+            if pos < s.len() && s.byteAt(pos) == b'%' { pos += 1 }
+        }
+        if !matched { break }
+        let rhs = ensParseMulTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        if rhs == noVcTerm { return noVcTerm }
+        lhs = vc.addBinary(kind, lhs, rhs, .MathInt)
+    }
+    return lhs
+}
+
+fun ensParseAtomProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    pos = ensSkipWs(s, pos)
+    if pos >= s.len() { return noVcProp }
+    if s.byteAt(pos) == b'(' {
+        let saved = pos
+        pos += 1
+        let inner = ensParseIffProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+        pos = ensSkipWs(s, pos)
+        if inner != noVcProp && pos < s.len() && s.byteAt(pos) == b')' {
+            let afterParen = ensSkipWs(s, pos + 1)
+            let followedByArith = afterParen < s.len() && (
+                s.byteAt(afterParen) == b'+' || s.byteAt(afterParen) == b'-' ||
+                s.byteAt(afterParen) == b'*' || s.byteAt(afterParen) == b'/' ||
+                s.byteAt(afterParen) == b'%' || s.byteAt(afterParen) == b'<' ||
+                s.byteAt(afterParen) == b'>' || s.byteAt(afterParen) == b'=' ||
+                s.byteAt(afterParen) == b'!'
+            )
+            if !followedByArith {
+                pos += 1
+                return inner
+            }
+        }
+        pos = saved
+    }
+    if ensStartsAt(s, pos, "true") && (pos + 4 >= s.len() || !ensIsIdentCont(s.byteAt(pos + 4))) {
+        let afterTrue = ensSkipWs(s, pos + 4)
+        if afterTrue >= s.len() || (!ensStartsAt(s, afterTrue, "==") && !ensStartsAt(s, afterTrue, "!=")) {
+            pos += 4
+            return vc.addBoolProp(true)
+        }
+    }
+    if ensStartsAt(s, pos, "false") && (pos + 5 >= s.len() || !ensIsIdentCont(s.byteAt(pos + 5))) {
+        let afterFalse = ensSkipWs(s, pos + 5)
+        if afterFalse >= s.len() || (!ensStartsAt(s, afterFalse, "==") && !ensStartsAt(s, afterFalse, "!=")) {
+            pos += 5
+            return vc.addBoolProp(false)
+        }
+    }
+    let lhs = ensParseAddTerm(s, mut pos, hirTable, postB, preB, false, resultTerm, mut vc, depth + 1)
+    if lhs == noVcTerm { return noVcProp }
+    pos = ensSkipWs(s, pos)
+    // Variant pattern test: `<term> is [Prefix.]Variant[(...)]`
+    if ensStartsAt(s, pos, "is") && (pos + 2 < s.len() && !ensIsIdentCont(s.byteAt(pos + 2))) {
+        pos = ensSkipWs(s, pos + 2)
+        if pos < s.len() && s.byteAt(pos) == b'.' { pos += 1 }
+        let vStart = pos
+        while pos < s.len() && (ensIsIdentCont(s.byteAt(pos)) || s.byteAt(pos) == b'.') {
+            pos += 1
+        }
+        let rawVar = s.slice(vStart, pos)
+        if rawVar.len() == 0 { return noVcProp }
+        let leafVar = leafSegment(rawVar)
+        pos = ensSkipWs(s, pos)
+        if pos < s.len() && s.byteAt(pos) == b'(' {
+            var pDepth: USize = 1
+            pos += 1
+            while pos < s.len() && pDepth > 0 {
+                let c = s.byteAt(pos)
+                if c == b'(' { pDepth += 1 }
+                else if c == b')' { pDepth -= 1 }
+                pos += 1
+            }
+            if pDepth != 0 { return noVcProp }
+        }
+        return vc.addIsVariant(lhs, leafVar)
+    }
+    // Comparison operators: ==, !=, <=, >=, <, > (being careful not to eat `<==>` or `==>`)
+    var hasCmp = false
+    var cmpOp = VcCmpOp.Eq
+    if ensStartsAt(s, pos, "==") && !ensStartsAt(s, pos, "==>") {
+        hasCmp = true
+        cmpOp = .Eq
+        pos += 2
+    } else if ensStartsAt(s, pos, "!=") {
+        hasCmp = true
+        cmpOp = .Ne
+        pos += 2
+    } else if ensStartsAt(s, pos, "<=") && !ensStartsAt(s, pos, "<==>") {
+        hasCmp = true
+        cmpOp = .Le
+        pos += 2
+    } else if ensStartsAt(s, pos, ">=") {
+        hasCmp = true
+        cmpOp = .Ge
+        pos += 2
+    } else if pos < s.len() && s.byteAt(pos) == b'<' && !ensStartsAt(s, pos, "<==>") {
+        hasCmp = true
+        cmpOp = .Lt
+        pos += 1
+    } else if pos < s.len() && s.byteAt(pos) == b'>' {
+        hasCmp = true
+        cmpOp = .Gt
+        pos += 1
+    }
+    if hasCmp {
+        let rhs = ensParseAddTerm(s, mut pos, hirTable, postB, preB, false, resultTerm, mut vc, depth + 1)
+        if rhs == noVcTerm { return noVcProp }
+        return vc.addCmp(cmpOp, lhs, rhs)
+    }
+    return vc.addPred(lhs)
+}
+
+fun ensParseNotProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    pos = ensSkipWs(s, pos)
+    if pos < s.len() && s.byteAt(pos) == b'!' && !ensStartsAt(s, pos, "!=") {
+        pos += 1
+        let sub = ensParseNotProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+        if sub == noVcProp { return noVcProp }
+        return vc.addNot(sub)
+    }
+    return ensParseAtomProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+}
+
+fun ensParseAndProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    var lhs = ensParseNotProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if !ensStartsAt(s, p, "&&") { break }
+        pos = p + 2
+        let rhs = ensParseNotProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        lhs = vc.addPropBin(.And, lhs, rhs)
+    }
+    return lhs
+}
+
+fun ensParseOrProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    var lhs = ensParseAndProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if !ensStartsAt(s, p, "||") { break }
+        pos = p + 2
+        let rhs = ensParseAndProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        lhs = vc.addPropBin(.Or, lhs, rhs)
+    }
+    return lhs
+}
+
+fun ensParseImpliesProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    let lhs = ensParseOrProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    let p = ensSkipWs(s, pos)
+    if ensStartsAt(s, p, "==>") {
+        pos = p + 3
+        let rhs = ensParseImpliesProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        if vc.props.at(lhs as USize).kind == .BoolConst && vc.props.at(lhs as USize).boolVal {
+            return rhs
+        }
+        return vc.addPropBin(.Implies, lhs, rhs)
+    }
+    return lhs
+}
+
+fun ensParseIffProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    let lhs = ensParseImpliesProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    let p = ensSkipWs(s, pos)
+    if ensStartsAt(s, p, "<==>") {
+        pos = p + 4
+        let rhs = ensParseIffProp(s, mut pos, hirTable, postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        return vc.addPropBin(.Iff, lhs, rhs)
+    }
+    return lhs
+}
+
+fun parseEnsuresClauseToVcProp(
+    clause: Text,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+) -> VcPropId {
+    var pos: USize = 0
+    let prop = ensParseIffProp(clause, mut pos, hirTable, postB, preB, resultTerm, mut vc, 0)
+    if prop == noVcProp { return noVcProp }
+    pos = ensSkipWs(clause, pos)
+    if pos != clause.len() { return noVcProp }
+    return prop
+}
+
+fun injectCallEnsures(
+    ast: AstArena,
+    callNodeInit: NodeId,
+    resultTerm: VcTermId,
+    preBindings: Vec<VarBinding>,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    mut state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut arena: VcArena,
+) {
+    var callNodeId = callNodeInit
+    while callNodeId != noNode && callNodeId < ast.exprs.len() {
+        match ast.exprs.at(callNodeId).kind {
+            .Paren(p) => { callNodeId = p.operand }
+            .Access(a) => { callNodeId = a.place }
+            _ => break
+        }
+    }
+    if callNodeId == noNode || callNodeId >= ast.exprs.len() { return }
+    let expr = ast.exprs.at(callNodeId)
+    match expr.kind {
+        .Call(call) => {
+            let renderedCallee = renderContractExpr(ast, call.callee)
+            let expectedCallee = leafSegment(renderedCallee.view())
+            let rcOpt = lookupResolvedCall(env, hirTable, expr.span, expectedCallee)
+            match rcOpt {
+                None => return
+                Some(rc) => {
+                    if rc.fnId == noHirFn || (rc.fnId as USize) >= hirTable.fnSummaries.len() { return }
+                    let summary = hirTable.fnSummaries.at(rc.fnId as USize)
+                    if summary.ensuresClauses.len() == 0 { return }
+                    var preB = Vec::<VarBinding>.withCapacity(summary.paramNames.len())
+                    var postB = Vec::<VarBinding>.withCapacity(summary.paramNames.len())
+                    var argOffset: USize = 0
+                    var preRecvTerm = noVcTerm
+                    var postRecvTerm = noVcTerm
+                    if summary.paramNames.len() > 0 && summary.paramNames.at(0).view() == "self" {
+                        if call.callee != noNode && call.callee < ast.exprs.len() {
+                            match ast.exprs.at(call.callee).kind {
+                                .Field(f) => {
+                                    let preRecv = lowerExprToVcTerm(
+                                        ast, f.object, env, hirTable, preBindings, entryBindings, noVcTerm, mut arena, 0,
+                                    )
+                                    let postRecv = lowerExprToVcTerm(
+                                        ast, f.object, env, hirTable, state.bindings, entryBindings, noVcTerm, mut arena, 0,
+                                    )
+                                    preRecvTerm = preRecv
+                                    postRecvTerm = postRecv
+                                    if preRecv != noVcTerm {
+                                        updateBindingTerm(mut preB, "self", 0, preRecv, arena.term(preRecv).width)
+                                    }
+                                    if postRecv != noVcTerm {
+                                        updateBindingTerm(mut postB, "self", 0, postRecv, arena.term(postRecv).width)
+                                    }
+                                    argOffset = 1
+                                }
+                                _ => return
+                            }
+                        } else {
+                            return
+                        }
+                    }
+                    for ai in 0..call.arguments.len() {
+                        let pi = argOffset + ai
+                        if pi >= summary.paramNames.len() { break }
+                        let pName = summary.paramNames.at(pi).view()
+                        let argNode = call.arguments.at(ai)
+                        let preArg = lowerExprToVcTerm(
+                            ast, argNode, env, hirTable, preBindings, entryBindings, noVcTerm, mut arena, 0,
+                        )
+                        let postArg = lowerExprToVcTerm(
+                            ast, argNode, env, hirTable, state.bindings, entryBindings, noVcTerm, mut arena, 0,
+                        )
+                        if preArg != noVcTerm {
+                            updateBindingTerm(mut preB, pName, 0, preArg, arena.term(preArg).width)
+                        }
+                        if postArg != noVcTerm {
+                            updateBindingTerm(mut postB, pName, 0, postArg, arena.term(postArg).width)
+                        }
+                    }
+                    var injectedAny = false
+                    for ci in 0..summary.ensuresClauses.len() {
+                        let prop = parseEnsuresClauseToVcProp(
+                            summary.ensuresClauses.at(ci).view(),
+                            hirTable,
+                            postB,
+                            preB,
+                            resultTerm,
+                            mut arena,
+                        )
+                        if prop != noVcProp {
+                            state.assumptions.push(prop)
+                            injectedAny = true
+                        }
+                    }
+                    // Bridge HIR-derived zero-arg getters (e.g. `self.len() == self.length`) whenever
+                    // an injected `ensures` clause references the backing field on `self`.
+                    if injectedAny && summary.ownerDeclId != noHirDecl {
+                        for gi in 0..hirTable.getterFields.len() {
+                            let gm = hirTable.getterFields.at(gi)
+                            if gm.ownerDeclId != summary.ownerDeclId { continue }
+                            var fieldRef = String.from("self.")
+                            fieldRef.push(gm.fieldName.view())
+                            var mentioned = false
+                            for ci in 0..summary.ensuresClauses.len() {
+                                if summary.ensuresClauses.at(ci).view().contains(fieldRef.view()) {
+                                    mentioned = true
+                                    break
+                                }
+                            }
+                            if !mentioned { continue }
+                            var callNm = String.from(".")
+                            callNm.push(gm.methodName.view())
+                            if preRecvTerm != noVcTerm {
+                                var pArgs = Vec::<VcTermId>.withCapacity(1)
+                                pArgs.push(preRecvTerm)
+                                let gPre = arena.addCall(callNm.view(), move pArgs, gm.returnWidth)
+                                let fPre = arena.addField(preRecvTerm, gm.fieldName.view(), gm.returnWidth)
+                                state.assumptions.push(arena.addCmp(.Eq, gPre, fPre))
+                            }
+                            if postRecvTerm != noVcTerm && postRecvTerm != preRecvTerm {
+                                var qArgs = Vec::<VcTermId>.withCapacity(1)
+                                qArgs.push(postRecvTerm)
+                                let gPost = arena.addCall(callNm.view(), move qArgs, gm.returnWidth)
+                                let fPost = arena.addField(postRecvTerm, gm.fieldName.view(), gm.returnWidth)
+                                state.assumptions.push(arena.addCmp(.Eq, gPost, fPost))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fun injectReadOnlyCallsEnsuresInExpr(
+    ast: AstArena,
+    nodeId: NodeId,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    mut state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut arena: VcArena,
+    depth: USize,
+) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 16 { return }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Paren(p) => injectReadOnlyCallsEnsuresInExpr(ast, p.operand, env, hirTable, mut state, entryBindings, mut arena, depth + 1)
+        .Unary(u) => injectReadOnlyCallsEnsuresInExpr(ast, u.operand, env, hirTable, mut state, entryBindings, mut arena, depth + 1)
+        .Binary(b) => {
+            injectReadOnlyCallsEnsuresInExpr(ast, b.left, env, hirTable, mut state, entryBindings, mut arena, depth + 1)
+            injectReadOnlyCallsEnsuresInExpr(ast, b.right, env, hirTable, mut state, entryBindings, mut arena, depth + 1)
+        }
+        .Call(call) => {
+            var isReadOnly = true
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Field(f) => {
+                        isReadOnly = callReceiverIsReadOnly(env, hirTable, expr.span, f.name.name.view())
+                    }
+                    _ => {}
+                }
+            }
+            if isReadOnly {
+                let resTerm = lowerExprToVcTerm(
+                    ast, nodeId, env, hirTable, state.bindings, entryBindings, noVcTerm, mut arena, 0,
+                )
+                if resTerm != noVcTerm {
+                    injectCallEnsures(ast, nodeId, resTerm, state.bindings, env, hirTable, mut state, entryBindings, mut arena)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fun checkExprObligations(
     ast: AstArena,
     nodeId: NodeId,
@@ -1267,16 +2179,30 @@ fun checkExprObligations(
     match expr.kind {
         .Binary(b) => {
             checkExprObligations(ast, b.left, mut env, hirTable, state, entryBindings, mut report, depth + 1)
-            checkExprObligations(ast, b.right, mut env, hirTable, state, entryBindings, mut report, depth + 1)
-            // Division / remainder by zero check.
+            if b.op == .LogicalAnd || b.op == .LogicalOr {
+                var rhsState = clonePathState(state)
+                injectReadOnlyCallsEnsuresInExpr(ast, b.left, env, hirTable, mut rhsState, entryBindings, mut report.arena, 0)
+                let lhsProp = lowerExprToVcProp(ast, b.left, env, hirTable, rhsState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                if b.op == .LogicalAnd {
+                    rhsState.assumptions.push(lhsProp)
+                } else {
+                    rhsState.assumptions.push(report.arena.addNot(lhsProp))
+                }
+                checkExprObligations(ast, b.right, mut env, hirTable, rhsState, entryBindings, mut report, depth + 1)
+            } else {
+                checkExprObligations(ast, b.right, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            }
+            // Integer division / remainder by zero check (IEEE-754 float fdiv/frem does not trap).
             if b.op == .Divide || b.op == .Remainder {
                 let rhsTerm = lowerExprToVcTerm(ast, b.right, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
-                let zero = report.arena.addConstInt(0, .MathInt)
-                let goal = report.arena.addCmp(.Ne, rhsTerm, zero)
-                recordObligation(
-                    mut report, env, .DivisionByZero, expr.span, state.pathTag.view(),
-                    state.assumptions, goal, None, "", false,
-                )
+                if rhsTerm != noVcTerm && isIntegerWidth(report.arena.term(rhsTerm).width) {
+                    let zero = report.arena.addConstInt(0, .MathInt)
+                    let goal = report.arena.addCmp(.Ne, rhsTerm, zero)
+                    recordObligation(
+                        mut report, env, .DivisionByZero, expr.span, state.pathTag.view(),
+                        state.assumptions, goal, None, "", false,
+                    )
+                }
             }
             // Checked integer subtraction underflow check on unsigned operands (`lhs >= rhs`).
             if b.op == .Subtract {
@@ -1549,11 +2475,13 @@ fun verifyIfExpr(
     if depth > 24 || outStates.len() >= 16 {
         return
     }
-    checkExprObligations(ast, ifExpr.condition, mut env, hirTable, state, entryBindings, mut report, 0)
-    let condProp = lowerExprToVcProp(ast, ifExpr.condition, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+    var condState = clonePathState(state)
+    injectReadOnlyCallsEnsuresInExpr(ast, ifExpr.condition, env, hirTable, mut condState, entryBindings, mut report.arena, 0)
+    checkExprObligations(ast, ifExpr.condition, mut env, hirTable, condState, entryBindings, mut report, 0)
+    let condProp = lowerExprToVcProp(ast, ifExpr.condition, env, hirTable, condState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
     let notCond = report.arena.addNot(condProp)
 
-    var thenState = clonePathState(state)
+    var thenState = clonePathState(condState)
     thenState.assumptions.push(condProp)
     var thenExits = Vec::<PathState>.withCapacity(2)
     verifyBlockMulti(ast, ifExpr.thenBlock, paramNames, mut env, hirTable, move thenState, entryBindings, mut report, mut thenExits, depth + 1)
@@ -1563,7 +2491,7 @@ fun verifyIfExpr(
         }
     }
 
-    var elseState = clonePathState(state)
+    var elseState = clonePathState(condState)
     elseState.assumptions.push(notCond)
     if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
         var elseExits = Vec::<PathState>.withCapacity(2)
@@ -1698,6 +2626,8 @@ fun verifySingleStmt(
                     if !binding.isSpec {
                         checkExprObligations(ast, binding.initializer, mut env, hirTable, state, entryBindings, mut report, 0)
                     }
+                    let preBindings = cloneBindings(state.bindings)
+                    var boundVarTerm = noVcTerm
                     match ast.patterns.at(binding.pattern as USize).kind {
                         .Binding(ident) => {
                             let initTerm = lowerExprToVcTerm(
@@ -1710,6 +2640,7 @@ fun verifySingleStmt(
                             env.nextVersion += 1
                             let varTerm = report.arena.addVar(env.nextLocalId, env.nextVersion, ident.name.view(), w)
                             env.nextLocalId += 1
+                            boundVarTerm = varTerm
                             updateBindingTerm(mut state.bindings, ident.name.view(), env.nextVersion, varTerm, w)
                             if initTerm != noVcTerm {
                                 state.assumptions.push(report.arena.addCmp(.Eq, varTerm, initTerm))
@@ -1719,11 +2650,15 @@ fun verifySingleStmt(
                     }
                     if !binding.isSpec {
                         havocMutatedInExpr(ast, binding.initializer, mut env, hirTable, mut state, mut report.arena)
+                        injectCallEnsures(
+                            ast, binding.initializer, boundVarTerm, preBindings, env, hirTable, mut state, entryBindings, mut report.arena,
+                        )
                     }
                 }
             }
             .Assignment(assign) => {
                 checkExprObligations(ast, assign.value, mut env, hirTable, state, entryBindings, mut report, 0)
+                let preBindings = cloneBindings(state.bindings)
                 let targetRoot = rootPlaceName(ast, assign.target)
                 let targetFull = renderContractExpr(ast, assign.target)
                 // V2 Frame check: if `writes` is declared and target is a parameter, verify it is allowed!
@@ -1738,6 +2673,7 @@ fun verifySingleStmt(
                     )
                 }
                 // Update SSA binding for assigned variable or field path (`self.count`).
+                var assignedVarTerm = noVcTerm
                 if targetFull.len() > 0 {
                     let isFieldPath = targetFull.view() != targetRoot.view()
                     let bindKey: Text = if isFieldPath { targetFull.view() } else { targetRoot.view() }
@@ -1777,12 +2713,18 @@ fun verifySingleStmt(
                     }
                     env.nextVersion += 1
                     let newVar = report.arena.addVar(0, env.nextVersion, bindKey, width)
+                    assignedVarTerm = newVar
                     updateBindingTerm(mut state.bindings, bindKey, env.nextVersion, newVar, width)
                     if rhsTerm != noVcTerm {
                         state.assumptions.push(report.arena.addCmp(.Eq, newVar, rhsTerm))
                     }
                 }
                 havocMutatedInExpr(ast, assign.value, mut env, hirTable, mut state, mut report.arena)
+                if assign.op == AssignOperator.Assign {
+                    injectCallEnsures(
+                        ast, assign.value, assignedVarTerm, preBindings, env, hirTable, mut state, entryBindings, mut report.arena,
+                    )
+                }
             }
             .Return(ret) => {
                 if ret.hasValue && ret.value != noNode {
@@ -1874,6 +2816,7 @@ fun verifySingleStmt(
                     let invProp = lowerExprToVcProp(ast, invExprs.at(ii).0, env, hirTable, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
                     bodyState.assumptions.push(invProp)
                 }
+                injectReadOnlyCallsEnsuresInExpr(ast, w.condition, env, hirTable, mut bodyState, entryBindings, mut report.arena, 0)
                 let condProp = lowerExprToVcProp(ast, w.condition, env, hirTable, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
                 bodyState.assumptions.push(condProp)
                 // Capture entry decreases term and verify non-negativity (`D >= 0`).
@@ -1980,7 +2923,11 @@ fun verifySingleStmt(
             .Expression(op) => {
                 if op.operand != noNode && op.operand < ast.exprs.len() {
                     checkExprObligations(ast, op.operand, mut env, hirTable, state, entryBindings, mut report, 0)
+                    let preBindings = cloneBindings(state.bindings)
                     havocMutatedInExpr(ast, op.operand, mut env, hirTable, mut state, mut report.arena)
+                    injectCallEnsures(
+                        ast, op.operand, noVcTerm, preBindings, env, hirTable, mut state, entryBindings, mut report.arena,
+                    )
                 }
             }
             _ => {}
