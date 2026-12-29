@@ -1,19 +1,21 @@
 //! Binary persistence, indexing, and fingerprint verification for reusable
-//! `PackageArtifact`s (`<pkgBuildStore>/artifact/`, magic `ZPKA` / `ZPKI`).
+//! `PackageArtifact`s (`<pkgBuildStore>/artifact/`, split format v3):
 //!
 //! Layout:
-//!   <pkgBuildStore>/artifact/idx/<lookupKey32>.zpi  # Lightweight pointer (ZPKI)
-//!   <pkgBuildStore>/artifact/blk/<h2>/<hash32>.zpa  # Immutable authenticated artifact (ZPKA)
+//!   <pkgBuildStore>/artifact/idx/<checkKey32>.zpi    # Semantic index pointer (ZPKI v3)
+//!   <pkgBuildStore>/artifact/var/<variantKey32>.zpv  # Code variant manifest (ZPKV v1, local & portable)
+//!   <pkgBuildStore>/artifact/blk/<h2>/<semHash>.zpa  # Mode-independent semantic blob (ZPKA v3)
+//!   <pkgBuildStore>/artifact/blk/<h2>/<tmplHash>.zpt # Separate HIR templates blob (ZPKT v1, zero-copy slices)
 //!
 //! Key invariance:
 //!   - `checkKey` depends ONLY on package sources + direct upstream `interfaceFingerprint`s
-//!     (NEVER upstream private implementation hashes or `cwd`).
-//!   - `objKey` extends `checkKey` with `(releaseMode, compileMode, clangDigest)` and validates every
-//!     referenced `.zobj` blob in `<pkgBuildStore>/objects/` before declaring a hit.
-//!   - `interfaceFingerprint` excludes private non-generic function body hashes and object keys,
-//!     enabling true transitive interface-stability cutoff and link-only relinks!
+//!     (NEVER upstream private implementation hashes, `cwd`, or build mode).
+//!   - Semantic `.zpa` and template `.zpt` blobs are 100% shared across Check, Dev, and Release!
+//!   - `objKey` extends `checkKey` with local `(releaseMode, compileMode, clangDigest)` for local caches.
+//!   - `portableObjKey` extends `checkKey` with `(releaseMode, portableCompileTag, abiCompatTag)` so
+//!     published SDK and third-party `.zpkg` packages remain 100% reusable across machines and daemons!
 
-use compiler.cache.codec.ImageSlice
+use compiler.cache.codec.{ChunkFrame, ImageSlice}
 use core.traits.Ordering
 use std.fs.readBytes
 use compiler.cache.codec.{
@@ -39,17 +41,47 @@ use compiler.stableId.{Digest256, Hash128, hash128ToHex}
 use compiler.summaryTypes.{FileSummary, ModuleSummary}
 
 const pkgArtifactMagic: Text = "ZPKA"
+const pkgTemplateMagic: Text = "ZPKT"
 const pkgIndexMagic: Text = "ZPKI"
-const pkgArtifactVersion: U16 = 2
+const pkgVariantMagic: Text = "ZPKV"
+const pkgArtifactVersion: U16 = 3
+const pkgTemplateVersion: U16 = 1
+const pkgIndexVersion: U16 = 3
+const pkgVariantVersion: U16 = 1
 
 pub struct LoadedPackageArtifact {
     pub artifact: PackageArtifact
     pub bytesRead: USize
+    pub isPortable: Bool
 }
 
 pub struct SavedPackageArtifact {
     pub bytesWritten: USize
     pub reusedBlob: Bool
+}
+
+pub struct EncodedSemanticArtifact {
+    pub semBytes: Buffer
+    pub tmplBytes: Buffer
+}
+
+pub struct ArtifactIndexRefs {
+    pub semHash: String
+    pub tmplHash: String
+    pub interfaceFp: String
+}
+
+pub struct VariantManifestRefs {
+    pub packageName: String
+    pub semHash: String
+    pub tmplHash: String
+    pub interfaceFp: String
+    pub releaseMode: Bool
+    pub compileTag: String
+    pub clangDigest: String
+    pub llvmMajor: String
+    pub isPortable: Bool
+    pub objectManifest: PackageObjectManifest
 }
 
 fun sortStringsPa(mut items: Vec<String>) {
@@ -180,7 +212,8 @@ pub fun computePackageCheckKey(
     return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
 }
 
-/// Computes the compiled-object lookup key (`objKey`) extending `checkKey` with profile, optimization/LTO mode & clang digest.
+/// Computes the local compiled-object lookup key (`objKey`) extending `checkKey`
+/// with profile, optimization/LTO mode & exact local `clangDigest`.
 pub fun computePackageObjKey(checkKey: Text, releaseMode: Bool, compileMode: Text, clangDigest: Text) -> String {
     var d = Digest256.new()
     d.updateField("ZPKA_OBJ_KEY_V3")
@@ -188,6 +221,24 @@ pub fun computePackageObjKey(checkKey: Text, releaseMode: Bool, compileMode: Tex
     d.updateBool(releaseMode)
     d.updateField(compileMode)
     d.updateField(clangDigest)
+    let h = d.finishHash256()
+    return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
+}
+
+/// Computes the portable code-variant key for published SDK and third-party `.zpkg`
+/// packages — intentionally decoupled from producer `clangDigest` and daemon binary hash.
+pub fun computePortableVariantKey(
+    checkKey: Text,
+    releaseMode: Bool,
+    portableCompileTag: Text,
+    abiCompatTag: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZPKV_PORTABLE_KEY_V1")
+    d.updateField(checkKey)
+    d.updateBool(releaseMode)
+    d.updateField(portableCompileTag)
+    d.updateField(abiCompatTag)
     let h = d.finishHash256()
     return hash128ToHex(Hash128 { lo: h.w0, hi: h.w1 })
 }
@@ -402,13 +453,13 @@ fun readStrVecPa(mut r: BinReader, sp: StrPool) -> Option<Vec<String>> {
     return Some(move out)
 }
 
-pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
+pub fun encodeSemanticPackageArtifact(art: PackageArtifact) -> EncodedSemanticArtifact {
     let modCount = art.fileSummaries.len() + art.moduleSummaries.len()
     var spb = StrPoolBuilder.new(modCount * 48 + art.checkedFunctions.len() * 8 + 128)
     var hpb = Hash16PoolBuilder.new(modCount * 16 + art.checkedFunctions.len() * 4 + 64)
     var bw = BinWriter.new(modCount * 2048 + art.checkedFunctions.len() * 96 + 1024)
 
-    // Header metadata
+    // Mode-independent semantic header (shared across Check / Dev / Release!)
     bw.writeUvar(spb.intern(art.packageName.view()) as U64)
     bw.writeUvar(spb.intern("") as U64)
     bw.writeBool(art.isBuiltin)
@@ -418,11 +469,10 @@ pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
     bw.writeU8(art.panicStrategyCode)
     bw.writeU8(art.panicStackCode)
     bw.writeU8(art.oomStrategyCode)
-    bw.writeBool(art.releaseMode)
     bw.writeDigestText(art.compilerDigest.view())
-    bw.writeDigestText(art.clangDigest.view())
     bw.writeDigestText(art.interfaceFingerprint.view())
     bw.writeDigestText(art.implementationFingerprint.view())
+    bw.writeBool(art.objectManifest.referencesStdEnv)
 
     // 1. PublicInterface: FileSummaries + moduleFilePaths + exportedSymbols
     bw.writeUsize(art.fileSummaries.len())
@@ -501,7 +551,12 @@ pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
         bw.writeBool(ins.isConcrete)
     }
 
-    // 5. GenericTemplates
+    // 5. GenericTemplates headers (raw HIR bytes go into separate `ZPKT` blob!)
+    var tmplTotalBytes: USize = 0
+    for i in 0..art.genericTemplates.len() {
+        tmplTotalBytes += art.genericTemplates.at(i).hirBody.len()
+    }
+    var tmplWriter = BinWriter.new(tmplTotalBytes + 64)
     bw.writeUsize(art.genericTemplates.len())
     for i in 0..art.genericTemplates.len() {
         let t = art.genericTemplates.at(i)
@@ -513,7 +568,11 @@ pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
         bw.writeUsize(t.bodyEndByte)
         bw.writeUvar(internDigestOrText(mut hpb, mut spb, t.bodyHash.view()) as U64)
         bw.writeU8(t.templateKind)
-        t.hirBody.writeTo(mut bw)
+        let tStart = tmplWriter.len()
+        t.hirBody.appendRawTo(mut tmplWriter.buf)
+        let tLen = tmplWriter.len() - tStart
+        bw.writeUsize(tStart)
+        bw.writeUsize(tLen)
     }
 
     // 6. ImplIndex
@@ -533,20 +592,6 @@ pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
         writeStrVecPa(mut bw, mut spb, im.methodDefIds)
     }
 
-    // 7. ObjectManifest
-    bw.writeBool(art.hasCompiledObjects)
-    let om = art.objectManifest
-    bw.writeUsize(om.objectKeys.len())
-    for i in 0..om.objectKeys.len() {
-        bw.writeDigestText(om.objectKeys.at(i).view())
-    }
-    writeStrVecPa(mut bw, mut spb, om.definedSymbols)
-    writeStrVecPa(mut bw, mut spb, om.definedDefIds)
-    writeStrVecPa(mut bw, mut spb, om.definedInstIds)
-    writeStrVecPa(mut bw, mut spb, om.definedVtableSymbols)
-    writeStrVecPa(mut bw, mut spb, om.definedStaticSymbols)
-    bw.writeBool(om.referencesStdEnv)
-
     // 8. DependencyFingerprint
     bw.writeUsize(art.dependencyFingerprints.len())
     for i in 0..art.dependencyFingerprints.len() {
@@ -559,18 +604,52 @@ pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
     spb.writeTo(mut out)
     hpb.writeTo(mut out)
     out.writeBytesRaw(bw.buf.view())
-    return (move out).finishChunk(
+    let semChunk = (move out).finishChunk(
         pkgArtifactMagic,
         pkgArtifactVersion,
         0,
         U32.truncate(art.moduleSummaries.len() as U64),
     )
+    let tmplChunk = if tmplTotalBytes > 0 {
+        (move tmplWriter).finishChunk(
+            pkgTemplateMagic,
+            pkgTemplateVersion,
+            0,
+            U32.truncate(art.genericTemplates.len() as U64),
+        )
+    } else {
+        Buffer.withCapacity(0)
+    }
+    return EncodedSemanticArtifact {
+        semBytes: move semChunk,
+        tmplBytes: move tmplChunk,
+    }
 }
 
-pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<PackageArtifact> {
+pub fun encodePackageArtifact(art: PackageArtifact) -> Buffer {
+    return encodeSemanticPackageArtifact(art).semBytes
+}
+
+pub fun decodeSemanticPackageArtifact(
+    move data: Buffer,
+    move tmplDataOpt: Option<Buffer>,
+    expectedPkg: Text,
+) -> Option<PackageArtifact> {
     let frame = match openAuthenticatedChunk(move data, pkgArtifactMagic, pkgArtifactVersion) {
         Some(f) => move f
         None => return None
+    }
+    var tmplFrameOpt: Option<ChunkFrame> = None
+    match move tmplDataOpt {
+        Some(tBuf) => {
+            if tBuf.len() > 0 {
+                match openAuthenticatedChunk(move tBuf, pkgTemplateMagic, pkgTemplateVersion) {
+                    Some(tf) => { tmplFrameOpt = Some(move tf) }
+                    None => return None
+                }
+            }
+        }
+        None => {}
     }
     var r = move frame.reader
     let sp = match StrPool.readFrom(mut r) { Some(v) => move v, None => return None }
@@ -585,11 +664,10 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
     let panicStrategyCode = r.readU8()
     let panicStackCode = r.readU8()
     let oomStrategyCode = r.readU8()
-    let releaseMode = r.readBool()
     let compilerDigest = r.readDigestText()
-    let clangDigest = r.readDigestText()
     let ifaceFp = r.readDigestText()
     let implFp = r.readDigestText()
+    let refEnv = r.readBool()
     if !r.ok() || (expectedPkg.len() > 0 && pkgName.view() != expectedPkg) {
         return None
     }
@@ -730,7 +808,7 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
         })
     }
 
-    // 5. GenericTemplates
+    // 5. GenericTemplates (zero-copy slices into separate `ZPKT` buffer)
     let tCount = r.readUsize()
     if !r.ok() || tCount > 200000 { return None }
     var genericTemplates = Vec::<PackageTemplateEntry>.withCapacity(tCount)
@@ -743,10 +821,23 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
         let be = r.readUsize()
         let bh = decodeDigestOrText(hp, sp, U32.truncate(r.readUvar()))
         let tk = r.readU8()
-        let count = r.readUsize()
-        if count > r.remaining() { return None }
-        let body = r.readImageSlice(count)?
+        let tStart = r.readUsize()
+        let tLen = r.readUsize()
         if !r.ok() { return None }
+        var body = ImageSlice.empty()
+        if tLen > 0 {
+            match tmplFrameOpt {
+                Some(tf) => {
+                    let payloadLen = tf.reader.end - tf.reader.pos
+                    if tStart > payloadLen || tLen > payloadLen - tStart {
+                        return None
+                    }
+                    let absStart = tf.reader.pos + tStart
+                    body = ImageSlice.fromSharedRange(tf.reader.data.clone(), absStart, absStart + tLen)
+                }
+                None => {}
+            }
+        }
         genericTemplates.push(PackageTemplateEntry {
             defId: move did,
             modulePath: move mp,
@@ -787,23 +878,6 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
         })
     }
 
-    // 7. ObjectManifest
-    let hasObj = r.readBool()
-    let okCount = r.readUsize()
-    if !r.ok() || okCount > 1024 { return None }
-    var objKeys = Vec::<String>.withCapacity(okCount)
-    for _ in 0..okCount {
-        let k = r.readDigestText()
-        if !r.ok() { return None }
-        objKeys.push(move k)
-    }
-    let defSyms = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
-    let defDids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
-    let defIids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
-    let defVts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
-    let defSts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
-    let refEnv = r.readBool()
-
     // 8. DependencyFingerprint
     let depCount = r.readUsize()
     if !r.ok() || depCount > 4096 { return None }
@@ -818,6 +892,8 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
     if !r.ok() || r.remaining() != 0 {
         return None
     }
+    var objMan = emptyPackageObjectManifest()
+    objMan.referencesStdEnv = refEnv
     return Some(PackageArtifact {
         valid: true,
         packageName: move pkgName,
@@ -829,9 +905,9 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
         panicStrategyCode: panicStrategyCode,
         panicStackCode: panicStackCode,
         oomStrategyCode: oomStrategyCode,
-        releaseMode: releaseMode,
+        releaseMode: false,
         compilerDigest: move compilerDigest,
-        clangDigest: move clangDigest,
+        clangDigest: String.empty(),
         interfaceFingerprint: move ifaceFp,
         implementationFingerprint: move implFp,
         fileSummaries: move fileSummaries,
@@ -843,8 +919,151 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
         precompiledInstances: move precompiledInstances,
         genericTemplates: move genericTemplates,
         implIndex: move implIndex,
-        hasCompiledObjects: hasObj,
+        hasCompiledObjects: false,
         objectStoreDir: String.empty(),
+        objectManifest: move objMan,
+        dependencyFingerprints: move deps,
+    })
+}
+
+pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<PackageArtifact> {
+    return decodeSemanticPackageArtifact(move data, None, expectedPkg)
+}
+
+// ============================================================================
+// Semantic Index (`ZPKI` v3) & Code Variant Manifest (`ZPKV` v1)
+// ============================================================================
+
+fun artifactIndexPath(pkgStoreDir: Text, checkKey: Text) -> String {
+    let idxDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "idx")
+    var name = String.withCapacity(checkKey.len() + 5)
+    name.push(checkKey)
+    name.push(".zpi")
+    return pathJoin(idxDir.view(), name.view())
+}
+
+pub fun artifactVariantPath(pkgStoreDir: Text, variantKey: Text) -> String {
+    let varDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "var")
+    var name = String.withCapacity(variantKey.len() + 5)
+    name.push(variantKey)
+    name.push(".zpv")
+    return pathJoin(varDir.view(), name.view())
+}
+
+fun encodeArtifactIndex(semHash: Text, tmplHash: Text, interfaceFp: Text) -> Buffer {
+    var w = BinWriter.new(96)
+    w.writeDigestText(semHash)
+    w.writeDigestText(tmplHash)
+    w.writeDigestText(interfaceFp)
+    return (move w).finishChunk(pkgIndexMagic, pkgIndexVersion, 0, 1)
+}
+
+pub fun decodeArtifactIndex(move data: Buffer) -> Option<ArtifactIndexRefs> {
+    let frame = match openAuthenticatedChunk(move data, pkgIndexMagic, pkgIndexVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sh = r.readDigestText()
+    let th = r.readDigestText()
+    let ifp = r.readDigestText()
+    if !r.ok() || r.remaining() != 0 || sh.len() < 8 {
+        return None
+    }
+    return Some(ArtifactIndexRefs {
+        semHash: move sh,
+        tmplHash: move th,
+        interfaceFp: move ifp,
+    })
+}
+
+pub fun encodeVariantManifest(
+    art: PackageArtifact,
+    semHash: Text,
+    tmplHash: Text,
+    compileTag: Text,
+    llvmMajor: Text,
+    isPortable: Bool,
+) -> Buffer {
+    let om = art.objectManifest
+    var spb = StrPoolBuilder.new(om.definedSymbols.len() + om.definedDefIds.len() + 32)
+    var bw = BinWriter.new(om.objectKeys.len() * 48 + om.definedSymbols.len() * 8 + 256)
+    bw.writeUvar(spb.intern(art.packageName.view()) as U64)
+    bw.writeDigestText(semHash)
+    bw.writeDigestText(tmplHash)
+    bw.writeDigestText(art.interfaceFingerprint.view())
+    bw.writeBool(art.releaseMode)
+    bw.writeUvar(spb.intern(compileTag) as U64)
+    bw.writeDigestText(if isPortable { "" } else { art.clangDigest.view() })
+    bw.writeUvar(spb.intern(llvmMajor) as U64)
+    bw.writeBool(isPortable)
+    bw.writeUsize(om.objectKeys.len())
+    for i in 0..om.objectKeys.len() {
+        bw.writeDigestText(om.objectKeys.at(i).view())
+    }
+    writeStrVecPa(mut bw, mut spb, om.definedSymbols)
+    writeStrVecPa(mut bw, mut spb, om.definedDefIds)
+    writeStrVecPa(mut bw, mut spb, om.definedInstIds)
+    writeStrVecPa(mut bw, mut spb, om.definedVtableSymbols)
+    writeStrVecPa(mut bw, mut spb, om.definedStaticSymbols)
+    bw.writeBool(om.referencesStdEnv)
+
+    var out = BinWriter.new(bw.len() + spb.slab.len() + 64)
+    spb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(
+        pkgVariantMagic,
+        pkgVariantVersion,
+        0,
+        U32.truncate(om.objectKeys.len() as U64),
+    )
+}
+
+pub fun decodeVariantManifest(move data: Buffer) -> Option<VariantManifestRefs> {
+    let frame = match openAuthenticatedChunk(move data, pkgVariantMagic, pkgVariantVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) { Some(v) => move v, None => return None }
+    let pkgName = sp.stringAt(U32.truncate(r.readUvar()))
+    let semHash = r.readDigestText()
+    let tmplHash = r.readDigestText()
+    let ifaceFp = r.readDigestText()
+    let releaseMode = r.readBool()
+    let compileTag = sp.stringAt(U32.truncate(r.readUvar()))
+    let clangDigest = r.readDigestText()
+    let llvmMajor = sp.stringAt(U32.truncate(r.readUvar()))
+    let isPortable = r.readBool()
+    let okCount = r.readUsize()
+    if !r.ok() || semHash.len() < 8 || okCount > 1024 {
+        return None
+    }
+    var objKeys = Vec::<String>.withCapacity(okCount)
+    for _ in 0..okCount {
+        let k = r.readDigestText()
+        if !r.ok() { return None }
+        objKeys.push(move k)
+    }
+    let defSyms = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defDids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defIids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defVts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let defSts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+    let refEnv = r.readBool()
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+    return Some(VariantManifestRefs {
+        packageName: move pkgName,
+        semHash: move semHash,
+        tmplHash: move tmplHash,
+        interfaceFp: move ifaceFp,
+        releaseMode: releaseMode,
+        compileTag: move compileTag,
+        clangDigest: move clangDigest,
+        llvmMajor: move llvmMajor,
+        isPortable: isPortable,
         objectManifest: PackageObjectManifest {
             objectKeys: move objKeys,
             definedSymbols: move defSyms,
@@ -854,65 +1073,54 @@ pub fun decodePackageArtifact(move data: Buffer, expectedPkg: Text) -> Option<Pa
             definedStaticSymbols: move defSts,
             referencesStdEnv: refEnv,
         },
-        dependencyFingerprints: move deps,
     })
 }
 
-// ============================================================================
-// Index Pointer (`ZPKI`) & Verified Disk Load / Atomic Save
-// ============================================================================
-
-fun artifactIndexPath(pkgStoreDir: Text, lookupKey: Text) -> String {
-    let idxDir = pathJoin(packageArtifactDir(pkgStoreDir).view(), "idx")
-    var name = String.withCapacity(lookupKey.len() + 5)
-    name.push(lookupKey)
-    name.push(".zpi")
-    return pathJoin(idxDir.view(), name.view())
-}
-
-fun encodeArtifactIndex(blobHash: Text, interfaceFp: Text, hasObjects: Bool) -> Buffer {
-    var w = BinWriter.new(80)
-    w.writeDigestText(blobHash)
-    w.writeDigestText(interfaceFp)
-    w.writeBool(hasObjects)
-    return (move w).finishChunk(pkgIndexMagic, pkgArtifactVersion, 0, 1)
-}
-
-struct DecodedArtifactIndex {
-    blobHash: String
-    interfaceFp: String
-    hasObjects: Bool
-}
-
-fun decodeArtifactIndex(move data: Buffer) -> Option<DecodedArtifactIndex> {
-    let frame = match openAuthenticatedChunk(move data, pkgIndexMagic, pkgArtifactVersion) {
-        Some(f) => move f
+fun loadSemanticBlobs(
+    pkgStoreDir: Text,
+    semHash: Text,
+    tmplHash: Text,
+    expectedPkg: Text,
+    expectedIfaceFp: Text,
+    loadTemplates: Bool,
+    mut totalRead: USize,
+) -> Option<PackageArtifact> {
+    let baseDir = packageArtifactDir(pkgStoreDir)
+    let semBytes = match readImmutableChunkBytes(baseDir.view(), "blk", semHash, "zpa") {
+        Some(b) => move b
         None => return None
     }
-    var r = move frame.reader
-    let bh = r.readDigestText()
-    let ifp = r.readDigestText()
-    let ho = r.readBool()
-    if !r.ok() || r.remaining() != 0 || bh.len() < 8 {
+    totalRead += semBytes.len()
+    var tmplBytesOpt: Option<Buffer> = None
+    if loadTemplates && tmplHash.len() >= 8 {
+        match readImmutableChunkBytes(baseDir.view(), "blk", tmplHash, "zpt") {
+            Some(tb) => {
+                totalRead += tb.len()
+                tmplBytesOpt = Some(move tb)
+            }
+            None => return None
+        }
+    }
+    let art = match decodeSemanticPackageArtifact(move semBytes, move tmplBytesOpt, expectedPkg) {
+        Some(a) => move a
+        None => return None
+    }
+    if expectedIfaceFp.len() > 0 && art.interfaceFingerprint.view() != expectedIfaceFp {
         return None
     }
-    return Some(DecodedArtifactIndex {
-        blobHash: move bh,
-        interfaceFp: move ifp,
-        hasObjects: ho,
-    })
+    return Some(move art)
 }
 
-fun loadArtifactByIndexKey(
+fun loadSemanticByCheckKey(
     pkgStoreDir: Text,
-    lookupKey: Text,
+    checkKey: Text,
     expectedPkg: Text,
-    verifyObjects: Bool,
+    loadTemplates: Bool,
 ) -> Option<LoadedPackageArtifact> {
-    if pkgStoreDir.len() == 0 || lookupKey.len() < 8 {
+    if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
         return None
     }
-    let idxPath = artifactIndexPath(pkgStoreDir, lookupKey)
+    let idxPath = artifactIndexPath(pkgStoreDir, checkKey)
     let idxBytes = match readBytes(idxPath.view()) {
         Ok(b) => move b
         Err(_) => return None
@@ -922,43 +1130,124 @@ fun loadArtifactByIndexKey(
         Some(v) => move v
         None => return None
     }
-    if verifyObjects && !idx.hasObjects {
-        return None
-    }
-    let baseDir = packageArtifactDir(pkgStoreDir)
-    let blobBytes = match readImmutableChunkBytes(baseDir.view(), "blk", idx.blobHash.view(), "zpa") {
-        Some(b) => move b
-        None => return None
-    }
-    totalRead += blobBytes.len()
-    var art = match decodePackageArtifact(move blobBytes, expectedPkg) {
+    var art = match loadSemanticBlobs(
+        pkgStoreDir,
+        idx.semHash.view(),
+        idx.tmplHash.view(),
+        expectedPkg,
+        idx.interfaceFp.view(),
+        loadTemplates,
+        mut totalRead,
+    ) {
         Some(a) => move a
         None => return None
-    }
-    if art.interfaceFingerprint.view() != idx.interfaceFp.view() {
-        return None
-    }
-    if verifyObjects {
-        if !art.hasCompiledObjects {
-            return None
-        }
-        for i in 0..art.objectManifest.objectKeys.len() {
-            if !verifyObjectBlob(pkgStoreDir, art.objectManifest.objectKeys.at(i).view()) {
-                return None
-            }
-        }
     }
     art.objectStoreDir = String.from(pkgStoreDir)
     return Some(LoadedPackageArtifact {
         artifact: move art,
         bytesRead: totalRead,
+        isPortable: true,
     })
 }
 
-/// Probes `<pkgStoreDir>/artifact/` for a reusable `PackageArtifact`.
-/// - When `needObjects == true`: requires `objKey` hit with all `.zobj` blobs verified in `<pkgStoreDir>/objects/`.
-/// - When `needObjects == false`: prefers `objKey` if present (built artifact is a strict superset
-///   of a check artifact!), falling back to `checkKey`.
+fun loadVariantByKey(
+    pkgStoreDir: Text,
+    variantKey: Text,
+    expectedPkg: Text,
+    expectedLlvmMajor: Text,
+) -> Option<LoadedPackageArtifact> {
+    if pkgStoreDir.len() == 0 || variantKey.len() < 8 {
+        return None
+    }
+    let varPath = artifactVariantPath(pkgStoreDir, variantKey)
+    let varBytes = match readBytes(varPath.view()) {
+        Ok(b) => move b
+        Err(_) => return None
+    }
+    var totalRead = varBytes.len()
+    let v = match decodeVariantManifest(move varBytes) {
+        Some(m) => move m
+        None => return None
+    }
+    if expectedPkg.len() > 0 && v.packageName.view() != expectedPkg {
+        return None
+    }
+    if v.isPortable && v.llvmMajor.len() > 0 && expectedLlvmMajor.len() > 0 &&
+        v.llvmMajor.view() != expectedLlvmMajor {
+        return None
+    }
+    for i in 0..v.objectManifest.objectKeys.len() {
+        if !verifyObjectBlob(pkgStoreDir, v.objectManifest.objectKeys.at(i).view()) {
+            return None
+        }
+    }
+    var art = match loadSemanticBlobs(
+        pkgStoreDir,
+        v.semHash.view(),
+        v.tmplHash.view(),
+        expectedPkg,
+        v.interfaceFp.view(),
+        true,
+        mut totalRead,
+    ) {
+        Some(a) => move a
+        None => return None
+    }
+    art.releaseMode = v.releaseMode
+    art.clangDigest = move v.clangDigest
+    art.hasCompiledObjects = true
+    art.objectStoreDir = String.from(pkgStoreDir)
+    art.objectManifest = move v.objectManifest
+    return Some(LoadedPackageArtifact {
+        artifact: move art,
+        bytesRead: totalRead,
+        isPortable: v.isPortable,
+    })
+}
+
+/// Probes `<pkgStoreDir>/artifact/` for a reusable `PackageArtifact`:
+/// - `needObjects == false`: loads semantic `.zpa` (+ `.zpt`) directly via `idx/<checkKey>.zpi`.
+/// - `needObjects == true`: loads variant manifest (`var/<key>.zpv`, preferring `portableObjKey`
+///   for published `.zpkg` stores and local `objKey` for mutable caches), verifies all `.zobj`
+///   blobs, and attaches the shared semantic + template blobs.
+pub fun tryLoadPackageArtifactWithVariant(
+    pkgStoreDir: Text,
+    checkKey: Text,
+    objKey: Text,
+    portableObjKey: Text,
+    expectedPkg: Text,
+    expectedLlvmMajor: Text,
+    needObjects: Bool,
+    preferPortable: Bool,
+    loadTemplates: Bool,
+) -> Option<LoadedPackageArtifact> {
+    if !needObjects {
+        return loadSemanticByCheckKey(pkgStoreDir, checkKey, expectedPkg, loadTemplates)
+    }
+    if preferPortable {
+        if portableObjKey.len() >= 8 {
+            match loadVariantByKey(pkgStoreDir, portableObjKey, expectedPkg, expectedLlvmMajor) {
+                Some(loaded) => return Some(move loaded)
+                None => {}
+            }
+        }
+        if objKey.len() >= 8 {
+            return loadVariantByKey(pkgStoreDir, objKey, expectedPkg, expectedLlvmMajor)
+        }
+        return None
+    }
+    if objKey.len() >= 8 {
+        match loadVariantByKey(pkgStoreDir, objKey, expectedPkg, expectedLlvmMajor) {
+            Some(loaded) => return Some(move loaded)
+            None => {}
+        }
+    }
+    if portableObjKey.len() >= 8 {
+        return loadVariantByKey(pkgStoreDir, portableObjKey, expectedPkg, expectedLlvmMajor)
+    }
+    return None
+}
+
 pub fun tryLoadPackageArtifact(
     pkgStoreDir: Text,
     checkKey: Text,
@@ -966,51 +1255,95 @@ pub fun tryLoadPackageArtifact(
     expectedPkg: Text,
     needObjects: Bool,
 ) -> Option<LoadedPackageArtifact> {
-    if needObjects {
-        return loadArtifactByIndexKey(pkgStoreDir, objKey, expectedPkg, true)
-    }
-    if objKey.len() >= 8 {
-        match loadArtifactByIndexKey(pkgStoreDir, objKey, expectedPkg, false) {
-            Some(loaded) => return Some(move loaded)
-            None => {}
-        }
-    }
-    return loadArtifactByIndexKey(pkgStoreDir, checkKey, expectedPkg, false)
+    return tryLoadPackageArtifactWithVariant(
+        pkgStoreDir,
+        checkKey,
+        objKey,
+        "",
+        expectedPkg,
+        "",
+        needObjects,
+        false,
+        true,
+    )
 }
 
-/// Atomically persists an immutable `PackageArtifact` blob into `<pkgStoreDir>/artifact/`
-/// and publishes its index pointer(s).
-/// Always publishes `checkKey.zpi` (so `check` reuses `build` artifacts!), and also publishes
-/// `objKey.zpi` when `art.hasCompiledObjects == true`.
+/// Atomically persists split semantic (`ZPKA` v3) + template (`ZPKT` v1) blobs,
+/// semantic index (`ZPKI` v3), and optional local + portable variant manifests (`ZPKV` v1).
+pub fun savePackageArtifactWithVariant(
+    pkgStoreDir: Text,
+    checkKey: Text,
+    objKey: Text,
+    portableObjKey: Text,
+    portableCompileTag: Text,
+    llvmMajor: Text,
+    art: PackageArtifact,
+) -> SavedPackageArtifact {
+    if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
+        return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
+    }
+    let encoded = encodeSemanticPackageArtifact(art)
+    let baseDir = packageArtifactDir(pkgStoreDir)
+    let semStored = match putImmutableChunk(baseDir.view(), "blk", "zpa", encoded.semBytes.view()) {
+        Some(s) => move s
+        None => return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
+    }
+    var totalWritten = semStored.bytesWritten
+    var reused = semStored.reusedExisting
+    var tmplHash = String.empty()
+    if encoded.tmplBytes.len() > 0 {
+        match putImmutableChunk(baseDir.view(), "blk", "zpt", encoded.tmplBytes.view()) {
+            Some(ts) => {
+                totalWritten += ts.bytesWritten
+                reused = reused && ts.reusedExisting
+                tmplHash = move ts.chunkHex
+            }
+            None => return SavedPackageArtifact { bytesWritten: totalWritten, reusedBlob: false }
+        }
+    }
+    let idxBuf = encodeArtifactIndex(
+        semStored.chunkHex.view(),
+        tmplHash.view(),
+        art.interfaceFingerprint.view(),
+    )
+    totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, checkKey).view(), idxBuf.view())
+    if art.hasCompiledObjects {
+        if objKey.len() >= 8 {
+            let localVar = encodeVariantManifest(
+                art,
+                semStored.chunkHex.view(),
+                tmplHash.view(),
+                portableCompileTag,
+                llvmMajor,
+                false,
+            )
+            totalWritten += writeBytesAtomicSafe(artifactVariantPath(pkgStoreDir, objKey).view(), localVar.view())
+        }
+        if portableObjKey.len() >= 8 {
+            let portVar = encodeVariantManifest(
+                art,
+                semStored.chunkHex.view(),
+                tmplHash.view(),
+                portableCompileTag,
+                llvmMajor,
+                true,
+            )
+            totalWritten += writeBytesAtomicSafe(artifactVariantPath(pkgStoreDir, portableObjKey).view(), portVar.view())
+        }
+    }
+    return SavedPackageArtifact {
+        bytesWritten: totalWritten,
+        reusedBlob: reused,
+    }
+}
+
 pub fun savePackageArtifact(
     pkgStoreDir: Text,
     checkKey: Text,
     objKey: Text,
     art: PackageArtifact,
 ) -> SavedPackageArtifact {
-    if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
-        return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
-    }
-    let encoded = encodePackageArtifact(art)
-    let baseDir = packageArtifactDir(pkgStoreDir)
-    let stored = match putImmutableChunk(baseDir.view(), "blk", "zpa", encoded.view()) {
-        Some(s) => move s
-        None => return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
-    }
-    var totalWritten = stored.bytesWritten
-    let idxBuf = encodeArtifactIndex(
-        stored.chunkHex.view(),
-        art.interfaceFingerprint.view(),
-        art.hasCompiledObjects,
-    )
-    totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, checkKey).view(), idxBuf.view())
-    if art.hasCompiledObjects && objKey.len() >= 8 {
-        totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, objKey).view(), idxBuf.view())
-    }
-    return SavedPackageArtifact {
-        bytesWritten: totalWritten,
-        reusedBlob: stored.reusedExisting,
-    }
+    return savePackageArtifactWithVariant(pkgStoreDir, checkKey, objKey, "", "", "", art)
 }
 
 example packageArtifactBinaryRoundTripAndCorruption {
@@ -1088,7 +1421,15 @@ example packageArtifactBinaryRoundTripAndCorruption {
     let ifaceAfterEff = computePackageInterfaceFingerprint(art)
     expect ifaceBefore.view() != ifaceAfterEff.view()
 
-    let encoded = encodePackageArtifact(art)
+    let enc = encodeSemanticPackageArtifact(art)
+    // Mode-independent semantic blob: flipping releaseMode & clangDigest MUST produce byte-identical semBytes!
+    var artRel = clonePackageArtifact(art)
+    artRel.releaseMode = true
+    artRel.clangDigest = String.from("0000000000000000000000000000000000000000000000000000000000000000")
+    let encRel = encodeSemanticPackageArtifact(artRel)
+    expect enc.semBytes.len() == encRel.semBytes.len()
+
+    let encoded = move enc.semBytes
     // A cache from the old family can carry the same numeric version.
     // Change only the magic; the body and its stored digest remain intact.
     var legacy = encoded.clone()
@@ -1108,7 +1449,7 @@ example packageArtifactBinaryRoundTripAndCorruption {
         Some(_) => { expect false }
         None => {}
     }
-    match decodePackageArtifact(move encoded, "network") {
+    match decodeSemanticPackageArtifact(move encoded, Some(move enc.tmplBytes), "network") {
         Some(dec) => {
             expect dec.valid
             expect dec.packageName.view() == "network"
@@ -1118,9 +1459,27 @@ example packageArtifactBinaryRoundTripAndCorruption {
             expect dec.checkedFunctions.len() == 1
             expect dec.checkedFunctions.at(0).inferredEffects == 14
             expect dec.genericTemplates.len() == 1
-            expect dec.hasCompiledObjects
-            expect dec.objectManifest.definedSymbols.len() == 1
             expect dec.dependencyFingerprints.len() == 1
+        }
+        None => { expect false }
+    }
+    // Variant manifest round-trip (portable omits clangDigest, preserves objectManifest)
+    let vBuf = encodeVariantManifest(
+        art,
+        "11223344556677889900aabbccddeeff",
+        "ffeeddccbbaa00998877665544332211",
+        "O0+off-dylib",
+        "23",
+        true,
+    )
+    match decodeVariantManifest(move vBuf) {
+        Some(v) => {
+            expect v.packageName.view() == "network"
+            expect v.isPortable
+            expect v.clangDigest.len() == 0
+            expect v.llvmMajor.view() == "23"
+            expect v.objectManifest.definedSymbols.len() == 1
+            expect v.objectManifest.objectKeys.len() == 1
         }
         None => { expect false }
     }

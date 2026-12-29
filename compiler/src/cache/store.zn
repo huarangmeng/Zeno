@@ -1,17 +1,27 @@
-//! Sharded binary disk cache directory topology, dual-domain CacheLayout
-//! (per-package `<pkg>/build/` for incremental builds vs global `~/.zeno/cache/`
-//! for CLI/frontend query caches), immutable content-addressed chunk storage,
-//! tool-digest metadata cache, and cache hygiene/pruning.
+//! Dual-domain CacheLayout (per-module `<pkg>/build/` for in-project builds
+//! vs versioned global `~/.zeno/cache/v1/` for cross-project compiled packages,
+//! shared Dev dylibs, Git deps, and CLI/frontend query caches), immutable
+//! content-addressed chunk storage, tool-digest metadata cache, and cache hygiene/pruning.
 //!
-//! Domain A — Build Store (`<pkg>/build/` or `<override>/build/`):
+//! Domain A — Module-Local Build Store (`<pkg>/build/` or `<override>/build/`):
+//!   dev/              (default Dev build outputs)
+//!   release/          (default Release build outputs)
+//!   test/             (test harness executables & `.tests` manifests)
+//!   benchmark/        (benchmark harness executables)
 //!   snapshots/        (build snapshots `b_*.zsnap`, `tools.zbin`)
-//!   artifact/         (per-package `PackageArtifact`: `idx/*.zpi`, `blk/<h2>/*.zpa`)
+//!   artifact/         (per-package `PackageArtifact`: `idx/*.zpi`, `var/*.zpv`, `blk/<h2>/*.{zpa,zpt}`)
 //!   objects/          (content-addressed relocatable objects: `<h2>/<key64>.zobj`)
+//!   dylib/            (local Dev dynamic libraries)
+//!   body-mir/         (position-independent `BodyMir` shards)
+//!   thinlto-cache/    (Release ThinLTO incremental linker cache)
 //!   links/            (multi-store link plans: `<req64>.zlnk`, magic `ZLN3`)
 //!   deps/             (fallback `<pkgName>/{artifact,objects}` for read-only deps or `--cache-dir`)
 //!   stats/            (`build-last.json`, `build-last.txt`)
 //!
-//! Domain B — Query Store (`~/.zeno/cache/` or `<override>/query/`):
+//! Domain B — Global Versioned Store (`~/.zeno/cache/v1/` or `<override>/query/`):
+//!   packages/<pkg>/   (cross-project compiled stdlib/git/external package artifacts & objects)
+//!   dylib/            (cross-project shared Dev runtime & stdlib/external dylibs)
+//!   git/              (offline Git dependency checkout cache)
 //!   snapshots/        (check snapshots `c_*.zsnap`, `tools.zbin`)
 //!   package-artifacts/(semantic-only `PackageArtifact` for CLI checks without writing `<pkg>/build`)
 //!   module-summaries/ (sharded `ModuleSummary`: `idx/*.zmi`, `blk/<h2>/*.zms`)
@@ -24,8 +34,8 @@
 use core.hex.{nibble}
 use std.env
 use std.fs.{
-    FileKind, canonicalize, createDirAll, exists, metadata, readBytes, removeFile, walkDir,
-    writeAtomic, writeBytes,
+    FileKind, canonicalize, createDirAll, exists, metadata, readBytes, removeDirAll, removeFile,
+    walkDir, writeAtomic, writeBytes,
 }
 use std.path.PathBuf
 use compiler.cache.codec.{BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk}
@@ -48,6 +58,8 @@ pub struct CacheLayout {
     pub buildRoot: String
     pub queryRoot: String
     pub fallbackDepsRoot: String
+    pub sharedPackagesRoot: String
+    pub sharedDylibRoot: String
 }
 
 pub fun snapshotsDir(storeRoot: Text) -> String {
@@ -237,23 +249,80 @@ pub fun packageBuildFallbackDir(layout: CacheLayout, pkgName: Text) -> String {
     return pathJoin(layout.fallbackDepsRoot.view(), pkgName)
 }
 
+/// Global cross-project compiled package store path `~/.zeno/cache/v1/packages/<pkgName>`.
+pub fun sharedPackageBuildDir(layout: CacheLayout, pkgName: Text) -> String {
+    if layout.sharedPackagesRoot.len() == 0 || pkgName.len() == 0 {
+        return String.empty()
+    }
+    return pathJoin(layout.sharedPackagesRoot.view(), pkgName)
+}
+
+/// Ensures `dirPath` exists and is writable (only used for build write paths, never pure check).
+pub fun ensureDirWritable(dirPath: Text) -> Bool {
+    if dirPath.len() == 0 {
+        return false
+    }
+    if !exists(dirPath) {
+        if createDirAll(dirPath) is Err(_) {
+            return false
+        }
+    }
+    return probeExistingDirWritable(dirPath)
+}
+
+/// Returns whether an upstream package is cross-project shared (builtin stdlib,
+/// compiled `.zpkg`, or cached Git dependency) rather than a writable in-project module.
+pub fun isCrossProjectPackage(
+    pkgRootDir: Text,
+    isBuiltin: Bool,
+    gitCacheRoot: Text,
+) -> Bool {
+    if isBuiltin || pkgRootDir.endsWith(".zpkg") {
+        return true
+    }
+    if gitCacheRoot.len() > 0 && pkgRootDir.len() > 0 {
+        let canonPkg = canonicalPathOrRaw(pkgRootDir)
+        let canonGit = canonicalPathOrRaw(gitCacheRoot)
+        if canonGit.len() > 0 &&
+            (canonPkg.view() == canonGit.view() ||
+                canonPkg.view().startsWith(pathJoin(canonGit.view(), "").view()) ||
+                (canonPkg.view().startsWith(canonGit.view()) &&
+                    canonPkg.len() > canonGit.len() &&
+                    (canonPkg.view().byteAt(canonGit.len()) == b'/' ||
+                        canonPkg.view().byteAt(canonGit.len()) == b'\\'))) {
+            return true
+        }
+    }
+    return false
+}
+
 /// Selects the destination store directory when writing a newly compiled `PackageArtifact`:
 /// - `needObjects == false` (CLI check/api): writes strictly into global/isolated Query Store
 ///   `<queryRoot>/package-artifacts/<pkgName>` so CLI probes never create `<pkg>/build/`.
 /// - `needObjects == true` (build):
 ///     * Under `--cache-dir`/`ZENO_CACHE_DIR`: writes to `<override>/build/deps/<pkgName>`.
-///     * Under default mode: writes to `<pkgRootDir>/build` when writable, falling back to
-///       `<root>/build/deps/<pkgName>` when `<pkgRootDir>` is read-only.
+///     * Cross-project packages (builtin stdlib, Git deps, `.zpkg` fallback): writes to global
+///       `~/.zeno/cache/v1/packages/<pkgName>` when writable (falling back to `<root>/build/deps/<pkgName>`).
+///     * In-project local path modules: writes to `<pkgRootDir>/build` when writable, falling back
+///       to `<root>/build/deps/<pkgName>` when `<pkgRootDir>` is read-only.
 pub fun resolvePackageWriteStoreDir(
     layout: CacheLayout,
     pkgName: Text,
     pkgRootDir: Text,
+    isBuiltin: Bool,
+    gitCacheRoot: Text,
     needObjects: Bool,
 ) -> String {
     if !needObjects {
         return queryPackageArtifactStore(layout.queryRoot.view(), pkgName)
     }
     if layout.isolatedOverride {
+        return packageBuildFallbackDir(layout, pkgName)
+    }
+    if isCrossProjectPackage(pkgRootDir, isBuiltin, gitCacheRoot) {
+        if layout.sharedPackagesRoot.len() > 0 && ensureDirWritable(layout.sharedPackagesRoot.view()) {
+            return sharedPackageBuildDir(layout, pkgName)
+        }
         return packageBuildFallbackDir(layout, pkgName)
     }
     let canonRoot = canonicalPathOrRaw(pkgRootDir)
@@ -701,6 +770,14 @@ pub fun objectBlobPath(cacheRoot: Text, key64: Text) -> String {
     return shardedBlobPath(objectsDir(cacheRoot).view(), "", key64, "zobj")
 }
 
+/// Returns flat published object path `<cache>/objects/<key64>.zobj` (used by `.zpkg` packages).
+pub fun flatObjectBlobPath(cacheRoot: Text, key64: Text) -> String {
+    var fileName = String.withCapacity(key64.len() + 5)
+    fileName.push(key64)
+    fileName.push(".zobj")
+    return pathJoin(objectsDir(cacheRoot).view(), fileName.view())
+}
+
 /// Returns `<cache>/links/<req64>.zlnk`.
 pub fun linkPlanPath(cacheRoot: Text, req64: Text) -> String {
     var name = String.withCapacity(req64.len() + 5)
@@ -776,6 +853,15 @@ pub fun readVerifiedObject(cacheRoot: Text, key64: Text) -> Option<VerifiedObjec
     }
     let path = objectBlobPath(cacheRoot, key64)
     match readBytes(path.view()) {
+        Ok(buf) => {
+            if verifyObjectBlobBytes(key64, buf.view()) {
+                return Some(VerifiedObject { bytes: move buf })
+            }
+        }
+        Err(_) => {}
+    }
+    let flatPath = flatObjectBlobPath(cacheRoot, key64)
+    match readBytes(flatPath.view()) {
         Ok(buf) => {
             if verifyObjectBlobBytes(key64, buf.view()) {
                 return Some(VerifiedObject { bytes: move buf })
@@ -1008,11 +1094,39 @@ fun inspectNamedSubdirs(storeRoot: Text, names: Vec<Text>) -> CacheDiskReport {
     }
 }
 
+pub fun thinLtoCacheSubdir(buildRoot: Text) -> String {
+    return pathJoin(buildRoot, "thinlto-cache")
+}
+
+pub fun sharedPackagesSubdir(queryRoot: Text) -> String {
+    return pathJoin(queryRoot, "packages")
+}
+
+pub fun measureDirDisk(dirPath: Text) -> CacheDirSummary {
+    var f: USize = 0
+    var b: U64 = 0
+    if dirPath.len() > 0 && exists(dirPath) {
+        walkDirStats(dirPath, 0, mut f, mut b)
+    }
+    return CacheDirSummary {
+        name: String.from(dirPath),
+        files: f,
+        bytes: b,
+    }
+}
+
 pub fun inspectBuildStoreDisk(buildRoot: Text) -> CacheDiskReport {
-    var names = Vec::<Text>.withCapacity(11)
+    var names = Vec::<Text>.withCapacity(19)
+    names.push("dev")
+    names.push("release")
+    names.push("test")
+    names.push("benchmark")
     names.push("snapshots")
     names.push("artifact")
     names.push("objects")
+    names.push("dylib")
+    names.push("body-mir")
+    names.push("thinlto-cache")
     names.push("links")
     names.push("deps")
     names.push("file-index")
@@ -1021,11 +1135,15 @@ pub fun inspectBuildStoreDisk(buildRoot: Text) -> CacheDiskReport {
     names.push("query-data")
     names.push("dependency-index")
     names.push("stats")
+    names.push("preview-tmp")
     return inspectNamedSubdirs(buildRoot, names)
 }
 
 pub fun inspectQueryStoreDisk(queryRoot: Text) -> CacheDiskReport {
-    var names = Vec::<Text>.withCapacity(8)
+    var names = Vec::<Text>.withCapacity(11)
+    names.push("packages")
+    names.push("dylib")
+    names.push("git")
     names.push("snapshots")
     names.push("package-artifacts")
     names.push("module-summaries")
@@ -1038,9 +1156,11 @@ pub fun inspectQueryStoreDisk(queryRoot: Text) -> CacheDiskReport {
 }
 
 pub fun inspectPackageBuildDir(pkgBuildRoot: Text) -> CacheDiskReport {
-    var names = Vec::<Text>.withCapacity(8)
+    var names = Vec::<Text>.withCapacity(10)
     names.push("artifact")
     names.push("objects")
+    names.push("dylib")
+    names.push("body-mir")
     names.push("file-index")
     names.push("module-summaries")
     names.push("query-index")
@@ -1056,11 +1176,12 @@ pub copy struct PruneResult {
     pub remainingBytes: U64
 }
 
-/// Evicts oldest files in `targetDir` until total size is at or below `maxBytes`,
-/// sparing files newer than `minAgeCutoffUnix` (grace window prevents racing active readers).
-pub fun pruneDirToBudget(
+/// Evicts files older than `ttlCutoffUnix` (when > 0) and then oldest remaining files
+/// until total size is at or below `maxBytes`, sparing files newer than `minAgeCutoffUnix`.
+pub fun pruneDirExpiredAndBudget(
     targetDir: Text,
     maxBytes: U64,
+    ttlCutoffUnix: U64,
     minAgeCutoffUnix: U64,
 ) -> PruneResult {
     if !exists(targetDir) {
@@ -1072,17 +1193,15 @@ pub fun pruneDirToBudget(
     for i in 0..items.len() {
         total = total +% items.at(i).size
     }
-    if total <= maxBytes {
-        return PruneResult { removedFiles: 0, removedBytes: 0, remainingBytes: total }
-    }
     sortCandidatesOldestFirst(mut items)
     var removedFiles: USize = 0
     var removedBytes: U64 = 0
     for i in 0..items.len() {
-        if total <= maxBytes {
+        let item = items.at(i)
+        let expired = ttlCutoffUnix > 0 && item.mtime > 0 && item.mtime < ttlCutoffUnix
+        if !expired && total <= maxBytes {
             break
         }
-        let item = items.at(i)
         if minAgeCutoffUnix > 0 && item.mtime > minAgeCutoffUnix {
             continue
         }
@@ -1106,6 +1225,45 @@ pub fun pruneDirToBudget(
     }
 }
 
+/// Evicts oldest files in `targetDir` until total size is at or below `maxBytes`,
+/// sparing files newer than `minAgeCutoffUnix` (grace window prevents racing active readers).
+pub fun pruneDirToBudget(
+    targetDir: Text,
+    maxBytes: U64,
+    minAgeCutoffUnix: U64,
+) -> PruneResult {
+    return pruneDirExpiredAndBudget(targetDir, maxBytes, 0, minAgeCutoffUnix)
+}
+
+/// Removes legacy pre-v1 directories directly under `~/.zeno/cache/` (never touching `v1/`).
+pub fun pruneLegacyGlobalCache(parentCacheDir: Text) -> PruneResult {
+    if parentCacheDir.len() == 0 || !exists(parentCacheDir) {
+        return PruneResult { removedFiles: 0, removedBytes: 0, remainingBytes: 0 }
+    }
+    let legacyDirs: Array<Text, 18> = [
+        "objects-v1", "checks-v1", "receipts-v1", "modules-v1", "files-v1", "links-v1", "stats-v1",
+        "package-summaries", "objects", "package-artifacts", "query-data", "dependency-index",
+        "module-summaries", "file-index", "query-index", "snapshots", "links", "stats",
+    ]
+    var removedFiles: USize = 0
+    var removedBytes: U64 = 0
+    for i in 0..legacyDirs.len() {
+        let dir = pathJoin(parentCacheDir, legacyDirs[i])
+        if exists(dir.view()) {
+            let summary = measureDirDisk(dir.view())
+            if removeDirAll(dir.view()) is Ok(_) {
+                removedFiles += summary.files
+                removedBytes = removedBytes +% summary.bytes
+            }
+        }
+    }
+    return PruneResult {
+        removedFiles: removedFiles,
+        removedBytes: removedBytes,
+        remainingBytes: 0,
+    }
+}
+
 fun parsePositiveU64(text: Text) -> U64 {
     if text.len() == 0 || text.len() > 16 {
         return 0
@@ -1121,10 +1279,9 @@ fun parsePositiveU64(text: Text) -> U64 {
     return acc
 }
 
-/// Opportunistic, throttled LRU quota enforcement (default 2 GB soft cap on `objects/`
-/// with a 10-minute grace window so concurrent builds never race). Runs at most once every 300s.
-/// When `freshColdBuild` is true and no custom `ZENO_CACHE_MAX_MB` cap is configured, skips
-/// walking the freshly-created `objects/` directory if `writtenBytes <= defaultMaxBytes`.
+/// Opportunistic, throttled LRU + 14-day TTL quota enforcement (default 2 GiB soft cap
+/// across all heavy cache subdirs, with a 10-minute grace window so concurrent builds never race).
+/// Runs at most once every 300s.
 pub fun maybeAutoPruneCacheWithHint(
     cacheRoot: Text,
     nowUnix: U64,
@@ -1162,7 +1319,15 @@ pub fun maybeAutoPruneCacheWithHint(
         return
     }
     let graceCutoff: U64 = if nowUnix > 600 { nowUnix - 600 } else { 0 }
-    let _ = pruneDirToBudget(objectsDir(cacheRoot).view(), maxBytes, graceCutoff)
+    let ttlCutoff: U64 = if nowUnix > 1209600 { nowUnix - 1209600 } else { 0 }
+    let _ = pruneDirExpiredAndBudget(objectsDir(cacheRoot).view(), (maxBytes * 45) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(dylibDir(cacheRoot).view(), (maxBytes * 15) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(packageArtifactDir(cacheRoot).view(), (maxBytes * 15) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(bodyMirDir(cacheRoot).view(), (maxBytes * 8) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(thinLtoCacheSubdir(cacheRoot).view(), (maxBytes * 7) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(sharedPackagesSubdir(cacheRoot).view(), (maxBytes * 35) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(queryDataDir(cacheRoot).view(), (maxBytes * 10) / 100, ttlCutoff, graceCutoff)
+    let _ = pruneDirExpiredAndBudget(dependencyIndexDir(cacheRoot).view(), (maxBytes * 5) / 100, ttlCutoff, graceCutoff)
     let stamp = "1"
     let _ = writeBytesAtomicSafe(stampPath.view(), stamp.asBytes())
 }

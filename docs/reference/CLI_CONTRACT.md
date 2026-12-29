@@ -59,7 +59,7 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] [-g | --debug-in
 | `-Os` / `-Oz` | `optimization = Os/Oz` | 优化体积（`Oz` 更激进） |
 | `-flto` / `-flto=thin` | `lto = Thin` | 在全部支持目标（macOS/Linux/Windows）启用 ThinLTO（Linux/Windows 自动选用 `lld`），链接时使用 `libzeno-runtime.bc` |
 | `-fno-lto`（默认） | `lto = Off` | 关闭 LTO，链接 `libzeno-runtime.a` |
-| `--release` | 预设 `releaseProfile = true` 与 `compile = { O3, Thin }` | 同时选择 Release 布局/输出目录（`out/release/`）与优化预设 |
+| `--release` | 预设 `releaseProfile = true` 与 `compile = { O3, Thin }` | 同时选择 Release 布局/输出目录（`<pkg>/build/release/`）与优化预设 |
 
 - 同一字段重复出现时后者覆盖前者；显式 `-O*`/LTO 选项优先于 `--release` 预设且与出现顺序无关：`--release -O2` 与 `-O2 --release` 都表示 Release 布局 + `-O2` + ThinLTO，`--release -fno-lto` 表示 Release 布局 + `-O3` 且无 LTO；仅写 `-O2` 不会改变默认输出目录或 Release 布局，仍走 Dev 布局但以 `-O2` 生成代码；
 - `CompileConfig` 当前只负责优化级别与 LTO；目标 triple、运行环境 profile、panic/OOM 策略与栈展开等仍由 `Zeno.toml` 目标/策略配置决定，新增编译配置应统一加入 `CompileConfig` 并同步纳入后端参数与缓存键；
@@ -131,7 +131,9 @@ zeno package-check <package-root-dir> [--frozen] [--json]
 ```
 
 - `new <dir>` 创建新包目录、`Zeno.toml`、`src/main.zn`（或 `--lib` 的 `src/lib.zn`）与 `.gitignore`；`init [dir]` 在已有目录初始化脚手架（若已存在 `Zeno.toml` 则拒绝覆盖）。
-- `fetch [dir]` 递归拉取清单中带固定提交 `rev` 的 Git 依赖到内容寻址本地缓存（默认 `~/.zeno/git/<hash(url)[0..16]>/<rev>/`，可通过 `ZENO_GIT_CACHE_DIR` 覆盖），剔除 `.git` 元数据后原子写入确定性 `Zeno.lock` 并立即校验传递 `[trust]` 与内容哈希。`check`/`build`/`test` 始终完全离线，支持 `--frozen` 强制校验锁文件与缓存内容哈希；未执行 `zeno fetch` 的 Git 依赖报 `E9002` 并提示运行 `zeno fetch`。
+- `fetch [dir]` 递归拉取清单中带固定提交 `rev` 的 Git 依赖到内容寻址本地缓存（默认 `~/.zeno/cache/v1/git/<hash(url)[0..16]>/<rev>/`，可通过 `ZENO_GIT_CACHE_DIR` 覆盖），剔除 `.git` 元数据后原子写入确定性 `Zeno.lock` 并立即校验传递 `[trust]` 与内容哈希。`check`/`build`/`test` 始终完全离线，支持 `--frozen` 强制校验锁文件与缓存内容哈希；未执行 `zeno fetch` 的 Git 依赖报 `E9002` 并提示运行 `zeno fetch`。
+- `clean [path] [--deps] [--global|--cache] [--all] [--cache-dir <dir>] [--json]` 清理当前模块 `<pkg>/build/`（含 `dev/`、`release/`、`test/` 输出与本地构建缓存）；`--deps` 同时清理本地路径依赖的 `<dep>/build/`；`--global`/`--cache` 清理全局 `~/.zeno/cache/v1/` 及历史 pre-v1 残留目录；`--all` 一次性清理全部。
+- `package <dir> -o <dest.zpkg> [--json]`（兼容 `--project <dir> --dest <dest.zpkg>`）原生发布可搬迁、无源码的 `.zpkg` 编译包闭包（含 Dev/Release 便携代码变体，零 Python 依赖）。
 - `manifest-check`、`package-check`、`layout-check`、`incremental-check` 为内部规格测试子命令（已从用户 `--help` 隐藏，仅供 `run_spec_tests.py` 调用）；
 - `manifest-check` 仅校验单个 TOML 清单的语法、字段、目标能力与授权策略，不读取源码；
 - `package-check` 校验清单、本地依赖图、`Zeno.lock` 一致性与传递授权（未获取的远程 Git 或未实现的 Registry 依赖报 `E9002`）。
@@ -195,14 +197,15 @@ zeno preview <pkg-dir> --edits <edits.json> [--json] [--run-affected]
 
 额外的 `workspace` 对象列出模块增删、清单／锁／公开摘要文件变化、信任授权的改变，以及两侧发生变化且含有 `trust` 或 `extern` 的模块（提示人工复核，不等同于证明权限已扩大）。`testSelection: "none_found"` 表示没找到关联测试。无法判定完整兼容性时返回 `compatibility: "unknown"`。仅提供两份快照时 `attribution: "unknown"`；同时提供 `--task-base` 时返回三方归因 `attribution: "task_separated"`，并附 `taskBaseSnapshotId`、`taskChangedModules`、`preExistingChangedModules` 与 `mixedChangedModules`。
 
-### 2.9 `zeno stats`、`zeno cache` 与内建编译遥测
+### 2.9 `zeno stats`、`zeno cache`、`zeno clean` 与内建编译遥测
 
-每次执行 `build`/`check`/`api`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并按缓存域自动落盘：`build` 写入 `<buildRoot>/stats/build-last.{json,txt}`（默认 `<root>/build/stats/`），`check`/`api`/`test` 写入 `<queryRoot>/stats/query-last.{json,txt}`（默认全局 `~/.zeno/cache/stats/`）：
+每次执行 `build`/`check`/`api`/`test` 时，编译器都会原生采集分阶段纳秒耗时与增量复用计数器，并按缓存域自动落盘：`build` 写入 `<buildRoot>/stats/build-last.{json,txt}`（默认 `<root>/build/stats/`），`check`/`api`/`test` 写入 `<queryRoot>/stats/query-last.{json,txt}`（默认全局 `~/.zeno/cache/v1/stats/`）：
 
 ```sh
 zeno stats [path] [--scope build|query] [--cache-dir <dir>] [--json]
 zeno cache status [path] [--scope all|build|query] [--cache-dir <dir>] [--json]
 zeno cache prune [path] [--scope all|build|query] [--max-mb <N>] [--cache-dir <dir>] [--json]
+zeno clean [path] [--deps] [--global|--cache] [--all] [--cache-dir <dir>] [--json]
 ```
 
 - 任意编译命令均可附加 `--timings`（向 `stderr` 输出分阶段耗时、单行 `zeno stats <json>` 与人类可读编译统计表）或 `--explain-rebuild`；脚本/CI 可通过环境变量 `ZENO_STATS_JSON=<path>` 原子写出完整 `schema_version: 1` JSON；均不污染 `--json` 的 `stdout` 诊断流。

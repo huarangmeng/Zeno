@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -12,12 +13,21 @@ from pathlib import Path
 
 
 REPO = "huarangmeng/Zeno"
-HOSTS = {("Darwin", "arm64"): "aarch64-apple-darwin",
-         ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
-         ("Windows", "AMD64"): "x86_64-pc-windows-gnu"}
-ASSETS = {"aarch64-apple-darwin": "zeno-sdk-aarch64-apple-darwin.tar.gz",
-          "x86_64-unknown-linux-gnu": "zeno-sdk-x86_64-unknown-linux-gnu.tar.gz",
-          "x86_64-pc-windows-gnu": "zeno-x86_64-windows-gnu.tar.gz"}
+HOSTS = {
+    ("Darwin", "arm64"): "aarch64-apple-darwin",
+    ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+    ("Windows", "AMD64"): "x86_64-pc-windows-gnu",
+}
+ASSETS = {
+    "aarch64-apple-darwin": ("zeno-sdk-aarch64-apple-darwin.tar.gz",),
+    "x86_64-unknown-linux-gnu": ("zeno-sdk-x86_64-unknown-linux-gnu.tar.gz",),
+    "aarch64-unknown-linux-gnu": ("zeno-sdk-aarch64-unknown-linux-gnu.tar.gz",),
+    "x86_64-pc-windows-gnu": (
+        "zeno-sdk-x86_64-pc-windows-gnu.tar.gz",
+        "zeno-x86_64-windows-gnu.tar.gz",  # legacy flat Windows seed fallback
+    ),
+}
 
 
 def fetch(dest, tag, triple):
@@ -36,14 +46,20 @@ def fetch(dest, tag, triple):
     if not valid_tag.fullmatch(actual):
         raise SystemExit(f"not a seed release: {actual}")
     windows = triple == "x86_64-pc-windows-gnu"
-    asset = ASSETS[triple]
-    info = next((a for a in release["assets"] if a["name"] == asset), None)
-    if not info or not re.fullmatch(r"sha256:[0-9a-f]{64}", info.get("digest") or ""):
-        raise SystemExit(f"release {actual} lacks verified asset {asset}")
+    asset = None
+    info = None
+    for cand in ASSETS[triple]:
+        found = next((a for a in release["assets"] if a["name"] == cand), None)
+        if found and re.fullmatch(r"sha256:[0-9a-f]{64}", found.get("digest") or ""):
+            asset = cand
+            info = found
+            break
+    if not info:
+        raise SystemExit(f"release {actual} lacks verified asset for {triple} ({ASSETS[triple]})")
     commit_info = next((a for a in release["assets"] if a["name"] == "SEED_COMMIT"), None)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        archive, stage = Path(tmp)/"archive", Path(tmp)/"seed"
+        archive, stage = Path(tmp) / "archive", Path(tmp) / "seed"
         subprocess.run(curl + ["-o", str(archive), info["browser_download_url"]], check=True)
         if "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest() != info["digest"]:
             raise SystemExit("seed digest mismatch")
@@ -52,21 +68,31 @@ def fetch(dest, tag, triple):
                 if not (m.isfile() or m.isdir()) or Path(m.name).is_absolute() or ".." in Path(m.name).parts:
                     raise SystemExit(f"invalid archive entry: {m.name}")
             tf.extractall(stage, filter="data")
-        if not windows:
-            target = stage/"targets"/triple
-            for p in [stage/"toolchain.toml", target/"target.toml", stage/"bin/zeno-package"]:
-                if not p.is_file(): raise SystemExit(f"incomplete SDK: {p.name}")
+        is_full_sdk = (stage / "toolchain.toml").is_file()
+        if is_full_sdk:
+            target = stage / "targets" / triple
+            exe_rel = Path("bin") / ("zeno.exe" if windows else "zeno")
+            for p in [stage / "toolchain.toml", target / "target.toml", stage / exe_rel]:
+                if not p.is_file():
+                    raise SystemExit(f"incomplete SDK: {p.name}")
             # Keep the full installed layout. Existing bootstrap scripts can use the
-            # flat aliases; executablePath resolves to bin/zeno inside this SDK.
-            (stage/"zeno").symlink_to("bin/zeno")
-            for name in ("libzeno-runtime.a", "libzeno-runtime.bc"):
-                (stage/name).symlink_to(Path("targets")/triple/"runtime"/name)
-        binary = stage/("zeno.exe" if windows else "zeno")
-        if not binary.is_file() or not os.access(binary, os.X_OK) or not (stage/"libzeno-runtime.a").is_file():
+            # flat aliases; executablePath resolves to bin/zeno[.exe] inside this SDK.
+            if windows:
+                shutil.copy2(stage / exe_rel, stage / "zeno.exe")
+                for name in ("libzeno-runtime.a", "libzeno-runtime.bc"):
+                    shutil.copy2(target / "runtime" / name, stage / name)
+            else:
+                (stage / "zeno").symlink_to("bin/zeno")
+                for name in ("libzeno-runtime.a", "libzeno-runtime.bc"):
+                    (stage / name).symlink_to(Path("targets") / triple / "runtime" / name)
+        elif not windows:
+            raise SystemExit("incomplete SDK: toolchain.toml")
+        binary = stage / ("zeno.exe" if windows else "zeno")
+        if not binary.is_file() or not os.access(binary, os.X_OK) or not (stage / "libzeno-runtime.a").is_file():
             raise SystemExit("incomplete seed")
         release_lines = f"{actual}\n{asset}\n{info['digest']}\n"
         if commit_info:
-            commit_file = Path(tmp)/"commit"
+            commit_file = Path(tmp) / "commit"
             subprocess.run(curl + ["-o", str(commit_file), commit_info["browser_download_url"]], check=True)
             if "sha256:" + hashlib.sha256(commit_file.read_bytes()).hexdigest() != (commit_info.get("digest") or ""):
                 raise SystemExit("seed commit digest mismatch")
@@ -74,7 +100,7 @@ def fetch(dest, tag, triple):
             if not re.fullmatch(r"[0-9a-f]{40}", commit_text):
                 raise SystemExit("invalid seed commit marker")
             release_lines += commit_text + "\n"
-        (stage/"seed-release.txt").write_text(release_lines)
+        (stage / "seed-release.txt").write_text(release_lines)
         stage.rename(dest)
     print(f"{actual}: {asset} ({info['digest']})")
 
@@ -85,5 +111,6 @@ if __name__ == "__main__":
     ap.add_argument("--tag", default=os.environ.get("ZENO_SEED_RELEASE", "latest"))
     ap.add_argument("--target", choices=ASSETS, default=HOSTS.get((platform.system(), platform.machine())))
     args = ap.parse_args()
-    if not args.target: ap.error("unsupported seed host")
+    if not args.target:
+        ap.error("unsupported seed host")
     fetch(args.destination, args.tag, args.target)

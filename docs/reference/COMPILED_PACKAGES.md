@@ -1,38 +1,57 @@
-# 可发布编译包与目标工具链（目标设计）
+# 可发布编译包与目标工具链（SDK Layout 2 / 拆分格式 v3）
 
-正式发布格式从 1 开始：产物和索引的四字节标记分别为 `ZPKA`、`ZPKI`，二者的版本字段均为 1。早期 P5 缓存与试验版 SDK 的标记不同，不按新格式解码。工具链安装目录是只读输入。宿主只决定 bin/zeno 如何运行；工程选定的目标决定布局、ABI、标准包与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录无关。编译包不承诺跨格式版本兼容。
+当前发布格式采用三层物理拆分：语义接口产物 `ZPKA`（版本 3）、独立 HIR 模板块 `ZPKT`（版本 1）、语义索引 `ZPKI`（版本 3）与轻量代码变体清单 `ZPKV`（版本 1）。工具链安装目录是只读输入（`layout = 2`，向后兼容 `layout = 1` 种子）。宿主决定 `bin/zeno` 与可选 `libexec/zeno-daemon` 如何运行；工程选定的目标决定布局、ABI、标准包与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录及构建机 `clang` 二进制哈希无关。
 
-    bin/zeno
-    toolchain.toml
-    targets/<triple>/target.toml
-    targets/<triple>/packages/{core,runtime,alloc,std}.zpkg
-    targets/<triple>/runtime/libzeno-runtime.{a,bc}
-    sources/stdlib/{core,runtime,alloc,std}/
+```text
+zeno-sdk-<triple>/
+├── toolchain.toml                          # layout = 2, version, commit, host, llvm_major, artifact_format, components
+├── bin/zeno[.exe]                          # 原生统一 CLI（内置 `zeno package` / `zeno clean`）
+├── libexec/zeno-daemon[.exe]               # [可选 Full 组件] 配合 lib/libLLVM-* 相对 rpath 搬迁
+├── lib/libLLVM-23.{dylib,so}               # [可选 Full 组件]
+├── targets/<triple>/
+│   ├── target.toml                         # triple, abi_version, variants, content sha256
+│   ├── runtime/libzeno-runtime.{a,bc}
+│   └── packages/{core,runtime,alloc,std}.zpkg/
+│       ├── Zeno.toml
+│       ├── source.id
+│       ├── artifact/
+│       │   ├── idx/<checkKey>.zpi          # 语义索引（ZPKI v3）
+│       │   ├── var/<portableKey>.zpv       # 便携代码变体清单（ZPKV v1，Dev/Release 各一份）
+│       │   └── blk/<h2>/<semHash>.zpa      # 每包唯一语义接口（Check/Dev/Release 共享）
+│       │   └── blk/<h2>/<tmplHash>.zpt     # 每包唯一 HIR 模板区（零拷贝切片，空则省略）
+│       └── objects/<key64>.zobj            # 扁平发布对象（无 256 路扇出、无 .irh、无 tmp/）
+└── sources/stdlib/{core,runtime,alloc,std}/
+```
 
-发布包应按索引分别读取语义接口、模板与代码变体。语义接口使用稳定声明身份，描述类型、布局规则、约束、效果、契约、impl 与直接依赖接口指纹。模板应为可替换类型/常量参数的已解析表示，包含私有定义引用闭包；不得以读取源码片段作为已安装模板的消费契约。实例按定义及实参的稳定身份归属和去重。代码变体标明 ABI、架构特性、生成配置、提供的实例和符号；bitcode 还匹配 LLVM 读取能力。影响语义的失败策略进入接口键，仅影响代码生成的选项进入变体键。
+## 语义、模板与便携代码变体边界
 
-普通构建不修改安装目录。语义命中、代码未命中时应尽量保留语义结果；不能生成的部分由同版本源码重建到可写缓存。移除源码不得影响完整且匹配的发布包。目标运行时不允许跨目标搜索。缺少必需输入须给出诊断。
-
-验收须在仓库外迁移工具链，移走源码，清空工程和用户缓存；对用户定义类型实例化标准库泛型，执行 Dev 与 Release，确认标准包未重编。单独覆盖私有辅助函数、非常量字面值、析构和跨包同一实例的去重。拒绝损坏或不匹配的变体；有源码时局部恢复，无源码时报告缺少的包与变体。
-
-性能报告并列给出完全冷构建（禁用安装包）和用户工程冷构建（安装包可用），每次使用空工程构建、查询和链接缓存，保持目标、运行时、并行度、clang 和优化级别一致。报告墙钟、包/对象编译与复用数，新建用户泛型实例不能算作重编标准包。分别报告 Hello World 与自举编译器。
-
-发布泛型的语义边界为单态化之前的原生 HIR。包应编码函数体、语句、表达式、模式与函数内局部槽；类型参数按定义槽重绑，外部声明和函数按稳定身份重绑。源码和包消费共用单态化与代码生成。在包中保留语句和分支的 HIR 结构，无需另外定义逐种表达式执行的模板指令集。第三方源码分发不依赖编译包发布工具。
+- **语义层（`ZPKA` v3）** 与 **模板层（`ZPKT` v1）** 不含 `releaseMode`、`clangDigest` 或 `ObjectManifest`，因此在 `check`、Dev 与 Release 之间 100% 共享唯一一份不可变内容块（消除重复 `.zpa` 与 `runtime.zpkg` 孤儿块）。加载时模板块只读进入单个 `Shared<Buffer>`，每条模板通过 `ImageSlice` 零拷贝引用各自偏移范围；纯接口查询可跳过 `.zpt` 解码。
+- **代码变体层（`ZPKV` v1）** 区分本地增量变体键与发布态**便携变体键（`portableObjKey`）**：
+  - 本地增量缓存仍使用含本地 `clangDigest` 与常驻后端摘要的精确 `objKey`；
+  - 发布态 `.zpkg` 仅打包 `isPortable = true` 变体，其键仅依赖 `(checkKey, releaseMode, portableCompileTag, abiCompatTag)`——原生非 LTO 对象绑定 `"native-obj-v1"`，ThinLTO Bitcode 绑定 `"llvm-bc-<major>"`，完全解耦构建机 `clang` 精确哈希与 `zeno-daemon` 哈希，跨机消费 100% 命中。
+- 普通构建不修改安装目录；需要源码回退重建时，默认写入全局共享缓存 `~/.zeno/cache/v1/packages/<pkgName>/`（显式 `--cache-dir` 时隔离写入 `<dir>/build/deps/<pkgName>/`）。移除源码不得影响完整且匹配的发布包；目标运行时不允许跨目标搜索。
 
 ## 当前实现与复现
 
-消费端校验包产物后，模板索引只保存不可变缓冲区的共享引用和字节范围。复制包、加入待实例化队列和创建解码器均不复制 HIR 字节；最后一个引用释放时回收缓冲区。解码器以单个模板的末尾为边界。此内存策略不影响格式 1。
+从最终编译器生成并打包 SDK（支持 Apple Silicon macOS、`x86_64`/`aarch64` Linux 与 `x86_64-pc-windows-gnu` Windows）：
 
-从最终编译器生成 SDK：`python3 scripts/toolchain_sdk.py pack --compiler out/bootstrap/zeno --dest out/host-sdk`（目标目录不能已存在）。打包器从同一套源码生成运行时与 Dev/Release 对象，并在发布前搬迁、移开源码、撤销写权限，执行 check 和两种配置下的泛型程序。对象缺失时分别测试无源码错误与有源码单包回退。宿主打包入口支持 Apple Silicon macOS 和 x86_64 Linux；应使用与编译器构建相同的 `ZENO_LLVM_CLANG`。
+```sh
+python3 scripts/toolchain_sdk.py pack \
+  --compiler out/bootstrap/zeno \
+  --dest out/host-sdk \
+  --archive out/zeno-sdk-<triple>.tar.gz
+```
 
-用 `python3 scripts/toolchain_sdk.py bench --sdk out/host-sdk --project examples/hello.zn --runs 5` 复测；将工程替换成 `compiler` 测自举，可加 `--release`。每次使用独立缓存和输出，交替测量顺序，标准输出为 JSON。`ZENO_STDLIB_FROM_SOURCE=1` 仅禁用安装包，不能代替清空用户/工程缓存。
+可选附加 `--daemon out/dev/zeno-daemon --bundle-llvm` 生成包含常驻进程内 `libLLVM` 后端的 Full SDK。打包器会断言每个标准包仅有 1 份 `.zpa`、至多 1 份 `.zpt`、无 `.irh` 和 `artifact/tmp`，并在发布前搬迁目录、移开源码、撤销写权限执行 `check` 与 Dev/Release 泛型验收及单包回退测试。
 
-第三方发布入口是安装目录的 `bin/zeno-package`（需 Python 3.11+）。例如：
+第三方库发布入口已原生内置于 `zeno` CLI（零 Python 依赖）：
 
-    sdk/bin/zeno-package --project libs/kit --dest vendor/kit.zpkg
+```sh
+zeno package libs/kit -o vendor/kit.zpkg
+# 兼容参数写法：
+zeno package --project libs/kit --dest vendor/kit.zpkg
+```
 
-消费工程在 `[dependencies]` 中写 `kit = { path = "vendor/kit.zpkg" }`，照常 `use kit.lib`。发布者以同一编译器生成 Dev/Release 变体，递归收集离线路径依赖到 `deps/`，重写依赖路径并保留别名；消费者无需原工程、生产者的缓存或网络。每个包的 `package.id` 纳入工程输入快照，代码变体缺失且无匹配源码时报错。发布入口以默认 hosted 工程的配置生成产物。
+消费工程在 `[dependencies]` 中写 `kit = { path = "vendor/kit.zpkg" }`，照常 `use kit.lib`。发布命令以同一编译器生成 Dev/Release 便携变体，递归收集离线路径依赖到 `deps/`，剥离 `[workspace]`/`[tests]`/`[benchmark]` 并重写相对依赖路径，计算 `package.id` 后自动用全新缓存自验 Dev/Release 复用。
 
-格式 1 在生产包完成函数体检查后、单态化改写调用目标前，记录原生 HIR 的局部变量、语句、表达式、模式和子函数体。共享节点用函数内编号编码；类型引用复用模块摘要的类型表示；外部声明和调用目标用稳定 DefId。包内不含模块语法树、泛型源码片段或专用表达式指令。加载时先注册闭包的私有签名，再绑定初始化表达式；普通泛型函数体在需要实例化时才解码。实例化、效果分析和代码生成沿用编译器已有路径。格式随工具链版本演进。
-
-验收入口：`python3 scripts/test_compiled_package.py --compiler sdk/bin/zeno`。它删除生产工程，断言发布包不含源码和语法镜像，再用新声明的类型验证 Dev/Release 的实际输出。嵌套条件的三条路径调用不同的私有函数；额外的泛型通过循环、局部绑定、常量和捕获局部值的闭包计算结果。验收还核对传递依赖复用与缺失对象诊断。SDK 打包单独验证用户类型的 Vec 扩容、只读安装和按包源码回退。
+验收入口：`python3 scripts/test_compiled_package.py --compiler <zeno>` 与 `python3 scripts/toolchain_sdk.py bench --sdk out/host-sdk --project examples/hello.zn --runs 5`。

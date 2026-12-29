@@ -22,25 +22,35 @@ use std.sync.{Mutex, MutexGuard}
 use std.task.{Task, offload}
 use std.thread.Thread
 use std.time.Instant
-use compiler.driver.compileConfig.compileCacheTag
+use compiler.driver.compileConfig.{compileCacheTag, usesThinLto}
 use compiler.backend.emitPipeline.PackageIrManifestEntry
-use compiler.backend.linkConfig.{makeToolchainDiagnostic, resolveClangPath, shouldUseDevDylib}
+use compiler.backend.linkConfig.{
+    detectClangMajorVersion,
+    makeToolchainDiagnostic,
+    portableAbiCompatTag,
+    resolveClangPath,
+    shouldUseDevDylib,
+}
 use compiler.backend.workerClient.{resolveBackendWorkerPath, shouldUseBackendWorker}
 use compiler.cache.packageArtifact.{
     clonePackageArtifact,
     computePackageCheckKey,
     computePackageObjKey,
-    tryLoadPackageArtifact,
+    computePortableVariantKey,
+    tryLoadPackageArtifactWithVariant,
 }
 use compiler.cache.store.{
     CacheLayout,
     cachedToolContentDigest,
     cachedToolContentDigestOr,
+    ensureDirWritable,
+    isCrossProjectPackage,
     packageBuildFallbackDir,
     packageBuildPrimaryDir,
     queryPackageArtifactStore,
     readObjectIrHash,
     resolvePackageWriteStoreDir,
+    sharedPackageBuildDir,
 }
 use compiler.cli.options.{
     CliOptions,
@@ -49,7 +59,7 @@ use compiler.cli.options.{
     isDevMonoEnabled,
 }
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
-use compiler.driver.dependencyGraph.pathJoin
+use compiler.driver.dependencyGraph.{gitCacheBaseDir, pathJoin}
 use compiler.hir.ResolveRequest
 use compiler.manifest.{
     Manifest,
@@ -98,6 +108,9 @@ struct ParallelInterfaceBatchItem {
     writeStoreDir: String
     checkKey: String
     objKey: String
+    portableObjKey: String
+    portableCompileTag: String
+    llvmMajor: String
     pkgNeedObjects: Bool
 }
 
@@ -118,6 +131,9 @@ fun runParallelInterfaceTask(
     writeStoreDir: Text,
     checkKey: Text,
     objKey: Text,
+    portableObjKey: Text,
+    portableCompileTag: Text,
+    llvmMajor: Text,
     sharedUpstream: Shared<Vec<PackageArtifact>>,
     options: CliOptions,
     targetManifest: Manifest,
@@ -151,6 +167,9 @@ fun runParallelInterfaceTask(
         clangDigest,
         checkKey,
         objKey,
+        portableObjKey,
+        portableCompileTag,
+        llvmMajor,
         needObjects,
     )
     var guard = sharedOut.lock()
@@ -209,6 +228,9 @@ async fun runParallelInterfaceLevel(
         let storeDir = String.from(item.writeStoreDir.view())
         let cKey = String.from(item.checkKey.view())
         let oKey = String.from(item.objKey.view())
+        let pKey = String.from(item.portableObjKey.view())
+        let pTag = String.from(item.portableCompileTag.view())
+        let lmCopy = String.from(item.llvmMajor.view())
         let itemNeedObjects = item.pkgNeedObjects
         let upCopy = sharedUpstream.clone()
         let optCopy = cloneCliOptions(options)
@@ -220,6 +242,7 @@ async fun runParallelInterfaceLevel(
         let outCopy = sharedOut.clone()
         let t = offload(|| [
             move pClone, move depClone, move srcHash, move storeDir, move cKey, move oKey,
+            move pKey, move pTag, move lmCopy,
             move upCopy, move optCopy, move manCopy, move biCopy, move cdCopy, move clCopy,
             move cldCopy, move outCopy, move sources,
         ] {
@@ -232,6 +255,9 @@ async fun runParallelInterfaceLevel(
                 storeDir.view(),
                 cKey.view(),
                 oKey.view(),
+                pKey.view(),
+                pTag.view(),
+                lmCopy.view(),
                 upCopy,
                 optCopy,
                 manCopy,
@@ -391,6 +417,17 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
     } else {
         String.empty()
     }
+    let llvmMajor = if needObjectsEffective && usesThinLto(options.compile, triple) {
+        detectClangMajorVersion(toolCacheDir, clangPath.view(), clangDigest.view())
+    } else {
+        String.empty()
+    }
+    let abiCompatTag = if needObjectsEffective {
+        portableAbiCompatTag(options.compile, triple, llvmMajor.view())
+    } else {
+        String.empty()
+    }
+    let gitCacheRoot = gitCacheBaseDir()
 
     let levels = computePackageLevels(plan)
     for li in 0..levels.len() {
@@ -513,47 +550,68 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 sourceImplHash.view(),
                 directDepFps,
             )
+            var portableCompileTag = String.empty()
+            var portableObjKey = String.empty()
             let objKey = if clangDigest.len() > 0 && pkgNeedObjects {
-                var pkgCompileTag = compileCacheTag(options.compile, triple)
+                portableCompileTag = compileCacheTag(options.compile, triple)
                 if shouldUseDevDylib(options, .Hosted, triple) {
-                    pkgCompileTag.push("-dylib")
+                    portableCompileTag.push("-dylib")
                 }
                 if isDevMonoEnabled(options) && !options.releaseProfile {
-                    pkgCompileTag.push("-devmono")
+                    portableCompileTag.push("-devmono")
                 }
                 if options.debugInfo {
-                    pkgCompileTag.push("-dbg")
+                    portableCompileTag.push("-dbg")
                 }
+                portableObjKey = computePortableVariantKey(
+                    checkKey.view(),
+                    options.releaseProfile,
+                    portableCompileTag.view(),
+                    abiCompatTag.view(),
+                )
+                var localCompileTag = String.from(portableCompileTag.view())
                 if shouldUseBackendWorker(options, triple) {
                     let wp = resolveBackendWorkerPath(options)
                     let wd = cachedToolContentDigest(layout.buildRoot.view(), wp.view())
-                    pkgCompileTag.push("-wk-")
+                    localCompileTag.push("-wk-")
                     if wd.len() >= 16 {
-                        pkgCompileTag.push(wd.view().slice(0, 16))
+                        localCompileTag.push(wd.view().slice(0, 16))
                     } else {
-                        pkgCompileTag.push("v1")
+                        localCompileTag.push("v1")
                     }
                 }
                 computePackageObjKey(
                     checkKey.view(),
                     options.releaseProfile,
-                    pkgCompileTag.view(),
+                    localCompileTag.view(),
                     clangDigest.view(),
                 )
             } else {
                 String.empty()
             }
 
-            var readStores = Vec::<String>.withCapacity(3)
+            let isCross = isCrossProjectPackage(
+                planned.rootDir.view(),
+                planned.isBuiltin,
+                gitCacheRoot.view(),
+            )
+            var readStores = Vec::<String>.withCapacity(4)
             if installedStore.len() > 0 {
                 if rootManifest.target.cpu.len() == 0 && rootManifest.target.features.len() == 0 {
                     readStores.push(String.from(installedStore.view()))
                 }
             }
-            if !layout.isolatedOverride && !compiledDep && !(planned.isBuiltin && sdk.len() > 0) {
-                let primary = packageBuildPrimaryDir(planned.rootDir.view())
-                if primary.len() > 0 {
-                    readStores.push(move primary)
+            if !layout.isolatedOverride {
+                if isCross {
+                    let sharedStore = sharedPackageBuildDir(layout, planned.name.view())
+                    if sharedStore.len() > 0 {
+                        pushUniqueString(mut readStores, sharedStore.view())
+                    }
+                } else if !compiledDep {
+                    let primary = packageBuildPrimaryDir(planned.rootDir.view())
+                    if primary.len() > 0 {
+                        pushUniqueString(mut readStores, primary.view())
+                    }
                 }
             }
             let fallback = packageBuildFallbackDir(layout, planned.name.view())
@@ -572,12 +630,17 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             if !forceFreshManifest {
                 for ri in 0..readStores.len() {
                     let storeCandidate = readStores.at(ri).view()
-                    match tryLoadPackageArtifact(
+                    let preferPortable = storeCandidate.endsWith(".zpkg")
+                    match tryLoadPackageArtifactWithVariant(
                         storeCandidate,
                         checkKey.view(),
                         objKey.view(),
+                        portableObjKey.view(),
                         planned.name.view(),
+                        llvmMajor.view(),
                         pkgNeedObjects,
+                        preferPortable,
+                        true,
                     ) {
                         Some(loaded) => {
                             if compiledDep {
@@ -587,7 +650,8 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                                     a.panicStackCode, a.oomStrategyCode, a.compilerDigest.view(),
                                     a.implementationFingerprint.view(), a.dependencyFingerprints)
                                 if actual.view() != checkKey.view() || (pkgNeedObjects &&
-                                    (a.releaseMode != options.releaseProfile || a.clangDigest.view() != clangDigest.view())) {
+                                    (a.releaseMode != options.releaseProfile ||
+                                        (!loaded.isPortable && a.clangDigest.view() != clangDigest.view()))) {
                                     continue
                                 }
                             }
@@ -673,11 +737,18 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     }
                 }
                 let writeStoreDir = if (compiledDep || (planned.isBuiltin && sdk.len() > 0)) && pkgNeedObjects {
-                    packageBuildFallbackDir(layout, planned.name.view())
+                    if !layout.isolatedOverride && layout.sharedPackagesRoot.len() > 0 &&
+                        ensureDirWritable(layout.sharedPackagesRoot.view()) {
+                        sharedPackageBuildDir(layout, planned.name.view())
+                    } else {
+                        packageBuildFallbackDir(layout, planned.name.view())
+                    }
                 } else { resolvePackageWriteStoreDir(
                     layout,
                     planned.name.view(),
                     planned.rootDir.view(),
+                    planned.isBuiltin,
+                    gitCacheRoot.view(),
                     pkgNeedObjects,
                 ) }
                 slotIsHit.push(false)
@@ -693,6 +764,9 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     writeStoreDir: move writeStoreDir,
                     checkKey: move checkKey,
                     objKey: move objKey,
+                    portableObjKey: move portableObjKey,
+                    portableCompileTag: move portableCompileTag,
+                    llvmMajor: String.from(llvmMajor.view()),
                     pkgNeedObjects: pkgNeedObjects,
                 })
             }
@@ -765,6 +839,9 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     clangDigest.view(),
                     item.checkKey.view(),
                     item.objKey.view(),
+                    item.portableObjKey.view(),
+                    item.portableCompileTag.view(),
+                    item.llvmMajor.view(),
                     item.pkgNeedObjects,
                 )
                 let _ = slotCompiled.replaceAt(item.slotIndex, Some(move compiled))

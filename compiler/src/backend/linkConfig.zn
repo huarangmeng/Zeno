@@ -1,8 +1,9 @@
 //! Backend toolchain resolution, target/PGO/ThinLTO linker flags, and unit cache probing.
 
 use std.env
-use std.fs.{FileKind, createDirAll, exists, metadata}
+use std.fs.{FileKind, createDirAll, exists, metadata, readToString}
 use std.path.PathBuf
+use std.process.Command
 use compiler.backend.workerClient.{resolveBackendWorkerPath, shouldUseBackendWorker}
 use compiler.cache.store.{
     VerifiedObject,
@@ -11,7 +12,9 @@ use compiler.cache.store.{
     canonicalPathOrRaw,
     objectsDir,
     readVerifiedObject,
+    snapshotsDir,
     verifyObjectBlob,
+    writeBytesAtomicSafe,
 }
 use compiler.cli.options.{CliOptions, isDevMonoEnabled}
 use compiler.diag.{Diagnostic, makeError}
@@ -76,6 +79,96 @@ pub fun resolveClangPath(options: CliOptions) -> String {
     }
     return String.from("clang")
 }
+
+fun parseClangMajorFromVersionOutput(text: Text) -> String {
+    let needle: Text = "version "
+    var i: USize = 0
+    while i + needle.len() < text.len() {
+        if text.slice(i, i + needle.len()) == needle {
+            var pos = i + needle.len()
+            var digits = String.withCapacity(4)
+            while pos < text.len() {
+                let b = text.byteAt(pos)
+                if b >= b'0' && b <= b'9' {
+                    digits.pushChar(Char.fromU32(b as U32).unwrapOr('0'))
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if digits.len() > 0 {
+                return move digits
+            }
+        }
+        i += 1
+    }
+    return String.empty()
+}
+
+/// Detects the major LLVM/Clang version (e.g. "23") for bitcode compatibility keys,
+/// cached by `clangDigest` under `<cacheRoot>/snapshots/clang-ver-<dig16>.txt`.
+pub fun detectClangMajorVersion(cacheRoot: Text, clangPath: Text, clangDigest: Text) -> String {
+    var cachePath = String.empty()
+    if cacheRoot.len() > 0 && clangDigest.len() >= 16 {
+        var name = String.from("clang-ver-")
+        name.push(clangDigest.slice(0, 16))
+        name.push(".txt")
+        cachePath = pathJoin(snapshotsDir(cacheRoot).view(), name.view())
+        match readToString(cachePath.view()) {
+            Ok(cached) => {
+                let trimmed = cached.view().trim()
+                if trimmed.len() > 0 && trimmed.len() <= 8 {
+                    return String.from(trimmed)
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if clangPath.len() == 0 {
+        return String.empty()
+    }
+    var cmd = Command.new(clangPath)
+    cmd.arg("--version")
+    match cmd.output() {
+        Ok(res) => {
+            var major = String.empty()
+            if res.stdout.len() > 0 {
+                match String.fromUtf8(res.stdout) {
+                    Ok(s) => { major = parseClangMajorFromVersionOutput(s.view()) }
+                    Err(_) => {}
+                }
+            }
+            if major.len() == 0 && res.stderr.len() > 0 {
+                match String.fromUtf8(res.stderr) {
+                    Ok(s) => { major = parseClangMajorFromVersionOutput(s.view()) }
+                    Err(_) => {}
+                }
+            }
+            if major.len() > 0 && cachePath.len() > 0 {
+                let _ = writeBytesAtomicSafe(cachePath.view(), major.asBytes())
+            }
+            return move major
+        }
+        Err(_) => return String.empty()
+    }
+}
+
+/// Computes the ABI compatibility tag for portable `.zpkg` variants (decoupled from exact
+/// producer `clang` binary hash):
+/// - Non-LTO native relocatable objects: `"native-obj-v1"`
+/// - ThinLTO bitcode objects: `"llvm-bc-<major>"`
+pub fun portableAbiCompatTag(compile: CompileConfig, triple: Text, llvmMajor: Text) -> String {
+    if usesThinLto(compile, triple) {
+        var tag = String.from("llvm-bc-")
+        if llvmMajor.len() > 0 {
+            tag.push(llvmMajor)
+        } else {
+            tag.push("unknown")
+        }
+        return move tag
+    }
+    return String.from("native-obj-v1")
+}
 pub fun runtimeArtifactFilename(compile: CompileConfig, triple: Text) -> Text {
     if usesBitcodeRuntime(compile, triple) {
         return "libzeno-runtime.bc"
@@ -133,6 +226,18 @@ pub fun resolveRuntimeArtifact(
             }
             None => {}
         }
+    }
+    let d1 = PathBuf.from("build/bootstrap").join(filename)
+    if exists(d1.asText()) {
+        return String.from(d1.asText())
+    }
+    let d2 = PathBuf.from("build/release").join(filename)
+    if exists(d2.asText()) {
+        return String.from(d2.asText())
+    }
+    let d3 = PathBuf.from("build/dev").join(filename)
+    if exists(d3.asText()) {
+        return String.from(d3.asText())
     }
     let b1 = PathBuf.from("out/bootstrap").join(filename)
     if exists(b1.asText()) {

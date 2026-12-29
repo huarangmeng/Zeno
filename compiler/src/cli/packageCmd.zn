@@ -1,0 +1,899 @@
+//! Native `zeno package` subcommand: publishes a relocatable, source-free `.zpkg`
+//! compiled package closure (with Dev & Release portable code variants) with zero
+//! Python dependency.
+//!
+//! Usage:
+//!   zeno package <project-dir> -o <dest.zpkg> [--json]
+//!   zeno package --project <project-dir> --dest <dest.zpkg> [--json]
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use core.traits.Ordering
+use std.env
+use std.fs.{
+    FileKind, copyFile, createDirAll, exists, metadata, readBytes, readToString, rename, walkDir,
+    writeAtomic,
+}
+use std.io.{eprintln, println}
+use std.path.PathBuf
+use std.process.Command
+use std.temp.TempDir
+use compiler.cache.packageArtifact.{decodeArtifactIndex, decodeVariantManifest}
+use compiler.cache.store.{
+    canonicalPathOrRaw, ensureParentDir, flatObjectBlobPath, objectBlobPath, packageArtifactDir,
+    shardedBlobPath, writeBytesAtomicSafe,
+}
+use compiler.cli.options.{CliOptions, DiagnosticFormat, usageError}
+use compiler.daemon.protocol.jsonU64Field
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.manifest.{DependencySource, PackageKind, parseManifestFile}
+use compiler.stableId.{Digest256, fastDigestBytes, hash256ToHex}
+use compiler.toml.{TomlField, TomlKind, TomlTable, TomlValue, parseToml}
+
+struct PublishNode {
+    path: String
+    name: String
+    isPrebuiltZpkg: Bool
+    depAliases: Vec<String>
+    depTargets: Vec<USize>
+}
+
+fun pushUniquePkgStr(mut list: Vec<String>, item: Text) {
+    if item.len() == 0 {
+        return
+    }
+    for i in 0..list.len() {
+        if list.at(i).view() == item {
+            return
+        }
+    }
+    list.push(String.from(item))
+}
+
+fun sortStringsPkg(mut items: Vec<String>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).view().cmp(items.at(j - 1).view()) == Ordering.Less {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun isReservedBuiltinName(name: Text) -> Bool {
+    return name == "core" || name == "runtime" || name == "alloc" || name == "std"
+}
+
+fun findNodeByPath(nodes: Vec<PublishNode>, path: Text) -> Option<USize> {
+    for i in 0..nodes.len() {
+        if nodes.at(i).path.view() == path {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun findNodeByName(nodes: Vec<PublishNode>, name: Text) -> Option<USize> {
+    for i in 0..nodes.len() {
+        if nodes.at(i).name.view() == name {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun containsTextPkg(items: Vec<String>, needle: Text) -> Bool {
+    for i in 0..items.len() {
+        if items.at(i).view() == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fun visitPublishGraph(
+    rawPath: Text,
+    mut active: Vec<String>,
+    mut nodes: Vec<PublishNode>,
+    mut errMsg: String,
+) -> Option<USize> {
+    let canon = canonicalPathOrRaw(rawPath)
+    if containsTextPkg(active, canon.view()) {
+        errMsg = String.from("dependency cycle detected at ")
+        errMsg.push(canon.view())
+        return None
+    }
+    match findNodeByPath(nodes, canon.view()) {
+        Some(idx) => return Some(idx)
+        None => {}
+    }
+    let manifestPath = pathJoin(canon.view(), "Zeno.toml")
+    if !exists(manifestPath.view()) {
+        errMsg = String.from("missing Zeno.toml in ")
+        errMsg.push(canon.view())
+        return None
+    }
+    let parsed = parseManifestFile(0, manifestPath.view())
+    if !parsed.hasManifest {
+        errMsg = String.from("invalid Zeno.toml in ")
+        errMsg.push(canon.view())
+        return None
+    }
+    let pkgName = String.from(parsed.manifest.package.name.view())
+    if pkgName.len() == 0 || isReservedBuiltinName(pkgName.view()) ||
+        findNodeByName(nodes, pkgName.view()).isSome() {
+        errMsg = String.from("duplicate or reserved package name: ")
+        errMsg.push(pkgName.view())
+        return None
+    }
+    if parsed.manifest.package.kind != PackageKind.Library {
+        errMsg = String.from("expected library package, got ")
+        errMsg.push(pkgName.view())
+        return None
+    }
+
+    active.push(String.from(canon.view()))
+    var depAliases = Vec::<String>.withCapacity(parsed.manifest.dependencies.len())
+    var depTargets = Vec::<USize>.withCapacity(parsed.manifest.dependencies.len())
+    for i in 0..parsed.manifest.dependencies.len() {
+        let dep = parsed.manifest.dependencies.at(i)
+        if dep.source == DependencySource.Builtin {
+            continue
+        }
+        if dep.source != DependencySource.Path || dep.path.len() == 0 {
+            errMsg = String.from(pkgName.view())
+            errMsg.push(".")
+            errMsg.push(dep.key.view())
+            errMsg.push(": dependency must be available offline via path")
+            let _ = active.pop()
+            return None
+        }
+        let targetRaw = pathJoin(canon.view(), dep.path.view())
+        match visitPublishGraph(targetRaw.view(), mut active, mut nodes, mut errMsg) {
+            Some(targetIdx) => {
+                depAliases.push(String.from(dep.key.view()))
+                depTargets.push(targetIdx)
+            }
+            None => {
+                let _ = active.pop()
+                return None
+            }
+        }
+    }
+    let _ = active.pop()
+    let idx = nodes.len()
+    nodes.push(PublishNode {
+        path: String.from(canon.view()),
+        name: move pkgName,
+        isPrebuiltZpkg: canon.view().endsWith(".zpkg"),
+        depAliases: move depAliases,
+        depTargets: move depTargets,
+    })
+    return Some(idx)
+}
+
+fun appendTomlQuotedString(mut out: String, text: Text) {
+    out.pushChar('"')
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b == b'"' {
+            out.push("\\\"")
+        } else if b == b'\\' {
+            out.push("\\\\")
+        } else if b == b'\n' {
+            out.push("\\n")
+        } else if b == b'\r' {
+            out.push("\\r")
+        } else if b == b'\t' {
+            out.push("\\t")
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+        }
+    }
+    out.pushChar('"')
+}
+
+fun appendTomlValue(mut out: String, val: TomlValue) {
+    match val.kind {
+        .String => appendTomlQuotedString(mut out, val.stringValue.view())
+        .Integer => out.pushFormat(val.integerValue)
+        .Boolean => out.push(if val.booleanValue { "true" } else { "false" })
+        .Array => {
+            out.pushChar('[')
+            for i in 0..val.array.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                appendTomlValue(mut out, val.array.at(i))
+            }
+            out.pushChar(']')
+        }
+        .InlineTable => {
+            out.push("{{ ")
+            for i in 0..val.inlineTable.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                let f = val.inlineTable.at(i)
+                out.push(f.key.view())
+                out.push(" = ")
+                appendTomlValue(mut out, f.value)
+            }
+            out.push(" }}")
+        }
+    }
+}
+
+fun isStrippedPublishTable(tableName: Text) -> Bool {
+    return tableName == "workspace" || tableName.startsWith("workspace.") ||
+        tableName == "tests" || tableName.startsWith("tests.") ||
+        tableName == "benchmark" || tableName.startsWith("benchmark.")
+}
+
+fun rewritePublishedManifest(
+    srcManifestPath: Text,
+    isRootNode: Bool,
+    depAliases: Vec<String>,
+    depTargetNames: Vec<String>,
+) -> Option<String> {
+    let text = match readToString(srcManifestPath) {
+        Ok(t) => move t
+        Err(_) => return None
+    }
+    let parsed = parseToml(0, text.view(), "Zeno.toml")
+    if !parsed.accepted() {
+        return None
+    }
+    var out = String.withCapacity(text.len() + 128)
+    for ti in 0..parsed.document.tables.len() {
+        let table = parsed.document.tables.at(ti)
+        let tName = table.name.view()
+        if tName.len() == 0 || isStrippedPublishTable(tName) {
+            continue
+        }
+        if table.isArray {
+            out.push("[[")
+            out.push(tName)
+            out.push("]]\n")
+        } else {
+            out.push("[")
+            out.push(tName)
+            out.push("]\n")
+        }
+        for ei in 0..table.entries.len() {
+            let entry = table.entries.at(ei)
+            out.push(entry.key.view())
+            out.push(" = ")
+            var rewritten = false
+            if !table.isArray && tName == "dependencies" {
+                for di in 0..depAliases.len() {
+                    if depAliases.at(di).view() == entry.key.view() {
+                        var rel = String.withCapacity(depTargetNames.at(di).len() + 12)
+                        if isRootNode {
+                            rel.push("deps/")
+                        } else {
+                            rel.push("../")
+                        }
+                        rel.push(depTargetNames.at(di).view())
+                        rel.push(".zpkg")
+                        out.push("{{ path = ")
+                        appendTomlQuotedString(mut out, rel.view())
+                        out.push(" }}")
+                        rewritten = true
+                        break
+                    }
+                }
+            }
+            if !rewritten {
+                appendTomlValue(mut out, entry.value)
+            }
+            out.pushChar('\n')
+        }
+        out.pushChar('\n')
+    }
+    return Some(move out)
+}
+
+fun copyFileCreatingParents(srcPath: Text, dstPath: Text) -> Bool {
+    if !exists(srcPath) {
+        return false
+    }
+    ensureParentDir(dstPath)
+    match copyFile(srcPath, dstPath, true) {
+        Ok(_) => return true
+        Err(_) => return false
+    }
+}
+
+/// Copies ONLY clean publishable files from `storeDir` into `outDir`:
+/// - `source.id`
+/// - `artifact/idx/*.zpi` (ZPKI v3)
+/// - `artifact/var/*.zpv` (portable ZPKV v1 variants ONLY)
+/// - referenced `artifact/blk/<h2>/*.{zpa,zpt}` (ZERO orphan blobs)
+/// - flat `objects/<key64>.zobj` (ONLY referenced objects, ZERO `.irh`, ZERO `tmp/`)
+fun mergeCleanPackageStore(storeDir: Text, outDir: Text) -> Bool {
+    let srcId = pathJoin(storeDir, "source.id")
+    let dstId = pathJoin(outDir, "source.id")
+    if !copyFileCreatingParents(srcId.view(), dstId.view()) {
+        return false
+    }
+
+    let srcArt = packageArtifactDir(storeDir)
+    let dstArt = packageArtifactDir(outDir)
+    var semHashes = Vec::<String>.withCapacity(4)
+    var tmplHashes = Vec::<String>.withCapacity(4)
+    var objKeys = Vec::<String>.withCapacity(16)
+
+    // 1. Copy semantic indices (`idx/*.zpi`) and collect referenced semantic/template blobs.
+    let srcIdxDir = pathJoin(srcArt.view(), "idx")
+    let dstIdxDir = pathJoin(dstArt.view(), "idx")
+    if exists(srcIdxDir.view()) {
+        match walkDir(srcIdxDir.view()) {
+            Ok(w) => {
+                var walk = move w
+                loop {
+                    match walk.next() {
+                        Ok(Some(entry)) => {
+                            if entry.kind != FileKind.File {
+                                continue
+                            }
+                            let p = entry.path.asText()
+                            if !p.endsWith(".zpi") {
+                                continue
+                            }
+                            match readBytes(p) {
+                                Ok(raw) => {
+                                    let rawCopy = raw.clone()
+                                    match decodeArtifactIndex(move rawCopy) {
+                                        Some(idx) => {
+                                            pushUniquePkgStr(mut semHashes, idx.semHash.view())
+                                            pushUniquePkgStr(mut tmplHashes, idx.tmplHash.view())
+                                            match entry.path.fileName() {
+                                                Some(fname) => {
+                                                    let dstFile = pathJoin(dstIdxDir.view(), fname)
+                                                    if writeBytesAtomicSafe(dstFile.view(), raw.view()) == 0 {
+                                                        return false
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        Ok(None) => break
+                        Err(_) => break
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    // 2. Copy ONLY portable code variant manifests (`var/*.zpv`) and collect referenced objects.
+    let srcVarDir = pathJoin(srcArt.view(), "var")
+    let dstVarDir = pathJoin(dstArt.view(), "var")
+    if exists(srcVarDir.view()) {
+        match walkDir(srcVarDir.view()) {
+            Ok(w) => {
+                var walk = move w
+                loop {
+                    match walk.next() {
+                        Ok(Some(entry)) => {
+                            if entry.kind != FileKind.File {
+                                continue
+                            }
+                            let p = entry.path.asText()
+                            if !p.endsWith(".zpv") {
+                                continue
+                            }
+                            match readBytes(p) {
+                                Ok(raw) => {
+                                    let rawCopy = raw.clone()
+                                    match decodeVariantManifest(move rawCopy) {
+                                        Some(v) => {
+                                            if !v.isPortable {
+                                                continue
+                                            }
+                                            pushUniquePkgStr(mut semHashes, v.semHash.view())
+                                            pushUniquePkgStr(mut tmplHashes, v.tmplHash.view())
+                                            for oi in 0..v.objectManifest.objectKeys.len() {
+                                                pushUniquePkgStr(mut objKeys, v.objectManifest.objectKeys.at(oi).view())
+                                            }
+                                            match entry.path.fileName() {
+                                                Some(fname) => {
+                                                    let dstFile = pathJoin(dstVarDir.view(), fname)
+                                                    if writeBytesAtomicSafe(dstFile.view(), raw.view()) == 0 {
+                                                        return false
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        Ok(None) => break
+                        Err(_) => break
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if semHashes.len() == 0 {
+        return false
+    }
+
+    // 3. Copy ONLY referenced semantic `.zpa` and template `.zpt` blobs.
+    for i in 0..semHashes.len() {
+        let h = semHashes.at(i).view()
+        let srcBlob = shardedBlobPath(srcArt.view(), "blk", h, "zpa")
+        let dstBlob = shardedBlobPath(dstArt.view(), "blk", h, "zpa")
+        if !exists(dstBlob.view()) {
+            if !copyFileCreatingParents(srcBlob.view(), dstBlob.view()) {
+                return false
+            }
+        }
+    }
+    for i in 0..tmplHashes.len() {
+        let h = tmplHashes.at(i).view()
+        let srcBlob = shardedBlobPath(srcArt.view(), "blk", h, "zpt")
+        let dstBlob = shardedBlobPath(dstArt.view(), "blk", h, "zpt")
+        if !exists(dstBlob.view()) {
+            if !copyFileCreatingParents(srcBlob.view(), dstBlob.view()) {
+                return false
+            }
+        }
+    }
+
+    // 4. Copy ONLY referenced `.zobj` blobs into flat `objects/<key64>.zobj`.
+    for i in 0..objKeys.len() {
+        let k = objKeys.at(i).view()
+        let dstFlat = flatObjectBlobPath(outDir, k)
+        if exists(dstFlat.view()) {
+            continue
+        }
+        let srcSharded = objectBlobPath(storeDir, k)
+        let srcFlat = flatObjectBlobPath(storeDir, k)
+        if exists(srcSharded.view()) {
+            if !copyFileCreatingParents(srcSharded.view(), dstFlat.view()) {
+                return false
+            }
+        } else if exists(srcFlat.view()) {
+            if !copyFileCreatingParents(srcFlat.view(), dstFlat.view()) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fun splitPathSegments(path: Text) -> Vec<String> {
+    var segs = Vec::<String>.withCapacity(8)
+    var start: USize = 0
+    var i: USize = 0
+    while i <= path.len() {
+        let isSep = i == path.len() || path.byteAt(i) == b'/' || path.byteAt(i) == b'\\'
+        if isSep {
+            if i > start {
+                let seg = path.slice(start, i)
+                if seg != "." {
+                    segs.push(String.from(seg))
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return move segs
+}
+
+/// Computes a POSIX relative path from directory `fromDir` to `toPath`
+/// (both canonicalized). Required by Zeno's manifest rule forbidding absolute dep paths.
+fun computeRelativePath(fromDir: Text, toPath: Text) -> String {
+    let fromSegs = splitPathSegments(canonicalPathOrRaw(fromDir).view())
+    let toSegs = splitPathSegments(canonicalPathOrRaw(toPath).view())
+    var common: USize = 0
+    while common < fromSegs.len() && common < toSegs.len() &&
+        fromSegs.at(common).view() == toSegs.at(common).view() {
+        common += 1
+    }
+    var out = String.withCapacity(64)
+    var up = common
+    while up < fromSegs.len() {
+        if out.len() > 0 {
+            out.pushChar('/')
+        }
+        out.push("..")
+        up += 1
+    }
+    var down = common
+    while down < toSegs.len() {
+        if out.len() > 0 {
+            out.pushChar('/')
+        }
+        out.push(toSegs.at(down).view())
+        down += 1
+    }
+    if out.len() == 0 {
+        out.push(".")
+    }
+    return move out
+}
+
+fun normalizePosixSlashes(path: Text) -> String {
+    var out = String.withCapacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byteAt(i)
+        if b == b'\\' {
+            out.pushChar('/')
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('?'))
+        }
+    }
+    return move out
+}
+
+fun computePackageIdDigest(pkgDir: Text) -> Option<String> {
+    let base = normalizePosixSlashes(canonicalPathOrRaw(pkgDir).view())
+    var relFiles = Vec::<String>.withCapacity(32)
+    match walkDir(pkgDir) {
+        Ok(w) => {
+            var walk = move w
+            loop {
+                match walk.next() {
+                    Ok(Some(entry)) => {
+                        if entry.kind != FileKind.File {
+                            continue
+                        }
+                        let full = normalizePosixSlashes(canonicalPathOrRaw(entry.path.asText()).view())
+                        if !full.view().startsWith(base.view()) || full.len() <= base.len() + 1 {
+                            continue
+                        }
+                        let rel = full.view().dropFirst(base.len() + 1)
+                        if rel == "package.id" || rel == "deps" || rel.startsWith("deps/") {
+                            continue
+                        }
+                        relFiles.push(String.from(rel))
+                    }
+                    Ok(None) => break
+                    Err(_) => break
+                }
+            }
+        }
+        Err(_) => return None
+    }
+    sortStringsPkg(mut relFiles)
+    var d = Digest256.new()
+    d.updateField("ZPKG_ID_V2")
+    for i in 0..relFiles.len() {
+        let rel = relFiles.at(i).view()
+        let absPath = pathJoin(pkgDir, rel)
+        let bytes = match readBytes(absPath.view()) {
+            Ok(b) => move b
+            Err(_) => return None
+        }
+        let fileHash = hash256ToHex(fastDigestBytes(bytes.view()))
+        d.updateField(rel)
+        d.updateField(fileHash.view())
+    }
+    return Some(d.finishHex())
+}
+
+fun invokeSelfBuildForPackage(
+    exePath: Text,
+    projectDir: Text,
+    workDir: Text,
+    release: Bool,
+    exportTemplates: Bool,
+    mut reusedOut: USize,
+    mut errOut: String,
+) -> Bool {
+    let _ = createDirAll(workDir)
+    let cacheDir = pathJoin(workDir, "cache")
+    let statsPath = pathJoin(workDir, "stats.json")
+    let binPath = pathJoin(workDir, "program")
+    var cmd = Command.new(exePath)
+    cmd.arg("build")
+    cmd.arg(projectDir)
+    if release {
+        cmd.arg("--release")
+    }
+    cmd.arg("--cache-dir")
+    cmd.arg(cacheDir.view())
+    cmd.arg("-o")
+    cmd.arg(binPath.view())
+    let _ = cmd.env("ZENO_STDLIB_FROM_SOURCE", "0")
+    let _ = cmd.env("ZENO_EXPORT_TEMPLATES", if exportTemplates { "1" } else { "0" })
+    let _ = cmd.env("ZENO_STATS_JSON", statsPath.view())
+    let _ = cmd.env("ZENO_DAEMON_NESTED", "1")
+    match cmd.output() {
+        Ok(res) => {
+            if !res.status.success() {
+                if res.stderr.len() > 0 {
+                    match String.fromUtf8(res.stderr) {
+                        Ok(s) => { errOut = move s }
+                        Err(_) => { errOut = String.from("package build failed") }
+                    }
+                } else {
+                    errOut = String.from("package build failed")
+                }
+                return false
+            }
+            match readToString(statsPath.view()) {
+                Ok(text) => {
+                    match parseJson(text.view()) {
+                        Ok(val) => {
+                            match jsonU64Field(val, "packages_reused") {
+                                Some(n) => {
+                                    reusedOut = n as USize
+                                }
+                                None => {}
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+            return true
+        }
+        Err(_) => {
+            errOut = String.from("cannot spawn zeno compiler for packaging")
+            return false
+        }
+    }
+}
+
+fun resolveSelfCompilerExe(options: CliOptions) -> String {
+    match env.executablePath() {
+        Ok(p) => {
+            if p.asText().len() > 0 {
+                return String.from(p.asText())
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from(options.programPath.view())
+}
+
+pub fun runPackageCommand(options: CliOptions) -> I32 {
+    if !options.hasInput || !options.hasOutput {
+        return usageError("package requires <project-dir> and -o <dest.zpkg>")
+    }
+    let dest = canonicalPathOrRaw(options.output.view())
+    if !dest.view().endsWith(".zpkg") {
+        eprintln("zeno package: destination path must end with '.zpkg'")
+        return 2
+    }
+    if exists(dest.view()) {
+        var msg = String.from("zeno package: destination already exists: ")
+        msg.push(dest.view())
+        eprintln(msg.view())
+        return 1
+    }
+    let exePath = resolveSelfCompilerExe(options)
+    if exePath.len() == 0 {
+        eprintln("zeno package: cannot resolve compiler executable path")
+        return 1
+    }
+
+    var active = Vec::<String>.withCapacity(8)
+    var nodes = Vec::<PublishNode>.withCapacity(8)
+    var errMsg = String.empty()
+    let rootIdx = match visitPublishGraph(options.input.view(), mut active, mut nodes, mut errMsg) {
+        Some(idx) => idx
+        None => {
+            var msg = String.from("zeno package: ")
+            msg.push(errMsg.view())
+            eprintln(msg.view())
+            return 1
+        }
+    }
+
+    let destPb = PathBuf.from(dest.view())
+    let destParent = match destPb.parent() {
+        Some(p) => String.from(p.asText())
+        None => String.from(".")
+    }
+    let destLeaf = match destPb.fileName() {
+        Some(f) => String.from(f)
+        None => String.from("package.zpkg")
+    }
+    if createDirAll(destParent.view()) is Err(_) {
+        eprintln("zeno package: cannot create destination parent directory")
+        return 1
+    }
+
+    let workGuard = match TempDir.createIn(destParent.view(), ".zpkg-stage") {
+        Ok(td) => move td
+        Err(_) => {
+            eprintln("zeno package: cannot create temporary staging directory")
+            return 1
+        }
+    }
+    let workDir = String.from(workGuard.path())
+    let stagePkg = pathJoin(workDir.view(), destLeaf.view())
+    let probeDir = pathJoin(workDir.view(), "consumer")
+    let probeSrc = pathJoin(probeDir.view(), "src")
+    if createDirAll(probeSrc.view()) is Err(_) {
+        eprintln("zeno package: cannot create probe consumer directory")
+        return 1
+    }
+    let probeMain = "pub fun main() {{}}\n"
+    if writeAtomic(pathJoin(probeSrc.view(), "main.zn").view(), probeMain.asBytes()) is Err(_) {
+        eprintln("zeno package: cannot write probe main.zn")
+        return 1
+    }
+
+    var probeName = String.from("zpkgConsumer")
+    while findNodeByName(nodes, probeName.view()).isSome() {
+        probeName.pushChar('X')
+    }
+
+    // Build Dev + Release closures via probe consumer depending on source package (relative path).
+    let relSource = computeRelativePath(probeDir.view(), nodes.at(rootIdx).path.view())
+    var probeManifestSrc = String.from("[package]\nname = \"")
+    probeManifestSrc.push(probeName.view())
+    probeManifestSrc.push("\"\nversion = \"0.0.0\"\nkind = \"application\"\n[dependencies]\nsubject = {{ path = ")
+    appendTomlQuotedString(mut probeManifestSrc, relSource.view())
+    probeManifestSrc.push(" }}\n")
+    if writeAtomic(pathJoin(probeDir.view(), "Zeno.toml").view(), probeManifestSrc.asBytes()) is Err(_) {
+        eprintln("zeno package: cannot write probe Zeno.toml")
+        return 1
+    }
+
+    var outputs = Vec::<String>.withCapacity(nodes.len())
+    for i in 0..nodes.len() {
+        if i == rootIdx {
+            outputs.push(String.from(stagePkg.view()))
+        } else {
+            var depName = String.from("deps/")
+            depName.push(nodes.at(i).name.view())
+            depName.push(".zpkg")
+            outputs.push(pathJoin(stagePkg.view(), depName.view()))
+        }
+    }
+
+    for modeIdx in 0..2 {
+        let isRelease = modeIdx == 1
+        let runDir = pathJoin(workDir.view(), if isRelease { "release" } else { "dev" })
+        var reused: USize = 0
+        var buildErr = String.empty()
+        if !invokeSelfBuildForPackage(
+            exePath.view(),
+            probeDir.view(),
+            runDir.view(),
+            isRelease,
+            true,
+            mut reused,
+            mut buildErr,
+        ) {
+            eprintln("zeno package: producer build failed:")
+            eprintln(buildErr.view())
+            return 1
+        }
+        let depsCacheDir = pathJoin(runDir.view(), "cache/build/deps")
+        for i in 0..nodes.len() {
+            let node = nodes.at(i)
+            let storeDir = if node.isPrebuiltZpkg {
+                String.from(node.path.view())
+            } else {
+                pathJoin(depsCacheDir.view(), node.name.view())
+            }
+            if !mergeCleanPackageStore(storeDir.view(), outputs.at(i).view()) {
+                var msg = String.from("zeno package: failed to collect compiled artifacts for ")
+                msg.push(node.name.view())
+                eprintln(msg.view())
+                return 1
+            }
+        }
+    }
+
+    // Rewrite manifests cleanly (strip dev/test/benchmark tables, rewrite dep paths) & seal `package.id`.
+    for i in 0..nodes.len() {
+        let node = nodes.at(i)
+        let outDir = outputs.at(i).view()
+        var targetNames = Vec::<String>.withCapacity(node.depTargets.len())
+        for di in 0..node.depTargets.len() {
+            targetNames.push(String.from(nodes.at(node.depTargets.at(di)).name.view()))
+        }
+        let rewritten = match rewritePublishedManifest(
+            pathJoin(node.path.view(), "Zeno.toml").view(),
+            i == rootIdx,
+            node.depAliases,
+            targetNames,
+        ) {
+            Some(t) => move t
+            None => {
+                var msg = String.from("zeno package: failed to rewrite Zeno.toml for ")
+                msg.push(node.name.view())
+                eprintln(msg.view())
+                return 1
+            }
+        }
+        if writeAtomic(pathJoin(outDir, "Zeno.toml").view(), rewritten.asBytes()) is Err(_) {
+            eprintln("zeno package: failed to write published Zeno.toml")
+            return 1
+        }
+        let pkgId = match computePackageIdDigest(outDir) {
+            Some(dig) => move dig
+            None => {
+                eprintln("zeno package: failed to compute package.id")
+                return 1
+            }
+        }
+        var pkgIdText = String.from(pkgId.view())
+        pkgIdText.pushChar('\n')
+        if writeAtomic(pathJoin(outDir, "package.id").view(), pkgIdText.asBytes()) is Err(_) {
+            eprintln("zeno package: failed to write package.id")
+            return 1
+        }
+    }
+
+    // Self-verify the published closure with fresh caches and relative `.zpkg` path.
+    var relStage = String.from("../")
+    relStage.push(destLeaf.view())
+    var verifyManifest = String.from("[package]\nname = \"")
+    verifyManifest.push(probeName.view())
+    verifyManifest.push("\"\nversion = \"0.0.0\"\nkind = \"application\"\n[dependencies]\nsubject = {{ path = ")
+    appendTomlQuotedString(mut verifyManifest, relStage.view())
+    verifyManifest.push(" }}\n")
+    if writeAtomic(pathJoin(probeDir.view(), "Zeno.toml").view(), verifyManifest.asBytes()) is Err(_) {
+        eprintln("zeno package: cannot write verification Zeno.toml")
+        return 1
+    }
+    for modeIdx in 0..2 {
+        let isRelease = modeIdx == 1
+        let verifyDir = pathJoin(workDir.view(), if isRelease { "verify-release" } else { "verify-dev" })
+        var reused: USize = 0
+        var verifyErr = String.empty()
+        if !invokeSelfBuildForPackage(
+            exePath.view(),
+            probeDir.view(),
+            verifyDir.view(),
+            isRelease,
+            false,
+            mut reused,
+            mut verifyErr,
+        ) {
+            eprintln("zeno package: verification of published .zpkg failed:")
+            eprintln(verifyErr.view())
+            return 1
+        }
+        if reused < nodes.len() {
+            eprintln("zeno package: published dependency closure was not reusable")
+            return 1
+        }
+    }
+
+    if rename(stagePkg.view(), dest.view()) is Err(_) {
+        eprintln("zeno package: failed to publish destination .zpkg directory")
+        return 1
+    }
+
+    if options.format == DiagnosticFormat.Json {
+        var out = JsonTextWriter.compact(256)
+        out.beginObject()
+        out.putString("status", "ok")
+        out.putString("package", nodes.at(rootIdx).name.view())
+        out.putString("dest", dest.view())
+        out.putU64("closure_packages", nodes.len() as U64)
+        out.endObject()
+        println(out.finish().view())
+    } else {
+        println(dest.view())
+    }
+    return 0
+}

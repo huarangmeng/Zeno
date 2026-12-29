@@ -7,8 +7,8 @@
 | 请求 | 必须完成 | 默认产物 |
 | --- | --- | --- |
 | `zeno check` | 解析、名字解析、类型和契约检查、访问与必要的控制流验证，比对 `Zeno.api` | 摘要与诊断，无目标代码或链接 |
-| `zeno build` | Dev 模式按需生成变更单元、复用不变对象、必要时链接 | `out/dev/` 下的最终产物 |
-| `zeno build --release` | 使用 clang `-O3` + ThinLTO（全平台并行多单元 + 链接 `libzeno-runtime.bc`）优化可达代码、跨包内联 `std -> runtime`、检查目标 ABI | `out/release/` 下的最终产物 |
+| `zeno build` | Dev 模式按需生成变更单元、复用不变对象、必要时链接 | `<pkg>/build/dev/` 下的最终产物 |
+| `zeno build --release` | 使用 clang `-O3` + ThinLTO（全平台并行多单元 + 链接 `libzeno-runtime.bc`）优化可达代码、跨包内联 `std -> runtime`、检查目标 ABI | `<pkg>/build/release/` 下的最终产物 |
 | `zeno test --filter <pattern>` | 按测试名选择用例，独立构建测试入口 | 测试结果，不混入生产对象 |
 
 命令为前端与驱动的接口约定。Dev 优先低延迟生成代码（默认 `-O0` + `libzeno-runtime.a`），保持 `std -> runtime` 清晰隔离与极速增量缓存。`--release` 是预设：选择 Release 布局并使用 LLVM `-O3`，在 macOS/Linux/Windows 统一启用 ThinLTO（`-flto=thin`；Linux/Windows 自动选用 `lld`）与运行时 LLVM Bitcode（`libzeno-runtime.bc`），允许跨包内联以消除 `std -> runtime` 薄 C ABI 包装层；较大的根包可拆为 8、16 或 32 个 ThinLTO 单元，小包或显式 `--jobs 1` 保持单单元。编译配置由编译器拥有的 `CompileConfig` 表示（优化级别 `O0/O1/O2/O3/Os/Oz` 与 LTO `Off/Thin`），CLI 可用 `-O*`、`-flto=thin`、`-fno-lto` 独立覆盖预设字段；缓存键包含优化级别与目标有效 LTO 模式。两种布局共用语义、布局约束、清理与错误行为。没有变化且最终产物有效时，跳过代码生成和链接。只有输出缺失则尽量从已验证对象重新链接。
@@ -34,11 +34,11 @@
 
 项目只保留最终产物、必要的本地索引及显式要求的导出。AST、HIR、MIR 和后端 IR 默认随任务释放。`--emit` 显式请求的调试输出由用户管理。无须把同一依赖的中间文件复制到每个项目或每种优化模式。
 
-共享缓存位于 `~/.zeno/cache`。键包括编译器与工具链身份、格式版本、目标及特性、构建模式、ABI、单元指纹、相关清单和锁文件投影、信任配置与按稳定身份排序的实际依赖摘要。不得仅凭时间戳或路径复用。对局部检查只取用相关的依赖解析结果，不将整个工作区的源码摘要作为每个函数的输入。
+共享缓存位于 `~/.zeno/cache/v1/`（按格式版本分目录，升级时自动清理旧版本残留目录）。键包括编译器与工具链身份、格式版本、目标及特性、构建模式、ABI、单元指纹、相关清单和锁文件投影、信任配置与按稳定身份排序的实际依赖摘要。不得仅凭时间戳或路径复用。对局部检查只取用相关的依赖解析结果，不将整个工作区的源码摘要作为每个函数的输入。
 
-- 默认上限 **2 GiB**，默认 **14 天**未使用可淘汰。优先删除过期和近期未使用的对象，压缩收益明确的摘要和调试数据。超额无法腾出空间时跳过写入，缓存故障不得改变语义。预算计入索引、对象和临时写入，使用中的对象受保护。
+- 默认上限 **2 GiB**，默认 **14 天**未使用可淘汰。自动与手动回收覆盖 `objects/`、`dylib/`、`body-mir/`、`artifact/`、`thinlto-cache/`、`packages/`、`query-data/`、`package-artifacts/`、`dependency-index/` 等全部重型目录，超额无法腾出空间时跳过写入，缓存故障不得改变语义。使用中的对象受 10 分钟保护窗口保护。
 - 相同内容共享一次，原子发布，读取时校验版本、键与内容完整性。损坏项按未命中处理并可重建。不得重放不同目标、授权或诊断源快照的结果。
-- `zeno cache stats` 按类别报告实际占用、命中和淘汰，`zeno cache prune` 回收未使用对象。`zeno clean` 默认只清当前项目的构建产物。`--timings`、`--explain-rebuild` 和 `--explain-size` 分别报告阶段耗时、失效边和空间归属。
+- `zeno cache status` 按类别报告实际占用，`zeno cache prune` 回收未使用对象与旧版本缓存残留。`zeno clean` 默认清理当前项目的 `build/` 产物（支持 `--deps`、`--global`/`--cache`、`--all`）。`--timings`、`--explain-rebuild` 报告阶段耗时与失效边。
 
 ## 语义查询与补丁预检的快照边界
 
@@ -112,35 +112,47 @@ Dev 根包直接生成逻辑代码生成单元（CGU），不依赖 `llvm-split`
 
 可搬迁安装目录与无需源码的模板消费契约见[可发布编译包目标设计](COMPILED_PACKAGES.md)。
 
-磁盘缓存按职责物理拆分为**增量编译域（按包本地 `<pkg>/build/`）**与**CLI 探测查询域（全局 `~/.zeno/cache/`）**（显式 `--cache-dir <dir>` / `ZENO_CACHE_DIR` 隔离为 `<dir>/build/` 与 `<dir>/query/`；所有数据块均采用不可变内容寻址 256 路扇出 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
+磁盘缓存与产物按作用域拆分为**项目内模块本地构建域（`<pkg>/build/`）**与**跨工程全局版本化缓存域（`~/.zeno/cache/v1/`）**（显式 `--cache-dir <dir>` / `ZENO_CACHE_DIR` 隔离为 `<dir>/build/` 与 `<dir>/query/`；所有数据块均采用不可变内容寻址 + 48 字节自认证二进制帧 + 单次原子索引发布；任意单块损坏均局部隔离重建，不破坏其余干净分片）：
 
 ```text
-# 域 A：增量编译缓存（按包本地；build/ 已在 .gitignore 中）
-lib/zeno/{core,runtime,alloc,std}/build/   # 内建库各包独立编译产物与连续增量缓存（runtime 仅接口产物，同下结构）
-<dep>/build/                       # 本地路径依赖包独立编译产物与连续增量缓存
- ├── artifact/                     # 编译包格式 1：产物 ZPKA / 索引 ZPKI
- ├── objects/                      # 256 路扇出单元对象块（ZOB2；>=128 函数自动 4..8 单元并行增量）
+# 域 A：项目内模块本地构建与输出（统一收口在各自 <pkg>/build/）
+<dep>/build/                       # 项目内本地路径依赖包独立编译产物与连续增量缓存
+ ├── artifact/                     # 拆分格式 v3：idx/*.zpi + var/*.zpv + blk/<h2>/*.{zpa,zpt}
+ ├── objects/                      # 256 路扇出单元对象块（ZOB2）
+ ├── dylib/                        # 本地依赖包 Dev 动态库缓存
+ ├── body-mir/                     # 位置无关 BodyMir 分片
  ├── file-index/                   # 包内分片二进制 FileSummary（ZFI2 + ZFS2）
  ├── module-summaries/             # 包内分片二进制 ModuleSummary（ZMI2 + ZMS2）
  ├── query-index/                  # 包内轻量根查询索引（ZQI2）
  ├── query-data/                   # 包内热冷分离分片查询数据（Hot ZQH2 + Cold ZQC2）
  └── dependency-index/             # 包内分桶持久化反向依赖索引（ZDD2/ZDB2/ZDW2）
-<root>/build/                      # 当前根项目编译产物
+<root>/build/                      # 当前根模块统一构建输出与缓存
+ ├── dev/<app>                     # 默认 Dev 最终产物（原 out/dev/ 统一迁入）
+ ├── release/<app>                 # 默认 Release 最终产物（原 out/release/ 统一迁入）
+ ├── test/<pkg>.harness            # 测试 harness 可执行文件与 .tests 清单
+ ├── benchmark/                    # 基准 harness 可执行文件
  ├── snapshots/                    # build 快照（b_*.zsnap，ZSN2）与工具内容摘要（tools.zbin）
  ├── objects/                      # 256 路扇出根包单元对象块（ZOB2）
- ├── links/                        # 跨包多对象库链接计划（ZLN3）与链接输入跳过回执（out_<hash>.zout，ZLO1）
- ├── deps/                         # 仅上游包目录只读或 --cache-dir 隔离时使用的回退区
+ ├── dylib/                        # 根包或隔离模式的 Dev 动态库
+ ├── body-mir/                     # 根包 BodyMir 缓存
+ ├── thinlto-cache/                # Release ThinLTO 链接期增量缓存
+ ├── links/                        # 跨包多对象库链接计划（ZLN3）与链接输入跳过回执（ZLO1）
+ ├── deps/                         # 仅本地路径依赖目录只读或 --cache-dir 隔离时使用的回退区
+ ├── preview-tmp/                  # preview --run-affected 隔离临时工作区（运行后清理）
  └── stats/                        # build 编译遥测（build-last.json / build-last.txt）
 
-# 域 B：CLI 探测与查询缓存（默认全局 ~/.zeno/cache/；纯 check 绝不污染项目树）
-~/.zeno/cache/
+# 域 B：跨工程全局版本化缓存（默认 ~/.zeno/cache/v1/；纯 check 绝不污染项目树）
+~/.zeno/cache/v1/
+ ├── packages/{core,runtime,alloc,std,<git-dep>}/  # 跨工程共享编译缓存（不污染 lib/zeno/*/build/）
+ ├── dylib/                        # 跨工程共享 Dev 运行时与标准库/SDK 动态库
+ ├── git/                          # 离线 Git 依赖内容寻址缓存
  ├── snapshots/                    # check 快照（c_*.zsnap，ZSN2）与 tools.zbin
- ├── package-artifacts/<pkg>/      # 纯 check/api 未命中 <pkg>/build/ 时的语义级 PackageArtifact 与包内增量分片
+ ├── package-artifacts/<pkg>/      # 纯 check/api 语义级 PackageArtifact（ZPKA v3 + ZPKT v1）
  ├── module-summaries/             # 根包分片二进制 ModuleSummary（ZMI2 + ZMS2）
  ├── file-index/                   # 根包分片二进制 FileSummary（ZFI2 + ZFS2）
- ├── query-index/                  # 轻量根查询索引（ZQI2：MS/DL/DT/CU + 分片目录 + depDirHash）
+ ├── query-index/                  # 轻量根查询索引（ZQI2）
  ├── query-data/                   # 热冷分离分片查询数据（Hot ZQH2 + Cold ZQC2 懒加载）
- ├── dependency-index/             # 按键哈希分桶的持久化反向依赖索引（ZDD2/ZDB2/ZDW2，增量 delta 补丁）
+ ├── dependency-index/             # 按键哈希分桶的持久化反向依赖索引（ZDD2/ZDB2/ZDW2）
  └── stats/                        # CLI 查询遥测（query-last.json / query-last.txt）
 ```
 

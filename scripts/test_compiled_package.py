@@ -40,12 +40,16 @@ def verify(exe):
             "let step = i\nlet apply = |v: I32| { step +% v }\n"
             "return (move x, apply(base.0))\n}\n")
         published = root / "build" / "kit.zpkg"
-        launcher = exe.with_name("zeno-package")
-        command = ([launcher] if launcher.is_file() else
-                   [sys.executable, Path(__file__).with_name("toolchain_sdk.py"), "package", "--compiler", exe])
-        subprocess.run([*command, "--project", src / "kit", "--dest", published], check=True)
+        subprocess.run([exe, "package", src / "kit", "-o", published], check=True)
         published_manifest = (published / "Zeno.toml").read_text()
         assert "testOnly" not in published_manifest and "benchmarkOnly" not in published_manifest
+        # Verify clean split format v3 invariants: 1 shared .zpa per package, flat objects/, no .irh/tmp.
+        for pkg_dir in (published, published / "deps/leaf.zpkg"):
+            assert len(list((pkg_dir / "artifact/blk").rglob("*.zpa"))) == 1, pkg_dir
+            assert not list(pkg_dir.rglob("*.irh")), pkg_dir
+            assert not (pkg_dir / "artifact/tmp").exists(), pkg_dir
+            assert list((pkg_dir / "objects").glob("*.zobj")), pkg_dir
+        is_sdk = (exe.resolve().parent.parent / "toolchain.toml").is_file()
         app = root / "user"
         write(app, "consumer", "application", 'kit = { path = "vendor/kit.zpkg" }',
               "use kit.lib.pair\nuse kit.project.{choose, counted}\nuse std.io\nstruct Fruit { n: I32 }\n"
@@ -65,7 +69,7 @@ def verify(exe):
         manifest.write_text(installed_manifest.replace("vendor/kit.zpkg", "../producer/kit"))
         expected = b"first\nsecond\nthird\nok\n"
         _, _, reference = build(exe, app, root / "source-reference", False, True)
-        assert subprocess.check_output([reference], cwd=root) == expected
+        assert subprocess.check_output([reference], cwd=root).replace(b"\r\n", b"\n") == expected
         manifest.write_text(installed_manifest)
         shutil.rmtree(src)
         published.rename(package)
@@ -84,10 +88,10 @@ def verify(exe):
         for release in (False, True):
             _, stats, binary = build(exe, app, root / ("release" if release else "dev"), release, False)
             assert stats["packages_reused"] >= 2, stats
-            if launcher.is_file():
+            if is_sdk:
                 assert (stats["packages_reused"], stats["packages_compiled"],
                         stats["package_objects_compiled"]) == (6, 0, 0), stats
-            assert subprocess.check_output([binary], cwd=root) == expected
+            assert subprocess.check_output([binary], cwd=root).replace(b"\r\n", b"\n") == expected
         objects = list((package / "objects").rglob("*.zobj"))
         assert objects
         for obj in objects:

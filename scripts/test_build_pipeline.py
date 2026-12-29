@@ -2070,15 +2070,19 @@ def separate_package_artifact_corruption_fallback(zeno, root):
 
 def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     # Verify default mode (NO --cache-dir and NO ZENO_CACHE_DIR):
-    #   1. `zeno check --changed` writes strictly to global $HOME/.zeno/cache and NEVER creates
+    #   1. `zeno check` writes strictly to global $HOME/.zeno/cache/v1 and NEVER creates
     #      any `<pkg>/build/` or `<app>/.zeno-cache/` directory.
-    #   2. `zeno build` places per-package artifacts/objects in `lib/zeno/{core,runtime,alloc,std}/build/`,
-    #      `<dep>/build/`, and `<app>/build/` with a ZLN3 link plan.
-    #   3. Deleting global $HOME/.zeno/cache leaves `<pkg>/build/` intact (pure relink works!).
-    #   4. Deleting `<app>/build/` leaves global $HOME/.zeno/cache intact (`check --changed` hits!).
-    #   5. Deleting ONLY `<dep>/build/` rebuilds ONLY `<dep>` while core/alloc/std/app reuse cache.
+    #   2. `zeno build` places:
+    #        - cross-project builtin stdlib (`core`, `alloc`, `std`) in `$HOME/.zeno/cache/v1/packages/<pkg>/`
+    #          (NEVER polluting `lib/zeno/*/build/`),
+    #        - shared Dev dylibs in `$HOME/.zeno/cache/v1/dylib/`,
+    #        - in-project local path dep in `<dep>/build/`,
+    #        - root app cache AND default output binary in `<app>/build/` (`<app>/build/dev/<app>`).
+    #   3. Deleting query subdirs of `$HOME/.zeno/cache/v1` leaves `packages/` & `<pkg>/build/` intact (pure relink works!).
+    #   4. Deleting `<app>/build/` leaves `$HOME/.zeno/cache/v1` intact (`check` hits!).
+    #   5. Deleting ONLY `<dep>/build/` rebuilds ONLY `<dep>` while global stdlib + app reuse cache.
     #   6. Read-only upstream dep falls back cleanly to `<app>/build/deps/<pkgName>/`.
-    #   7. `zeno cache status <app>` & `zeno stats <app> --scope build|query` report both domains.
+    #   7. `zeno cache status`, `zeno stats`, and `zeno clean [--deps|--global]` work across both domains.
     ws = root / "dualWs"
     (ws / "bin").mkdir(parents=True)
     local_zeno = ws / "bin" / "zeno"
@@ -2104,7 +2108,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
 
     fake_home = ws / "fakeHome"
     fake_home.mkdir()
-    global_query = fake_home / ".zeno" / "cache"
+    global_cache_v1 = fake_home / ".zeno" / "cache" / "v1"
     clean_env = {k: v for k, v in os.environ.items() if k != "ZENO_CACHE_DIR"}
     clean_env["HOME"] = str(fake_home)
     clean_env["ZENO_DAEMON_DIR"] = str(ws / "daemons")
@@ -2152,31 +2156,34 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
         'use std.io\nuse mathDep.calc.answer\npub fun main() { let v = answer()\n io.println("{v}") }\n'
     )
     sj = ws / "dual.stats.json"
-    out_bin = ws / "myAppBin"
+    default_out_bin = app_dir / "build" / "dev" / "myApp"
 
-    # 1. Pure CLI check writes ONLY to global ~/.zeno/cache and NEVER creates any `<pkg>/build/`!
+    # 1. Pure CLI check writes ONLY to global ~/.zeno/cache/v1 and NEVER creates any `<pkg>/build/`!
     assert_run([local_zeno, "check", app_dir], stats_json=sj)
-    assert (global_query / "query-index").is_dir()
-    assert (global_query / "stats" / "query-last.json").is_file()
-    assert len(list((global_query / "package-artifacts").rglob("*.zpa"))) >= 5
+    assert (global_cache_v1 / "query-index").is_dir()
+    assert (global_cache_v1 / "stats" / "query-last.json").is_file()
+    assert len(list((global_cache_v1 / "package-artifacts").rglob("*.zpa"))) >= 5
     for pkg in ("core", "runtime", "alloc", "std"):
         assert not (ws_stdlib / pkg / "build").exists(), f"check must not create {pkg}/build"
     assert not (dep_dir / "build").exists(), "check must not create dep/build"
     assert not (app_dir / "build").exists(), "check must not create app/build"
     assert not (app_dir / ".zeno-cache").exists(), "must not create project .zeno-cache"
 
-    # 2. Build populates each package's own `build/` directory (including incremental caches) with ZLN3 link plan!
-    assert_run([local_zeno, "build", app_dir, "-o", out_bin], stats_json=sj)
+    # 2. Build (with NO -o flag!) outputs binary under `<app>/build/dev/myApp`, places builtin
+    #    stdlib in global `~/.zeno/cache/v1/packages/<pkg>/`, and keeps local `mathDep` in `mathDep/build/`!
+    assert_run([local_zeno, "build", app_dir], stats_json=sj)
     sb = json.loads(sj.read_text())
     total_pkg_objs = sb["package_objects_compiled"]
     assert sb["packages_compiled"] == 4 and sb["packages_reused"] == 1 and total_pkg_objs >= 4, sb
-    assert assert_run([out_bin]).stdout == "42\n"
+    assert default_out_bin.is_file(), f"expected default output under build/dev/: {default_out_bin}"
+    assert assert_run([default_out_bin]).stdout == "42\n"
     for pkg in ("core", "alloc", "std"):
-        pkg_build = ws_stdlib / pkg / "build"
-        assert len(list((pkg_build / "artifact" / "blk").rglob("*.zpa"))) == 1
-        assert len(list((pkg_build / "objects").rglob("*.zobj"))) >= 1
+        assert not (ws_stdlib / pkg / "build").exists(), f"cross-project {pkg} must not pollute lib/zeno/{pkg}/build"
+        pkg_global = global_cache_v1 / "packages" / pkg
+        assert len(list((pkg_global / "artifact" / "blk").rglob("*.zpa"))) == 1
+        assert len(list((pkg_global / "objects").rglob("*.zobj"))) >= 1
         for sub in ("file-index", "module-summaries", "query-index", "query-data", "dependency-index"):
-            assert (pkg_build / sub).is_dir(), f"missing {pkg}/build/{sub}"
+            assert (pkg_global / sub).is_dir(), f"missing global v1 packages/{pkg}/{sub}"
     assert len(list((dep_dir / "build" / "artifact" / "blk").rglob("*.zpa"))) == 1
     assert len(list((dep_dir / "build" / "objects").rglob("*.zobj"))) == 1
     for sub in ("file-index", "module-summaries", "query-index", "query-data", "dependency-index"):
@@ -2192,34 +2199,38 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     st_json = json.loads(assert_run([local_zeno, "cache", "status", app_dir, "--json"]).stdout)
     assert st_json["isolated_override"] is False, st_json
     assert Path(st_json["build"]["dir"]).resolve() == (app_dir / "build").resolve(), st_json
-    assert Path(st_json["query"]["dir"]).resolve() == global_query.resolve(), st_json
+    assert Path(st_json["query"]["dir"]).resolve() == global_cache_v1.resolve(), st_json
     up_names = {u["name"] for u in st_json["upstream_packages"]}
     assert {"core", "alloc", "std", "mathDep"}.issubset(up_names), up_names
     b_stat = json.loads(assert_run([local_zeno, "stats", app_dir, "--scope", "build", "--json"]).stdout)
     q_stat = json.loads(assert_run([local_zeno, "stats", app_dir, "--scope", "query", "--json"]).stdout)
     assert b_stat["command"] == "build" and q_stat["command"] == "check", (b_stat, q_stat)
 
-    # 4. Delete global ~/.zeno/cache completely + remove binary -> pure relink still succeeds from <pkg>/build!
-    shutil.rmtree(global_query)
-    out_bin.unlink()
-    assert_run([local_zeno, "build", app_dir, "-o", out_bin], stats_json=sj)
+    # 4. Delete query subdirs of ~/.zeno/cache/v1 (leaving packages/ & dylib/) + remove binary -> pure relink succeeds!
+    for qsub in ("snapshots", "package-artifacts", "module-summaries", "file-index",
+                 "query-index", "query-data", "dependency-index", "stats"):
+        qp = global_cache_v1 / qsub
+        if qp.exists():
+            shutil.rmtree(qp)
+    default_out_bin.unlink()
+    assert_run([local_zeno, "build", app_dir], stats_json=sj)
     sr = json.loads(sj.read_text())
     assert sr["cache_hit_kind"] == "relinked", sr
     assert sr["packages_compiled"] == 0 and sr["objects_compiled"] == 0, sr
-    assert assert_run([out_bin]).stdout == "42\n"
+    assert assert_run([default_out_bin]).stdout == "42\n"
 
-    # 5. Re-warm check snapshot, delete ONLY app/build -> `check --changed` still hits global query cache!
+    # 5. Re-warm check snapshot, delete ONLY app/build -> `check` still hits global query cache!
     assert_run([local_zeno, "check", app_dir], stats_json=sj)
     shutil.rmtree(app_dir / "build")
     assert_run([local_zeno, "check", app_dir], stats_json=sj)
     sc = json.loads(sj.read_text())
     assert sc["cache_hit_kind"] == "check-hit" and sc["files_parsed"] == 0, sc
 
-    # Rebuild app/build cleanly, then delete ONLY mathDep/build + out_bin -> rebuilds ONLY mathDep!
-    assert_run([local_zeno, "build", app_dir, "-o", out_bin], stats_json=sj)
+    # Rebuild app/build cleanly, then delete ONLY mathDep/build + output -> rebuilds ONLY mathDep!
+    assert_run([local_zeno, "build", app_dir], stats_json=sj)
     shutil.rmtree(dep_dir / "build")
-    out_bin.unlink()
-    assert_run([local_zeno, "build", app_dir, "-o", out_bin], stats_json=sj)
+    default_out_bin.unlink()
+    assert_run([local_zeno, "build", app_dir], stats_json=sj)
     sd = json.loads(sj.read_text())
     assert sd["packages_compiled"] == 1 and sd["packages_reused"] == 4, sd
     assert sd["package_objects_compiled"] == 1 and sd["package_objects_reused"] == total_pkg_objs - 1, sd
@@ -2250,23 +2261,35 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     (ro_app / "src" / "main.zn").write_text(
         'use std.io\nuse roDep.val.roVal\npub fun main() { let v = roVal()\n io.println("{v}") }\n'
     )
-    ro_bin = ws / "roAppBin"
+    ro_bin = ro_app / "build" / "dev" / "roApp"
     os.chmod(ro_dep, 0o555)
     try:
-        assert_run([local_zeno, "build", ro_app, "-o", ro_bin], stats_json=sj)
+        assert_run([local_zeno, "build", ro_app], stats_json=sj)
         s_ro1 = json.loads(sj.read_text())
         assert s_ro1["packages_compiled"] == 1 and s_ro1["packages_reused"] == 4, s_ro1
         assert not (ro_dep / "build").exists(), "read-only dep must not have build/"
         assert len(list((ro_app / "build" / "deps" / "roDep" / "objects").rglob("*.zobj"))) == 1
-        assert assert_run([ro_bin]).stdout == "99\n"
+        assert ro_bin.is_file() and assert_run([ro_bin]).stdout == "99\n"
         # Warm build after removing binary hits fallback deps store for roDep!
         ro_bin.unlink()
-        assert_run([local_zeno, "build", ro_app, "-o", ro_bin], stats_json=sj)
+        assert_run([local_zeno, "build", ro_app], stats_json=sj)
         s_ro2 = json.loads(sj.read_text())
         assert s_ro2["cache_hit_kind"] == "relinked", s_ro2
         assert assert_run([ro_bin]).stdout == "99\n"
     finally:
         os.chmod(ro_dep, 0o755)
+
+    # 7. `zeno clean` (local, --deps, and --global including legacy pre-v1 cleanup).
+    legacy_dir = fake_home / ".zeno" / "cache" / "objects-v1"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "old.blob").write_bytes(b"legacy-v1-data")
+    clean_local = json.loads(assert_run([local_zeno, "clean", app_dir, "--json"]).stdout)
+    assert clean_local["status"] == "ok" and not (app_dir / "build").exists(), clean_local
+    assert (dep_dir / "build").exists(), "default clean must not remove dep/build"
+    clean_deps = json.loads(assert_run([local_zeno, "clean", app_dir, "--deps", "--json"]).stdout)
+    assert clean_deps["status"] == "ok" and not (dep_dir / "build").exists(), clean_deps
+    clean_global = json.loads(assert_run([local_zeno, "clean", app_dir, "--global", "--json"]).stdout)
+    assert clean_global["status"] == "ok" and not global_cache_v1.exists() and not legacy_dir.exists(), clean_global
 
 
 def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
