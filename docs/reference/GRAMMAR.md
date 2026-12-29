@@ -10,11 +10,11 @@ keyword   = 除 self、Self 外的保留关键字 ;
 memberName = ident | keyword ;
 label     = "'" ident ;
 integer   = decimal | hex | binary ;
-literal   = integer | float | string | char | "true" | "false" ;
+literal   = integer | float | string | char | byte | "true" | "false" ;
 path      = ident ("." ident)* ;
 ```
 
-单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//`（含四个及以上 `/`）至行末为普通行注释，`///`（后不紧跟 `/`）至行末为声明文档注释，`//!` 至行末为模块文档注释，`/* ... */` 为可嵌套块注释（其中的换行仍计入行尾）。文档注释去掉三字节前缀及至多一个前导 ASCII 空格后保存为文本行。
+单独的 `_` 是丢弃模式。标识符区分大小写。[命名规则](SPEC.md) 是语法的一部分：类型、接口、枚举成员和注解以大写字母开头，其余名字以小写字母开头，外部符号的原始拼写只出现在字符串和 `trust extern` 声明中。十六进制与二进制以 `0x` 和 `0b` 开头，数字之间可用下划线。数值可附小写类型后缀。字符串使用双引号，字符使用单引号，字节字面量写作 `b'...'`（类型为 `U8`，内容须为单个 ASCII 字符或 `\n`/`\r`/`\t`/`\0`/`\'`/`\"`/`\\`/`\xHH` 转义），支持转义。字符串中的 `{expr}` 是插值，`{{` 与 `}}` 表示字面花括号。`'` 后紧跟标识符且不以 `'` 闭合时是循环标签。`//`（含四个及以上 `/`）至行末为普通行注释，`///`（后不紧跟 `/`）至行末为声明文档注释，`//!` 至行末为模块文档注释，`/* ... */` 为可嵌套块注释（其中的换行仍计入行尾）。文档注释去掉三字节前缀及至多一个前导 ASCII 空格后保存为文本行。
 
 保留关键字为 `fun`、`let`、`var`、`const`、`static`、`struct`、`enum`、`interface`、`impl`、`type`、`use`、`pub`、`pkg`、`dyn`、`mut`、`move`、`self`、`Self`、`if`、`else`、`match`、`while`、`for`、`in`、`loop`、`break`、`continue`、`return`、`is`、`as`、`trust`、`extern`、`async`、`await`、`destroy`、`example`、`annotation`、`hole`。`from`、`view`、`expect`、`copy`、`benchmark` 以及形式化验证子句关键字 `requires`、`ensures`、`writes`、`decreases`、`invariant`、`spec`、`lemma`、`forall`、`exists`、`assume`、`by` 均为上下文关键字，不占用普通标识符命名空间：`from` 只在返回类型之后，`view` 只在 `struct` 之前，`expect` 只在 `example` 块的语句开头，`copy` 只在 `struct` 或 `enum` 声明前作为修饰符，`benchmark` 仅在顶层声明且紧跟标识符与参数列表时开始基准声明；契约子句与 `spec`/`lemma` 仅在签名后、循环头后、结构体/枚举成员或证明语句位置生效。因此 `String.from(text)`、`benchmark.net` 与普通变量名 `benchmark`/`requires`/`spec` 均合法。逻辑双蕴含 `<==>` 为词法运算符（优先级低于 `==>`）。
 
