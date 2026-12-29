@@ -1,6 +1,7 @@
 """Integration test for publishing and consuming third-party compiled packages."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,7 +18,8 @@ def write(root, name, kind, deps, source):
 
 
 def verify(exe):
-    with tempfile.TemporaryDirectory() as tmp:
+    env = dict(os.environ, ZENO_DAEMON_NESTED="1")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         src = root / "producer"
         write(src / "leaf", "leaf", "library", "", "pub fun number() -> I32 { return 41 }\n")
@@ -40,7 +42,7 @@ def verify(exe):
             "let step = i\nlet apply = |v: I32| { step +% v }\n"
             "return (move x, apply(base.0))\n}\n")
         published = root / "build" / "kit.zpkg"
-        subprocess.run([exe, "package", src / "kit", "-o", published], check=True)
+        subprocess.run([exe, "package", src / "kit", "-o", published], env=env, check=True)
         published_manifest = (published / "Zeno.toml").read_text()
         assert "testOnly" not in published_manifest and "benchmarkOnly" not in published_manifest
         # Verify clean split format v3 invariants: 1 shared .zpa per package, flat objects/, no .irh/tmp.
@@ -78,13 +80,13 @@ def verify(exe):
         assert not list(vendor.rglob("*.zn"))
         search_cache = root / "discovery-cache"
         query = json.loads(subprocess.check_output(
-            [exe, "search", app, "kit.lib", "--deps", "--cache-dir", search_cache], cwd=root))
+            [exe, "search", app, "kit.lib", "--deps", "--cache-dir", search_cache], cwd=root, env=env))
         assert query["coverage"]["status"] == "complete", query["coverage"]
         assert any(row["importPath"] == "kit.lib.pair" and "pair<" in row["signature"]
                    for row in query["items"]), query["items"]
         assert not any(row["symbol"] == "kit.lib.helper" for row in query["items"])
         assert not any(p.is_file() for p in search_cache.rglob("*"))
-        subprocess.run([exe, "check", app, "--cache-dir", root / "check"], cwd=root, check=True)
+        subprocess.run([exe, "check", app, "--cache-dir", root / "check"], cwd=root, env=env, check=True)
         for release in (False, True):
             _, stats, binary = build(exe, app, root / ("release" if release else "dev"), release, False)
             assert stats["packages_reused"] >= 2, stats
@@ -97,7 +99,7 @@ def verify(exe):
         for obj in objects:
             obj.unlink()
         bad = subprocess.run([exe, "build", app, "--cache-dir", root / "bad-cache",
-                              "-o", root / "bad"], cwd=root, capture_output=True)
+                              "-o", root / "bad"], cwd=root, env=env, capture_output=True)
         assert bad.returncode and b"kit" in bad.stderr and not (root / "bad").exists(), bad.stderr
         assert not list(vendor.rglob("build"))
         print("PASS: relocated source-free library, transitive dependency, generic, modes and missing code")
