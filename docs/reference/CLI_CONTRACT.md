@@ -40,11 +40,15 @@ zeno check <dir> --benchmark
 编译为目标产物或中间表示：
 
 ```sh
-zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] \
+zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] [-g | --debug-info] \
   [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] \
-  [--emit llvm-ir|ir-manifest|obj|bc|bin] [--ir-manifest <manifest-path>] [-o <output-path>] \
-  [--linker auto|mold|wild|lld|default] [--link-arg <arg>] [--json]
+  [--emit llvm-ir|ir-manifest|obj|bc|bin|c-header] [--c-header <path>] \
+  [--ir-manifest <manifest-path>] [-o <output-path>] \
+  [--linker auto|mold|wild|lld|default] [--link-arg <arg>] [--frozen] [--json]
 ```
+
+- `-g` / `--debug-info` 启用确定性 DWARF 调试信息（`LineTablesOnly`：`!DICompileUnit`、`!DIFile` 使用逻辑相对路径与 `directory: "."`、`!DISubprogram`、`!DILocation`），并纳入构建/包产物缓存键，保持双不动点确定性；运行时另支持环境变量 `ZENO_BACKTRACE=1`（按需开启符号化栈帧，默认行为不变）与 `ZENO_BACKTRACE=0`（抑制栈帧）。
+- `--emit c-header` / `--c-header <path>` 为包内全部 `@Export` + `@Abi(C)` / `@Abi(BridgeC)` 导出函数生成确定性 C99 头文件（含 header guard、`<stdbool.h>`/`<stddef.h>`/`<stdint.h>`、`ZenoOption_*`/`ZenoResult_*` 输出结构 `typedef` 与按导出符号字典序排列的函数原型）。
 
 编译配置（编译器 `CompileConfig`，CLI 与内部引擎共用同一解析实现）：
 
@@ -116,18 +120,21 @@ zeno benchmark promote <run-dir> <baseline-dir> [--force]
 - `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
 - `promote` 只接受完整且校验通过的 run；目标基线已存在时必须显式 `--force`，否则拒绝覆盖。
 
-### 2.5 `zeno manifest-check` 与 `zeno package-check`
-
-用于直接校验 [tests/spec/manifest-*](../../tests/spec) 与 [tests/spec/package-fail](../../tests/spec/package-fail)：
+### 2.5 `zeno new`、`zeno init`、`zeno fetch` 与内部校验命令
 
 ```sh
+zeno new <dir> [--bin | --lib] [--json]
+zeno init [dir] [--bin | --lib] [--json]
+zeno fetch [dir] [--frozen] [--json]
 zeno manifest-check <path/to/Manifest.toml> [--json]
 zeno package-check <package-root-dir> [--frozen] [--json]
 ```
 
+- `new <dir>` 创建新包目录、`Zeno.toml`、`src/main.zn`（或 `--lib` 的 `src/lib.zn`）与 `.gitignore`；`init [dir]` 在已有目录初始化脚手架（若已存在 `Zeno.toml` 则拒绝覆盖）。
+- `fetch [dir]` 递归拉取清单中带固定提交 `rev` 的 Git 依赖到内容寻址本地缓存（默认 `~/.zeno/git/<hash(url)[0..16]>/<rev>/`，可通过 `ZENO_GIT_CACHE_DIR` 覆盖），剔除 `.git` 元数据后原子写入确定性 `Zeno.lock` 并立即校验传递 `[trust]` 与内容哈希。`check`/`build`/`test` 始终完全离线，支持 `--frozen` 强制校验锁文件与缓存内容哈希；未执行 `zeno fetch` 的 Git 依赖报 `E9002` 并提示运行 `zeno fetch`。
 - `manifest-check`、`package-check`、`layout-check`、`incremental-check` 为内部规格测试子命令（已从用户 `--help` 隐藏，仅供 `run_spec_tests.py` 调用）；
 - `manifest-check` 仅校验单个 TOML 清单的语法、字段、目标能力与授权策略，不读取源码；
-- `package-check` 校验清单、本地依赖图、`Zeno.lock` 一致性与传递授权（远程未实现项报 `E9002`）。
+- `package-check` 校验清单、本地依赖图、`Zeno.lock` 一致性与传递授权（未获取的远程 Git 或未实现的 Registry 依赖报 `E9002`）。
 
 ### 2.6 `zeno api`
 
@@ -240,7 +247,7 @@ zeno impls <path> <type-or-interface> [--deps] [--json]
 
 `zeno fmt <源文件.zn|目录> [--check] [--write|-w]` 对单文件默认将格式化源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1；`--write` 原子原地写回；传入目录时须配合 `--check` 或 `--write` 递归处理全部 `.zn` 源码（跳过 `build`/`out`/`target` 与隐藏目录）。格式化按括号深度统一缩进并折叠连续 3 行以上空行，不改写字面量与普通注释。可执行的[惯用法速查](../../examples/idioms.zn)（<4 KiB）随 examples 进入 CI。
 
-`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的薄 LSP 适配层，直接复用常驻编译器前端缓存提供 `publishDiagnostics`（支持未保存覆盖层）、`hover`、`definition`、`references`、`documentSymbol` 与 `codeAction`（映射诊断 `suggestions[].edits`）。
+`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的薄 LSP 适配层，直接复用常驻编译器前端缓存与 `ResidentQueryPool` 提供 `publishDiagnostics`（支持未保存覆盖层）、`hover`、`definition`、`references`、`documentSymbol`、`codeAction`（映射诊断 `suggestions[].edits`）、`completion`（点号成员补全与带自动 `use` 导入的顶层符号补全）、`inlayHint`（声明效果与契约提示）与 `codeLens`（可运行的 `example` 与 `verify` 入口）。仓库内另提供薄 VS Code 扩展脚手架 [editors/vscode/](../../editors/vscode/README.md)。
 
 ### 2.13 `zeno verify`
 
@@ -308,4 +315,4 @@ zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 
 - 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物，`--with-runtime` 同时产出 `libzeno-runtime.a` 与 `libzeno-runtime.bc`。
 - 完整双不动点门禁：`scripts/verify_bootstrap.sh` 默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。门禁验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。详见[验收文档](TESTING.md)。
-- 当前仍以显式诊断门控的延后特性：远程 Git/Registry 依赖（`E9002`）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、`@Abi(BridgeC)` 包装生成（`E9007`）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）；`@Derive(Debug)` 已支持结构体与枚举自动调试格式化（仅缺少 `FormatSink.writeText` 或不可派生类型时回退 `E9008`）。
+- 当前仍以显式诊断门控的延后特性：未获取的远程 Git / 未接入的 Registry 依赖（`E9002`，固定 `rev` 的 Git 依赖经 `zeno fetch` 物化到本地缓存后支持完全离线构建与校验）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）；`@Abi(BridgeC)` 导出包装与 C99 头文件生成及 `@Derive(Debug)` 均已支持（不可派生类型回退 `E9008`）。

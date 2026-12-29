@@ -16,12 +16,14 @@
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use core.char.parseUSize
 use std.buffered.BufReader
+use std.fs.readToString
 use std.io.{Stdin, stdin, writeStdout}
 use zeno.cli.contextCmd.editorContextCaptured
 use zeno.cli.discoveryCmd.runDiscoveryCaptured
 use zeno.cli.options.{CliOptions, DiagnosticFormat, cloneCliOptions}
 use zeno.cli.relationsCmd.runRelationsCaptured
 use zeno.daemon.protocol.{absolutizeAgainstCwd, jsonI64Field, jsonTextField, jsonU64Field}
+use zeno.driver.queryResident.ResidentQueryPool
 use zeno.hir.SourceOverlay
 use zeno.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
 use zeno.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
@@ -699,6 +701,458 @@ fun handleCodeAction(state: LspState, msg: JsonValue, params: JsonValue) {
     sendLspMessage(w.finish().view())
 }
 
+fun getDocumentText(state: LspState, filePath: Text) -> String {
+    for i in 0..state.openDocs.len() {
+        if state.openDocs.at(i).path.view() == filePath {
+            return String.from(state.openDocs.at(i).text.view())
+        }
+    }
+    match readToString(filePath) {
+        Ok(s) => return move s
+        Err(_) => return String.empty()
+    }
+}
+
+fun lineTextAt0(docText: Text, targetLine0: U64) -> String {
+    var curLine: U64 = 0
+    var start: USize = 0
+    let len = docText.len()
+    for i in 0..len {
+        if docText.byteAt(i) == b'\n' {
+            if curLine == targetLine0 {
+                var end = i
+                if end > start && docText.byteAt(end - 1) == b'\r' { end -= 1 }
+                return String.from(docText.slice(start, end))
+            }
+            curLine += 1
+            start = i + 1
+        }
+    }
+    if curLine == targetLine0 && start <= len {
+        return String.from(docText.dropFirst(start))
+    }
+    return String.empty()
+}
+
+fun isIdentByte(b: U8) -> Bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fun shortSymbolName(qualified: Text) -> String {
+    var start: USize = 0
+    for i in 0..qualified.len() {
+        if qualified.byteAt(i) == b'.' {
+            start = i + 1
+        }
+    }
+    return String.from(qualified.dropFirst(start))
+}
+
+fun stripGenericArgs(typeText: Text) -> String {
+    for i in 0..typeText.len() {
+        if typeText.byteAt(i) == b'<' || typeText.byteAt(i) == b' ' {
+            return String.from(typeText.slice(0, i))
+        }
+    }
+    return String.from(typeText)
+}
+
+fun lspCompletionKind(kind: Text) -> U64 {
+    if kind == "method" { return 2 }
+    if kind == "function" { return 3 }
+    if kind == "struct" { return 22 }
+    if kind == "enum" { return 13 }
+    if kind == "interface" { return 8 }
+    if kind == "constant" { return 21 }
+    return 6
+}
+
+fun handleCompletion(mut state: LspState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let (line1, col1) = match extractPositionLineCol1(params) {
+        Some(p) => p
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let filePath = uriToPath(uri.view())
+    let docText = getDocumentText(state, filePath.view())
+    let lineText = lineTextAt0(docText.view(), decZero(line1))
+    let charIdx: USize = if ((col1 - 1) as USize) <= lineText.len() { (col1 - 1) as USize } else { lineText.len() }
+
+    var prefixStart = charIdx
+    while prefixStart > 0 && isIdentByte(lineText.view().byteAt(prefixStart - 1)) {
+        prefixStart -= 1
+    }
+    let prefix = String.from(lineText.view().slice(prefixStart, charIdx))
+    let isDot = prefixStart > 0 && lineText.view().byteAt(prefixStart - 1) == b'.'
+
+    var opts = cloneCliOptions(state.baseOptions)
+    opts.input = String.from(state.workspace.view())
+    opts.hasInput = true
+    opts.format = DiagnosticFormat.Json
+    opts.discoveryDeps = true
+    opts.ignoreCase = true
+
+    if isDot {
+        let recvCol1: U64 = if prefixStart >= 2 { (prefixStart - 1) as U64 } else { 1 }
+        match runContextAtForLsp(mut state, filePath.view(), line1, recvCol1, true) {
+            Some(ctxVal) => {
+                let actual = jsonTextField(ctxVal, "actual").unwrapOr(String.empty())
+                let baseTy = stripGenericArgs(actual.view())
+                if baseTy.len() > 0 {
+                    opts.receiverFilter = move baseTy
+                }
+            }
+            None => {}
+        }
+        if prefix.len() > 0 {
+            opts.secondaryInput = String.from(prefix.view())
+            opts.hasSecondaryInput = true
+        }
+    } else if prefix.len() > 0 {
+        opts.secondaryInput = String.from(prefix.view())
+        opts.hasSecondaryInput = true
+    }
+
+    var outStdout = String.empty()
+    var outStderr = String.empty()
+    let _ = runDiscoveryCaptured(
+        "search", opts, true, mut state.memo, mut state.modMemo, true, mut outStdout, mut outStderr,
+    )
+
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginArray()
+    match parseJson(outStdout.view()) {
+        Ok(val) => {
+            match val.asObject() {
+                Some(obj) => {
+                    match obj.indexOf("items") {
+                        Some(ii) => {
+                            match obj.at(ii).asArray() {
+                                Some(arr) => {
+                                    let limit: USize = if arr.len() > 50 { 50 } else { arr.len() }
+                                    for k in 0..limit {
+                                        let item = arr.at(k)
+                                        let sym = jsonTextField(item, "symbol").unwrapOr(String.empty())
+                                        if sym.len() == 0 { continue }
+                                        let label = shortSymbolName(sym.view())
+                                        let kind = jsonTextField(item, "kind").unwrapOr(String.from("function"))
+                                        let sig = jsonTextField(item, "signature").unwrapOr(String.empty())
+                                        let itemFile = jsonTextField(item, "file").unwrapOr(String.empty())
+                                        let absItemFile = absolutizeAgainstCwd(itemFile.view(), state.workspace.view())
+                                        w.beginObject()
+                                        w.putString("label", label.view())
+                                        w.putU64("kind", lspCompletionKind(kind.view()))
+                                        if sig.len() > 0 {
+                                            w.putString("detail", sig.view())
+                                        }
+                                        if !isDot && sym.view().contains(".") &&
+                                            absItemFile.view() != filePath.view() &&
+                                            !docText.view().contains(sym.view()) {
+                                            var importLine = String.from("use ")
+                                            importLine.push(sym.view())
+                                            importLine.pushChar('\n')
+                                            w.field("additionalTextEdits")
+                                            w.beginArray()
+                                            w.beginObject()
+                                            w.field("range")
+                                            w.beginObject()
+                                            w.field("start")
+                                            w.beginObject()
+                                            w.putU64("line", 0)
+                                            w.putU64("character", 0)
+                                            w.endObject()
+                                            w.field("end")
+                                            w.beginObject()
+                                            w.putU64("line", 0)
+                                            w.putU64("character", 0)
+                                            w.endObject()
+                                            w.endObject()
+                                            w.putString("newText", importLine.view())
+                                            w.endObject()
+                                            w.endArray()
+                                        }
+                                        w.endObject()
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun handleInlayHint(mut state: LspState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let targetPath = uriToPath(uri.view())
+    let docText = getDocumentText(state, targetPath.view())
+    var opts = cloneCliOptions(state.baseOptions)
+    opts.input = String.from(state.workspace.view())
+    opts.hasInput = true
+    opts.format = DiagnosticFormat.Json
+    var outStdout = String.empty()
+    var outStderr = String.empty()
+    let _ = runDiscoveryCaptured(
+        "outline", opts, true, mut state.memo, mut state.modMemo, true, mut outStdout, mut outStderr,
+    )
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginArray()
+    match parseJson(outStdout.view()) {
+        Ok(val) => {
+            match val.asObject() {
+                Some(obj) => {
+                    match obj.indexOf("items") {
+                        Some(ii) => {
+                            match obj.at(ii).asArray() {
+                                Some(arr) => {
+                                    for k in 0..arr.len() {
+                                        let item = arr.at(k)
+                                        let f = jsonTextField(item, "file").unwrapOr(String.empty())
+                                        let absF = absolutizeAgainstCwd(f.view(), state.workspace.view())
+                                        if absF.view() != targetPath.view() && !targetPath.view().endsWith(f.view()) {
+                                            continue
+                                        }
+                                        let itemObj = match item.asObject() { Some(o) => o, None => continue }
+                                        var label = String.empty()
+                                        match itemObj.indexOf("effects") {
+                                            Some(ei) => {
+                                                match itemObj.at(ei).asArray() {
+                                                    Some(effs) => {
+                                                        if effs.len() > 0 {
+                                                            label.push("@May(")
+                                                            for j in 0..effs.len() {
+                                                                if j > 0 { label.push(", ") }
+                                                                match effs.at(j).asString() {
+                                                                    Some(s) => label.push(s)
+                                                                    None => {}
+                                                                }
+                                                            }
+                                                            label.pushChar(')')
+                                                        }
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                        match itemObj.indexOf("contracts") {
+                                            Some(ci) => {
+                                                match itemObj.at(ci).asArray() {
+                                                    Some(ctrs) => {
+                                                        if ctrs.len() > 0 {
+                                                            if label.len() > 0 { label.push(" ") }
+                                                            label.push("[")
+                                                            label.pushFormat(ctrs.len())
+                                                            label.push(" contracts]")
+                                                        }
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                        if label.len() == 0 { continue }
+                                        let sl0 = decZero(jsonU64Field(item, "startLine").unwrapOr(1))
+                                        let lineLen = lineTextAt0(docText.view(), sl0).len() as U64
+                                        w.beginObject()
+                                        w.field("position")
+                                        w.beginObject()
+                                        w.putU64("line", sl0)
+                                        w.putU64("character", lineLen)
+                                        w.endObject()
+                                        w.putString("label", label.view())
+                                        w.putU64("kind", 1)
+                                        w.putBool("paddingLeft", true)
+                                        w.endObject()
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
+fun handleCodeLens(mut state: LspState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResult(msg)
+            return
+        }
+    }
+    let targetPath = uriToPath(uri.view())
+    let docText = getDocumentText(state, targetPath.view())
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginArray()
+
+    var lineNum: U64 = 0
+    var start: USize = 0
+    let len = docText.len()
+    var pos: USize = 0
+    while pos <= len {
+        if pos == len || docText.view().byteAt(pos) == b'\n' {
+            let line = docText.view().slice(start, pos).trim()
+            if line.startsWith("example ") {
+                let rest = line.dropFirst(8).trim()
+                var endName: USize = 0
+                while endName < rest.len() && isIdentByte(rest.byteAt(endName)) {
+                    endName += 1
+                }
+                if endName > 0 {
+                    let exName = rest.slice(0, endName)
+                    w.beginObject()
+                    w.field("range")
+                    w.beginObject()
+                    w.field("start")
+                    w.beginObject()
+                    w.putU64("line", lineNum)
+                    w.putU64("character", 0)
+                    w.endObject()
+                    w.field("end")
+                    w.beginObject()
+                    w.putU64("line", lineNum)
+                    w.putU64("character", endName as U64)
+                    w.endObject()
+                    w.endObject()
+                    w.field("command")
+                    w.beginObject()
+                    w.putString("title", "Run example")
+                    w.putString("command", "zeno.runExample")
+                    w.putStringSlice("arguments", [targetPath.view(), exName].view())
+                    w.endObject()
+                    w.endObject()
+                }
+            }
+            lineNum += 1
+            start = pos + 1
+        }
+        pos += 1
+    }
+
+    var opts = cloneCliOptions(state.baseOptions)
+    opts.input = String.from(state.workspace.view())
+    opts.hasInput = true
+    opts.format = DiagnosticFormat.Json
+    var outStdout = String.empty()
+    var outStderr = String.empty()
+    let _ = runDiscoveryCaptured(
+        "outline", opts, true, mut state.memo, mut state.modMemo, true, mut outStdout, mut outStderr,
+    )
+    match parseJson(outStdout.view()) {
+        Ok(val) => {
+            match val.asObject() {
+                Some(obj) => {
+                    match obj.indexOf("items") {
+                        Some(ii) => {
+                            match obj.at(ii).asArray() {
+                                Some(arr) => {
+                                    for k in 0..arr.len() {
+                                        let item = arr.at(k)
+                                        let f = jsonTextField(item, "file").unwrapOr(String.empty())
+                                        let absF = absolutizeAgainstCwd(f.view(), state.workspace.view())
+                                        if absF.view() != targetPath.view() && !targetPath.view().endsWith(f.view()) {
+                                            continue
+                                        }
+                                        let itemObj = match item.asObject() { Some(o) => o, None => continue }
+                                        var hasContracts = false
+                                        match itemObj.indexOf("contracts") {
+                                            Some(ci) => {
+                                                match itemObj.at(ci).asArray() {
+                                                    Some(ctrs) => { if ctrs.len() > 0 { hasContracts = true } }
+                                                    None => {}
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                        if !hasContracts { continue }
+                                        let sym = jsonTextField(item, "symbol").unwrapOr(String.empty())
+                                        let sl0 = decZero(jsonU64Field(item, "startLine").unwrapOr(1))
+                                        w.beginObject()
+                                        w.field("range")
+                                        w.beginObject()
+                                        w.field("start")
+                                        w.beginObject()
+                                        w.putU64("line", sl0)
+                                        w.putU64("character", 0)
+                                        w.endObject()
+                                        w.field("end")
+                                        w.beginObject()
+                                        w.putU64("line", sl0)
+                                        w.putU64("character", 1)
+                                        w.endObject()
+                                        w.endObject()
+                                        w.field("command")
+                                        w.beginObject()
+                                        w.putString("title", "Verify contracts")
+                                        w.putString("command", "zeno.verifyFunction")
+                                        w.putStringSlice("arguments", [targetPath.view(), sym.view()].view())
+                                        w.endObject()
+                                        w.endObject()
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+
+    w.endArray()
+    w.endObject()
+    sendLspMessage(w.finish().view())
+}
+
 fun readLspMessage(mut reader: BufReader<Stdin>) -> Option<String> {
     var contentLen: USize = 0
     var gotHeader = false
@@ -749,9 +1203,13 @@ fun readLspMessage(mut reader: BufReader<Stdin>) -> Option<String> {
 }
 
 pub fun runLspCommand(options: CliOptions) -> I32 {
+    var baseOpts = cloneCliOptions(options)
+    if baseOpts.residentQueryPool.isNone() {
+        baseOpts.residentQueryPool = Some(ResidentQueryPool.new(64 * 1024 * 1024))
+    }
     var state = LspState {
         workspace: if options.hasInput { String.from(options.input.view()) } else { String.from(".") },
-        baseOptions: cloneCliOptions(options),
+        baseOptions: move baseOpts,
         openDocs: Vec::<SourceOverlay>.withCapacity(8),
         lastDiagLines: Vec::<String>.withCapacity(16),
         memo: emptyFileSummaryCache(),
@@ -801,6 +1259,16 @@ pub fun runLspCommand(options: CliOptions) -> I32 {
             w.putBool("referencesProvider", true)
             w.putBool("documentSymbolProvider", true)
             w.putBool("codeActionProvider", true)
+            w.field("completionProvider")
+            w.beginObject()
+            w.putStringSlice("triggerCharacters", ["."].view())
+            w.putBool("resolveProvider", false)
+            w.endObject()
+            w.putBool("inlayHintProvider", true)
+            w.field("codeLensProvider")
+            w.beginObject()
+            w.putBool("resolveProvider", false)
+            w.endObject()
             w.endObject()
             w.field("serverInfo")
             w.beginObject()
@@ -889,6 +1357,12 @@ pub fun runLspCommand(options: CliOptions) -> I32 {
             handleDocumentSymbol(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
         } else if m == "textDocument/codeAction" && hasParams {
             handleCodeAction(state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+        } else if m == "textDocument/completion" && hasParams {
+            handleCompletion(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+        } else if m == "textDocument/inlayHint" && hasParams {
+            handleInlayHint(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+        } else if m == "textDocument/codeLens" && hasParams {
+            handleCodeLens(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
         } else if obj.indexOf("id").isSome() {
             sendNullResult(msg)
         }

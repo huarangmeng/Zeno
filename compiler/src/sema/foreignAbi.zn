@@ -1,6 +1,6 @@
 //! The direct C boundary must not use Zeno's native aggregate calling convention.
 
-use zeno.hir.{HirTypeId, ResolvedPackage, noHirDecl, noHirType}
+use zeno.hir.{HirBuiltinTypeRole, HirTypeId, ResolvedPackage, noHirDecl, noHirType}
 use zeno.sema.state.SemaState
 use zeno.sema.support.{semaError, setCurrentModule}
 
@@ -63,13 +63,112 @@ pub fun isCValue(state: SemaState, typeId: HirTypeId, isReturn: Bool, depth: USi
     }
 }
 
+fun resolveBridgeAlias(state: SemaState, typeId: HirTypeId) -> HirTypeId {
+    var cur = typeId
+    var depth: USize = 0
+    while depth < 8 && cur != noHirType && (cur as USize) < state.hir.typeCount() {
+        let ty = state.hir.typeAt(cur)
+        if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < state.hir.declCount() {
+            let decl = state.hir.decl(ty.declId)
+            if decl.kind == .TypeAlias && decl.targetType != noHirType {
+                cur = decl.targetType
+                depth += 1
+                continue
+            }
+        }
+        break
+    }
+    return cur
+}
+
+fun isBridgeParamType(state: SemaState, typeId: HirTypeId) -> Bool {
+    if isCValue(state, typeId, false, 0) {
+        return true
+    }
+    let tid = resolveBridgeAlias(state, typeId)
+    if tid == noHirType || (tid as USize) >= state.hir.typeCount() {
+        return false
+    }
+    let ty = state.hir.typeAt(tid)
+    if ty.kind == .Primitive && ty.primitive == .Text {
+        return true
+    }
+    if ty.kind == .Slice || ty.kind == .MutSlice {
+        return isCValue(state, ty.innerType, false, 0)
+    }
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < state.hir.declCount() {
+        let decl = state.hir.decl(ty.declId)
+        if decl.builtinRole == HirBuiltinTypeRole.Text {
+            return true
+        }
+        if decl.builtinRole == HirBuiltinTypeRole.Slice || decl.builtinRole == HirBuiltinTypeRole.MutSlice {
+            if ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == .Type {
+                return isCValue(state, ty.genericArgs.at(0).typeId, false, 0)
+            }
+            return true
+        }
+    }
+    return false
+}
+
+fun isBridgeReturnType(state: SemaState, typeId: HirTypeId) -> Bool {
+    if isCValue(state, typeId, true, 0) {
+        return true
+    }
+    let tid = resolveBridgeAlias(state, typeId)
+    if tid == noHirType || (tid as USize) >= state.hir.typeCount() {
+        return false
+    }
+    let ty = state.hir.typeAt(tid)
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < state.hir.declCount() {
+        let decl = state.hir.decl(ty.declId)
+        let qn = decl.qualifiedName.view()
+        if (decl.builtinRole == HirBuiltinTypeRole.Option || qn == "core.option.Option") &&
+            ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == .Type {
+            return isCValue(state, ty.genericArgs.at(0).typeId, true, 0)
+        }
+        if (decl.builtinRole == HirBuiltinTypeRole.Result || qn == "core.result.Result") &&
+            ty.genericArgs.len() == 2 &&
+            ty.genericArgs.at(0).kind == .Type && ty.genericArgs.at(1).kind == .Type {
+            return isCValue(state, ty.genericArgs.at(0).typeId, true, 0) &&
+                isCValue(state, ty.genericArgs.at(1).typeId, true, 0)
+        }
+    }
+    return false
+}
+
 pub fun validateForeignSignatures(mut state: SemaState, package: ResolvedPackage) {
     for i in 0..state.hir.functionCount() {
         let func = state.hir.function(U32.truncate(i as U64))
-        if func.abi != .C || func.moduleId >= package.modules.len() {
+        if (func.abi != .C && func.abi != .BridgeC) || func.moduleId >= package.modules.len() {
             continue
         }
         setCurrentModule(mut state, package, func.moduleId)
+        if func.abi == .BridgeC {
+            if func.isExtern {
+                semaError(mut state, .InvalidForeignAbi,
+                    "BridgeC is only for Zeno export definitions", "ffi", func.span)
+                continue
+            }
+            if !func.hasExportedSymbol {
+                semaError(mut state, .InvalidForeignAbi,
+                    "BridgeC export requires @Export(\"symbol\")", "ffi", func.span)
+            }
+            for p in 0..func.params.len() {
+                let param = func.params.at(p)
+                if param.access != .Read || !isBridgeParamType(state, param.typeId) {
+                    semaError(mut state, .InvalidForeignAbi,
+                        "unsupported BridgeC parameter; use scalars, pointers, Text, or scalar Slices",
+                        "ffi", param.span)
+                }
+            }
+            if func.returnMode != .Owned || !isBridgeReturnType(state, func.returnType) {
+                semaError(mut state, .InvalidForeignAbi,
+                    "unsupported BridgeC return; return Unit, scalars, pointers, or bridgeable Option/Result",
+                    "ffi", func.span)
+            }
+            continue
+        }
         for p in 0..func.params.len() {
             let param = func.params.at(p)
             if param.access == .BorrowMutable || param.access == .Write || param.access == .ReadWrite {

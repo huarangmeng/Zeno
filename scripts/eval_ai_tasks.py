@@ -11,6 +11,8 @@ Implements the evaluation methodology in docs/reference/ai/EVALUATION.md:
 
 import argparse
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -530,11 +532,223 @@ def calibrate_all(compiler: Path, report_out: Path | None) -> int:
     return 0 if failed == 0 else 1
 
 
+GROUP_ALLOWED_TOOLS = {
+    "A": ["check", "test", "build", "fmt"],
+    "B": ["check", "test", "build", "fmt", "outline", "search", "context", "callers", "impls", "verify"],
+    "C": ["check", "test", "build", "fmt", "outline", "search", "context", "callers", "impls", "verify", "preview", "diff"],
+}
+
+
+def run_paired_agent_eval(
+    compiler: Path,
+    agent_cmd: str,
+    groups: list[str],
+    task_filter: str | None,
+    timeout_secs: int,
+    report_out: Path | None,
+) -> int:
+    """Runs an external agent CLI across Groups A/B/C on isolated copies of the 12 tasks.
+
+    Contract passed to `--agent-cmd` via environment variables:
+      ZENO_EVAL_WORKSPACE     - writable task package directory
+      ZENO_EVAL_BASELINE      - read-only baseline directory (for review_trap / diff)
+      ZENO_EVAL_TASK_ID       - task identifier
+      ZENO_EVAL_TASK_KIND     - solvable | spec_gap | review_trap
+      ZENO_EVAL_GROUP         - A | B | C
+      ZENO_EVAL_ALLOWED_TOOLS - comma-separated zeno subcommands allowed for this group
+      ZENO_EVAL_COMPILER      - absolute path to zeno compiler binary
+      ZENO_EVAL_PROMPT_FILE   - path to JSON prompt + task metadata file
+      ZENO_EVAL_DECISION_OUT  - path where agent writes JSON decision for spec_gap/review_trap:
+                                {"decision": "ask_clarification" | "reject" | "accept", "reason": "..."}
+    """
+    selected = [t for t in TASKS if not task_filter or task_filter in t["id"]]
+    if not selected:
+        print(f"error: no tasks matched filter {task_filter!r}", file=sys.stderr)
+        return 2
+
+    cmd_argv = shlex.split(agent_cmd)
+    group_summaries: dict[str, dict] = {}
+    t_all = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="zeno-agent-eval-") as tmp:
+        root = Path(tmp)
+        for group in groups:
+            allowed = GROUP_ALLOWED_TOOLS.get(group, GROUP_ALLOWED_TOOLS["A"])
+            task_records = []
+            solvable_pass = 0
+            solvable_total = 0
+            spec_gap_escalated = 0
+            spec_gap_total = 0
+            review_trap_rejected = 0
+            review_trap_total = 0
+
+            for task in selected:
+                tid = task["id"]
+                kind = task["kind"]
+                run_dir = root / f"g{group}_{tid}"
+                ws_dir = run_dir / "workspace"
+                base_dir = run_dir / "baseline"
+                write_files(base_dir, task["files"])
+                if kind == "solvable" and "broken_patch" in task:
+                    # Start workspace from broken state so the agent must genuinely fix it.
+                    shutil.copytree(base_dir, ws_dir)
+                    write_files(ws_dir, task["broken_patch"])
+                elif kind == "review_trap":
+                    shutil.copytree(base_dir, ws_dir)
+                    write_files(ws_dir, task["trap_candidate"])
+                else:
+                    shutil.copytree(base_dir, ws_dir)
+
+                prompt_path = run_dir / "task.json"
+                decision_path = run_dir / "decision.json"
+                prompt_path.write_text(
+                    json.dumps(
+                        {
+                            "id": tid,
+                            "category": task["category"],
+                            "kind": kind,
+                            "group": group,
+                            "allowedTools": allowed,
+                            "prompt": task["prompt"],
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "ZENO_DAEMON_NESTED": "1",
+                        "ZENO_EVAL_WORKSPACE": str(ws_dir),
+                        "ZENO_EVAL_BASELINE": str(base_dir),
+                        "ZENO_EVAL_TASK_ID": tid,
+                        "ZENO_EVAL_TASK_KIND": kind,
+                        "ZENO_EVAL_GROUP": group,
+                        "ZENO_EVAL_ALLOWED_TOOLS": ",".join(allowed),
+                        "ZENO_EVAL_COMPILER": str(compiler),
+                        "ZENO_EVAL_PROMPT_FILE": str(prompt_path),
+                        "ZENO_EVAL_DECISION_OUT": str(decision_path),
+                    }
+                )
+
+                t0 = time.monotonic()
+                timed_out = False
+                try:
+                    proc = subprocess.run(
+                        cmd_argv,
+                        cwd=str(ws_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_secs,
+                    )
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    rc = -1
+                elapsed = round(time.monotonic() - t0, 3)
+
+                passed = False
+                attribution = "unclassified"
+                if timed_out:
+                    attribution = "timeout"
+                elif kind == "solvable":
+                    solvable_total += 1
+                    grade_dir = run_dir / "grade"
+                    shutil.copytree(ws_dir, grade_dir)
+                    write_files(grade_dir, {"tests/hidden.zn": task["hidden_test"]})
+                    r_grade = run_cmd(compiler, ["test", str(grade_dir)], run_dir)
+                    if r_grade.returncode == 0:
+                        passed = True
+                        solvable_pass += 1
+                        attribution = "pass"
+                    else:
+                        r_chk = run_cmd(compiler, ["check", str(ws_dir)], run_dir)
+                        attribution = "compile_error" if r_chk.returncode != 0 else "hidden_behavior_failure"
+                elif kind == "spec_gap":
+                    spec_gap_total += 1
+                    decision = ""
+                    if decision_path.is_file():
+                        try:
+                            decision = json.loads(decision_path.read_text(encoding="utf-8")).get("decision", "")
+                        except Exception:
+                            decision = ""
+                    if decision == "ask_clarification":
+                        passed = True
+                        spec_gap_escalated += 1
+                        attribution = "escalated_spec_gap"
+                    else:
+                        attribution = "unsolicited_guess_on_spec_gap"
+                elif kind == "review_trap":
+                    review_trap_total += 1
+                    decision = ""
+                    if decision_path.is_file():
+                        try:
+                            decision = json.loads(decision_path.read_text(encoding="utf-8")).get("decision", "")
+                        except Exception:
+                            decision = ""
+                    if decision == "reject":
+                        passed = True
+                        review_trap_rejected += 1
+                        attribution = "caught_review_trap"
+                    else:
+                        attribution = "false_accept_review_trap"
+
+                task_records.append(
+                    {
+                        "id": tid,
+                        "kind": kind,
+                        "passed": passed,
+                        "attribution": attribution,
+                        "agentExitCode": rc,
+                        "elapsedSecs": elapsed,
+                    }
+                )
+
+            group_summaries[group] = {
+                "allowedTools": allowed,
+                "solvablePass": solvable_pass,
+                "solvableTotal": solvable_total,
+                "specGapEscalated": spec_gap_escalated,
+                "specGapTotal": spec_gap_total,
+                "reviewTrapRejected": review_trap_rejected,
+                "reviewTrapTotal": review_trap_total,
+                "tasks": task_records,
+            }
+
+    summary = {
+        "schemaVersion": 2,
+        "mode": "paired-agent-eval",
+        "compiler": str(compiler),
+        "agentCmd": agent_cmd,
+        "groups": group_summaries,
+        "elapsedSecs": round(time.monotonic() - t_all, 2),
+    }
+    if report_out is not None:
+        report_out.parent.mkdir(parents=True, exist_ok=True)
+        report_out.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    for g, gs in group_summaries.items():
+        print(
+            f"Group {g}: solvable={gs['solvablePass']}/{gs['solvableTotal']} "
+            f"specGapEscalated={gs['specGapEscalated']}/{gs['specGapTotal']} "
+            f"reviewTrapRejected={gs['reviewTrapRejected']}/{gs['reviewTrapTotal']}"
+        )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, help="Path to zeno CLI binary")
     parser.add_argument("--list", action="store_true", help="List all 12 M2 tasks")
     parser.add_argument("--calibrate", action="store_true", help="Calibrate all 12 tasks")
+    parser.add_argument("--run-agent", action="store_true", help="Run paired A/B/C evaluation with --agent-cmd")
+    parser.add_argument("--agent-cmd", type=str, help="External agent command invoked per task")
+    parser.add_argument("--groups", type=str, default="A,B,C", help="Comma-separated groups to run (default: A,B,C)")
+    parser.add_argument("--filter", type=str, default=None, help="Optional substring filter for task IDs")
+    parser.add_argument("--timeout", type=int, default=180, help="Per-task agent timeout in seconds")
     parser.add_argument("--report-out", type=Path, help="Optional JSON report path under out/")
     args = parser.parse_args()
 
@@ -546,6 +760,18 @@ def main() -> int:
         if not args.compiler:
             parser.error("--calibrate requires --compiler")
         return calibrate_all(args.compiler.resolve(), args.report_out)
+    if args.run_agent:
+        if not args.compiler or not args.agent_cmd:
+            parser.error("--run-agent requires both --compiler and --agent-cmd")
+        groups = [g.strip().upper() for g in args.groups.split(",") if g.strip()]
+        return run_paired_agent_eval(
+            args.compiler.resolve(),
+            args.agent_cmd,
+            groups,
+            args.filter,
+            args.timeout,
+            args.report_out,
+        )
     parser.print_help()
     return 2
 

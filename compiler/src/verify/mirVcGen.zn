@@ -651,6 +651,33 @@ fun collectMutatedVarsInExpr(ast: AstArena, nodeId: NodeId, mut out: Vec<String>
             if ie.hasElseBlock { collectAssignedVarsInBlock(ast, ie.elseBlock, mut out, depth + 1) }
             if ie.hasElseIf { collectMutatedVarsInExpr(ast, ie.elseIf, mut out, depth + 1) }
         }
+        .Match(me) => {
+            collectMutatedVarsInExpr(ast, me.scrutinee, mut out, depth + 1)
+            for mi in 0..me.arms.len() {
+                let arm = me.arms.at(mi)
+                if arm.hasGuard {
+                    collectMutatedVarsInExpr(ast, arm.guard, mut out, depth + 1)
+                }
+                if arm.body != noNode {
+                    collectMutatedVarsInExpr(ast, arm.body, mut out, depth + 1)
+                }
+                if arm.hasStatementBody && arm.statementBody != noStmt && arm.statementBody < ast.statements.len() {
+                    let st = ast.statement(arm.statementBody)
+                    match st.kind {
+                        .Assignment(a) => {
+                            pushUniqueName(mut out, rootPlaceName(ast, a.target).view())
+                            collectMutatedVarsInExpr(ast, a.value, mut out, depth + 1)
+                        }
+                        .Return(r) => {
+                            if r.hasValue { collectMutatedVarsInExpr(ast, r.value, mut out, depth + 1) }
+                        }
+                        .Expression(op) => collectMutatedVarsInExpr(ast, op.operand, mut out, depth + 1)
+                        _ => {}
+                    }
+                }
+            }
+        }
+        .Block(b) => collectAssignedVarsInBlock(ast, b.block, mut out, depth + 1)
         .Loop(le) => collectAssignedVarsInBlock(ast, le.body, mut out, depth + 1)
         .Binary(b) => {
             collectMutatedVarsInExpr(ast, b.left, mut out, depth + 1)
@@ -886,7 +913,7 @@ fun verifyReturnExit(
     ast: AstArena,
     returnExpr: NodeId,
     retSpan: Span,
-    env: FnVerifyEnv,
+    mut env: FnVerifyEnv,
     state: PathState,
     entryBindings: Vec<VarBinding>,
     mut report: VerificationReport,
@@ -896,10 +923,16 @@ fun verifyReturnExit(
     } else {
         report.arena.addResult(env.returnWidth)
     }
-    var exitBindings = cloneBindings(state.bindings)
-    var exitAssumptions = clonePropIds(state.assumptions)
+    var postState = clonePathState(state)
+    if returnExpr != noNode {
+        havocMutatedInExpr(ast, returnExpr, mut env, mut postState, mut report.arena)
+    }
+    var exitBindings = move postState.bindings
+    var exitAssumptions = move postState.assumptions
     // If returning a struct literal (constructor), bind `self.<field>` to each field value
     // so struct `invariant self.<field> ...` is verified directly against constructor outputs.
+    var retVariantName = String.empty()
+    var retPayloadTerm = noVcTerm
     if returnExpr != noNode && returnExpr < ast.exprs.len() {
         match ast.exprs.at(returnExpr).kind {
             .StructLiteral(recLit) => {
@@ -923,13 +956,20 @@ fun verifyReturnExit(
             .Name(ident) => {
                 let n = ident.name.view()
                 if n == "None" {
+                    retVariantName = String.from("None")
                     exitAssumptions.push(report.arena.addIsVariant(resTerm, "None"))
                 }
             }
             .Call(call) => {
                 let cn = renderContractExpr(ast, call.callee)
                 if cn.view() == "Some" || cn.view() == "Ok" || cn.view() == "Err" {
+                    retVariantName = String.from(cn.view())
                     exitAssumptions.push(report.arena.addIsVariant(resTerm, cn.view()))
+                    if call.arguments.len() == 1 {
+                        retPayloadTerm = lowerExprToVcTerm(
+                            ast, call.arguments.at(0), state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                        )
+                    }
                 }
             }
             _ => {}
@@ -938,7 +978,42 @@ fun verifyReturnExit(
     // Check all `ensures` clauses on this exit path.
     for ei in 0..env.ensuresExprs.len() {
         let pair = env.ensuresExprs.at(ei)
-        let goal = lowerExprToVcProp(ast, pair.0, exitBindings, entryBindings, resTerm, mut report.arena, 0)
+        var ensBindings = cloneBindings(exitBindings)
+        if retPayloadTerm != noVcTerm && retVariantName.len() > 0 && pair.0 != noNode && pair.0 < ast.exprs.len() {
+            match ast.exprs.at(pair.0).kind {
+                .Binary(imp) => {
+                    if imp.op == BinaryOperator.Implication && imp.left != noNode && imp.left < ast.exprs.len() {
+                        match ast.exprs.at(imp.left).kind {
+                            .Is(isExpr) => {
+                                if patternVariantName(ast, isExpr.pattern).view() == retVariantName.view() &&
+                                    isExpr.pattern != noPattern && (isExpr.pattern as USize) < ast.patterns.len() {
+                                    match ast.patterns.at(isExpr.pattern as USize).kind {
+                                        .Path(pp) => {
+                                            if pp.positional.len() == 1 {
+                                                let posPat = pp.positional.at(0)
+                                                if posPat != noPattern && (posPat as USize) < ast.patterns.len() {
+                                                    match ast.patterns.at(posPat as USize).kind {
+                                                        .Binding(bIdent) => {
+                                                            let pw = report.arena.term(retPayloadTerm).width
+                                                            updateBindingTerm(mut ensBindings, bIdent.name.view(), 0, retPayloadTerm, pw)
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let goal = lowerExprToVcProp(ast, pair.0, ensBindings, entryBindings, resTerm, mut report.arena, 0)
         recordObligation(
             mut report, env, .Postcondition, retSpan, state.pathTag.view(),
             exitAssumptions, goal, None, "", true,
@@ -1207,11 +1282,14 @@ fun verifySingleStmt(
                     ast,
                     if ret.hasValue { ret.value } else { noNode },
                     st.span,
-                    env,
+                    mut env,
                     state,
                     entryBindings,
                     mut report,
                 )
+                return false
+            }
+            .Break(_) | .Continue(_) => {
                 return false
             }
             .SpecAssert(sa) => {
@@ -1567,7 +1645,7 @@ fun verifySingleFunction(
     )
     if env.ensuresExprs.len() > 0 || env.typeInvariants.len() > 0 {
         for fi in 0..fnExits.len() {
-            verifyReturnExit(ast, noNode, fnDecl.span, env, fnExits.at(fi), entryBindings, mut report)
+            verifyReturnExit(ast, noNode, fnDecl.span, mut env, fnExits.at(fi), entryBindings, mut report)
         }
     }
 }

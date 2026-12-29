@@ -31,10 +31,10 @@ members = ["app", "platform", "tools/*"]
 
 ## 解析与复现
 
-1. 校验清单。优先实现本地、工作区和内建来源。远程来源若声明 Git，须提供固定提交 `rev`，仅分支或标签无效。仓库依赖 `version` 须为精确版本。未接入的远程解析应在本地校验后报告 E9002，禁止自动联网补全。
+1. 校验清单。支持本地路径、工作区、内建与固定提交 `rev` 的 Git 依赖（`git` + `rev`，仅分支或标签无效）。`zeno fetch [dir]` 负责将 Git 依赖递归物化到内容寻址本地缓存（默认 `~/.zeno/git/<hash(url)[0..16]>/<rev>/`，可用 `ZENO_GIT_CACHE_DIR` 覆盖）并写出确定性 `Zeno.lock`；`check`/`build`/`test` 始终完全离线，未拉取的 Git 依赖或未接入的 Registry 依赖报 `E9002` 并禁止静默联网。脚手架可用 `zeno new <dir> [--bin|--lib]` 与 `zeno init [dir] [--bin|--lib]`。
 2. 解析依赖图并验证目标能力。检查传递依赖使用的 `trust` 能力、根策略与包名单。已锁定的能力不能代替本次授权。拒绝无效来源、过期来源和权限提升。
-3. `Zeno.lock` 存储格式 `version`、`root`、`compiler` 与按身份排序的 `[[package]]`。每个节点包含 `name`、`version`、`source`、`manifestHash`、`contentHash`、`trust` 和从本地 `key` 到目标 `package` 的 `dependencies`。来源保存工作区相对路径、发行标识或固定的远程版本。禁止绝对机路径、临时目录、写入时间和凭证。
-4. 普通解析产生确定性内容，仅在解析结果改变时原子更新。冻结模式下锁文件缺失、解析不符或固定外部内容校验失败均报错，不改文件。可编辑工作区源文件的正常变化由增量系统独立跟踪，不能使每次函数编辑都要求更新锁文件。
+3. `Zeno.lock` 存储格式 `version`、`root`、`compiler` 与按身份排序的 `[[package]]`。每个节点包含 `name`、`version`、`source`（如 `git:<url>#<rev>` 或 `path:<rel>`）、`manifestHash`、`contentHash`、`trust` 和从本地 `key` 到目标 `package` 的 `dependencies`。来源保存工作区相对路径、发行标识或固定的远程版本。禁止绝对机路径、临时目录、写入时间和凭证。
+4. 普通解析产生确定性内容，仅在解析结果改变时原子更新。`--frozen` 模式下锁文件缺失、解析不符或本地缓存 Git 依赖的 `manifestHash`/`contentHash` 被篡改均报错，不改文件。可编辑工作区源文件的正常变化由增量系统独立跟踪，不能使每次函数编辑都要求更新锁文件。
 5. 工具链、目标、能力、路径映射与依赖内容相同的构建应得到相同的公开摘要和可复现产物。生成代码和诊断使用逻辑包路径。细粒度缓存只读取与当前单元相关的解析投影，见 [编译模型](COMPILATION.md)。
 
 ## 兼容性

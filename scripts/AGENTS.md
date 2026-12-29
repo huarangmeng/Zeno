@@ -9,7 +9,7 @@
 - **常驻服务回归 `test_daemon.py`**：一站式验证 `zeno-daemon` 单实例多工作区 LRU 复用、进程内 `libLLVM` 编译、Dev 多包动态库拆分、独占 fork 隔离 MCJIT、Dev 多态泛型四模式等价、实时 stderr 流式回传、快照失效与 `stdio` 覆盖层会话。
 - **自举门禁 `verify_bootstrap.sh`**：从种子编译器出发重建运行时与后续各代编译器，验证运行时/编译器的字节级不动点、零 C++ 依赖和运行时 ABI，再通过全量规格、包测试、示例和构建流水线回归，最后发布引导产物。
 - **验收驱动 `run_spec_tests.py`**：按 CLI 契约驱动任意一代编译器运行规格用例、原生包测试（含 `packages/cli`）和示例，汇总通过率，并可比较两代编译器的诊断输出。
-- **构建流水线与增量回归 `test_build_pipeline.py` / `test_compiler_incremental_ir.py` / `test_compiled_package.py` / `test_ai_maintenance.py` / `test_ai_tooling.py` / `eval_ai_tasks.py`**：验证真实项目的增量编译、构建复用、多单元 IR 清单一致性、`.zpkg` 编译包分发、AI 维护与语义工具协议（常驻查询、`callers`/`impls`、`suggestions[]`、三方 `preview`、`@Derive(Debug)`、`lsp`）及 M2 12 任务校准套件。
+- **构建流水线与增量回归 `test_build_pipeline.py` / `test_compiler_incremental_ir.py` / `test_compiled_package.py` / `test_ai_maintenance.py` / `test_ai_tooling.py` / `test_package_workflow.py` / `test_bridge_and_debug.py` / `eval_ai_tasks.py`**：验证真实项目的增量编译、构建复用、多单元 IR 清单一致性、`.zpkg` 编译包分发、包脚手架与离线 Git 依赖（`new`/`init`/`fetch`/`--frozen`）、确定性 DWARF `-g` 与 `ZENO_BACKTRACE=1`、`@Abi(BridgeC)` C 互操作与头文件生成、AI 维护与语义工具协议（常驻查询、`callers`/`impls`、`suggestions[]`、三方 `preview`、`@Derive(Debug)`、`lsp` 补全/内联提示/CodeLens）及 M2 12 任务校准与可插拔外部 Agent A/B/C 配对评测驱动（`--run-agent --agent-cmd ... --groups A,B,C`）。
 - **编译遥测**：分阶段耗时与计数器由编译器原生采集并落盘，脚本只负责触发或读取。
 
 已有兼容编译器时，标准库局部改动直接按[测试指南](../docs/reference/TESTING.md)运行相关用例，无需先构建编译器。

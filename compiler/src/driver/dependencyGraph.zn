@@ -1,7 +1,9 @@
 use core.traits.Ordering
-use std.fs.{FileKind, exists, metadata, readDir, readToString}
+use std.env
+use std.fs.{FileKind, exists, metadata, readBytes, readDir, readToString}
 use std.path.PathBuf
 use zeno.diag.{Diagnostic, ErrorCode, FileId, Position, Span, hasErrorDiagnostic, makeError, makeStagedError}
+use zeno.stableId.Digest256
 use zeno.toml.{TomlDocument, TomlEntry, TomlKind, TomlTable, findEntryIndex, parseToml}
 use zeno.manifest.{
     TargetProfile,
@@ -779,6 +781,125 @@ fun indexOfString(values: Vec<String>, value: Text) -> Option<USize> {
     return None
 }
 
+pub fun trustCapabilitiesFromConfig(trustCfg: TrustConfig) -> Vec<String> {
+    var caps = Vec::<String>.withCapacity(6)
+    if trustCfg.ffi { caps.push(String.from("ffi")) }
+    if trustCfg.hardware { caps.push(String.from("hardware")) }
+    if trustCfg.inlineAsm { caps.push(String.from("inlineAsm")) }
+    if trustCfg.interrupts { caps.push(String.from("interrupts")) }
+    if trustCfg.rawMemory { caps.push(String.from("rawMemory")) }
+    if trustCfg.threadSafety { caps.push(String.from("threadSafety")) }
+    return move caps
+}
+
+pub fun gitCacheBaseDir() -> String {
+    match env.var("ZENO_GIT_CACHE_DIR") {
+        Some(dir) => {
+            if dir.len() > 0 {
+                return normalizePathText(dir.view())
+            }
+        }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(home) => {
+            if home.len() > 0 {
+                let zenoDir = pathJoin(home.view(), ".zeno")
+                return normalizePathText(pathJoin(zenoDir.view(), "git").view())
+            }
+        }
+        None => {}
+    }
+    return String.from("out/.zeno-git")
+}
+
+pub fun gitUrlKey(gitUrl: Text) -> String {
+    var d = Digest256.new()
+    d.updateField("zeno-git-url-v1")
+    d.updateText(gitUrl)
+    let hex = d.finishHex()
+    if hex.len() >= 16 {
+        return String.from(hex.view().slice(0, 16))
+    }
+    return move hex
+}
+
+pub fun gitDependencyCacheDir(gitUrl: Text, rev: Text) -> String {
+    let base = gitCacheBaseDir()
+    let urlDir = pathJoin(base.view(), gitUrlKey(gitUrl).view())
+    return normalizePathText(pathJoin(urlDir.view(), rev).view())
+}
+
+fun shouldSkipContentDir(name: Text) -> Bool {
+    return name == ".git" || name == "build" || name == "out" || name == "target" ||
+        name == ".zeno-cache" || name == ".zeno"
+}
+
+fun collectRelativeFiles(rootDir: Text, relDir: Text, mut out: Vec<String>) {
+    let currentDir = if relDir.len() == 0 { String.from(rootDir) } else { pathJoin(rootDir, relDir) }
+    match readDir(currentDir.view()) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                let entry = entries.at(i)
+                let entryPath = entry.path.asText()
+                let name = baseName(entryPath)
+                if name.len() == 0 {
+                    continue
+                }
+                let nextRel = if relDir.len() == 0 { String.from(name.view()) } else { pathJoin(relDir, name.view()) }
+                if entry.kind == FileKind.Directory {
+                    if !shouldSkipContentDir(name.view()) {
+                        collectRelativeFiles(rootDir, nextRel.view(), mut out)
+                    }
+                } else if entry.kind == FileKind.File {
+                    if name.view() != "Zeno.lock" {
+                        out.push(move nextRel)
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+pub fun computeManifestHash(manifestPath: Text) -> String {
+    var d = Digest256.new()
+    d.updateField("zeno-manifest-v1")
+    match readBytes(manifestPath) {
+        Ok(buf) => {
+            d.updateBytesField(buf.view())
+        }
+        Err(_) => {}
+    }
+    var out = String.from("sha256:")
+    out.push(d.finishHex().view())
+    return move out
+}
+
+pub fun computePackageContentHash(dir: Text) -> String {
+    var files = Vec::<String>.withCapacity(16)
+    collectRelativeFiles(dir, "", mut files)
+    let sorted = sortUniqueStrings(mut files)
+    var d = Digest256.new()
+    d.updateField("zeno-pkg-content-v1")
+    for i in 0..sorted.len() {
+        let rel = sorted.at(i).view()
+        d.updateField(rel)
+        let full = pathJoin(dir, rel)
+        match readBytes(full.view()) {
+            Ok(buf) => {
+                d.updateBytesField(buf.view())
+            }
+            Err(_) => {
+                d.updateField("")
+            }
+        }
+    }
+    var out = String.from("sha256:")
+    out.push(d.finishHex().view())
+    return move out
+}
+
 fun isKnownTrustCapability(capability: Text) -> Bool {
     return capability == "ffi" || capability == "rawMemory" || capability == "hardware" ||
         capability == "inlineAsm" || capability == "interrupts" || capability == "threadSafety"
@@ -938,6 +1059,29 @@ pub fun validateLockfile(rootManifest: Manifest, graph: PackageGraph, lockfile: 
                             var message = String.from("lockfile is missing git source for dependency ")
                             message.push(dependency.key.view())
                             pushDiag(mut diagnostics, .PackageIdentityMismatch, message.view(), "package", "lock", locked.sourceSpan, node.name.view())
+                        } else {
+                            let cacheDir = gitDependencyCacheDir(dependency.gitUrl.view(), dependency.rev.view())
+                            let manifestFile = pathJoin(cacheDir.view(), "Zeno.toml")
+                            if isDirectoryPath(cacheDir.view()) && isRegularFilePath(manifestFile.view()) {
+                                if locked.manifestHash.view().startsWith("sha256:") {
+                                    let actualManifestHash = computeManifestHash(manifestFile.view())
+                                    if actualManifestHash.view() != locked.manifestHash.view() {
+                                        var msg = String.from("lockfile manifestHash mismatch for git dependency '")
+                                        msg.push(dependency.key.view())
+                                        msg.push("'")
+                                        pushDiag(mut diagnostics, .PackageIdentityMismatch, msg.view(), "package", "lock", locked.sourceSpan, node.name.view())
+                                    }
+                                }
+                                if locked.contentHash.view().startsWith("sha256:") {
+                                    let actualContentHash = computePackageContentHash(cacheDir.view())
+                                    if actualContentHash.view() != locked.contentHash.view() {
+                                        var msg = String.from("lockfile contentHash mismatch for git dependency '")
+                                        msg.push(dependency.key.view())
+                                        msg.push("'")
+                                        pushDiag(mut diagnostics, .PackageIdentityMismatch, msg.view(), "package", "lock", locked.sourceSpan, node.name.view())
+                                    }
+                                }
+                            }
                         }
                     } else if dependency.source == DependencySource.Registry {
                         var expected = String.from("registry:")
@@ -1071,6 +1215,8 @@ fun resolveDependencyNode(nodeIndex: USize, rootDir: Text, mut graph: PackageGra
         let depKey = String.from(dependency.key.view())
         let depSource = dependency.source
         let depPath = String.from(dependency.path.view())
+        let depGitUrl = String.from(dependency.gitUrl.view())
+        let depRev = String.from(dependency.rev.view())
         let depSpan = dependency.span
 
         if depSource == DependencySource.Builtin {
@@ -1087,14 +1233,108 @@ fun resolveDependencyNode(nodeIndex: USize, rootDir: Text, mut graph: PackageGra
             depIndex += 1
             continue
         }
-        if depSource == DependencySource.Git || depSource == DependencySource.Registry {
-            var message = String.from("remote ")
-            if depSource == DependencySource.Git {
-                message.push("git")
-            } else {
-                message.push("registry")
+        if depSource == DependencySource.Git {
+            let cacheDir = gitDependencyCacheDir(depGitUrl.view(), depRev.view())
+            let cacheManifestPath = pathJoin(cacheDir.view(), "Zeno.toml")
+            if !isDirectoryPath(cacheDir.view()) || !isRegularFilePath(cacheManifestPath.view()) {
+                var message = String.from("remote git dependency '")
+                message.push(depKey.view())
+                message.push("' is not present in local cache (run 'zeno fetch')")
+                var staged = makeStagedError(.RemoteDependencyUnsupported, message.view(), "package", "dependency", depSpan, "remote-dependencies")
+                staged.setPackageIfEmpty(ownerName.view())
+                diagnostics.push(move staged)
+                var node = graph.packages.atMut(nodeIndex)
+                node.edges.push(PackageEdge {
+                    key: move depKey,
+                    packageName: String.from(ownerName.view()),
+                    hasTarget: false,
+                    target: 0,
+                    builtin: false,
+                    source: .Git,
+                })
+                depIndex += 1
+                continue
             }
-            message.push(" dependency '")
+            if indexOfString(visiting, cacheDir.view()).isSome() {
+                let message = quotedMessage("dependency cycle detected through package '", depKey.view(), "'")
+                pushDiag(mut diagnostics, .PackageIdentityMismatch, message.view(), "package", "package", depSpan, ownerName.view())
+                depIndex += 1
+                continue
+            }
+            match indexOfString(loadedPaths, cacheDir.view()) {
+                Some(target) => {
+                    let targetName = String.from(graph.packages.at(target).name.view())
+                    var node = graph.packages.atMut(nodeIndex)
+                    node.edges.push(PackageEdge {
+                        key: move depKey,
+                        packageName: move targetName,
+                        hasTarget: true,
+                        target: target,
+                        builtin: false,
+                        source: .Git,
+                    })
+                    depIndex += 1
+                    continue
+                }
+                None => {}
+            }
+            let targetFileId: FileId = graph.packages.len()
+            var parsed = parseManifestFile(targetFileId, cacheManifestPath.view())
+            if hasErrorDiagnostic(parsed.diagnostics) {
+                diagnostics.append(move parsed.diagnostics)
+                depIndex += 1
+                continue
+            }
+            if !parsed.hasManifest {
+                depIndex += 1
+                continue
+            }
+            var depManifest = move parsed.manifest
+            if !depManifest.hasPackageSection || depManifest.package.name.len() == 0 {
+                pushDiag(mut diagnostics, .PackageIdentityMismatch, "dependency manifest requires package.name", "package", "package", depSpan, ownerName.view())
+                depIndex += 1
+                continue
+            }
+            let depName = String.from(depManifest.package.name.view())
+            let depPackageVersion = String.from(depManifest.package.version.view())
+            if containsString(loadedNames, depName.view()) {
+                let message = quotedMessage("duplicate package identity '", depName.view(), "'")
+                pushDiag(mut diagnostics, .PackageIdentityMismatch, message.view(), "package", "package", depSpan, ownerName.view())
+                depIndex += 1
+                continue
+            }
+            var logicalSource = String.from("git:")
+            logicalSource.push(depGitUrl.view())
+            logicalSource.push("#")
+            logicalSource.push(depRev.view())
+            let target = graph.packages.len()
+            graph.packages.push(PackageNode {
+                name: String.from(depName.view()),
+                version: String.from(depPackageVersion.view()),
+                source: move logicalSource,
+                root: String.from(cacheDir.view()),
+                manifestSpan: zeroSpan(targetFileId),
+                hosted: depManifest.target.profile == TargetProfile.Hosted,
+                profileSpecified: depManifest.target.profileSpecified,
+                manifestDeps: move depManifest.dependencies,
+                edges: Vec::<PackageEdge>.withCapacity(2),
+            })
+            loadedPaths.push(String.from(cacheDir.view()))
+            loadedNames.push(String.from(depName.view()))
+            graph.packages.atMut(nodeIndex).edges.push(PackageEdge {
+                key: move depKey,
+                packageName: String.from(depName.view()),
+                hasTarget: true,
+                target: target,
+                builtin: false,
+                source: .Git,
+            })
+            resolveDependencyNode(target, rootDir, mut graph, mut loadedPaths, mut loadedNames, mut visiting, mut diagnostics)
+            depIndex += 1
+            continue
+        }
+        if depSource == DependencySource.Registry {
+            var message = String.from("remote registry dependency '")
             message.push(depKey.view())
             message.push("' resolution is not implemented yet")
             var staged = makeStagedError(.RemoteDependencyUnsupported, message.view(), "package", "dependency", depSpan, "remote-dependencies")

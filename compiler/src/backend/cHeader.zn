@@ -1,0 +1,438 @@
+//! Deterministic C99 header generator for `@Export` functions with `@Abi(C)` or `@Abi(BridgeC)`.
+
+use core.traits.Ordering
+use zeno.hir.{HirAbi, HirBuiltinTypeRole, HirDeclKind, HirFnId, HirModule, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl, noHirType}
+
+fun resolveTypeAlias(hir: HirModule, typeId: HirTypeId) -> HirTypeId {
+    var cur = typeId
+    var depth: USize = 0
+    while depth < 8 && cur != noHirType && (cur as USize) < hir.types.len() {
+        let ty = hir.typeAt(cur)
+        if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+            let decl = hir.decl(ty.declId)
+            if decl.kind == .TypeAlias && decl.targetType != noHirType {
+                cur = decl.targetType
+                depth += 1
+                continue
+            }
+        }
+        break
+    }
+    return cur
+}
+
+fun isUnitType(hir: HirModule, typeId: HirTypeId) -> Bool {
+    let tid = resolveTypeAlias(hir, typeId)
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return true
+    }
+    let ty = hir.typeAt(tid)
+    return ty.kind == .Primitive && ty.primitive == .Unit
+}
+
+fun cScalarTypeName(hir: HirModule, typeId: HirTypeId) -> String {
+    let tid = resolveTypeAlias(hir, typeId)
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return String.from("void")
+    }
+    let ty = hir.typeAt(tid)
+    match ty.kind {
+        .Primitive => {
+            match ty.primitive {
+                .Bool => return String.from("bool")
+                .I8 => return String.from("int8_t")
+                .I16 => return String.from("int16_t")
+                .I32 => return String.from("int32_t")
+                .I64 => return String.from("int64_t")
+                .ISize => return String.from("intptr_t")
+                .U8 => return String.from("uint8_t")
+                .U16 => return String.from("uint16_t")
+                .U32 => return String.from("uint32_t")
+                .U64 => return String.from("uint64_t")
+                .USize => return String.from("size_t")
+                .F32 => return String.from("float")
+                .F64 => return String.from("double")
+                .Char => return String.from("uint32_t")
+                .Unit | .Never => return String.from("void")
+                _ => return String.from("void")
+            }
+        }
+        .Pointer => {
+            let inner = cScalarTypeName(hir, ty.innerType)
+            var out = String.withCapacity(inner.len() + 8)
+            if !ty.isMutable {
+                out.push("const ")
+            }
+            out.push(inner.view())
+            out.pushChar('*')
+            return move out
+        }
+        .Named => {
+            if ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+                let decl = hir.decl(ty.declId)
+                let qn = decl.qualifiedName.view()
+                if qn == "core.ffi.CPointer" || qn == "core.ffi.CConstPointer" {
+                    var elem = String.from("void")
+                    if ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == .Type {
+                        elem = cScalarTypeName(hir, ty.genericArgs.at(0).typeId)
+                    }
+                    var out = String.withCapacity(elem.len() + 8)
+                    if qn == "core.ffi.CConstPointer" {
+                        out.push("const ")
+                    }
+                    out.push(elem.view())
+                    out.pushChar('*')
+                    return move out
+                }
+            }
+            return String.from("void*")
+        }
+        _ => return String.from("void*")
+    }
+    return String.from("void")
+}
+
+fun cTypeIdentFragment(cType: Text) -> String {
+    var out = String.withCapacity(cType.len() + 8)
+    for i in 0..cType.len() {
+        let b = cType.byteAt(i)
+        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' {
+            out.push(cType.slice(i, i + 1))
+        } else if b == b'*' {
+            out.push("_ptr")
+        } else if b == b' ' {
+            out.pushChar('_')
+        }
+    }
+    return move out
+}
+
+struct BridgeStructDef {
+    name: String
+    body: String
+}
+
+fun registerStructDef(mut defs: Vec<BridgeStructDef>, name: Text, body: Text) {
+    for i in 0..defs.len() {
+        if defs.at(i).name.view() == name {
+            return
+        }
+    }
+    defs.push(BridgeStructDef {
+        name: String.from(name),
+        body: String.from(body),
+    })
+}
+
+fun isBridgeOption(hir: HirModule, typeId: HirTypeId) -> Option<HirTypeId> {
+    let tid = resolveTypeAlias(hir, typeId)
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return None
+    }
+    let ty = hir.typeAt(tid)
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        let decl = hir.decl(ty.declId)
+        if (decl.builtinRole == HirBuiltinTypeRole.Option || decl.qualifiedName.view() == "core.option.Option") &&
+            ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == .Type {
+            return Some(ty.genericArgs.at(0).typeId)
+        }
+    }
+    return None
+}
+
+fun isBridgeResult(hir: HirModule, typeId: HirTypeId) -> Option<(HirTypeId, HirTypeId)> {
+    let tid = resolveTypeAlias(hir, typeId)
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return None
+    }
+    let ty = hir.typeAt(tid)
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        let decl = hir.decl(ty.declId)
+        if (decl.builtinRole == HirBuiltinTypeRole.Result || decl.qualifiedName.view() == "core.result.Result") &&
+            ty.genericArgs.len() == 2 &&
+            ty.genericArgs.at(0).kind == .Type && ty.genericArgs.at(1).kind == .Type {
+            return Some((ty.genericArgs.at(0).typeId, ty.genericArgs.at(1).typeId))
+        }
+    }
+    return None
+}
+
+fun bridgeTextParam(hir: HirModule, typeId: HirTypeId) -> Bool {
+    let tid = resolveTypeAlias(hir, typeId)
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return false
+    }
+    let ty = hir.typeAt(tid)
+    if ty.kind == .Primitive && ty.primitive == .Text {
+        return true
+    }
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        return hir.decl(ty.declId).builtinRole == HirBuiltinTypeRole.Text
+    }
+    return false
+}
+
+fun bridgeSliceParam(hir: HirModule, typeId: HirTypeId) -> Option<(Bool, HirTypeId)> {
+    let tid = resolveTypeAlias(hir, typeId)
+    if tid == noHirType || (tid as USize) >= hir.types.len() {
+        return None
+    }
+    let ty = hir.typeAt(tid)
+    if ty.kind == .Slice {
+        return Some((false, ty.innerType))
+    }
+    if ty.kind == .MutSlice {
+        return Some((true, ty.innerType))
+    }
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        let role = hir.decl(ty.declId).builtinRole
+        if role == HirBuiltinTypeRole.Slice || role == HirBuiltinTypeRole.MutSlice {
+            let elem = if ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == .Type {
+                ty.genericArgs.at(0).typeId
+            } else {
+                noHirType
+            }
+            return Some((role == HirBuiltinTypeRole.MutSlice, elem))
+        }
+    }
+    return None
+}
+
+fun headerGuardName(packageName: Text) -> String {
+    var out = String.from("ZENO_EXPORT_")
+    if packageName.len() == 0 {
+        out.push("MODULE")
+    } else {
+        for i in 0..packageName.len() {
+            let b = packageName.byteAt(i)
+            if b >= b'a' && b <= b'z' {
+                out.pushChar(Char.fromU32((b - 32) as U32).unwrapOr('_'))
+            } else if (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') {
+                out.pushChar(Char.fromU32(b as U32).unwrapOr('_'))
+            } else {
+                out.pushChar('_')
+            }
+        }
+    }
+    out.push("_H")
+    return move out
+}
+
+fun isValidCIdent(name: Text) -> Bool {
+    if name.len() == 0 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byteAt(i)
+        let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_' ||
+            (i > 0 && b >= b'0' && b <= b'9')
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+pub fun generateCHeader(hir: HirModule, packageName: Text) -> String {
+    var pkgPrefix = String.from(packageName)
+    if pkgPrefix.len() > 0 {
+        pkgPrefix.pushChar('.')
+    }
+    var exportFns = Vec::<HirFnId>.withCapacity(8)
+    for i in 0..hir.functions.len() {
+        let f = hir.functions.at(i)
+        if !f.isExtern && f.hasExportedSymbol && f.exportedSymbol.len() > 0 &&
+            (f.abi == HirAbi.C || f.abi == HirAbi.BridgeC) && f.genericParams.len() == 0 &&
+            isValidCIdent(f.exportedSymbol.view()) {
+            if pkgPrefix.len() > 0 && f.qualifiedName.len() > 0 &&
+                !f.qualifiedName.view().startsWith(pkgPrefix.view()) {
+                continue
+            }
+            exportFns.push(f.id)
+        }
+    }
+
+    // Deterministic sort by exported C symbol name.
+    var si: USize = 1
+    while si < exportFns.len() {
+        var sj = si
+        while sj > 0 {
+            let leftSym = hir.function(exportFns.at(sj - 1)).exportedSymbol.view()
+            let rightSym = hir.function(exportFns.at(sj)).exportedSymbol.view()
+            if leftSym.cmp(rightSym) != Ordering.Greater {
+                break
+            }
+            exportFns.swap(sj - 1, sj)
+            sj -= 1
+        }
+        si += 1
+    }
+
+    var structDefs = Vec::<BridgeStructDef>.withCapacity(4)
+    var prototypes = Vec::<String>.withCapacity(exportFns.len())
+
+    for k in 0..exportFns.len() {
+        let f = hir.function(exportFns.at(k))
+        let isBridge = f.abi == HirAbi.BridgeC
+        var retC = String.empty()
+        var outParamType = String.empty()
+
+        if isBridge {
+            match isBridgeOption(hir, f.returnType) {
+                Some(innerTy) => {
+                    retC = String.from("void")
+                    let innerUnit = isUnitType(hir, innerTy)
+                    let innerC = if innerUnit { String.from("unit") } else { cScalarTypeName(hir, innerTy) }
+                    var sName = String.from("ZenoOption_")
+                    sName.push(cTypeIdentFragment(innerC.view()).view())
+                    var sBody = String.from("typedef struct ")
+                    sBody.push(sName.view())
+                    sBody.push(" {{\n    uint8_t is_some;\n")
+                    if !innerUnit {
+                        sBody.push("    ")
+                        sBody.push(innerC.view())
+                        sBody.push(" value;\n")
+                    }
+                    sBody.push("}} ")
+                    sBody.push(sName.view())
+                    sBody.push(";\n")
+                    registerStructDef(mut structDefs, sName.view(), sBody.view())
+                    outParamType = move sName
+                }
+                None => {
+                    match isBridgeResult(hir, f.returnType) {
+                        Some((okTy, errTy)) => {
+                            retC = String.from("void")
+                            let okUnit = isUnitType(hir, okTy)
+                            let errUnit = isUnitType(hir, errTy)
+                            let okC = if okUnit { String.from("unit") } else { cScalarTypeName(hir, okTy) }
+                            let errC = if errUnit { String.from("unit") } else { cScalarTypeName(hir, errTy) }
+                            var sName = String.from("ZenoResult_")
+                            sName.push(cTypeIdentFragment(okC.view()).view())
+                            sName.pushChar('_')
+                            sName.push(cTypeIdentFragment(errC.view()).view())
+                            var sBody = String.from("typedef struct ")
+                            sBody.push(sName.view())
+                            sBody.push(" {{\n    uint8_t is_ok;\n")
+                            if !okUnit {
+                                sBody.push("    ")
+                                sBody.push(okC.view())
+                                sBody.push(" ok;\n")
+                            }
+                            if !errUnit {
+                                sBody.push("    ")
+                                sBody.push(errC.view())
+                                sBody.push(" err;\n")
+                            }
+                            sBody.push("}} ")
+                            sBody.push(sName.view())
+                            sBody.push(";\n")
+                            registerStructDef(mut structDefs, sName.view(), sBody.view())
+                            outParamType = move sName
+                        }
+                        None => {
+                            retC = cScalarTypeName(hir, f.returnType)
+                        }
+                    }
+                }
+            }
+        } else {
+            retC = cScalarTypeName(hir, f.returnType)
+        }
+
+        var proto = String.withCapacity(128)
+        proto.push(retC.view())
+        proto.pushChar(' ')
+        proto.push(f.exportedSymbol.view())
+        proto.pushChar('(')
+        var wroteParam = false
+        for p in 0..f.params.len() {
+            let param = f.params.at(p)
+            let pName = if param.name.len() > 0 { param.name.view() } else { "arg" }
+            if isBridge && bridgeTextParam(hir, param.typeId) {
+                if wroteParam { proto.push(", ") }
+                proto.push("const uint8_t* ")
+                proto.push(pName)
+                proto.push("_ptr, size_t ")
+                proto.push(pName)
+                proto.push("_len")
+                wroteParam = true
+            } else if isBridge && bridgeSliceParam(hir, param.typeId).isSome() {
+                let (isMutSlice, elemTy) = bridgeSliceParam(hir, param.typeId).unwrapOr((false, noHirType))
+                if wroteParam { proto.push(", ") }
+                let elemC = if elemTy != noHirType { cScalarTypeName(hir, elemTy) } else { String.from("uint8_t") }
+                if !isMutSlice {
+                    proto.push("const ")
+                }
+                proto.push(elemC.view())
+                proto.push("* ")
+                proto.push(pName)
+                proto.push("_ptr, size_t ")
+                proto.push(pName)
+                proto.push("_len")
+                wroteParam = true
+            } else {
+                if wroteParam { proto.push(", ") }
+                let scalarC = cScalarTypeName(hir, param.typeId)
+                proto.push(scalarC.view())
+                if !isBridge && (param.access == .BorrowMutable || param.access == .Write || param.access == .ReadWrite) {
+                    proto.pushChar('*')
+                }
+                proto.pushChar(' ')
+                proto.push(pName)
+                wroteParam = true
+            }
+        }
+        if outParamType.len() > 0 {
+            if wroteParam { proto.push(", ") }
+            proto.push(outParamType.view())
+            proto.push("* out")
+            wroteParam = true
+        }
+        if !wroteParam {
+            proto.push("void")
+        }
+        proto.push(");\n")
+        prototypes.push(move proto)
+    }
+
+    // Sort struct definitions deterministically by name.
+    var di: USize = 1
+    while di < structDefs.len() {
+        var dj = di
+        while dj > 0 {
+            if structDefs.at(dj - 1).name.view().cmp(structDefs.at(dj).name.view()) != Ordering.Greater {
+                break
+            }
+            structDefs.swap(dj - 1, dj)
+            dj -= 1
+        }
+        di += 1
+    }
+
+    let guard = headerGuardName(packageName)
+    var out = String.withCapacity(512 + prototypes.len() * 96)
+    out.push("/* Generated by zeno 0.3.0; do not edit manually. */\n")
+    out.push("#ifndef ")
+    out.push(guard.view())
+    out.push("\n#define ")
+    out.push(guard.view())
+    out.push("\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
+    out.push("#ifdef __cplusplus\nextern \"C\" {{\n#endif\n")
+    if structDefs.len() > 0 {
+        out.pushChar('\n')
+        for i in 0..structDefs.len() {
+            out.push(structDefs.at(i).body.view())
+        }
+    }
+    if prototypes.len() > 0 {
+        out.pushChar('\n')
+        for i in 0..prototypes.len() {
+            out.push(prototypes.at(i).view())
+        }
+    }
+    out.push("\n#ifdef __cplusplus\n}}\n#endif\n\n#endif /* ")
+    out.push(guard.view())
+    out.push(" */\n")
+    return move out
+}

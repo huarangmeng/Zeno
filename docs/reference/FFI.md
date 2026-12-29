@@ -35,9 +35,9 @@ pub fun add(left: I32, right: I32) -> I32 {
 
 支持的目标三元组为 `aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-gnu` 与 `x86_64-pc-windows-msvc`；默认宿主三元组由清单 `[target] triple` 或环境变量 `ZENO_HOST_TRIPLE` 指定。平台差异可通过文件级 `@!Os(...)`、条件 `@Os(...) use` 及顶层声明 `@Os(Darwin, Linux, Windows)`（见 [注解与契约](CONTRACTS.md)）在导入与名字解析前过滤，不匹配目标的模块、导入与声明不会进入符号表或生成代码。Windows 目标遵循 Win64 C ABI 与 `.exe` 产物后缀，运行时直接调用 Win32 API。
 
-## 显式桥接（延期）
+## 显式桥接（`@Abi(BridgeC)`）
 
-`@Abi(BridgeC)` 的包装生成尚未实现。导出定义可以通过类型检查，构建与原生测试会报告 `E9007`，不会生成外部符号。外部导入不得使用此注解。当前可手写 `@Abi(C)` 包装，通过显式指针和长度接收数据，通过输出指针返回结果。
+`@Export("symbol") @Abi(BridgeC)` 用于已定义的非泛型公开导出函数，由编译器自动生成薄 `@Abi(C)` 包装函数（内部 Zeno 实现保留为 `__zeno_bridge_impl_<symbol>`，Zeno 侧直接调用不受影响）。外部 `extern` 导入不得使用 `@Abi(BridgeC)`（报 `E0703`）。
 
 ```zeno
 @Export("zenoFirst")
@@ -47,8 +47,8 @@ pub fun first(data: Bytes) -> Option<U8> {
 }
 ```
 
-计划中的桥接入口把标量切片和 `Text` 输入拆成指针与目标 `size_t` 长度。文本长度按字节计，输入须满足 UTF-8 有效性。可写切片还要求独占。调用约定必须记录有效区间、空输入、对齐和实际来源。返回视图保留 `from` 限制，不能引用包装层临时值。
+- **输入参数**：标量与裸指针按直接 C ABI 传递；`Bytes`/`MutBytes`/`Slice<T>`/`MutSlice<T>`（`T` 为直接 C 标量或指针）与 `Text` 自动拆分为 `(const T* <name>_ptr, size_t <name>_len)`（可写切片为 `T*`）。包装层对非空长度的非空指针进行检查，并对 `Text` 执行完整 RFC 3629 UTF-8 校验，非法输入安全触发陷阱（`@llvm.trap()`）而不进入 Zeno 函数体。
+- **返回类型**：`Unit`、直接 C 标量与裸指针直接按 C ABI 返回；可桥接的 `Option<T>` 与 `Result<T, E>` 通过调用方提供的尾部输出结构指针 `out` 返回，首字节为 1 字节标记（`1` 表示 `Some`/`Ok`，`0` 表示 `None`/`Err`），其后依次放置对应载荷字段，仅初始化活跃载荷，绝不直接拷贝 Zeno 内部枚举布局。
+- **确定性 C 头文件生成**：`zeno build <path> --emit c-header -o <out.h>` 或 `zeno build <path> --c-header <out.h>` 为全部 `@Export` + `@Abi(C)` / `@Abi(BridgeC)` 导出函数生成带 header guard、`ZenoOption_*`/`ZenoResult_*` `typedef` 与按导出符号字典序排列的 C99 原型头文件。
 
-标量可直接返回。`Option<T>` 和 `Result<T, E>` 对可桥接的简单载荷使用输出结构，首项为一个字节的标记，1 表示 Some 或 Ok，0 表示 None 或 Err。其后依次放置成功载荷与适用的错误载荷。只初始化活跃载荷，调用者必须按标记读取。输出位置由调用者提供，必须可写且足够大并正确对齐。禁止复制原生枚举内部布局作为 C 编码。
-
-生成的桥接代码也要验证边界和效果，不因导出自动授予原生调用权限。需用 C 侧编译和实际调用验证头文件、符号、布局、参数顺序和错误路径。
+生成的桥接代码仍遵守 Zeno 边界与效果规则，不因导出自动授予原生调用权限。端到端验证通过 `scripts/test_bridge_and_debug.py` 使用真实 `clang -std=c99 -Wall -Wextra -Werror` 编译 C 调用方并链接验证。

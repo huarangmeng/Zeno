@@ -219,7 +219,25 @@ def main() -> int:
                 "method": "textDocument/codeAction",
                 "params": {"textDocument": {"uri": main_uri}},
             }),
-            lsp_frame({"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": None}),
+            lsp_frame({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "textDocument/completion",
+                "params": {"textDocument": {"uri": main_uri}, "position": {"line": 0, "character": 34}},
+            }),
+            lsp_frame({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "textDocument/inlayHint",
+                "params": {"textDocument": {"uri": main_uri}},
+            }),
+            lsp_frame({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "textDocument/codeLens",
+                "params": {"textDocument": {"uri": main_uri}},
+            }),
+            lsp_frame({"jsonrpc": "2.0", "id": 8, "method": "shutdown", "params": None}),
             lsp_frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
         ])
         lsp_proc = subprocess.run(
@@ -231,10 +249,17 @@ def main() -> int:
         assert lsp_proc.returncode == 0, lsp_proc.stderr
         msgs = parse_lsp_frames(lsp_proc.stdout)
         by_id = {m["id"]: m for m in msgs if "id" in m}
-        assert by_id[1]["result"]["capabilities"]["hoverProvider"] is True, msgs
+        caps = by_id[1]["result"]["capabilities"]
+        assert caps["hoverProvider"] is True, msgs
+        assert caps.get("completionProvider", {}).get("triggerCharacters") == ["."], caps
+        assert caps.get("inlayHintProvider") is True, caps
+        assert "codeLensProvider" in caps, caps
         assert any(m.get("method") == "textDocument/publishDiagnostics" for m in msgs), msgs
         assert isinstance(by_id[2]["result"], list) and len(by_id[2]["result"]) >= 1, by_id[2]
-        assert by_id[5]["result"] is None, by_id[5]
+        assert isinstance(by_id[5]["result"], list), by_id[5]
+        assert isinstance(by_id[6]["result"], list), by_id[6]
+        assert isinstance(by_id[7]["result"], list), by_id[7]
+        assert by_id[8]["result"] is None, by_id[8]
 
         print("OK: all AI tooling features (daemon, line:col, callers, impls, search, compact/expand, suggestions, fix, fmt, Derive(Debug), 3-way preview, LSP) verified!")
         return 0

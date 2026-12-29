@@ -1,0 +1,459 @@
+//! LLVM IR wrapper generation for `@Export("sym") @Abi(BridgeC)` functions.
+//!
+//! Emits an exported C-ABI function `@<exportedSymbol>` that validates slice/Text
+//! inputs (including RFC 3629 UTF-8 checks for `Text`), constructs Zeno `{ ptr, i64 }`
+//! views, invokes the internal Zeno-ABI body `@__zeno_bridge_impl_<exportedSymbol>`,
+//! and writes `Option<T>` / `Result<T, E>` returns into a caller-provided out-struct
+//! `{ i8 tag, ... }` without exposing Zeno's internal enum layout.
+
+use zeno.hir.{HirAccessMode, HirAbi, HirBuiltinTypeRole, HirDeclKind, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType}
+use zeno.llvm.state.{LlvmEmitter, llvmGlobalRef}
+use zeno.mir.{MirFnId, MirLocalKind, noMirLocal}
+
+impl LlvmEmitter {
+    fun bridgeIsUnitType(self, typeId: HirTypeId) -> Bool {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || (resolved as USize) >= self.readTables().hir.types.len() {
+            return true
+        }
+        let ty = self.readTables().hir.typeAt(resolved)
+        return ty.kind == .Primitive && ty.primitive == .Unit
+    }
+
+    fun bridgeOptionPayload(self, typeId: HirTypeId) -> Option<HirTypeId> {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || (resolved as USize) >= self.readTables().hir.types.len() {
+            return None
+        }
+        let ty = self.readTables().hir.typeAt(resolved)
+        if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < self.readTables().hir.decls.len() {
+            let decl = self.readTables().hir.decl(ty.declId)
+            if (decl.builtinRole == HirBuiltinTypeRole.Option || decl.qualifiedName.view() == "core.option.Option") &&
+                ty.genericArgs.len() == 1 && ty.genericArgs.at(0).kind == .Type {
+                return Some(ty.genericArgs.at(0).typeId)
+            }
+        }
+        return None
+    }
+
+    fun bridgeResultPayloads(self, typeId: HirTypeId) -> Option<(HirTypeId, HirTypeId)> {
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || (resolved as USize) >= self.readTables().hir.types.len() {
+            return None
+        }
+        let ty = self.readTables().hir.typeAt(resolved)
+        if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < self.readTables().hir.decls.len() {
+            let decl = self.readTables().hir.decl(ty.declId)
+            if (decl.builtinRole == HirBuiltinTypeRole.Result || decl.qualifiedName.view() == "core.result.Result") &&
+                ty.genericArgs.len() == 2 &&
+                ty.genericArgs.at(0).kind == .Type && ty.genericArgs.at(1).kind == .Type {
+                return Some((ty.genericArgs.at(0).typeId, ty.genericArgs.at(1).typeId))
+            }
+        }
+        return None
+    }
+
+    fun ensureBridgeTrapAndUtf8Helpers(mut self, needUtf8: Bool) {
+        self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
+        if !needUtf8 {
+            return
+        }
+        var helper = String.withCapacity(3072)
+        helper.push("define internal i1 @.zeno.bridge.validate_utf8(ptr %data, i64 %len) {{\nentry:\n")
+        helper.push("  %is_zero = icmp eq i64 %len, 0\n  br i1 %is_zero, label %valid, label %check_null\n")
+        helper.push("check_null:\n  %is_null = icmp eq ptr %data, null\n  br i1 %is_null, label %invalid, label %loop\n")
+        helper.push("loop:\n  %i = phi i64 [ 0, %check_null ], [ %next1, %cont1 ], [ %next2, %cont2 ], [ %next3, %cont3 ], [ %next4, %cont4 ]\n")
+        helper.push("  %done = icmp uge i64 %i, %len\n  br i1 %done, label %valid, label %byte0\n")
+        helper.push("byte0:\n  %p0 = getelementptr inbounds i8, ptr %data, i64 %i\n  %b0 = load i8, ptr %p0, align 1\n")
+        helper.push("  %ascii = icmp ult i8 %b0, -128\n  br i1 %ascii, label %cont1, label %check2\n")
+        helper.push("cont1:\n  %next1 = add i64 %i, 1\n  br label %loop\n")
+        helper.push("check2:\n  %ge_c2 = icmp uge i8 %b0, -62\n  %le_df = icmp ule i8 %b0, -33\n  %is2 = and i1 %ge_c2, %le_df\n  br i1 %is2, label %do2, label %check3\n")
+        helper.push("do2:\n  %rem2 = sub i64 %len, %i\n  %has2 = icmp uge i64 %rem2, 2\n  br i1 %has2, label %do2_b1, label %invalid\n")
+        helper.push("do2_b1:\n  %i2_1 = add i64 %i, 1\n  %p2_1 = getelementptr inbounds i8, ptr %data, i64 %i2_1\n  %b2_1 = load i8, ptr %p2_1, align 1\n")
+        helper.push("  %m2_1 = and i8 %b2_1, -64\n  %ok2_1 = icmp eq i8 %m2_1, -128\n  br i1 %ok2_1, label %cont2, label %invalid\n")
+        helper.push("cont2:\n  %next2 = add i64 %i, 2\n  br label %loop\n")
+        helper.push("check3:\n  %ge_e0 = icmp uge i8 %b0, -32\n  %le_ef = icmp ule i8 %b0, -17\n  %is3 = and i1 %ge_e0, %le_ef\n  br i1 %is3, label %do3, label %check4\n")
+        helper.push("do3:\n  %rem3 = sub i64 %len, %i\n  %has3 = icmp uge i64 %rem3, 3\n  br i1 %has3, label %do3_b, label %invalid\n")
+        helper.push("do3_b:\n  %i3_1 = add i64 %i, 1\n  %p3_1 = getelementptr inbounds i8, ptr %data, i64 %i3_1\n  %b3_1 = load i8, ptr %p3_1, align 1\n")
+        helper.push("  %i3_2 = add i64 %i, 2\n  %p3_2 = getelementptr inbounds i8, ptr %data, i64 %i3_2\n  %b3_2 = load i8, ptr %p3_2, align 1\n")
+        helper.push("  %m3_1 = and i8 %b3_1, -64\n  %ok3_1 = icmp eq i8 %m3_1, -128\n  %m3_2 = and i8 %b3_2, -64\n  %ok3_2 = icmp eq i8 %m3_2, -128\n")
+        helper.push("  %ok3_cont = and i1 %ok3_1, %ok3_2\n  %is_e0 = icmp eq i8 %b0, -32\n  %b3_1_lt_a0 = icmp ult i8 %b3_1, -96\n  %bad_e0 = and i1 %is_e0, %b3_1_lt_a0\n")
+        helper.push("  %is_ed = icmp eq i8 %b0, -19\n  %b3_1_ge_a0 = icmp uge i8 %b3_1, -96\n  %bad_ed = and i1 %is_ed, %b3_1_ge_a0\n")
+        helper.push("  %bad3 = or i1 %bad_e0, %bad_ed\n  %not_bad3 = xor i1 %bad3, true\n  %ok3 = and i1 %ok3_cont, %not_bad3\n  br i1 %ok3, label %cont3, label %invalid\n")
+        helper.push("cont3:\n  %next3 = add i64 %i, 3\n  br label %loop\n")
+        helper.push("check4:\n  %ge_f0 = icmp uge i8 %b0, -16\n  %le_f4 = icmp ule i8 %b0, -12\n  %is4 = and i1 %ge_f0, %le_f4\n  br i1 %is4, label %do4, label %invalid\n")
+        helper.push("do4:\n  %rem4 = sub i64 %len, %i\n  %has4 = icmp uge i64 %rem4, 4\n  br i1 %has4, label %do4_b, label %invalid\n")
+        helper.push("do4_b:\n  %i4_1 = add i64 %i, 1\n  %p4_1 = getelementptr inbounds i8, ptr %data, i64 %i4_1\n  %b4_1 = load i8, ptr %p4_1, align 1\n")
+        helper.push("  %i4_2 = add i64 %i, 2\n  %p4_2 = getelementptr inbounds i8, ptr %data, i64 %i4_2\n  %b4_2 = load i8, ptr %p4_2, align 1\n")
+        helper.push("  %i4_3 = add i64 %i, 3\n  %p4_3 = getelementptr inbounds i8, ptr %data, i64 %i4_3\n  %b4_3 = load i8, ptr %p4_3, align 1\n")
+        helper.push("  %m4_1 = and i8 %b4_1, -64\n  %ok4_1 = icmp eq i8 %m4_1, -128\n  %m4_2 = and i8 %b4_2, -64\n  %ok4_2 = icmp eq i8 %m4_2, -128\n")
+        helper.push("  %m4_3 = and i8 %b4_3, -64\n  %ok4_3 = icmp eq i8 %m4_3, -128\n  %ok4_12 = and i1 %ok4_1, %ok4_2\n  %ok4_cont = and i1 %ok4_12, %ok4_3\n")
+        helper.push("  %is_f0 = icmp eq i8 %b0, -16\n  %b4_1_lt_90 = icmp ult i8 %b4_1, -112\n  %bad_f0 = and i1 %is_f0, %b4_1_lt_90\n")
+        helper.push("  %is_f4 = icmp eq i8 %b0, -12\n  %b4_1_ge_90 = icmp uge i8 %b4_1, -112\n  %bad_f4 = and i1 %is_f4, %b4_1_ge_90\n")
+        helper.push("  %bad4 = or i1 %bad_f0, %bad_f4\n  %not_bad4 = xor i1 %bad4, true\n  %ok4 = and i1 %ok4_cont, %not_bad4\n  br i1 %ok4, label %cont4, label %invalid\n")
+        helper.push("cont4:\n  %next4 = add i64 %i, 4\n  br label %loop\n")
+        helper.push("valid:\n  ret i1 true\ninvalid:\n  ret i1 false\n}}")
+        self.declareIfMissing(".zeno.bridge.validate_utf8", helper.view())
+    }
+
+    pub fun emitBridgeCWrapper(mut self, mirFnId: MirFnId, implSymbol: Text) {
+        let mirFn = self.readTables().mir.function(mirFnId)
+        if mirFn.hirFn == noHirFn || (mirFn.hirFn as USize) >= self.readTables().hir.functions.len() {
+            return
+        }
+        let hirFn = self.readTables().hir.function(mirFn.hirFn)
+        if hirFn.abi != HirAbi.BridgeC || !hirFn.hasExportedSymbol || hirFn.exportedSymbol.len() == 0 || hirFn.isExtern {
+            return
+        }
+        let exportedSym = String.from(hirFn.exportedSymbol.view())
+        if !self.recordDeclaredSymbol(exportedSym.view()) {
+            return
+        }
+
+        let returnLocal = self.findReturnLocal(mirFn)
+        let returnType = if returnLocal != noMirLocal {
+            mirFn.local(returnLocal).typeId()
+        } else {
+            hirFn.returnType
+        }
+        let optPayload = self.bridgeOptionPayload(returnType)
+        let resPayloads = self.bridgeResultPayloads(returnType)
+        let usesOutStruct = optPayload.isSome() || resPayloads.isSome()
+
+        var needUtf8 = false
+        var needTrap = usesOutStruct
+        var cParamList = String.withCapacity(128)
+        var body = String.withCapacity(512)
+        var callArgs = String.withCapacity(128)
+        var wroteCParam = false
+        var wroteCallArg = false
+
+        let zenoRetMode = self.returnAbiMode(returnType, false, false)
+        let zenoRetLlvm = self.typeString(returnType)
+        let zenoRetAlign = self.typeAlign(returnType)
+        if zenoRetMode == .Sret {
+            body.push("  %ret_slot = alloca ")
+            body.push(zenoRetLlvm.view())
+            body.push(", align ")
+            body.pushFormat(zenoRetAlign)
+            body.push("\n")
+            callArgs.push("ptr ")
+            callArgs.push(self.sretAttributeText(returnType).view())
+            callArgs.push(" %ret_slot")
+            wroteCallArg = true
+        }
+
+        var paramIdx: USize = 0
+        var checkLabelIdx: USize = 0
+        for i in 0..mirFn.locals.len() {
+            let local = mirFn.locals.at(i)
+            if local.kind != MirLocalKind.Parameter {
+                continue
+            }
+            let localTy = local.typeId()
+            let role = self.typeRoleOf(localTy)
+            let isText = role == HirBuiltinTypeRole.Text
+            let isSlice = role == HirBuiltinTypeRole.Slice || role == HirBuiltinTypeRole.MutSlice
+            let zenoParamMode = self.paramAbiMode(.Read, localTy, false)
+
+            if isText || isSlice {
+                needTrap = true
+                if isText { needUtf8 = true }
+                if wroteCParam { cParamList.push(", ") }
+                cParamList.push("ptr %c_ptr_")
+                cParamList.pushFormat(paramIdx)
+                cParamList.push(", i64 %c_len_")
+                cParamList.pushFormat(paramIdx)
+                wroteCParam = true
+
+                if isText {
+                    body.push("  %utf8_ok_")
+                    body.pushFormat(paramIdx)
+                    body.push(" = call i1 @.zeno.bridge.validate_utf8(ptr %c_ptr_")
+                    body.pushFormat(paramIdx)
+                    body.push(", i64 %c_len_")
+                    body.pushFormat(paramIdx)
+                    body.push(")\n  br i1 %utf8_ok_")
+                    body.pushFormat(paramIdx)
+                    body.push(", label %chk_ok_")
+                    body.pushFormat(checkLabelIdx)
+                    body.push(", label %bridge_trap\nchk_ok_")
+                    body.pushFormat(checkLabelIdx)
+                    body.push(":\n")
+                    checkLabelIdx += 1
+                } else {
+                    body.push("  %len_nz_")
+                    body.pushFormat(paramIdx)
+                    body.push(" = icmp ne i64 %c_len_")
+                    body.pushFormat(paramIdx)
+                    body.push(", 0\n  %ptr_null_")
+                    body.pushFormat(paramIdx)
+                    body.push(" = icmp eq ptr %c_ptr_")
+                    body.pushFormat(paramIdx)
+                    body.push(", null\n  %bad_slice_")
+                    body.pushFormat(paramIdx)
+                    body.push(" = and i1 %len_nz_")
+                    body.pushFormat(paramIdx)
+                    body.push(", %ptr_null_")
+                    body.pushFormat(paramIdx)
+                    body.push("\n  br i1 %bad_slice_")
+                    body.pushFormat(paramIdx)
+                    body.push(", label %bridge_trap, label %chk_ok_")
+                    body.pushFormat(checkLabelIdx)
+                    body.push("\nchk_ok_")
+                    body.pushFormat(checkLabelIdx)
+                    body.push(":\n")
+                    checkLabelIdx += 1
+                }
+
+                body.push("  %view_a_")
+                body.pushFormat(paramIdx)
+                body.push(" = insertvalue {{ ptr, i64 }} undef, ptr %c_ptr_")
+                body.pushFormat(paramIdx)
+                body.push(", 0\n  %view_")
+                body.pushFormat(paramIdx)
+                body.push(" = insertvalue {{ ptr, i64 }} %view_a_")
+                body.pushFormat(paramIdx)
+                body.push(", i64 %c_len_")
+                body.pushFormat(paramIdx)
+                body.push(", 1\n")
+
+                if wroteCallArg { callArgs.push(", ") }
+                if zenoParamMode == .Direct {
+                    callArgs.push("{{ ptr, i64 }} %view_")
+                    callArgs.pushFormat(paramIdx)
+                } else {
+                    body.push("  %spill_")
+                    body.pushFormat(paramIdx)
+                    body.push(" = alloca {{ ptr, i64 }}, align 8\n  store {{ ptr, i64 }} %view_")
+                    body.pushFormat(paramIdx)
+                    body.push(", ptr %spill_")
+                    body.pushFormat(paramIdx)
+                    body.push(", align 8\n")
+                    callArgs.push("ptr %spill_")
+                    callArgs.pushFormat(paramIdx)
+                }
+                wroteCallArg = true
+            } else {
+                let cTy = self.directCAbiParameterType(localTy)
+                let zTy = self.typeString(localTy)
+                if wroteCParam { cParamList.push(", ") }
+                cParamList.push(cTy.view())
+                cParamList.push(" %c_arg_")
+                cParamList.pushFormat(paramIdx)
+                wroteCParam = true
+
+                if wroteCallArg { callArgs.push(", ") }
+                if zenoParamMode == .Direct {
+                    callArgs.push(zTy.view())
+                    callArgs.push(" %c_arg_")
+                    callArgs.pushFormat(paramIdx)
+                } else {
+                    body.push("  %spill_")
+                    body.pushFormat(paramIdx)
+                    body.push(" = alloca ")
+                    body.push(zTy.view())
+                    body.push(", align ")
+                    body.pushFormat(self.typeAlign(localTy))
+                    body.push("\n  store ")
+                    body.push(zTy.view())
+                    body.push(" %c_arg_")
+                    body.pushFormat(paramIdx)
+                    body.push(", ptr %spill_")
+                    body.pushFormat(paramIdx)
+                    body.push("\n")
+                    callArgs.push("ptr %spill_")
+                    callArgs.pushFormat(paramIdx)
+                }
+                wroteCallArg = true
+            }
+            paramIdx += 1
+        }
+
+        if usesOutStruct {
+            if wroteCParam { cParamList.push(", ") }
+            cParamList.push("ptr %c_out")
+            body.push("  %out_null = icmp eq ptr %c_out, null\n  br i1 %out_null, label %bridge_trap, label %chk_out_ok\nchk_out_ok:\n")
+        }
+
+        if needTrap || needUtf8 {
+            self.ensureBridgeTrapAndUtf8Helpers(needUtf8)
+        }
+
+        let implRef = llvmGlobalRef(implSymbol)
+        var cRetLlvm = String.from("void")
+        if !usesOutStruct {
+            cRetLlvm = self.directCAbiReturnType(returnType)
+        }
+
+        // Invoke internal Zeno implementation.
+        let zenoIsVoid = self.returnTypeString(returnType).view() == "void"
+        if zenoIsVoid {
+            body.push("  call void ")
+            body.push(implRef.view())
+            body.push("(")
+            body.push(callArgs.view())
+            body.push(")\n  ret void\n")
+        } else if zenoRetMode == .Sret {
+            body.push("  call void ")
+            body.push(implRef.view())
+            body.push("(")
+            body.push(callArgs.view())
+            body.push(")\n")
+        } else {
+            body.push("  %zeno_res = call ")
+            body.push(zenoRetLlvm.view())
+            body.push(" ")
+            body.push(implRef.view())
+            body.push("(")
+            body.push(callArgs.view())
+            body.push(")\n")
+            if usesOutStruct {
+                body.push("  %ret_slot = alloca ")
+                body.push(zenoRetLlvm.view())
+                body.push(", align ")
+                body.pushFormat(zenoRetAlign)
+                body.push("\n  store ")
+                body.push(zenoRetLlvm.view())
+                body.push(" %zeno_res, ptr %ret_slot, align ")
+                body.pushFormat(zenoRetAlign)
+                body.push("\n")
+            }
+        }
+
+        if !usesOutStruct && !zenoIsVoid {
+            if zenoRetMode == .Sret {
+                body.push("  %direct_val = load ")
+                body.push(cRetLlvm.view())
+                body.push(", ptr %ret_slot, align ")
+                body.pushFormat(zenoRetAlign)
+                body.push("\n  ret ")
+                body.push(cRetLlvm.view())
+                body.push(" %direct_val\n")
+            } else {
+                body.push("  ret ")
+                body.push(cRetLlvm.view())
+                body.push(" %zeno_res\n")
+            }
+        } else if usesOutStruct {
+            // Unpack Option<T> or Result<T, E> from %ret_slot into C out-struct %c_out.
+            body.push("  %enum_tag = load i64, ptr %ret_slot, align 8\n")
+            body.push("  %is_first = icmp eq i64 %enum_tag, 0\n")
+            body.push("  %tag_u8 = zext i1 %is_first to i8\n")
+            match optPayload {
+                Some(innerTy) => {
+                    let innerUnit = self.bridgeIsUnitType(innerTy)
+                    if innerUnit {
+                        body.push("  store i8 %tag_u8, ptr %c_out, align 1\n  ret void\n")
+                    } else {
+                        let innerLlvm = self.typeString(innerTy)
+                        let innerAlign = self.typeAlign(innerTy)
+                        let payloadOff = self.enumPayloadFieldOffsetForType(returnType, 0, 0)
+                        var outTy = String.from("{{ i8, ")
+                        outTy.push(innerLlvm.view())
+                        outTy.push(" }}")
+                        body.push("  %out_tag_ptr = getelementptr inbounds ")
+                        body.push(outTy.view())
+                        body.push(", ptr %c_out, i32 0, i32 0\n  store i8 %tag_u8, ptr %out_tag_ptr, align 1\n")
+                        body.push("  br i1 %is_first, label %write_some, label %bridge_done\nwrite_some:\n")
+                        body.push("  %src_pay_ptr = getelementptr inbounds i8, ptr %ret_slot, i64 ")
+                        body.pushFormat(payloadOff)
+                        body.push("\n  %pay_val = load ")
+                        body.push(innerLlvm.view())
+                        body.push(", ptr %src_pay_ptr, align ")
+                        body.pushFormat(innerAlign)
+                        body.push("\n  %out_val_ptr = getelementptr inbounds ")
+                        body.push(outTy.view())
+                        body.push(", ptr %c_out, i32 0, i32 1\n  store ")
+                        body.push(innerLlvm.view())
+                        body.push(" %pay_val, ptr %out_val_ptr, align ")
+                        body.pushFormat(innerAlign)
+                        body.push("\n  br label %bridge_done\nbridge_done:\n  ret void\n")
+                    }
+                }
+                None => {
+                    match resPayloads {
+                        Some((okTy, errTy)) => {
+                            let okUnit = self.bridgeIsUnitType(okTy)
+                            let errUnit = self.bridgeIsUnitType(errTy)
+                            var outTy = String.from("{{ i8")
+                            if !okUnit {
+                                outTy.push(", ")
+                                outTy.push(self.typeString(okTy).view())
+                            }
+                            if !errUnit {
+                                outTy.push(", ")
+                                outTy.push(self.typeString(errTy).view())
+                            }
+                            outTy.push(" }}")
+                            body.push("  %out_tag_ptr = getelementptr inbounds ")
+                            body.push(outTy.view())
+                            body.push(", ptr %c_out, i32 0, i32 0\n  store i8 %tag_u8, ptr %out_tag_ptr, align 1\n")
+                            body.push("  br i1 %is_first, label %write_ok, label %write_err\nwrite_ok:\n")
+                            if !okUnit {
+                                let okLlvm = self.typeString(okTy)
+                                let okAlign = self.typeAlign(okTy)
+                                let okOff = self.enumPayloadFieldOffsetForType(returnType, 0, 0)
+                                body.push("  %src_ok_ptr = getelementptr inbounds i8, ptr %ret_slot, i64 ")
+                                body.pushFormat(okOff)
+                                body.push("\n  %ok_val = load ")
+                                body.push(okLlvm.view())
+                                body.push(", ptr %src_ok_ptr, align ")
+                                body.pushFormat(okAlign)
+                                body.push("\n  %out_ok_ptr = getelementptr inbounds ")
+                                body.push(outTy.view())
+                                body.push(", ptr %c_out, i32 0, i32 1\n  store ")
+                                body.push(okLlvm.view())
+                                body.push(" %ok_val, ptr %out_ok_ptr, align ")
+                                body.pushFormat(okAlign)
+                                body.push("\n")
+                            }
+                            body.push("  br label %bridge_done\nwrite_err:\n")
+                            if !errUnit {
+                                let errLlvm = self.typeString(errTy)
+                                let errAlign = self.typeAlign(errTy)
+                                let errOff = self.enumPayloadFieldOffsetForType(returnType, 1, 0)
+                                let errFieldIdx: USize = if okUnit { 1 } else { 2 }
+                                body.push("  %src_err_ptr = getelementptr inbounds i8, ptr %ret_slot, i64 ")
+                                body.pushFormat(errOff)
+                                body.push("\n  %err_val = load ")
+                                body.push(errLlvm.view())
+                                body.push(", ptr %src_err_ptr, align ")
+                                body.pushFormat(errAlign)
+                                body.push("\n  %out_err_ptr = getelementptr inbounds ")
+                                body.push(outTy.view())
+                                body.push(", ptr %c_out, i32 0, i32 ")
+                                body.pushFormat(errFieldIdx)
+                                body.push("\n  store ")
+                                body.push(errLlvm.view())
+                                body.push(" %err_val, ptr %out_err_ptr, align ")
+                                body.pushFormat(errAlign)
+                                body.push("\n")
+                            }
+                            body.push("  br label %bridge_done\nbridge_done:\n  ret void\n")
+                        }
+                        None => {
+                            body.push("  ret void\n")
+                        }
+                    }
+                }
+            }
+        }
+
+        if needTrap {
+            body.push("bridge_trap:\n  call void @llvm.trap()\n  unreachable\n")
+        }
+
+        var fnIr = String.withCapacity(body.len() + 128)
+        fnIr.push("define ")
+        fnIr.push(cRetLlvm.view())
+        fnIr.pushChar(' ')
+        fnIr.push(llvmGlobalRef(exportedSym.view()).view())
+        fnIr.pushChar('(')
+        fnIr.push(cParamList.view())
+        fnIr.push(") {{\nentry:\n")
+        fnIr.push(body.view())
+        fnIr.push("}}\n\n")
+        self.functionOut.push(fnIr.view())
+    }
+}

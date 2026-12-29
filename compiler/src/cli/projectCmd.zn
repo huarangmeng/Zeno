@@ -1,0 +1,559 @@
+//! Project scaffolding (`zeno new`, `zeno init`) and offline-capable Git
+//! dependency materialization (`zeno fetch`).
+
+use alloc.json.JsonTextWriter
+use core.traits.Ordering
+use std.env
+use std.fs.{
+    FileKind, createDirAll, exists, metadata, removeDirAll, rename, writeAtomic, writeText,
+}
+use std.io.{eprintln, println}
+use std.path.PathBuf
+use std.process.Command
+use zeno.cli.options.{CliOptions, DiagnosticFormat, reportDiagnostics, usageError}
+use zeno.diag.{FileTable, hasErrorDiagnostic}
+use zeno.driver.dependencyGraph.{
+    LockDependency, LockPackage, Lockfile, PackageCheckOptions, checkPackage,
+    computeManifestHash, computePackageContentHash, defaultLockfile, gitDependencyCacheDir,
+    normalizePathText, pathJoin, serializeLockfile, trustCapabilitiesFromConfig,
+}
+use zeno.manifest.{
+    DependencySource, DependencySpec, isLegalLowerCamelIdentifier, parseManifestFile, zeroSpan,
+}
+
+fun isDir(path: Text) -> Bool {
+    match metadata(path) {
+        Ok(m) => return m.kind == FileKind.Directory
+        Err(_) => return false
+    }
+}
+
+fun isFile(path: Text) -> Bool {
+    match metadata(path) {
+        Ok(m) => return m.kind == FileKind.File
+        Err(_) => return false
+    }
+}
+
+fun sanitizePackageName(raw: Text) -> String {
+    var out = String.withCapacity(raw.len())
+    var capitalizeNext = false
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == b'-' || b == b'_' || b == b' ' || b == b'.' {
+            if out.len() > 0 {
+                capitalizeNext = true
+            }
+            continue
+        }
+        let isUpper = b >= b'A' && b <= b'Z'
+        let isLower = b >= b'a' && b <= b'z'
+        let isDigit = b >= b'0' && b <= b'9'
+        if !isUpper && !isLower && !isDigit {
+            continue
+        }
+        if out.len() == 0 {
+            if isDigit {
+                out.pushChar('p')
+                out.pushChar(Char.fromU32(b as U32).unwrapOr('0'))
+            } else if isUpper {
+                out.pushChar(Char.fromU32((b + 32) as U32).unwrapOr('a'))
+            } else {
+                out.pushChar(Char.fromU32(b as U32).unwrapOr('a'))
+            }
+            capitalizeNext = false
+        } else if capitalizeNext && isLower {
+            out.pushChar(Char.fromU32((b - 32) as U32).unwrapOr('A'))
+            capitalizeNext = false
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('a'))
+            capitalizeNext = false
+        }
+    }
+    return move out
+}
+
+fun derivePackageName(dir: Text) -> String {
+    let norm = PathBuf.fromNormalized(dir)
+    match norm.fileName() {
+        Some(base) => {
+            if base != "." && base != ".." && base.len() > 0 {
+                let candidate = sanitizePackageName(base)
+                if candidate.len() > 0 && isLegalLowerCamelIdentifier(candidate.view()) {
+                    return move candidate
+                }
+            }
+        }
+        None => {}
+    }
+    match env.currentDir() {
+        Ok(cwd) => {
+            match cwd.fileName() {
+                Some(base) => {
+                    let candidate = sanitizePackageName(base)
+                    if candidate.len() > 0 && isLegalLowerCamelIdentifier(candidate.view()) {
+                        return move candidate
+                    }
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from("app")
+}
+
+fun scaffoldProject(dir: Text, isLib: Bool, requireNewDir: Bool, json: Bool) -> I32 {
+    if requireNewDir && exists(dir) {
+        var msg = String.from("target directory already exists: ")
+        msg.push(dir)
+        eprintln(msg.view())
+        return 1
+    }
+    let manifestPath = pathJoin(dir, "Zeno.toml")
+    if isFile(manifestPath.view()) {
+        var msg = String.from("Zeno.toml already exists in ")
+        msg.push(dir)
+        eprintln(msg.view())
+        return 1
+    }
+    let pkgName = derivePackageName(dir)
+    if !isLegalLowerCamelIdentifier(pkgName.view()) {
+        var msg = String.from("cannot derive legal lowerCamelCase package name from '")
+        msg.push(dir)
+        msg.push("'")
+        eprintln(msg.view())
+        return 1
+    }
+    let srcDir = pathJoin(dir, "src")
+    match createDirAll(srcDir.view()) {
+        Ok(_) => {}
+        Err(_) => {
+            eprintln("failed to create package directory")
+            return 1
+        }
+    }
+
+    var manifest = String.withCapacity(256)
+    manifest.push("[package]\nname = \"")
+    manifest.push(pkgName.view())
+    manifest.push("\"\nversion = \"0.1.0\"\n")
+    if isLib {
+        manifest.push("kind = \"library\"\n")
+        manifest.push("\n[dependencies]\ncore = \"builtin\"\nalloc = \"builtin\"\n")
+    } else {
+        manifest.push("kind = \"application\"\n")
+        manifest.push("\n[dependencies]\ncore = \"builtin\"\nalloc = \"builtin\"\nstd = \"builtin\"\n")
+        manifest.push("\n[target]\nprofile = \"hosted\"\n\n[allocator]\ndefault = true\nsymbol = \"std.alloc.system\"\n\n[panic]\nstrategy = \"abort\"\nstack = \"symbols\"\n\n[oom]\nstrategy = \"abort\"\n")
+    }
+
+    match writeText(manifestPath.view(), manifest.view()) {
+        Ok(_) => {}
+        Err(_) => {
+            eprintln("failed to write Zeno.toml")
+            return 1
+        }
+    }
+
+    let sourcePath = if isLib { pathJoin(srcDir.view(), "lib.zn") } else { pathJoin(srcDir.view(), "main.zn") }
+    if !exists(sourcePath.view()) {
+        let sourceText: Text = if isLib {
+            "pub fun add(a: I32, b: I32) -> I32 {{\n    return a + b\n}}\n\nexample addBasic {{\n    expect add(2, 3) == 5\n}}\n"
+        } else {
+            "use std.io.println\n\npub fun greet(name: Text) -> String {{\n    var out = String.from(\"hello, \")\n    out.push(name)\n    return move out\n}}\n\npub fun main() -> I32 {{\n    println(greet(\"zeno\").view())\n    return 0\n}}\n\nexample greetBasic {{\n    expect greet(\"zeno\").view() == \"hello, zeno\"\n}}\n"
+        }
+        match writeText(sourcePath.view(), sourceText) {
+            Ok(_) => {}
+            Err(_) => {
+                eprintln("failed to write initial source file")
+                return 1
+            }
+        }
+    }
+
+    let gitignorePath = pathJoin(dir, ".gitignore")
+    if !exists(gitignorePath.view()) {
+        let _ = writeText(gitignorePath.view(), "out/\nbuild/\n.zeno-cache/\n")
+    }
+
+    if json {
+        var w = JsonTextWriter.compact(256)
+        w.beginObject()
+        w.putString("status", "ok")
+        w.putString("package", pkgName.view())
+        w.putString("kind", if isLib { "library" } else { "application" })
+        w.putString("path", dir)
+        w.putString("manifest", manifestPath.view())
+        w.putString("source", sourcePath.view())
+        w.endObject()
+        println(w.finish().view())
+    } else {
+        var out = String.from("Created ")
+        out.push(if isLib { "library" } else { "application" })
+        out.push(" package '")
+        out.push(pkgName.view())
+        out.push("' in ")
+        out.push(dir)
+        println(out.view())
+    }
+    return 0
+}
+
+pub fun runNewCommand(options: CliOptions) -> I32 {
+    if !options.hasInput {
+        return usageError("new requires a target directory path")
+    }
+    if options.scaffoldLib && options.scaffoldBin {
+        return usageError("cannot specify both --lib and --bin")
+    }
+    return scaffoldProject(
+        options.input.view(),
+        options.scaffoldLib,
+        true,
+        options.format == DiagnosticFormat.Json,
+    )
+}
+
+pub fun runInitCommand(options: CliOptions) -> I32 {
+    if options.scaffoldLib && options.scaffoldBin {
+        return usageError("cannot specify both --lib and --bin")
+    }
+    let dir: Text = if options.hasInput { options.input.view() } else { "." }
+    return scaffoldProject(
+        dir,
+        options.scaffoldLib,
+        false,
+        options.format == DiagnosticFormat.Json,
+    )
+}
+
+fun runGit(args: Slice<Text>, cwd: Text) -> Bool {
+    var cmd = Command.new("git")
+    if cwd.len() > 0 {
+        cmd.currentDir(cwd)
+    }
+    cmd.args(args)
+    match cmd.output() {
+        Ok(out) => return out.status.success()
+        Err(_) => return false
+    }
+}
+
+fun materializeGitDependency(gitUrl: Text, rev: Text, mut fetchedCount: USize) -> Result<String, String> {
+    let cacheDir = gitDependencyCacheDir(gitUrl, rev)
+    let manifestPath = pathJoin(cacheDir.view(), "Zeno.toml")
+    if isDir(cacheDir.view()) && isFile(manifestPath.view()) {
+        return Ok(move cacheDir)
+    }
+    let cachePathBuf = PathBuf.fromNormalized(cacheDir.view())
+    let parentDir = match cachePathBuf.parent() {
+        Some(p) => String.from(p.asText())
+        None => String.from(".")
+    }
+    match createDirAll(parentDir.view()) {
+        Ok(_) => {}
+        Err(_) => return Err(String.from("failed to create git cache directory"))
+    }
+    var stagingName = String.from(".staging-")
+    stagingName.push(rev)
+    let stagingDir = pathJoin(parentDir.view(), stagingName.view())
+    if exists(stagingDir.view()) {
+        let _ = removeDirAll(stagingDir.view())
+    }
+
+    var cloneCmd = Command.new("git")
+    cloneCmd.args(["clone", "--no-checkout", "--no-tags", "--"].view())
+    cloneCmd.arg(gitUrl)
+    cloneCmd.arg(stagingDir.view())
+    match cloneCmd.output() {
+        Ok(out) => {
+            if !out.status.success() {
+                let _ = removeDirAll(stagingDir.view())
+                var msg = String.from("git clone failed for ")
+                msg.push(gitUrl)
+                return Err(move msg)
+            }
+        }
+        Err(_) => {
+            let _ = removeDirAll(stagingDir.view())
+            return Err(String.from("failed to execute git binary"))
+        }
+    }
+
+    var checkoutCmd = Command.new("git")
+    checkoutCmd.currentDir(stagingDir.view())
+    checkoutCmd.args(["-c", "advice.detachedHead=false", "checkout", "--detach"].view())
+    checkoutCmd.arg(rev)
+    match checkoutCmd.output() {
+        Ok(out) => {
+            if !out.status.success() {
+                let _ = removeDirAll(stagingDir.view())
+                var msg = String.from("git checkout failed for rev ")
+                msg.push(rev)
+                return Err(move msg)
+            }
+        }
+        Err(_) => {
+            let _ = removeDirAll(stagingDir.view())
+            return Err(String.from("failed to run git checkout"))
+        }
+    }
+
+    let dotGit = pathJoin(stagingDir.view(), ".git")
+    if exists(dotGit.view()) {
+        let _ = removeDirAll(dotGit.view())
+    }
+
+    if exists(cacheDir.view()) {
+        let _ = removeDirAll(cacheDir.view())
+    }
+    match rename(stagingDir.view(), cacheDir.view()) {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = removeDirAll(stagingDir.view())
+            return Err(String.from("failed to finalize git cache entry"))
+        }
+    }
+    fetchedCount += 1
+    return Ok(move cacheDir)
+}
+
+fun containsText(list: Vec<String>, item: Text) -> Bool {
+    for i in 0..list.len() {
+        if list.at(i).view() == item {
+            return true
+        }
+    }
+    return false
+}
+
+fun fetchDependenciesFromDir(
+    dir: Text,
+    mut visitedDirs: Vec<String>,
+    mut fetchedCount: USize,
+    mut errorMsg: String,
+) -> Bool {
+    let norm = normalizePathText(dir)
+    if containsText(visitedDirs, norm.view()) {
+        return true
+    }
+    visitedDirs.push(String.from(norm.view()))
+    let manifestPath = pathJoin(norm.view(), "Zeno.toml")
+    if !isFile(manifestPath.view()) {
+        return true
+    }
+    let parsed = parseManifestFile(0, manifestPath.view())
+    if !parsed.hasManifest || hasErrorDiagnostic(parsed.diagnostics) {
+        return true
+    }
+    let manifest = move parsed.manifest
+    var allDeps = Vec::<DependencySpec>.withCapacity(
+        manifest.dependencies.len() + manifest.testDependencies.len() + manifest.benchmarkDependencies.len()
+    )
+    for i in 0..manifest.dependencies.len() {
+        let d = manifest.dependencies.at(i)
+        allDeps.push(DependencySpec {
+            key: String.from(d.key.view()),
+            source: d.source,
+            path: String.from(d.path.view()),
+            gitUrl: String.from(d.gitUrl.view()),
+            rev: String.from(d.rev.view()),
+            version: String.from(d.version.view()),
+            registry: String.from(d.registry.view()),
+            span: d.span,
+        })
+    }
+    for i in 0..manifest.testDependencies.len() {
+        let d = manifest.testDependencies.at(i)
+        allDeps.push(DependencySpec {
+            key: String.from(d.key.view()),
+            source: d.source,
+            path: String.from(d.path.view()),
+            gitUrl: String.from(d.gitUrl.view()),
+            rev: String.from(d.rev.view()),
+            version: String.from(d.version.view()),
+            registry: String.from(d.registry.view()),
+            span: d.span,
+        })
+    }
+    for i in 0..manifest.benchmarkDependencies.len() {
+        let d = manifest.benchmarkDependencies.at(i)
+        allDeps.push(DependencySpec {
+            key: String.from(d.key.view()),
+            source: d.source,
+            path: String.from(d.path.view()),
+            gitUrl: String.from(d.gitUrl.view()),
+            rev: String.from(d.rev.view()),
+            version: String.from(d.version.view()),
+            registry: String.from(d.registry.view()),
+            span: d.span,
+        })
+    }
+
+    for i in 0..allDeps.len() {
+        let dep = allDeps.at(i)
+        if dep.source == DependencySource.Git {
+            match materializeGitDependency(dep.gitUrl.view(), dep.rev.view(), mut fetchedCount) {
+                Ok(cacheDir) => {
+                    if !fetchDependenciesFromDir(cacheDir.view(), mut visitedDirs, mut fetchedCount, mut errorMsg) {
+                        return false
+                    }
+                }
+                Err(err) => {
+                    errorMsg = move err
+                    return false
+                }
+            }
+        } else if dep.source == DependencySource.Path {
+            let depDir = normalizePathText(pathJoin(norm.view(), dep.path.view()).view())
+            if isDir(depDir.view()) {
+                if !fetchDependenciesFromDir(depDir.view(), mut visitedDirs, mut fetchedCount, mut errorMsg) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fun sortLockDeps(mut deps: Vec<LockDependency>) {
+    var i: USize = 1
+    while i < deps.len() {
+        var j = i
+        while j > 0 {
+            if deps.at(j - 1).key.view().cmp(deps.at(j).key.view()) != Ordering.Greater {
+                break
+            }
+            deps.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fun runFetchCommand(options: CliOptions) -> I32 {
+    let rootDir: Text = if options.hasInput { options.input.view() } else { "." }
+    let normRoot = normalizePathText(rootDir)
+    let manifestPath = pathJoin(normRoot.view(), "Zeno.toml")
+    if !isFile(manifestPath.view()) {
+        var msg = String.from("no Zeno.toml found in ")
+        msg.push(normRoot.view())
+        eprintln(msg.view())
+        return 1
+    }
+
+    var visited = Vec::<String>.withCapacity(8)
+    var fetchedCount: USize = 0
+    var fetchError = String.empty()
+    if !fetchDependenciesFromDir(normRoot.view(), mut visited, mut fetchedCount, mut fetchError) {
+        eprintln(fetchError.view())
+        return 1
+    }
+
+    var files = FileTable.new()
+    let _ = files.add("Zeno.toml")
+    let _ = files.add("Zeno.lock")
+
+    let resolveOpts = PackageCheckOptions {
+        frozen: false,
+        checkLock: false,
+        hasManifestPath: false,
+        manifestPath: String.empty(),
+    }
+    var checked = checkPackage(normRoot.view(), resolveOpts)
+    if hasErrorDiagnostic(checked.diagnostics) {
+        return reportDiagnostics(mut checked.diagnostics, files, options.format)
+    }
+
+    var lock = defaultLockfile(zeroSpan(0))
+    lock.version = 1
+    lock.hasVersion = true
+    lock.root = String.from(checked.graph.rootPackage.view())
+    lock.hasRoot = lock.root.len() > 0
+    lock.compiler = String.from("zeno 0.3.0")
+    lock.hasCompiler = true
+
+    for i in 0..checked.graph.packages.len() {
+        let node = checked.graph.packages.at(i)
+        let nodeManifestPath = pathJoin(node.root.view(), "Zeno.toml")
+        let manifestHash = computeManifestHash(nodeManifestPath.view())
+        let contentHash = computePackageContentHash(node.root.view())
+        var trustCaps = Vec::<String>.withCapacity(0)
+        let parsedNode = parseManifestFile(0, nodeManifestPath.view())
+        if parsedNode.hasManifest {
+            trustCaps = trustCapabilitiesFromConfig(parsedNode.manifest.trustConfig)
+        }
+        var lockDeps = Vec::<LockDependency>.withCapacity(node.edges.len())
+        for e in 0..node.edges.len() {
+            let edge = node.edges.at(e)
+            if edge.builtin || !edge.hasTarget {
+                continue
+            }
+            lockDeps.push(LockDependency {
+                key: String.from(edge.key.view()),
+                package: String.from(edge.packageName.view()),
+                span: zeroSpan(0),
+            })
+        }
+        sortLockDeps(mut lockDeps)
+        lock.packages.push(LockPackage {
+            name: String.from(node.name.view()),
+            version: if node.version.len() > 0 { String.from(node.version.view()) } else { String.from("0.1.0") },
+            source: String.from(node.source.view()),
+            registry: String.empty(),
+            manifestHash: move manifestHash,
+            contentHash: move contentHash,
+            trustCaps: move trustCaps,
+            dependencies: move lockDeps,
+            packageSpan: zeroSpan(0),
+            nameSpan: zeroSpan(0),
+            versionSpan: zeroSpan(0),
+            sourceSpan: zeroSpan(0),
+            trustSpan: zeroSpan(0),
+        })
+    }
+
+    let lockPath = pathJoin(normRoot.view(), "Zeno.lock")
+    if !options.frozen {
+        let lockText = serializeLockfile(lock)
+        match writeAtomic(lockPath.view(), lockText.asBytes()) {
+            Ok(_) => {}
+            Err(_) => {
+                eprintln("failed to write Zeno.lock")
+                return 1
+            }
+        }
+    }
+
+    let verifyOpts = PackageCheckOptions {
+        frozen: true,
+        checkLock: true,
+        hasManifestPath: false,
+        manifestPath: String.empty(),
+    }
+    var verified = checkPackage(normRoot.view(), verifyOpts)
+    if hasErrorDiagnostic(verified.diagnostics) {
+        return reportDiagnostics(mut verified.diagnostics, files, options.format)
+    }
+
+    if options.format == DiagnosticFormat.Json {
+        var w = JsonTextWriter.compact(256)
+        w.beginObject()
+        w.putString("status", "ok")
+        w.putString("root", normRoot.view())
+        w.putString("lockfile", lockPath.view())
+        w.putU64("packages", lock.packages.len() as U64)
+        w.putU64("fetched", fetchedCount as U64)
+        w.endObject()
+        println(w.finish().view())
+    } else {
+        var msg = String.from("Fetched ")
+        msg.pushFormat(fetchedCount)
+        msg.push(" git dependencies; locked ")
+        msg.pushFormat(lock.packages.len())
+        msg.push(" packages in ")
+        msg.push(lockPath.view())
+        println(msg.view())
+    }
+    return 0
+}
