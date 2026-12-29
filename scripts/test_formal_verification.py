@@ -176,7 +176,7 @@ def test_preview_writes_and_trust_compatibility(compiler: str, tmpdir: Path):
     print("  [ok] zeno preview detects writes_expanded and trust_added")
 
 
-def test_context_and_check_audit_trust(compiler: str):
+def test_context_and_check_audit_trust(compiler: str, tmpdir: Path):
     target = ROOT / "tests/spec/compile-pass/formalVerificationCore.zn"
     ctx_res = run_cmd(
         [compiler, "context", str(target), "--function", "boundedLoop", "--json"],
@@ -187,7 +187,10 @@ def test_context_and_check_audit_trust(compiler: str):
     assert ctx_data["verification"]["proved"] >= 5
     assert ctx_data["verification"]["refuted"] == 0
 
-    audit_res = run_cmd([compiler, "check", str(target), "--audit-trust"], check=True)
+    audit_res = run_cmd(
+        [compiler, "check", str(target), "--audit-trust", "--cache-dir", str(tmpdir / "audit-cache")],
+        check=True,
+    )
     assert "Trust Ledger" in audit_res.stdout
     assert "trust-assume" in audit_res.stdout
     print("  [ok] zeno context --function --json verification summary & zeno check --audit-trust")
@@ -301,9 +304,9 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     # Gate 1: stdlib core / alloc / std must have 0 refuted obligations and meet proof floors.
     core_json_1 = ""
     for rel, min_proved in (
-        ("lib/zeno/core", 470),
-        ("lib/zeno/alloc", 185),
-        ("lib/zeno/std", 130),
+        ("lib/zeno/core", 720),
+        ("lib/zeno/alloc", 200),
+        ("lib/zeno/std", 900),
     ):
         res = run_cmd([compiler, "verify", str(ROOT / rel), "--json"], check=True)
         if rel == "lib/zeno/core":
@@ -328,7 +331,7 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     )
     assert "ledger check: ok" in chk.stdout
 
-    # Gate 3: full compiler package must have 0 refuted, >= 6500 proved, and ZERO trust entries!
+    # Gate 3: full compiler package must have 0 refuted, >= 8200 proved, and ZERO trust entries!
     comp_res = run_cmd(
         [compiler, "verify", str(ROOT / "compiler"), "--audit-trust", "--json"],
         check=True,
@@ -336,7 +339,7 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     comp_data = json.loads(comp_res.stdout)
     comp_summary = comp_data["summary"]
     assert comp_summary["refuted"] == 0, f"compiler has refuted obligations: {comp_summary}"
-    assert comp_summary["proved"] >= 6500, f"compiler proof count regressed: {comp_summary}"
+    assert comp_summary["proved"] >= 8200, f"compiler proof count regressed: {comp_summary}"
     non_extern_trust = [
         t for t in comp_data["trustLedger"] if t["kind"] in ("trust-block", "trust-assume")
     ]
@@ -366,7 +369,7 @@ def main():
         test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler, tmpdir)
         test_contract_clauses_and_fmt(compiler, tmpdir)
         test_preview_writes_and_trust_compatibility(compiler, tmpdir)
-        test_context_and_check_audit_trust(compiler)
+        test_context_and_check_audit_trust(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")
     return 0
