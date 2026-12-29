@@ -2,9 +2,10 @@
 // LLVM shims for hosted standard-library APIs (IO, env, filesystem, command) and the shim registry.
 // ============================================================================
 
+use core.traits.Ordering
 use zeno.backend.codegenUnits.codegenUnitForHirFn
 use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode}
-use zeno.hir.{HirAbi, HirFunction, HirTypeKind, noHirDecl, noHirType}
+use zeno.hir.{HirAbi, HirFnId, HirFunction, HirTypeKind, noHirDecl, noHirType}
 use zeno.llvm.state.{LlvmEmitter, llvmGlobalRef}
 use zeno.manifest.zeroSpan
 
@@ -19,6 +20,8 @@ impl LlvmEmitter {
         var needsTextBoundaryCheck = false
         let emitShimDefs = self.readTables().options.unitCount <= 1 || self.unitId == 0
         if emitShimDefs {
+        var shimIds = Vec::<USize>.withCapacity(64)
+        var shimSyms = Vec::<String>.withCapacity(64)
         for i in 0..self.readTables().hir.functions.len() {
             let func = self.readTables().hir.functions.at(i)
             if i < self.readTables().mir.reachable.len() && !self.readTables().mir.reachable.at(i) {
@@ -36,6 +39,45 @@ impl LlvmEmitter {
             if self.isSeparateMode() && !self.shouldDefineHirFnInCurrentUnit(func.id) {
                 continue
             }
+            shimIds.push(i)
+            shimSyms.push(move symbol)
+        }
+        // Sort shims deterministically by effective symbol (tie-break: instanceId, defId)
+        // so incremental and clean builds emit byte-identical Unit 0 IR regardless of HirFnId order.
+        var shimOrder = Vec::<USize>.withCapacity(shimIds.len())
+        for si in 0..shimIds.len() {
+            shimOrder.push(si)
+        }
+        var gap = shimOrder.len() / 2
+        while gap > 0 {
+            for si in gap..shimOrder.len() {
+                let key = shimOrder.at(si)
+                let keySym = shimSyms.at(key).view()
+                let keyFn = self.readTables().hir.functions.at(shimIds.at(key))
+                var sj = si
+                while sj >= gap {
+                    let prev = shimOrder.at(sj - gap)
+                    var cmp = shimSyms.at(prev).view().cmp(keySym)
+                    if cmp == Ordering.Equal {
+                        let prevFn = self.readTables().hir.functions.at(shimIds.at(prev))
+                        cmp = prevFn.instanceId.view().cmp(keyFn.instanceId.view())
+                        if cmp == Ordering.Equal {
+                            cmp = prevFn.defId.view().cmp(keyFn.defId.view())
+                        }
+                    }
+                    if cmp != Ordering.Greater { break }
+                    let _ = shimOrder.replaceAt(sj, prev)
+                    sj -= gap
+                }
+                let _ = shimOrder.replaceAt(sj, key)
+            }
+            gap = gap / 2
+        }
+        for oi in 0..shimOrder.len() {
+            let slot = shimOrder.at(oi)
+            let i = shimIds.at(slot)
+            let func = self.readTables().hir.functions.at(i)
+            let symbol = String.from(shimSyms.at(slot).view())
             if self.symbolAlreadyDeclared(symbol.view()) {
                 continue
             }
@@ -355,53 +397,68 @@ impl LlvmEmitter {
         let sretPoll = self.shimReturnSret(func, false)
         let contextType = func.params.at(1).typeId
         let contextSize = self.typeSize(contextType)
+        let ctrlAlign = self.asyncControlAlign(tType)
         let payloadOffset = self.asyncPayloadOffset(tType)
         let tSize = self.typeSize(tType)
         self.declareCoroIntrinsics()
         self.declareIfMissing("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
         self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
         var out = String.withCapacity(2048)
-        out.push(self.shimSignature(func, false).view())
-        out.push("  %ctrl = load ptr, ptr %arg0\n")
-        out.push("  %donep = getelementptr inbounds i8, ptr %ctrl, i64 16\n")
-        out.push("  %done0 = load i64, ptr %donep, align 8\n")
-        out.push("  %already = icmp ne i64 %done0, 0\n")
-        out.push("  br i1 %already, label %ready, label %do_poll\ndo_poll:\n")
+        var sig = self.shimSignature(func, false)
+        // Mark AsyncFuture.poll inlinehint so LLVM CoroElide sees child resume+destroy in parent frames.
+        if sig.view().endsWith(") {{\nentry:\n") {
+            let prefixLen = sig.len() - 11
+            out.push(sig.view().slice(0, prefixLen))
+            out.push(") inlinehint {{\nentry:\n")
+        } else {
+            out.push(sig.view())
+        }
+        out.push("  %frame = load ptr, ptr %arg0, align 8\n")
+        out.push("  %fnull = icmp eq ptr %frame, null\n")
+        out.push("  br i1 %fnull, label %bad_state, label %do_poll\nbad_state:\n  call void @llvm.trap()\n  unreachable\ndo_poll:\n")
+        out.push("  %prom = call ptr @llvm.coro.promise(ptr %frame, i32 ")
+        out.pushFormat(ctrlAlign)
+        out.push(", i1 false)\n")
         if contextSize > 0 {
-            out.push("  %cxdest = getelementptr inbounds i8, ptr %ctrl, i64 8\n")
-            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr %cxdest, ptr %arg1, i64 ")
+            out.push("  call void @llvm.memcpy.p0.p0.i64(ptr %prom, ptr %arg1, i64 ")
             out.pushFormat(contextSize)
             out.push(", i1 false)\n")
         }
-        out.push("  %frame = load ptr, ptr %ctrl, align 8\n")
-        out.push("  %fnull = icmp eq ptr %frame, null\n")
-        out.push("  br i1 %fnull, label %bad_state, label %resume\nbad_state:\n  call void @llvm.trap()\n  unreachable\nresume:\n")
         out.push("  call void @llvm.coro.resume(ptr %frame)\n")
+        out.push("  %donep = getelementptr inbounds i8, ptr %prom, i64 8\n")
         out.push("  %done1 = load i64, ptr %donep, align 8\n")
         out.push("  %finished = icmp ne i64 %done1, 0\n")
-        out.push("  br i1 %finished, label %finish_ready, label %pending\n")
-        out.push("finish_ready:\n")
-        out.push("  %frame2 = load ptr, ptr %ctrl, align 8\n")
-        out.push("  call void @llvm.coro.destroy(ptr %frame2)\n")
-        out.push("  store ptr null, ptr %ctrl, align 8\n")
-        out.push("  br label %ready\npending:\n")
+        out.push("  br i1 %finished, label %ready, label %pending\npending:\n")
         self.appendConstructEnum(mut out, pollType, 1, noHirType, "", "pollPending", sretPoll)
         out.push("ready:\n")
         if tSize > 0 {
-            out.push("  %payp = getelementptr inbounds i8, ptr %ctrl, i64 ")
+            out.push("  %payp = getelementptr inbounds i8, ptr %prom, i64 ")
             out.pushFormat(payloadOffset)
             out.push("\n")
             if sretPoll && tSize > 32 {
-                self.appendConstructEnumFromPtrSret(mut out, pollType, 0, tType, "%payp", "pollReady")
+                self.appendShimZero("%sret", pollType, mut out)
+                self.appendWriteEnumTagToPtr(mut out, pollType, "%sret", 0, "pollReady")
+                let dstOff = self.enumPayloadFieldOffset(pollType, 0, 0)
+                out.push("  %dstpay = getelementptr inbounds i8, ptr %sret, i64 ")
+                out.pushFormat(dstOff)
+                out.push("\n")
+                self.appendShimCopy("%dstpay", "%payp", tType, true, mut out)
+                out.push("  call void @llvm.coro.destroy(ptr %frame)\n")
+                out.push("  store ptr null, ptr %arg0, align 8\n")
+                out.push("  ret void\n")
             } else {
                 out.push("  %val = load ")
                 out.push(self.typeString(tType).view())
                 out.push(", ptr %payp, align ")
                 out.pushFormat(self.typeAlign(tType))
                 out.push("\n")
+                out.push("  call void @llvm.coro.destroy(ptr %frame)\n")
+                out.push("  store ptr null, ptr %arg0, align 8\n")
                 self.appendConstructEnum(mut out, pollType, 0, tType, "%val", "pollReady", sretPoll)
             }
         } else {
+            out.push("  call void @llvm.coro.destroy(ptr %frame)\n")
+            out.push("  store ptr null, ptr %arg0, align 8\n")
             self.appendConstructEnum(mut out, pollType, 0, noHirType, "", "pollReady", sretPoll)
         }
         out.push("}}\n\n")
@@ -439,8 +496,6 @@ impl LlvmEmitter {
         let ctorRef = llvmGlobalRef(ctorSym.view())
         let bodyRef = llvmGlobalRef(baseSymbol.view())
         let paramCount = func.params.len()
-        let resultType = func.returnType
-        let reserve = self.asyncHeaderReserve(resultType)
         self.declareIfMissing("llvm.trap", "declare void @llvm.trap()")
         let dylibVis = self.readTables().options.devDylib
         var ctor = String.from("define ")
@@ -476,7 +531,7 @@ impl LlvmEmitter {
             }
             ctor.pushFormat(i)
         }
-        ctor.push(")")
+        ctor.push(") inlinehint")
         if weakOdr {
             self.appendWeakOdrComdat(ctorSym.view(), mut ctor)
         }
@@ -497,9 +552,7 @@ impl LlvmEmitter {
             }
             ctor.pushFormat(i)
         }
-        ctor.push(")\n  %fnull = icmp eq ptr %frame, null\n  br i1 %fnull, label %oom, label %ok\noom:\n  call void @llvm.trap()\n  unreachable\nok:\n  %ctrl = getelementptr inbounds i8, ptr %frame, i64 -")
-        ctor.pushFormat(reserve)
-        ctor.push("\n  ret ptr %ctrl\n}}\n\n")
+        ctor.push(")\n  ret ptr %frame\n}}\n\n")
         self.functionOut.push(ctor.view())
     }
 

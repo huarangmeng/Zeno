@@ -29,7 +29,7 @@ use zeno.hir.{
     noHirType,
 }
 use zeno.sema.annotations.hasAnnotationKind
-use zeno.verify.mirVcGen.{hirFnRequiresOnlyIdxLtSelfLen, verifyResolvedPackage}
+use zeno.verify.mirVcGen.{hirFnRequiresOnlyIdxLtSelfLen, verifyResolvedModule, verifyResolvedPackage}
 use zeno.verify.vcIr.{ObligationKind, ProofStatus, VerificationReport, obligationKindText}
 use zeno.sema.contractFacts.{
     ContractConsts,
@@ -46,7 +46,7 @@ use zeno.sema.contractFacts.{
     substituteNamedFact,
     substituteResultFact,
 }
-use zeno.sema.state.{BodyReuse, FnMeta, SemaState}
+use zeno.sema.state.{BodyReuse, FnMeta, SemaState, VerifiedSpanEntry}
 use zeno.sema.support.{semaError, setCurrentModule}
 use zeno.sema.contractParse.{
     applyContractRules,
@@ -1028,6 +1028,7 @@ fun isUnsignedHirType(hir: HirModule, tyId: HirTypeId) -> Bool {
 /// - Unsigned division/remainder whose `rhs != 0` obligation is proved: sets `expr.mutableFlag = true` (no zero guard).
 /// Soundness: only eliminates when EVERY obligation at that exact source span has `ProofStatus.Proved`.
 pub fun applyVerifiedCheckEliminations(mut state: SemaState, report: VerificationReport) {
+    state.verifiedCheckElimActive = true
     let obCount = report.obligations.len()
     if obCount == 0 || state.hir.exprs.len() == 0 {
         return
@@ -1094,22 +1095,166 @@ pub fun applyVerifiedCheckEliminations(mut state: SemaState, report: Verificatio
     if !anyProvedElidable {
         return
     }
+    var provedEntries = Vec::<VerifiedSpanEntry>.withCapacity(obCount)
+    for ti in 0..cap {
+        let cur = table.at(ti)
+        if cur.occupied && cur.allProved && cur.kindMask != 0 {
+            provedEntries.push(VerifiedSpanEntry {
+                file: cur.file,
+                beginByte: cur.beginByte,
+                endByte: cur.endByte,
+                kindMask: cur.kindMask,
+            })
+        }
+    }
+    state.verifiedProvedSpans = move provedEntries
+    applyVerifiedCheckEliminationsRange(mut state, 0)
+}
+
+/// Verifies a single lazily parsed module on an incremental build and merges its proved
+/// check-elimination spans into `state.verifiedProvedSpans`.
+pub fun mergeVerifiedCheckEliminationsFromModule(
+    mut state: SemaState,
+    package: ResolvedPackage,
+    moduleIndex: USize,
+) {
+    if !state.verifiedCheckElimActive || moduleIndex >= package.modules.len() {
+        return
+    }
+    let report = verifyResolvedModule(
+        package,
+        moduleIndex,
+        state.hir,
+        package.rootManifest.target.triple.view(),
+    )
+    let obCount = report.obligations.len()
+    if obCount == 0 {
+        return
+    }
+    var cap: USize = 64
+    while cap < obCount * 4 {
+        cap = cap * 2
+    }
+    let mask = cap - 1
+    var table = Vec::<VerifiedSpanSlot>.withCapacity(cap)
+    for _ in 0..cap {
+        table.push(VerifiedSpanSlot {
+            occupied: false,
+            file: 0,
+            beginByte: 0,
+            endByte: 0,
+            allProved: true,
+            kindMask: 0,
+        })
+    }
+    for oi in 0..obCount {
+        let ob = report.obligations.at(oi)
+        let kBit: U8 = match ob.kind {
+            .BoundsCheck => 1
+            .ArithmeticOverflow => 2
+            .DivisionByZero => 4
+            _ => 0
+        }
+        let sp = ob.span
+        var slot = (verifiedSpanHash(sp.file, sp.begin.byte, sp.end.byte) as USize) & mask
+        while true {
+            let cur = table.at(slot)
+            if !cur.occupied {
+                let _ = table.replaceAt(slot, VerifiedSpanSlot {
+                    occupied: true,
+                    file: sp.file,
+                    beginByte: sp.begin.byte,
+                    endByte: sp.end.byte,
+                    allProved: ob.status == ProofStatus.Proved,
+                    kindMask: kBit,
+                })
+                break
+            }
+            if cur.file == sp.file && cur.beginByte == sp.begin.byte && cur.endByte == sp.end.byte {
+                let _ = table.replaceAt(slot, VerifiedSpanSlot {
+                    occupied: true,
+                    file: sp.file,
+                    beginByte: sp.begin.byte,
+                    endByte: sp.end.byte,
+                    allProved: cur.allProved && (ob.status == ProofStatus.Proved),
+                    kindMask: cur.kindMask | kBit,
+                })
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    for ti in 0..cap {
+        let cur = table.at(ti)
+        if cur.occupied && cur.allProved && cur.kindMask != 0 {
+            state.verifiedProvedSpans.push(VerifiedSpanEntry {
+                file: cur.file,
+                beginByte: cur.beginByte,
+                endByte: cur.endByte,
+                kindMask: cur.kindMask,
+            })
+        }
+    }
+}
+
+/// Replays cached proved check eliminations onto HIR expressions starting at `startIndex`.
+/// Ensures lazily materialized bodies on incremental builds receive identical check
+/// elimination to cold builds.
+pub fun applyVerifiedCheckEliminationsRange(mut state: SemaState, startIndex: USize) {
+    let entryCount = state.verifiedProvedSpans.len()
+    let localExprCount = state.hir.exprs.len()
+    if entryCount == 0 || startIndex >= localExprCount {
+        return
+    }
+    var cap: USize = 64
+    while cap < entryCount * 4 {
+        cap = cap * 2
+    }
+    let mask = cap - 1
+    var table = Vec::<VerifiedSpanSlot>.withCapacity(cap)
+    for _ in 0..cap {
+        table.push(VerifiedSpanSlot {
+            occupied: false,
+            file: 0,
+            beginByte: 0,
+            endByte: 0,
+            allProved: true,
+            kindMask: 0,
+        })
+    }
+    for i in 0..entryCount {
+        let e = state.verifiedProvedSpans.at(i)
+        var slot = (verifiedSpanHash(e.file, e.beginByte, e.endByte) as USize) & mask
+        while table.at(slot).occupied {
+            slot = (slot + 1) & mask
+        }
+        let _ = table.replaceAt(slot, VerifiedSpanSlot {
+            occupied: true,
+            file: e.file,
+            beginByte: e.beginByte,
+            endByte: e.endByte,
+            allProved: true,
+            kindMask: e.kindMask,
+        })
+    }
     let fnCount = state.hir.functions.len()
     var fnOnlyIdxLt = Vec::<Bool>.withCapacity(fnCount)
     for fi in 0..fnCount {
         fnOnlyIdxLt.push(hirFnRequiresOnlyIdxLtSelfLen(state.hir, state.hir.functions.at(fi)))
     }
     let baseExpr = state.hir.baseExprCount
-    let localExprCount = state.hir.exprs.len()
-    for ei in 0..localExprCount {
+    for ei in startIndex..localExprCount {
         let he = state.hir.exprs.at(ei)
-        let isCallCheck = he.kind == HirExprKind.Call && he.third != noHirExpr
+        let isCallCheck = he.kind == HirExprKind.Call &&
+            he.fnId != noHirFn && (he.fnId as USize) < fnCount &&
+            fnOnlyIdxLt.at(he.fnId as USize)
+        let isIndexCheck = he.kind == HirExprKind.Index
         let isUnsignedSub = he.kind == HirExprKind.Binary && he.binaryOp == HirBinaryOp.Subtract &&
             isUnsignedHirType(state.hir, he.typeId)
         let isUnsignedDiv = he.kind == HirExprKind.Binary &&
             (he.binaryOp == HirBinaryOp.Divide || he.binaryOp == HirBinaryOp.Remainder) &&
             isUnsignedHirType(state.hir, he.typeId)
-        if !isCallCheck && !isUnsignedSub && !isUnsignedDiv {
+        if !isCallCheck && !isIndexCheck && !isUnsignedSub && !isUnsignedDiv {
             continue
         }
         let eid = U32.truncate((baseExpr + ei) as U64)
@@ -1122,11 +1267,13 @@ pub fun applyVerifiedCheckEliminations(mut state: SemaState, report: Verificatio
             }
             if cur.file == sp.file && cur.beginByte == sp.begin.byte && cur.endByte == sp.end.byte {
                 if cur.allProved {
-                    if isCallCheck && (cur.kindMask & 1) != 0 &&
-                        he.fnId != noHirFn && (he.fnId as USize) < fnCount &&
-                        fnOnlyIdxLt.at(he.fnId as USize) {
+                    if isCallCheck && (cur.kindMask & 1) != 0 {
                         var updated = he
-                        updated.third = noHirExpr
+                        updated.mutableFlag = true
+                        let _ = state.hir.exprs.replaceAt(ei, updated)
+                    } else if isIndexCheck && (cur.kindMask & 1) != 0 {
+                        var updated = he
+                        updated.mutableFlag = true
                         let _ = state.hir.exprs.replaceAt(ei, updated)
                     } else if isUnsignedSub && (cur.kindMask & 2) != 0 {
                         var updated = he

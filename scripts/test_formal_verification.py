@@ -263,6 +263,16 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
         "    return elem +% diff +% quot\n"
         "}\n"
         "\n"
+        "pub fun verifiedLoopSum(data: Slice<U8>, count: USize) -> U64\n"
+        "    requires count <= data.len()\n"
+        "{\n"
+        "    var sum: U64 = 0\n"
+        "    for i in 0..count {\n"
+        "        sum +%= data.at(i) as U64\n"
+        "    }\n"
+        "    return sum\n"
+        "}\n"
+        "\n"
         "pub fun main() {\n"
         "    var v = Vec::<U64>.withCapacity(2)\n"
         "    v.push(10)\n"
@@ -270,6 +280,10 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
         "    let s = v.view()\n"
         "    let _ = verifiedSafe(s, 0, 10, 3, 2)\n"
         "    let _ = unverifiedGuard(s, 1, 10, 3, 2)\n"
+        "    var b = Vec::<U8>.withCapacity(2)\n"
+        "    b.push(1)\n"
+        "    b.push(2)\n"
+        "    let _ = verifiedLoopSum(b.view(), 2)\n"
         "}\n"
     )
     ir_out = tmpdir / "check_elim.ll"
@@ -285,19 +299,27 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
 
     verified_ir = extract_fn_body(ir_text, "verifiedSafe")
     unverified_ir = extract_fn_body(ir_text, "unverifiedGuard")
+    loop_ir = extract_fn_body(ir_text, "verifiedLoopSum")
 
-    # Verified function must have eliminated all 3 runtime panic guards:
+    # Verified function must have eliminated all 3 runtime panic guards and inlined Slice.at unchecked:
     assert "usub.with.overflow" not in verified_ir, f"expected usub overflow check elided:\n{verified_ir}"
     assert "sub nuw i64" in verified_ir, f"expected unchecked `sub nuw i64`:\n{verified_ir}"
     assert "arith.fail." not in verified_ir, f"expected division-by-zero guard elided:\n{verified_ir}"
     assert "udiv i64" in verified_ir, f"expected direct `udiv i64`:\n{verified_ir}"
     assert "panic" not in verified_ir.lower(), f"expected collection bounds panic elided:\n{verified_ir}"
+    assert "Slice_at" not in verified_ir, f"expected verified Slice.at lowered inline unchecked:\n{verified_ir}"
+
+    # Verified contract-guarded loop must eliminate both Slice.at bounds check and induction overflow check:
+    assert "Slice_at" not in loop_ir, f"expected loop Slice.at lowered inline unchecked:\n{loop_ir}"
+    assert "uadd.with.overflow" not in loop_ir, f"expected loop step overflow check elided:\n{loop_ir}"
+    assert "add nuw i64" in loop_ir, f"expected unchecked `add nuw i64` loop step:\n{loop_ir}"
+    assert "panic" not in loop_ir.lower(), f"expected loop bounds panic elided:\n{loop_ir}"
 
     # Unverified sibling must still retain its runtime safety checks:
     assert "usub.with.overflow" in unverified_ir, f"unverified sub must keep overflow guard:\n{unverified_ir}"
     assert "arith.fail." in unverified_ir, f"unverified div must keep zero guard:\n{unverified_ir}"
     assert "panic" in unverified_ir.lower(), f"unverified at() must keep bounds panic:\n{unverified_ir}"
-    print("  [ok] proved bounds, unsigned-sub, and unsigned-div checks eliminated in LLVM IR")
+    print("  [ok] proved bounds, loop step, unsigned-sub, and unsigned-div checks eliminated in LLVM IR")
 
 
 def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):

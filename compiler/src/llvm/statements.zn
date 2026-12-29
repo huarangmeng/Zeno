@@ -5,13 +5,16 @@
 use zeno.backend.layoutAbi.{addLayoutSize, alignLayoutSize}
 use zeno.diag.Span
 use zeno.hir.{
-    HirBinaryOp, HirDeclId, HirDeclKind, HirFnId, HirTypeComparisonKind, HirTypeId, HirTypeKind, HirUnaryOp, noHirDecl, noHirFn, noHirType,
+    HirAbi, HirAccessMode, HirBinaryOp, HirDeclId, HirDeclKind, HirFnId, HirTrustLevel,
+    HirTypeComparisonKind, HirTypeId, HirTypeKind, HirUnaryOp, effectForeignCall,
+    effectUnsafeMemory, hasEffect, noHirDecl, noHirFn, noHirType,
 }
 use zeno.index.MirPayloadId
 use zeno.llvm.state.{LlvmEmitter, intWidthOfPrimitive, llvmGlobalRef, ssaNone}
 use zeno.mir.{
-    MirAggregateKind, MirAggregatePayload, MirOperand, MirOperandId, MirOperandKind, MirPlace,
-    MirRvalueKind, MirStmt, MirStmtKind, noMirLocal,
+    MirAggregateKind, MirAggregatePayload, MirFunction, MirLocalId, MirOperand, MirOperandId,
+    MirOperandKind, MirPlace, MirProjectionKind, MirRvalueKind, MirStmt, MirStmtKind,
+    MirTerminatorKind, noMirLocal,
 }
 
 fun signedMinimumToken(ty: Text) -> Text {
@@ -307,24 +310,8 @@ impl LlvmEmitter {
                 let declKind = self.readTables().hir.decl(declId).kind
                 if declKind == HirDeclKind.Enum ||
                     ((role == .Option || role == .Result) && self.readTables().hir.decl(declId).variants.len() > 0) {
-                    let lt = self.newValue()
-                    var e0 = String.from("  ")
-                    e0.push(lt.view())
-                    e0.push(" = extractvalue ")
-                    e0.push(ty.view())
-                    e0.push(" ")
-                    e0.push(leftToken)
-                    e0.push(", 0")
-                    self.emitLine(e0.view())
-                    let rt = self.newValue()
-                    var e1 = String.from("  ")
-                    e1.push(rt.view())
-                    e1.push(" = extractvalue ")
-                    e1.push(ty.view())
-                    e1.push(" ")
-                    e1.push(rightToken)
-                    e1.push(", 0")
-                    self.emitLine(e1.view())
+                    let lt = self.emitReadEnumTagFromValue(leftToken, ty.view(), resolved)
+                    let rt = self.emitReadEnumTagFromValue(rightToken, ty.view(), resolved)
                     let teq = self.newValue()
                     var tl = String.from("  ")
                     tl.push(teq.view())
@@ -1278,14 +1265,16 @@ impl LlvmEmitter {
                     rhs = self.emitCmpPayloadField(right, fieldTy.view(), offset)
                 }
                 None => {
+                    var physIndex = i
                     if ownerKind == .Tuple {
                         fieldType = self.readTables().hir.typeAt(owner).elements.at(i)
                     } else {
                         let member = self.readTables().hir.decl(ownerDecl).fields.at(i).typeId
                         fieldType = self.fieldTypeConcrete(owner, member)
+                        physIndex = self.structPhysicalFieldIndex(owner, i)
                     }
-                    lhs = self.emitCmpField(left, ty, i)
-                    rhs = self.emitCmpField(right, ty, i)
+                    lhs = self.emitCmpField(left, ty, physIndex)
+                    rhs = self.emitCmpField(right, ty, physIndex)
                 }
             }
             let compared = if equality {
@@ -1359,9 +1348,10 @@ impl LlvmEmitter {
         let resolved = self.resolveAliasType(typeId)
         let explicit = self.explicitComparison(resolved, .Ord)
         if explicit != noHirFn {
-            let resultTy = self.typeString(self.readTables().hir.function(explicit).returnType)
+            let retTypeId = self.readTables().hir.function(explicit).returnType
+            let resultTy = self.typeString(retTypeId)
             let result = self.emitExplicitComparison(explicit, resolved, leftToken, rightToken)
-            return self.emitCmpField(result.view(), resultTy.view(), 0)
+            return self.emitReadEnumTagFromValue(result.view(), resultTy.view(), retTypeId)
         }
         let role = self.typeRoleOf(resolved)
         let ty = self.typeString(resolved)
@@ -1435,8 +1425,8 @@ impl LlvmEmitter {
     fun emitEnumCmpTag(
         mut self, left: Text, right: Text, ty: Text, typeId: HirTypeId, declId: HirDeclId, variantCount: USize,
     ) -> String {
-        let lhsTag = self.emitCmpField(left, ty, 0)
-        let rhsTag = self.emitCmpField(right, ty, 0)
+        let lhsTag = self.emitReadEnumTagFromValue(left, ty, typeId)
+        let rhsTag = self.emitReadEnumTagFromValue(right, ty, typeId)
         let less = self.emitIntegerComparison("ult", "i64", lhsTag.view(), rhsTag.view())
         let greater = self.emitIntegerComparison("ugt", "i64", lhsTag.view(), rhsTag.view())
         let equalOrGreater = self.emitSelectCmpTag(greater.view(), "2", "1")
@@ -1647,28 +1637,323 @@ impl LlvmEmitter {
         return move lenTemp
     }
 
+    fun emitNicheDecodeTag(mut self, rawToken: Text, enumTypeId: HirTypeId) -> String {
+        let nicheSize = self.enumNicheSizeForType(enumTypeId)
+        let nicheTy = LlvmEmitter.enumTagLlvmTypeForSize(nicheSize)
+        let nicheBase = self.enumNicheBaseForType(enumTypeId)
+        let dataVar = self.enumDataVariantForType(enumTypeId)
+        let vCount = self.enumVariantCountForType(enumTypeId)
+        if vCount == 2 {
+            let otherVar: USize = if dataVar == 0 { 1 } else { 0 }
+            let isNiche = self.newValue()
+            var cmpLine = String.from("  ")
+            cmpLine.push(isNiche.view())
+            cmpLine.push(" = icmp eq ")
+            cmpLine.push(nicheTy)
+            cmpLine.push(" ")
+            cmpLine.push(rawToken)
+            cmpLine.push(", ")
+            cmpLine.pushFormat(nicheBase)
+            self.emitLine(cmpLine.view())
+            let tagTemp = self.newValue()
+            var selLine = String.from("  ")
+            selLine.push(tagTemp.view())
+            selLine.push(" = select i1 ")
+            selLine.push(isNiche.view())
+            selLine.push(", i64 ")
+            selLine.pushFormat(otherVar)
+            selLine.push(", i64 ")
+            selLine.pushFormat(dataVar)
+            self.emitLine(selLine.view())
+            return move tagTemp
+        }
+        let validMin = self.enumNicheValidMinForType(enumTypeId)
+        let validMax = self.enumNicheValidMaxForType(enumTypeId)
+        let ge = self.newValue()
+        var l1 = String.from("  ")
+        l1.push(ge.view())
+        l1.push(" = icmp uge ")
+        l1.push(nicheTy)
+        l1.push(" ")
+        l1.push(rawToken)
+        l1.push(", ")
+        l1.pushFormat(validMin)
+        self.emitLine(l1.view())
+        let le = self.newValue()
+        var l2 = String.from("  ")
+        l2.push(le.view())
+        l2.push(" = icmp ule ")
+        l2.push(nicheTy)
+        l2.push(" ")
+        l2.push(rawToken)
+        l2.push(", ")
+        l2.pushFormat(validMax)
+        self.emitLine(l2.view())
+        let isData = self.newValue()
+        var l3 = String.from("  ")
+        l3.push(isData.view())
+        l3.push(" = and i1 ")
+        l3.push(ge.view())
+        l3.push(", ")
+        l3.push(le.view())
+        self.emitLine(l3.view())
+        let k0 = self.newValue()
+        var l4 = String.from("  ")
+        l4.push(k0.view())
+        l4.push(" = sub ")
+        l4.push(nicheTy)
+        l4.push(" ")
+        l4.push(rawToken)
+        l4.push(", ")
+        l4.pushFormat(nicheBase)
+        self.emitLine(l4.view())
+        var k64 = String.from(k0.view())
+        if nicheSize < 8 {
+            let z = self.newValue()
+            var lz = String.from("  ")
+            lz.push(z.view())
+            lz.push(" = zext ")
+            lz.push(nicheTy)
+            lz.push(" ")
+            lz.push(k0.view())
+            lz.push(" to i64")
+            self.emitLine(lz.view())
+            k64 = move z
+        }
+        let adj = self.newValue()
+        var l5 = String.from("  ")
+        l5.push(adj.view())
+        l5.push(" = add i64 ")
+        l5.push(k64.view())
+        l5.push(", 1")
+        self.emitLine(l5.view())
+        let lt = self.newValue()
+        var l6 = String.from("  ")
+        l6.push(lt.view())
+        l6.push(" = icmp ult i64 ")
+        l6.push(k64.view())
+        l6.push(", ")
+        l6.pushFormat(dataVar)
+        self.emitLine(l6.view())
+        let nv = self.newValue()
+        var l7 = String.from("  ")
+        l7.push(nv.view())
+        l7.push(" = select i1 ")
+        l7.push(lt.view())
+        l7.push(", i64 ")
+        l7.push(k64.view())
+        l7.push(", i64 ")
+        l7.push(adj.view())
+        self.emitLine(l7.view())
+        let res = self.newValue()
+        var l8 = String.from("  ")
+        l8.push(res.view())
+        l8.push(" = select i1 ")
+        l8.push(isData.view())
+        l8.push(", i64 ")
+        l8.pushFormat(dataVar)
+        l8.push(", i64 ")
+        l8.push(nv.view())
+        self.emitLine(l8.view())
+        return move res
+    }
+
+    pub fun emitReadEnumTagFromPtr(mut self, ptrToken: Text, enumTypeId: HirTypeId, alignment: USize) -> String {
+        if !self.enumIsNicheForType(enumTypeId) {
+            let tagSize = self.enumTagSizeForType(enumTypeId)
+            let tagTy = LlvmEmitter.enumTagLlvmTypeForSize(tagSize)
+            let loadAlign = if alignment < tagSize { alignment } else { tagSize }
+            let rawTag = self.newValue()
+            var tagLine = String.from("  ")
+            tagLine.push(rawTag.view())
+            tagLine.push(" = load ")
+            tagLine.push(tagTy)
+            tagLine.push(", ptr ")
+            tagLine.push(ptrToken)
+            tagLine.push(", align ")
+            tagLine.pushFormat(loadAlign)
+            self.emitLine(tagLine.view())
+            if tagSize == 8 {
+                return move rawTag
+            }
+            let widened = self.newValue()
+            var zLine = String.from("  ")
+            zLine.push(widened.view())
+            zLine.push(" = zext ")
+            zLine.push(tagTy)
+            zLine.push(" ")
+            zLine.push(rawTag.view())
+            zLine.push(" to i64")
+            self.emitLine(zLine.view())
+            return move widened
+        }
+        let nicheOff = self.enumNicheOffsetForType(enumTypeId)
+        let nicheSize = self.enumNicheSizeForType(enumTypeId)
+        let nicheTy = LlvmEmitter.enumTagLlvmTypeForSize(nicheSize)
+        var loadPtr = String.from(ptrToken)
+        if nicheOff > 0 {
+            let np = self.newValue()
+            var gepLine = String.from("  ")
+            gepLine.push(np.view())
+            gepLine.push(" = getelementptr inbounds i8, ptr ")
+            gepLine.push(ptrToken)
+            gepLine.push(", i64 ")
+            gepLine.pushFormat(nicheOff)
+            self.emitLine(gepLine.view())
+            loadPtr = move np
+        }
+        let loadAlign = if alignment < nicheSize { alignment } else { nicheSize }
+        let rawVal = self.newValue()
+        var ldLine = String.from("  ")
+        ldLine.push(rawVal.view())
+        ldLine.push(" = load ")
+        ldLine.push(nicheTy)
+        ldLine.push(", ptr ")
+        ldLine.push(loadPtr.view())
+        ldLine.push(", align ")
+        ldLine.pushFormat(loadAlign)
+        self.emitLine(ldLine.view())
+        return self.emitNicheDecodeTag(rawVal.view(), enumTypeId)
+    }
+
+    pub fun emitReadEnumTagFromValue(mut self, valToken: Text, enumTyStr: Text, enumTypeId: HirTypeId) -> String {
+        if !self.enumIsNicheForType(enumTypeId) {
+            let tagSize = self.enumTagSizeForType(enumTypeId)
+            let tagTy = LlvmEmitter.enumTagLlvmTypeForSize(tagSize)
+            let rawTag = self.emitCmpField(valToken, enumTyStr, 0)
+            if tagSize == 8 {
+                return move rawTag
+            }
+            let widened = self.newValue()
+            var zLine = String.from("  ")
+            zLine.push(widened.view())
+            zLine.push(" = zext ")
+            zLine.push(tagTy)
+            zLine.push(" ")
+            zLine.push(rawTag.view())
+            zLine.push(" to i64")
+            self.emitLine(zLine.view())
+            return move widened
+        }
+        let totalSize = self.enumSizeForType(enumTypeId)
+        let totalAlign = self.typeAlign(enumTypeId)
+        let nicheOff = self.enumNicheOffsetForType(enumTypeId)
+        let nicheSize = self.enumNicheSizeForType(enumTypeId)
+        if nicheOff == 0 && totalSize == nicheSize && totalAlign == nicheSize {
+            let rawVal = self.emitCmpField(valToken, enumTyStr, 0)
+            return self.emitNicheDecodeTag(rawVal.view(), enumTypeId)
+        }
+        self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+        let saved = self.aggregateInstruction("call ptr @llvm.stacksave.p0()")
+        let slot = self.newValue()
+        var allocLine = String.from("  ")
+        allocLine.push(slot.view())
+        allocLine.push(" = alloca ")
+        allocLine.push(enumTyStr)
+        allocLine.push(", align ")
+        allocLine.pushFormat(totalAlign)
+        allocLine.push("\n  store ")
+        allocLine.push(enumTyStr)
+        allocLine.push(" ")
+        allocLine.push(valToken)
+        allocLine.push(", ptr ")
+        allocLine.push(slot.view())
+        allocLine.push(", align ")
+        allocLine.pushFormat(totalAlign)
+        self.emitLine(allocLine.view())
+        let tag = self.emitReadEnumTagFromPtr(slot.view(), enumTypeId, totalAlign)
+        var restoreLine = String.from("  call void @llvm.stackrestore.p0(ptr ")
+        restoreLine.push(saved.view())
+        restoreLine.push(")")
+        self.emitLine(restoreLine.view())
+        return move tag
+    }
+
+    pub fun emitWriteEnumTagToPtr(mut self, ptrToken: Text, enumTypeId: HirTypeId, variantIndex: USize, alignment: USize) {
+        if !self.enumIsNicheForType(enumTypeId) {
+            let tagSize = self.enumTagSizeForType(enumTypeId)
+            let tagTy = LlvmEmitter.enumTagLlvmTypeForSize(tagSize)
+            let storeAlign = if alignment < tagSize { alignment } else { tagSize }
+            var tagStore = String.from("  store ")
+            tagStore.push(tagTy)
+            tagStore.push(" ")
+            tagStore.pushFormat(variantIndex)
+            tagStore.push(", ptr ")
+            tagStore.push(ptrToken)
+            tagStore.push(", align ")
+            tagStore.pushFormat(storeAlign)
+            self.emitLine(tagStore.view())
+            return
+        }
+        let dataVar = self.enumDataVariantForType(enumTypeId)
+        if variantIndex == dataVar {
+            return
+        }
+        let nicheOff = self.enumNicheOffsetForType(enumTypeId)
+        let nicheSize = self.enumNicheSizeForType(enumTypeId)
+        let nicheTy = LlvmEmitter.enumTagLlvmTypeForSize(nicheSize)
+        let nicheBase = self.enumNicheBaseForType(enumTypeId)
+        let k: U64 = (if variantIndex < dataVar { variantIndex } else { variantIndex - 1 }) as U64
+        let nicheVal: U64 = nicheBase + k
+        var dstPtr = String.from(ptrToken)
+        if nicheOff > 0 {
+            let np = self.newValue()
+            var gepLine = String.from("  ")
+            gepLine.push(np.view())
+            gepLine.push(" = getelementptr inbounds i8, ptr ")
+            gepLine.push(ptrToken)
+            gepLine.push(", i64 ")
+            gepLine.pushFormat(nicheOff)
+            self.emitLine(gepLine.view())
+            dstPtr = move np
+        }
+        let storeAlign = if alignment < nicheSize { alignment } else { nicheSize }
+        var stLine = String.from("  store ")
+        stLine.push(nicheTy)
+        stLine.push(" ")
+        stLine.pushFormat(nicheVal)
+        stLine.push(", ptr ")
+        stLine.push(dstPtr.view())
+        stLine.push(", align ")
+        stLine.pushFormat(storeAlign)
+        self.emitLine(stLine.view())
+    }
+
+    pub fun emitMakeEnumFromI64Tag(mut self, enumTypeId: HirTypeId, tagI64Token: Text) -> String {
+        let destTy = self.typeString(enumTypeId)
+        let tagSize = self.enumTagSizeForType(enumTypeId)
+        let tagTy = LlvmEmitter.enumTagLlvmTypeForSize(tagSize)
+        var tagVal = String.from(tagI64Token)
+        if tagSize < 8 {
+            let tr = self.newValue()
+            var trLine = String.from("  ")
+            trLine.push(tr.view())
+            trLine.push(" = trunc i64 ")
+            trLine.push(tagI64Token)
+            trLine.push(" to ")
+            trLine.push(tagTy)
+            self.emitLine(trLine.view())
+            tagVal = move tr
+        }
+        let value = self.newValue()
+        var line = String.from(value.view())
+        line.push(" = insertvalue ")
+        line.push(destTy.view())
+        line.push(" zeroinitializer, ")
+        line.push(tagTy)
+        line.push(" ")
+        line.push(tagVal.view())
+        line.push(", 0")
+        self.emitIndented(line.view())
+        return move value
+    }
+
     pub fun emitDiscriminantValue(mut self, operand: MirOperand, destType: HirTypeId) -> String {
         let operandType = self.operandTypeId(operand, destType)
         let alignment = self.operandStorageAlignment(operand, operandType)
         let ptrToken = self.emitOperandPointer(operand)
-        let enumTy = self.typeString(operandType)
-        let tagPtr = self.newValue()
-        var line = String.from("  ")
-        line.push(tagPtr.view())
-        line.push(" = getelementptr inbounds ")
-        line.push(enumTy.view())
-        line.push(", ptr ")
-        line.push(ptrToken.view())
-        line.push(", i32 0, i32 0")
-        self.emitLine(line.view())
-        let tagTemp = self.newValue()
-        var tagLine = String.from("  ")
-        tagLine.push(tagTemp.view())
-        tagLine.push(" = load i64, ptr ")
-        tagLine.push(tagPtr.view())
-        tagLine.push(", align ")
-        tagLine.pushFormat(if alignment < 8 { alignment } else { 8 })
-        self.emitLine(tagLine.view())
+        let tagTemp = self.emitReadEnumTagFromPtr(ptrToken.view(), operandType, alignment)
         if self.typeString(destType).view() == "i64" {
             return move tagTemp
         }
@@ -1768,22 +2053,7 @@ impl LlvmEmitter {
             return
         }
         if kind == MirAggregateKind.EnumVariant {
-            let enumTy = self.typeString(destType)
-            let tagPtr = self.newValue()
-            var tagPtrLine = String.from("  ")
-            tagPtrLine.push(tagPtr.view())
-            tagPtrLine.push(" = getelementptr inbounds ")
-            tagPtrLine.push(enumTy.view())
-            tagPtrLine.push(", ptr ")
-            tagPtrLine.push(destPtr.view())
-            tagPtrLine.push(", i32 0, i32 0")
-            self.emitLine(tagPtrLine.view())
-            var tagStore = String.from("  store i64 ")
-            tagStore.pushFormat(agg.variantIndex)
-            tagStore.push(", ptr ")
-            tagStore.push(tagPtr.view())
-            if alignment == 1 { tagStore.push(", align 1") }
-            self.emitLine(tagStore.view())
+            self.emitWriteEnumTagToPtr(destPtr.view(), destType, agg.variantIndex as USize, alignment)
             let declId = if aggDeclId != noHirDecl { aggDeclId } else { self.declIdOfType(destType) }
             let _ = declId
             for i in 0..fieldCount {
@@ -1795,6 +2065,9 @@ impl LlvmEmitter {
                 let srcType = self.operandTypeId(srcOp, fieldType)
                 let offset = self.enumPayloadFieldOffset(destType, agg.variantIndex as USize, i)
                 let fieldSize = self.typeSize(fieldType)
+                if fieldSize == 0 {
+                    continue
+                }
                 let dstAlign = if alignment == 1 { 1 as USize } else { self.typeAlign(fieldType) }
                 if (srcOp.kind == MirOperandKind.Copy || srcOp.kind == MirOperandKind.Move) &&
                     srcType == fieldType && fieldSize > 32 {
@@ -1888,17 +2161,25 @@ impl LlvmEmitter {
             if !self.requireObjectLayout(envSize, destSpan) {
                 return
             }
-            let drop = self.closureDestructor(agg, envTy.view(), envSize, envAlign)
-            let envPtr = self.newValue()
-            var allocLine = String.from("  ")
-            allocLine.push(envPtr.view())
-            allocLine.push(" = call ptr @runtime.alloc.allocate(i64 ")
-            allocLine.pushFormat(envSize)
-            allocLine.push(", i64 ")
-            allocLine.pushFormat(envAlign)
-            allocLine.push(")")
-            self.emitLine(allocLine.view())
-            self.guardClosureAllocation(envPtr.view(), destSpan, envSize, envAlign)
+            let useStackEnv = destination.projLen == 0 &&
+                (destination.local as USize) < self.state.stackClosureLocals.len() &&
+                self.state.stackClosureLocals.at(destination.local as USize)
+            var envPtr = String.empty()
+            if useStackEnv {
+                envPtr = String.from("%closure.env.")
+                envPtr.pushFormat(destination.local)
+            } else {
+                envPtr = self.newValue()
+                var allocLine = String.from("  ")
+                allocLine.push(envPtr.view())
+                allocLine.push(" = call ptr @runtime.alloc.allocate(i64 ")
+                allocLine.pushFormat(envSize)
+                allocLine.push(", i64 ")
+                allocLine.pushFormat(envAlign)
+                allocLine.push(")")
+                self.emitLine(allocLine.view())
+                self.guardClosureAllocation(envPtr.view(), destSpan, envSize, envAlign)
+            }
             var storeFn = String.from("  store ptr ")
             storeFn.push(fnToken.view())
             storeFn.push(", ptr ")
@@ -1911,11 +2192,18 @@ impl LlvmEmitter {
             dropLine.push(envPtr.view())
             dropLine.push(", i64 1")
             self.emitLine(dropLine.view())
-            var storeDrop = String.from("  store ptr @")
-            storeDrop.push(drop.view())
-            storeDrop.push(", ptr ")
-            storeDrop.push(dropSlot.view())
-            self.emitLine(storeDrop.view())
+            if useStackEnv {
+                var storeDrop = String.from("  store ptr null, ptr ")
+                storeDrop.push(dropSlot.view())
+                self.emitLine(storeDrop.view())
+            } else {
+                let drop = self.closureDestructor(agg, envTy.view(), envSize, envAlign)
+                var storeDrop = String.from("  store ptr @")
+                storeDrop.push(drop.view())
+                storeDrop.push(", ptr ")
+                storeDrop.push(dropSlot.view())
+                self.emitLine(storeDrop.view())
+            }
             for ci in 1..fieldCount {
                 let capOp = self.readTables().mir.function(self.state.mirFnId).aggregateFieldAt(agg, ci)
                 let capType = self.operandTypeId(capOp, noHirType)
@@ -1966,6 +2254,11 @@ impl LlvmEmitter {
         let unaligned = alignment == 1 || self.typeHasPackedFields(destType)
         for i in 0..fieldCount {
             let fieldType = self.aggregateFieldType(destType, kind, aggDeclId, i)
+            let physIndex = if kind == MirAggregateKind.Struct {
+                self.structPhysicalFieldIndex(destType, i)
+            } else {
+                i
+            }
             let srcOp = self.readTables().mir.function(self.state.mirFnId).aggregateFieldAt(agg, i)
             let srcType = self.operandTypeId(srcOp, fieldType)
             let fieldSize = self.typeSize(fieldType)
@@ -1982,7 +2275,7 @@ impl LlvmEmitter {
                 line.push(", ptr ")
                 line.push(destPtr.view())
                 line.push(", i32 0, i32 ")
-                line.pushFormat(i)
+                line.pushFormat(physIndex)
                 self.emitLine(line.view())
                 let mayOverlap = srcOp.place.local == destination.local ||
                     srcOp.place.projLen > 0 ||
@@ -2007,7 +2300,7 @@ impl LlvmEmitter {
             line.push(", ptr ")
             line.push(destPtr.view())
             line.push(", i32 0, i32 ")
-            line.pushFormat(i)
+            line.pushFormat(physIndex)
             self.emitLine(line.view())
             var storeLine = String.from("  store ")
             let fieldText = self.typeString(fieldType)
@@ -2019,6 +2312,268 @@ impl LlvmEmitter {
             storeLine.push(", align ")
             storeLine.pushFormat(dstAlign)
             self.emitLine(storeLine.view())
+        }
+    }
+
+    fun placeReferencesLocal(self, mirFn: MirFunction, place: MirPlace, target: MirLocalId) -> Bool {
+        if place.local == target {
+            return true
+        }
+        for pi in 0..(place.projLen as USize) {
+            let proj = mirFn.projections.at((place.projStart as USize) + pi)
+            if proj.kind == MirProjectionKind.Index && proj.indexLocal == target {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun operandReferencesLocal(self, mirFn: MirFunction, op: MirOperand, target: MirLocalId) -> Bool {
+        if op.kind == MirOperandKind.Copy || op.kind == MirOperandKind.Move {
+            return self.placeReferencesLocal(mirFn, op.place, target)
+        }
+        return false
+    }
+
+    fun closureLocalIsStackEligible(
+        self,
+        mirFn: MirFunction,
+        targetLocal: MirLocalId,
+        agg: MirAggregatePayload,
+    ) -> Bool {
+        if targetLocal == noMirLocal || (targetLocal as USize) >= mirFn.locals.len() ||
+            targetLocal == self.state.returnLocal {
+            return false
+        }
+        if self.localIsPointer(targetLocal) || self.localPointerParam(targetLocal) {
+            return false
+        }
+        let fieldCount = agg.fieldCount()
+        if fieldCount <= 1 {
+            return false
+        }
+        for ci in 1..fieldCount {
+            let capOp = mirFn.aggregateFieldAt(agg, ci)
+            let capType = self.operandTypeId(capOp, noHirType)
+            if self.typeNeedsDrop(capType) {
+                return false
+            }
+        }
+        var defCount: USize = 0
+        for bi in 0..mirFn.blocks.len() {
+            let blk = mirFn.blocks.at(bi)
+            for si in 0..blk.statements.len() {
+                let st = blk.statements.at(si)
+                if st.kind == MirStmtKind.StorageLive || st.kind == MirStmtKind.StorageDead ||
+                    st.kind == MirStmtKind.SetDropFlag || st.kind == MirStmtKind.Deinit ||
+                    st.kind == MirStmtKind.Nop || st.kind == MirStmtKind.Suspend {
+                    continue
+                }
+                if st.kind == MirStmtKind.Assign {
+                    if st.destination.local == targetLocal {
+                        if st.destination.projLen != 0 || st.rvalueKind != MirRvalueKind.Aggregate {
+                            return false
+                        }
+                        let da = mirFn.aggregatePayload(st.payloadId)
+                        if da.kind != MirAggregateKind.Closure {
+                            return false
+                        }
+                        defCount += 1
+                    } else if self.placeReferencesLocal(mirFn, st.destination, targetLocal) {
+                        return false
+                    }
+                    match st.rvalueKind {
+                        .Use | .Unary | .Cast | .Len | .Discriminant => {
+                            if self.operandReferencesLocal(mirFn, mirFn.operandAt(st.payloadId), targetLocal) {
+                                return false
+                            }
+                        }
+                        .Binary => {
+                            let bin = mirFn.binaryPayload(st.payloadId)
+                            if self.operandReferencesLocal(mirFn, mirFn.operandAt(bin.lhs), targetLocal) ||
+                                self.operandReferencesLocal(mirFn, mirFn.operandAt(bin.rhs), targetLocal) {
+                                return false
+                            }
+                        }
+                        .Borrow | .SingletonView => {
+                            let pl = mirFn.placePayload(st.payloadId)
+                            if self.placeReferencesLocal(mirFn, pl, targetLocal) {
+                                return false
+                            }
+                        }
+                        .Aggregate => {
+                            let a2 = mirFn.aggregatePayload(st.payloadId)
+                            for fi in 0..a2.fieldCount() {
+                                if self.operandReferencesLocal(mirFn, mirFn.aggregateFieldAt(a2, fi), targetLocal) {
+                                    return false
+                                }
+                            }
+                        }
+                        .SizeOf | .AlignOf | .OffsetOf | .StaticAddr => {}
+                    }
+                }
+            }
+            let term = blk.terminator
+            match term.kind {
+                .Goto | .Return | .Unreachable => {}
+                .Drop => {
+                    let dp = mirFn.dropPayload(term.payloadId)
+                    if dp.dropPlace.local != targetLocal &&
+                        self.placeReferencesLocal(mirFn, dp.dropPlace, targetLocal) {
+                        return false
+                    }
+                }
+                .SwitchInt => {
+                    let sw = mirFn.switchPayload(term.payloadId)
+                    if self.operandReferencesLocal(mirFn, mirFn.operandAt(sw.discriminant), targetLocal) {
+                        return false
+                    }
+                }
+                .Panic | .Oom => {
+                    let pp = mirFn.panicPayload(term.payloadId)
+                    for ai in 0..pp.argCount() {
+                        if self.operandReferencesLocal(mirFn, mirFn.operands.at((pp.argStart as USize) + ai), targetLocal) {
+                            return false
+                        }
+                    }
+                }
+                .AwaitCheck | .AsyncFinish => {
+                    return false
+                }
+                .DynamicCall => {
+                    let call = mirFn.callPayload(term.payloadId)
+                    if (call.hasDestination && self.placeReferencesLocal(mirFn, call.destination, targetLocal)) ||
+                        self.operandReferencesLocal(mirFn, mirFn.operandAt(call.callee), targetLocal) {
+                        return false
+                    }
+                    for ai in 0..call.argCount() {
+                        if self.operandReferencesLocal(mirFn, mirFn.operands.at((call.argStart as USize) + ai), targetLocal) {
+                            return false
+                        }
+                    }
+                }
+                .IndirectCall => {
+                    let call = mirFn.callPayload(term.payloadId)
+                    if call.hasDestination && self.placeReferencesLocal(mirFn, call.destination, targetLocal) {
+                        return false
+                    }
+                    let calleeOp = mirFn.operandAt(call.callee)
+                    if self.operandReferencesLocal(mirFn, calleeOp, targetLocal) {
+                        if (calleeOp.kind != MirOperandKind.Copy && calleeOp.kind != MirOperandKind.Move) ||
+                            calleeOp.place.projLen != 0 {
+                            return false
+                        }
+                    }
+                    for ai in 0..call.argCount() {
+                        if self.operandReferencesLocal(mirFn, mirFn.operands.at((call.argStart as USize) + ai), targetLocal) {
+                            return false
+                        }
+                    }
+                }
+                .Call => {
+                    let call = mirFn.callPayload(term.payloadId)
+                    if call.hasDestination && self.placeReferencesLocal(mirFn, call.destination, targetLocal) {
+                        return false
+                    }
+                    let calleeOp = mirFn.operandAt(call.callee)
+                    if self.operandReferencesLocal(mirFn, calleeOp, targetLocal) {
+                        return false
+                    }
+                    for ai in 0..call.argCount() {
+                        let argOp = mirFn.operands.at((call.argStart as USize) + ai)
+                        if !self.operandReferencesLocal(mirFn, argOp, targetLocal) {
+                            continue
+                        }
+                        if (argOp.kind != MirOperandKind.Copy && argOp.kind != MirOperandKind.Move) ||
+                            argOp.place.projLen != 0 {
+                            return false
+                        }
+                        if calleeOp.kind != MirOperandKind.Function {
+                            return false
+                        }
+                        let calleeFn = calleeOp.fnId()
+                        if calleeFn == noHirFn || (calleeFn as USize) >= self.readTables().hir.functions.len() {
+                            return false
+                        }
+                        let callee = self.readTables().hir.function(calleeFn)
+                        if callee.isExtern || callee.abi != HirAbi.Zeno || callee.isAsync ||
+                            callee.trustLevel != HirTrustLevel.Safe || self.hirReturnsPointer(calleeFn) ||
+                            hasEffect(callee.effects, effectUnsafeMemory | effectForeignCall) {
+                            return false
+                        }
+                        if ai >= callee.params.len() {
+                            return false
+                        }
+                        let pAccess = callee.params.at(ai).access
+                        if pAccess != HirAccessMode.Read && pAccess != HirAccessMode.BorrowShared {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        return defCount == 1
+    }
+
+    pub fun emitStackClosureEnvAllocas(mut self, mirFn: MirFunction) {
+        self.state.stackClosureLocals = Vec::<Bool>.withCapacity(mirFn.locals.len())
+        for _ in 0..mirFn.locals.len() {
+            self.state.stackClosureLocals.push(false)
+        }
+        for bi in 0..mirFn.blocks.len() {
+            let blk = mirFn.blocks.at(bi)
+            for si in 0..blk.statements.len() {
+                let st = blk.statements.at(si)
+                if st.kind != MirStmtKind.Assign || st.rvalueKind != MirRvalueKind.Aggregate ||
+                    st.destination.projLen != 0 || st.destination.local == noMirLocal {
+                    continue
+                }
+                let agg = mirFn.aggregatePayload(st.payloadId)
+                if agg.kind != MirAggregateKind.Closure || agg.fieldCount() <= 1 {
+                    continue
+                }
+                let localId = st.destination.local
+                if (localId as USize) >= self.state.stackClosureLocals.len() ||
+                    self.state.stackClosureLocals.at(localId as USize) {
+                    continue
+                }
+                let destType = self.placeType(st.destination)
+                if self.typeString(destType).view() != "ptr" {
+                    continue
+                }
+                if !self.closureLocalIsStackEligible(mirFn, localId, agg) {
+                    continue
+                }
+                var envTy = String.from("{{ ptr, ptr")
+                var envSize: USize = 16
+                var envAlign: USize = 8
+                for ci in 1..agg.fieldCount() {
+                    let capOp = mirFn.aggregateFieldAt(agg, ci)
+                    let capType = self.operandTypeId(capOp, noHirType)
+                    let capTyStr = self.typeString(capType)
+                    envTy.push(", ")
+                    envTy.push(capTyStr.view())
+                    let ca = self.typeAlign(capType)
+                    let cs = self.typeSize(capType)
+                    if ca > envAlign {
+                        envAlign = ca
+                    }
+                    envSize = addLayoutSize(alignLayoutSize(envSize, ca), cs)
+                }
+                envTy.push(" }}")
+                envSize = alignLayoutSize(envSize, envAlign)
+                if envSize > 128 || envAlign > 16 {
+                    continue
+                }
+                let _ = self.state.stackClosureLocals.replaceAt(localId as USize, true)
+                var line = String.from("  %closure.env.")
+                line.pushFormat(localId)
+                line.push(" = alloca ")
+                line.push(envTy.view())
+                line.push(", align ")
+                line.pushFormat(envAlign)
+                self.emitLine(line.view())
+            }
         }
     }
 

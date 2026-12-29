@@ -156,9 +156,20 @@ impl LlvmEmitter {
         return self.typeSize(typeId) > abiAggregateDirectLimit
     }
 
+    pub fun abiTypesMatchPhysically(self, lhs: HirTypeId, rhs: HirTypeId) -> Bool {
+        let a = self.resolveAliasType(lhs)
+        let b = self.resolveAliasType(rhs)
+        if a == b {
+            return true
+        }
+        return self.typeSize(a) == self.typeSize(b) &&
+            self.typeAlign(a) == self.typeAlign(b) &&
+            self.typeString(a).view() == self.typeString(b).view()
+    }
+
     pub fun abiPlaceMatchesType(self, place: MirPlace, paramType: HirTypeId) -> Bool {
         let placeType = self.placeType(place)
-        if self.resolveAliasType(placeType) != self.resolveAliasType(paramType) {
+        if !self.abiTypesMatchPhysically(placeType, paramType) {
             return false
         }
         if place.projLen == 0 {
@@ -240,7 +251,7 @@ impl LlvmEmitter {
     pub fun sretDestinationIsDirect(self, hasDestination: Bool, destination: MirPlace, returnType: HirTypeId) -> Bool {
         return hasDestination && destination.local != noMirLocal && destination.projLen == 0 &&
             !self.localIsPointer(destination.local) && !self.localPointerParam(destination.local) &&
-            self.resolveAliasType(self.placeType(destination)) == self.resolveAliasType(returnType)
+            self.abiTypesMatchPhysically(self.placeType(destination), returnType)
     }
 
     pub fun abiArgumentNeedsSpill(self, arg: MirOperand, paramType: HirTypeId, mode: AbiParamMode) -> Bool {
@@ -1055,11 +1066,18 @@ impl LlvmEmitter {
     }
 
     pub fun emitStructTypeDefinition(mut self, decl: HirDecl, typeId: HirTypeId) {
+        if self.isElidedAllocSlotType(typeId) {
+            self.headerOut.push("%zeno.s.")
+            self.headerOut.pushFormat(self.emittedTypeId(typeId))
+            self.headerOut.push(" = type {{}} ; align 1 size 0\n")
+            return
+        }
         var fields = String.withCapacity(64)
-        for f in 0..decl.fields.len() {
-            if f != 0 {
+        for p in 0..decl.fields.len() {
+            if p != 0 {
                 fields.push(", ")
             }
+            let f = self.structLogicalFieldAt(typeId, p)
             let concreteFieldType = self.concreteFieldTypeAt(typeId, f)
             let fieldType = self.typeString(concreteFieldType)
             fields.push(fieldType.view())
@@ -1099,29 +1117,97 @@ impl LlvmEmitter {
     // A zero-length array raises the LLVM type's ABI alignment without adding
     // a source field. That also aligns this type inside aggregates and arrays.
     fun appendLlvmAlignmentField(mut self, bytes: USize) {
+        if bytes <= 1 {
+            return
+        }
+        if bytes == 2 {
+            self.headerOut.push(", [0 x i16]")
+            return
+        }
+        if bytes == 4 {
+            self.headerOut.push(", [0 x i32]")
+            return
+        }
+        if bytes == 8 {
+            self.headerOut.push(", [0 x i64]")
+            return
+        }
         self.headerOut.push(", [0 x <")
         self.headerOut.pushFormat(bytes)
         self.headerOut.push(" x i8>]")
     }
 
     pub fun emitEnumTypeDefinition(mut self, decl: HirDecl, typeId: HirTypeId) {
-        let payloadSize = self.enumPayloadSizeForType(typeId)
-        let payloadAlign = self.enumPayloadAlignForType(typeId)
-        var alignedPayload = payloadAlign
-        if alignedPayload < 8 {
-            alignedPayload = 8
-        }
-        let payloadBase = alignUp(8, alignedPayload)
-        let padBytes = payloadBase - 8
+        let isNiche = self.enumIsNicheForType(typeId)
         let totalSize = self.enumSizeForType(typeId)
-        let bodyEnd = addLayoutSize(payloadBase, payloadSize)
-        var tailPad: USize = 0
-        if totalSize > bodyEnd {
-            tailPad = totalSize - bodyEnd
-        }
+        let totalAlign = self.typeAlign(typeId)
         self.headerOut.push("%zeno.e.")
         self.headerOut.pushFormat(self.emittedTypeId(typeId))
-        self.headerOut.push(" = type {{ i64, ")
+        if isNiche {
+            if totalSize == 1 && totalAlign == 1 {
+                self.headerOut.push(" = type {{ i8 }} ; niche align 1 size 1\n")
+                return
+            }
+            if totalSize == 2 && totalAlign == 2 {
+                self.headerOut.push(" = type {{ i16 }} ; niche align 2 size 2\n")
+                return
+            }
+            if totalSize == 4 && totalAlign == 4 {
+                self.headerOut.push(" = type {{ i32 }} ; niche align 4 size 4\n")
+                return
+            }
+            if totalSize == 8 && totalAlign == 8 {
+                self.headerOut.push(" = type {{ i64 }} ; niche align 8 size 8\n")
+                return
+            }
+            self.headerOut.push(" = type {{ ")
+            if totalAlign == 8 && totalSize % 8 == 0 {
+                self.headerOut.push("[")
+                self.headerOut.pushFormat(totalSize / 8)
+                self.headerOut.push(" x i64]")
+            } else if totalAlign == 4 && totalSize % 4 == 0 {
+                self.headerOut.push("[")
+                self.headerOut.pushFormat(totalSize / 4)
+                self.headerOut.push(" x i32]")
+            } else if totalAlign == 2 && totalSize % 2 == 0 {
+                self.headerOut.push("[")
+                self.headerOut.pushFormat(totalSize / 2)
+                self.headerOut.push(" x i16]")
+            } else {
+                self.headerOut.push("[")
+                self.headerOut.pushFormat(totalSize)
+                self.headerOut.push(" x i8]")
+                if totalAlign > 1 {
+                    self.appendLlvmAlignmentField(totalAlign)
+                }
+            }
+            self.headerOut.push(" }} ; niche align ")
+            self.headerOut.pushFormat(totalAlign)
+            self.headerOut.push(" size ")
+            self.headerOut.pushFormat(totalSize)
+            self.headerOut.push("\n")
+            return
+        }
+        let tagSize = self.enumTagSizeForType(typeId)
+        let tagTy = LlvmEmitter.enumTagLlvmTypeForSize(tagSize)
+        let payloadSize = self.enumPayloadSizeForType(typeId)
+        if payloadSize == 0 {
+            self.headerOut.push(" = type {{ ")
+            self.headerOut.push(tagTy)
+            self.headerOut.push(" }} ; tag-only align ")
+            self.headerOut.pushFormat(totalAlign)
+            self.headerOut.push(" size ")
+            self.headerOut.pushFormat(totalSize)
+            self.headerOut.push("\n")
+            return
+        }
+        let payloadBase = self.enumPayloadBaseOffsetForType(typeId)
+        let padBytes = if payloadBase > tagSize { payloadBase - tagSize } else { 0 as USize }
+        let bodyEnd = addLayoutSize(payloadBase, payloadSize)
+        let tailPad = if totalSize > bodyEnd { totalSize - bodyEnd } else { 0 as USize }
+        self.headerOut.push(" = type {{ ")
+        self.headerOut.push(tagTy)
+        self.headerOut.push(", ")
         if padBytes > 0 {
             self.headerOut.push("[")
             self.headerOut.pushFormat(padBytes)
@@ -1135,11 +1221,11 @@ impl LlvmEmitter {
             self.headerOut.pushFormat(tailPad)
             self.headerOut.push(" x i8]")
         }
-        if alignedPayload > 8 {
-            self.appendLlvmAlignmentField(alignedPayload)
+        if totalAlign > tagSize {
+            self.appendLlvmAlignmentField(totalAlign)
         }
         self.headerOut.push(" }} ; tag + payload align ")
-        self.headerOut.pushFormat(alignedPayload)
+        self.headerOut.pushFormat(totalAlign)
         self.headerOut.push(" size ")
         self.headerOut.pushFormat(totalSize)
         self.headerOut.push("\n")

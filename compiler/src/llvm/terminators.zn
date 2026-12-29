@@ -3,12 +3,12 @@
 // ============================================================================
 
 use zeno.diag.{Span, makeError, makeStagedError}
-use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode}
+use zeno.backend.layoutAbi.{AbiParamMode, AbiReturnMode, abiAggregateDirectLimit}
 use zeno.hir.{
-    HirAccessMode, HirAnnotationKind, HirDeclKind, HirFnId, HirTypeId, HirTypeKind, noHirDecl,
-    noHirFn, noHirType,
+    HirAbi, HirAccessMode, HirAnnotationKind, HirDeclKind, HirFnId, HirTypeId, HirTypeKind,
+    noHirDecl, noHirFn, noHirType,
 }
-use zeno.llvm.state.{LlvmEmitter, llvmGlobalRef, ssaNone}
+use zeno.llvm.state.{LlvmEmitter, isSignedPrimitive, llvmGlobalRef, ssaNone}
 use zeno.mir.{
     MirBlockId, MirBuiltin, MirOperand, MirOperandKind, MirPlace, MirTerminator, noMirBlock,
     noMirFn, noMirLocal,
@@ -695,6 +695,173 @@ impl LlvmEmitter {
                     }
                 }
             }
+            if hasHirFn && cp.vtableSlot == 1 && argCount == 2 && !self.usesDirectCAbi(calleeFnId) {
+                let calleeFunc = self.readTables().hir.function(calleeFnId)
+                if calleeFunc.params.len() == 2 && calleeFunc.abi == HirAbi.Zeno && !calleeFunc.isAsync &&
+                    !calleeFunc.isInterfaceMethod {
+                    let recvType = self.resolveAliasType(calleeFunc.params.at(0).typeId)
+                    let recvRole = self.typeRoleOf(recvType)
+                    let leaf = self.leafNameOf(calleeFunc)
+                    let isSliceAt = (recvRole == .Slice || recvRole == .MutSlice) &&
+                        (leaf.view() == "at" || leaf.view() == "atMut")
+                    let isTextByteAt = recvRole == .Text && leaf.view() == "byteAt"
+                    let isVecAt = recvRole == .Vec &&
+                        (leaf.view() == "at" || leaf.view() == "atMut") &&
+                        self.typeSize(recvType) > abiAggregateDirectLimit
+                    if isSliceAt || isTextByteAt || isVecAt {
+                        let elemType = if isTextByteAt {
+                            calleeFunc.returnType
+                        } else {
+                            self.containerElementType(recvType)
+                        }
+                        if elemType != noHirType {
+                            let arg0 = self.readTables().mir.function(self.state.mirFnId).callArgAt(cp, 0)
+                            let arg1 = self.readTables().mir.function(self.state.mirFnId).callArgAt(cp, 1)
+                            let recvAccess = calleeFunc.params.at(0).access
+                            let recvMode = self.paramAbiMode(recvAccess, recvType, false)
+                            let needSpill = (recvMode == .Indirect || recvMode == .ByVal) &&
+                                self.abiArgumentNeedsSpill(arg0, recvType, recvMode)
+                            var saveStack = String.empty()
+                            if needSpill {
+                                self.declareIfMissing("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+                                self.declareIfMissing("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr)")
+                                saveStack = self.newValue()
+                                var sv = String.from("  ")
+                                sv.push(saveStack.view())
+                                sv.push(" = call ptr @llvm.stacksave.p0()")
+                                self.emitLine(sv.view())
+                            }
+                            var dataPtr = String.empty()
+                            if isVecAt {
+                                let vecPtr = if recvMode == .Ptr {
+                                    self.emitPassByPtrArgument(arg0)
+                                } else {
+                                    self.emitAbiPointerArgument(arg0, recvType)
+                                }
+                                let vecTy = self.typeString(recvType)
+                                let dp = self.newValue()
+                                dataPtr = self.newValue()
+                                var vl = String.withCapacity(128)
+                                vl.push("  ")
+                                vl.push(dp.view())
+                                vl.push(" = getelementptr inbounds ")
+                                vl.push(vecTy.view())
+                                vl.push(", ptr ")
+                                vl.push(vecPtr.view())
+                                vl.push(", i32 0, i32 0\n  ")
+                                vl.push(dataPtr.view())
+                                vl.push(" = load ptr, ptr ")
+                                vl.push(dp.view())
+                                self.emitLine(vl.view())
+                            } else if recvMode == .Ptr {
+                                let slicePtr = self.emitPassByPtrArgument(arg0)
+                                let sv = self.newValue()
+                                dataPtr = self.newValue()
+                                var sl = String.withCapacity(128)
+                                sl.push("  ")
+                                sl.push(sv.view())
+                                sl.push(" = load {{ ptr, i64 }}, ptr ")
+                                sl.push(slicePtr.view())
+                                sl.push("\n  ")
+                                sl.push(dataPtr.view())
+                                sl.push(" = extractvalue {{ ptr, i64 }} ")
+                                sl.push(sv.view())
+                                sl.push(", 0")
+                                self.emitLine(sl.view())
+                            } else {
+                                let sliceVal = self.emitOperandValue(arg0, recvType)
+                                dataPtr = self.newValue()
+                                var sl = String.withCapacity(96)
+                                sl.push("  ")
+                                sl.push(dataPtr.view())
+                                sl.push(" = extractvalue {{ ptr, i64 }} ")
+                                sl.push(sliceVal.view())
+                                sl.push(", 0")
+                                self.emitLine(sl.view())
+                            }
+                            let idxParamType = calleeFunc.params.at(1).typeId
+                            let idxVal = self.emitOperandValue(arg1, idxParamType)
+                            let idxTyStr = self.typeString(idxParamType)
+                            let idxResolved = self.resolveAliasType(idxParamType)
+                            let idxSigned = idxResolved != noHirType &&
+                                (idxResolved as USize) < self.readTables().hir.types.len() &&
+                                self.readTables().hir.typeAt(idxResolved).kind == .Primitive &&
+                                isSignedPrimitive(self.readTables().hir.typeAt(idxResolved).primitive)
+                            let idx64 = self.emitNormalizedIndex(idxVal.view(), idxTyStr.view(), idxSigned)
+                            if cp.hasDestination && cp.destination.local != noMirLocal {
+                                let elemTy = if isTextByteAt { String.from("i8") } else { self.typeString(elemType) }
+                                let elemSize = if isTextByteAt { 1 as USize } else { self.typeSize(elemType) }
+                                let elemAlign = if isTextByteAt { 1 as USize } else { self.typeAlign(elemType) }
+                                let returnsPtr = self.hirReturnsPointer(calleeFnId)
+                                let ep = self.newValue()
+                                var gl = String.from("  ")
+                                gl.push(ep.view())
+                                gl.push(" = getelementptr inbounds ")
+                                gl.push(elemTy.view())
+                                gl.push(", ptr ")
+                                gl.push(dataPtr.view())
+                                gl.push(", i64 ")
+                                gl.push(idx64.view())
+                                self.emitLine(gl.view())
+                                if returnsPtr {
+                                    if cp.destination.projLen == 0 && !self.localPointerParam(cp.destination.local) {
+                                        if self.localSsaKind(cp.destination.local) != ssaNone {
+                                            self.recordSsaDef(cp.destination.local, ep.view())
+                                        } else {
+                                            var stLine = String.from("  store ptr ")
+                                            stLine.push(ep.view())
+                                            stLine.push(", ptr %local.")
+                                            stLine.pushFormat(cp.destination.local)
+                                            self.emitLine(stLine.view())
+                                        }
+                                    } else {
+                                        let destPtr = self.emitPlacePointer(cp.destination)
+                                        var stLine = String.from("  store ptr ")
+                                        stLine.push(ep.view())
+                                        stLine.push(", ptr ")
+                                        stLine.push(destPtr.view())
+                                        self.emitLine(stLine.view())
+                                    }
+                                } else if elemSize == 0 {
+                                    let destType = self.placeType(cp.destination)
+                                    self.emitStoreValue(cp.destination, destType, "zeroinitializer")
+                                } else if self.returnAbiMode(calleeFunc.returnType, false, false) == .Sret {
+                                    let destType = self.placeType(cp.destination)
+                                    let destPtr = self.emitPlacePointer(cp.destination)
+                                    let destAlign = self.placeAlignment(cp.destination, destType)
+                                    self.emitMemCopy(destPtr.view(), destAlign, ep.view(), elemAlign, elemSize, true)
+                                } else {
+                                    let destType = self.placeType(cp.destination)
+                                    let loaded = self.newValue()
+                                    var ldLine = String.from("  ")
+                                    ldLine.push(loaded.view())
+                                    ldLine.push(" = load ")
+                                    ldLine.push(elemTy.view())
+                                    ldLine.push(", ptr ")
+                                    ldLine.push(ep.view())
+                                    ldLine.push(", align ")
+                                    ldLine.pushFormat(elemAlign)
+                                    self.emitLine(ldLine.view())
+                                    let casted = self.emitCastValue(loaded.view(), calleeFunc.returnType, destType)
+                                    self.emitStoreValue(cp.destination, destType, casted.view())
+                                }
+                            }
+                            if needSpill {
+                                var rs = String.from("  call void @llvm.stackrestore.p0(ptr ")
+                                rs.push(saveStack.view())
+                                rs.push(")")
+                                self.emitLine(rs.view())
+                            }
+                            if term.next != noMirBlock && (term.next as USize) < blockCount {
+                                var brLine = String.from("  br label %bb")
+                                brLine.pushFormat(term.next)
+                                self.emitLine(brLine.view())
+                            }
+                            return
+                        }
+                    }
+                }
+            }
             if hasHirFn && argCount == 1 {
                 let arg0 = self.readTables().mir.function(self.state.mirFnId).callArgAt(cp, 0)
                 let calleeFunc = self.readTables().hir.function(calleeFnId)
@@ -916,7 +1083,18 @@ impl LlvmEmitter {
                         }
                         if self.emitDerivedDebugCall(valTok.view(), arg0Type, sinkPtr.view(), arg1Type, destType, termSpan) {
                             if cp.hasDestination && cp.destination.local != noMirLocal {
-                                self.emitStoreValue(cp.destination, destType, "zeroinitializer")
+                                let destTyStr = self.typeString(destType)
+                                if destTyStr.view().startsWith("%zeno.e.") {
+                                    let destPtr = self.emitPlacePointer(cp.destination)
+                                    let destAlign = self.placeAlignment(cp.destination, destType)
+                                    let destSize = self.typeSize(destType)
+                                    if destSize > 0 {
+                                        self.emitMemZero(destPtr.view(), destSize, destAlign)
+                                    }
+                                    self.emitWriteEnumTagToPtr(destPtr.view(), destType, 0, destAlign)
+                                } else {
+                                    self.emitStoreValue(cp.destination, destType, "zeroinitializer")
+                                }
                             }
                             debugHandled = true
                         }
@@ -987,15 +1165,7 @@ impl LlvmEmitter {
                     let tag = self.emitAggregateCmpTag(lhs.view(), rhs.view(), arg0Type)
                     if cp.hasDestination && cp.destination.local != noMirLocal {
                         let destType = self.placeType(cp.destination)
-                        let destTy = self.typeString(destType)
-                        let value = self.newValue()
-                        var line = String.from(value.view())
-                        line.push(" = insertvalue ")
-                        line.push(destTy.view())
-                        line.push(" zeroinitializer, i64 ")
-                        line.push(tag.view())
-                        line.push(", 0")
-                        self.emitIndented(line.view())
+                        let value = self.emitMakeEnumFromI64Tag(destType, tag.view())
                         self.emitStoreValue(cp.destination, destType, value.view())
                     }
                     handled = true
@@ -1664,11 +1834,6 @@ impl LlvmEmitter {
         let mirFn = self.readTables().mir.function(self.state.mirFnId)
         if self.mirFnUsesCoroutine(mirFn) {
             self.declareCoroIntrinsics()
-            let ctrl = self.newValue()
-            var ctrlLine = String.from("  ")
-            ctrlLine.push(ctrl.view())
-            ctrlLine.push(" = load ptr, ptr %zeno.ctrl, align 8")
-            self.emitLine(ctrlLine.view())
             let retLocal = self.state.returnLocal
             let retType = self.state.returnType
             let retSize = self.typeSize(retType)
@@ -1677,9 +1842,7 @@ impl LlvmEmitter {
                 let dst = self.newValue()
                 var dstLine = String.from("  ")
                 dstLine.push(dst.view())
-                dstLine.push(" = getelementptr inbounds i8, ptr ")
-                dstLine.push(ctrl.view())
-                dstLine.push(", i64 ")
+                dstLine.push(" = getelementptr inbounds i8, ptr %zeno.promise, i64 ")
                 dstLine.pushFormat(payloadOffset)
                 self.emitLine(dstLine.view())
                 if retSize > 32 && !self.localIsSsaValue(retLocal) {
@@ -1702,9 +1865,7 @@ impl LlvmEmitter {
             let donePtr = self.newValue()
             var doneAddr = String.from("  ")
             doneAddr.push(donePtr.view())
-            doneAddr.push(" = getelementptr inbounds i8, ptr ")
-            doneAddr.push(ctrl.view())
-            doneAddr.push(", i64 16")
+            doneAddr.push(" = getelementptr inbounds i8, ptr %zeno.promise, i64 8")
             self.emitLine(doneAddr.view())
             var doneStore = String.from("  store i64 1, ptr ")
             doneStore.push(donePtr.view())
@@ -1772,7 +1933,7 @@ impl LlvmEmitter {
     }
 
     pub fun emitAsyncFinishTerminator(mut self) {
-        self.emitLine("  br label %async.end")
+        self.emitLine("  br label %async.free")
     }
 
     pub fun emitAwaitCheckTerminator(mut self, term: MirTerminator, blockId: MirBlockId) {
@@ -1783,24 +1944,9 @@ impl LlvmEmitter {
         let tType = self.variantFieldTypeConcrete(pollType, 0, 0)
         let pollTyStr = self.typeString(pollType)
         let pollPtr = self.emitPlacePointer(ap.pollPlace)
-        let tagPtr = self.newValue()
-        var line = String.from("  ")
-        line.push(tagPtr.view())
-        line.push(" = getelementptr inbounds ")
-        line.push(pollTyStr.view())
-        line.push(", ptr ")
-        line.push(pollPtr.view())
-        line.push(", i32 0, i32 0")
-        self.emitLine(line.view())
-        let tag = self.newValue()
-        line = String.from("  ")
-        line.push(tag.view())
-        line.push(" = load i64, ptr ")
-        line.push(tagPtr.view())
-        line.push(", align 8")
-        self.emitLine(line.view())
+        let tag = self.emitReadEnumTagFromPtr(pollPtr.view(), pollType, self.typeAlign(pollType))
         let isReady = self.newValue()
-        line = String.from("  ")
+        var line = String.from("  ")
         line.push(isReady.view())
         line.push(" = icmp eq i64 ")
         line.push(tag.view())

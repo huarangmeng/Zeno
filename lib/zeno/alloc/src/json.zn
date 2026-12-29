@@ -4,17 +4,22 @@
 //! and serializes through the allocation-free [JsonSink] stream. Parsing validates
 //! RFC 8259 strictly and reports byte offset plus 1-based line/column positions.
 
-use core.alloc.{Allocator, GlobalAllocator}
+use core.alloc.{AllocError, AllocSlot, Allocator, GlobalAllocator, Layout}
 use core.char.parseF64
-use core.ffi.CConstPointer
+use core.ffi.{CConstPointer, CPointer}
 use core.format.{Debug, Format, FormatError, FormatSink}
 use core.json.{
     JsonError, JsonErrorKind, JsonNumber, JsonPosition, JsonSink, JsonWriteError, JsonWriter,
     WriteOptions, writeJsonNumber, writeJsonString,
 }
-use core.mem.replace
-use core.raw.{constPtrAdd, mutSliceAsPtr, ptrCast, ptrCopyNonOverlapping, ptrRead, sliceAsPtr}
-use core.slice.{Bytes, Slice, Text, validateUtf8}
+use core.mem.{alignOf, replace, sizeOf}
+use core.panic.oom
+use core.raw.{
+    constPtrAdd, constPtrFromAddr, isNull, mutSliceAsPtr, mutSliceFromRawParts, nullPtr,
+    ptrAsConst, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite,
+    sliceAsPtr, sliceFromRawParts,
+}
+use core.slice.{Bytes, MutSlice, Slice, Text, validateUtf8}
 use core.traits.{Clone, Eq, Hash, Iterator}
 use alloc.string.String
 use alloc.bitSet.BitVec
@@ -270,10 +275,16 @@ fun lookupMember<A: Allocator + Copy>(
     return None
 }
 
-/// Ordered JSON object with zero-allocation [Text] lookup and a lazy hash index.
-pub struct JsonObject<A: Allocator + Copy = GlobalAllocator> {
+struct JsonObjectInner<A: Allocator + Copy> {
     entries: Vec<JsonMember<A>, A>
     slots: Vec<U32, A>
+}
+
+/// Ordered JSON object with zero-allocation [Text] lookup and a lazy hash index.
+pub struct JsonObject<A: Allocator + Copy = GlobalAllocator> {
+    raw: CPointer<JsonObjectInner<A>>
+    allocator: A
+    slot: AllocSlot<A>
 }
 
 impl JsonObject {
@@ -300,8 +311,9 @@ impl<A: Allocator + Copy> JsonObject<A> {
         ensures true ==> result.len() == 0
     {
         return JsonObject {
-            entries: Vec::<JsonMember<A>, A>.emptyIn(allocator),
-            slots: Vec::<U32, A>.emptyIn(allocator),
+            raw: nullPtr::<JsonObjectInner<A>>(),
+            allocator: allocator,
+            slot: AllocSlot::<A>.empty(),
         }
     }
 
@@ -309,15 +321,82 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun withCapacityIn(capacity: USize, allocator: A) -> JsonObject<A>
         ensures true ==> result.len() == 0
     {
-        return JsonObject {
-            entries: Vec::<JsonMember<A>, A>.withCapacityIn(capacity, allocator),
-            slots: Vec::<U32, A>.emptyIn(allocator),
+        var obj = JsonObject::<A>.emptyIn(allocator)
+        if capacity > 0 {
+            obj.reserveEntries(capacity)
+        }
+        return move obj
+    }
+
+    destroy {
+        if !isNull::<JsonObjectInner<A>>(self.raw) {
+            if true {
+                let inner: JsonObjectInner<A> = trust { ptrReadMut(self.raw) }
+            }
+            self.slot.deallocate(self.allocator, ptrCast::<JsonObjectInner<A>, U8>(self.raw), Layout {
+                size: sizeOf::<JsonObjectInner<A>>(),
+                align: alignOf::<JsonObjectInner<A>>(),
+            })
         }
     }
 
     @Pure @NoAlloc @NoPanic @Total
+    fun innerRef(self) -> JsonObjectInner<A> from self {
+        return sliceFromRawParts::<JsonObjectInner<A>>(ptrAsConst(self.raw), 1).at(0)
+    }
+
+    @NoAlloc @NoPanic @Total
+    fun innerMut(mut self) -> mut JsonObjectInner<A> from self {
+        var sl = mutSliceFromRawParts::<JsonObjectInner<A>>(self.raw, 1)
+        var item = sl.atMut(0)
+        return mut item
+    }
+
+    fun ensureInner(mut self, initialCapacity: USize) {
+        if !isNull::<JsonObjectInner<A>>(self.raw) {
+            return
+        }
+        let layout = Layout {
+            size: sizeOf::<JsonObjectInner<A>>(),
+            align: alignOf::<JsonObjectInner<A>>(),
+        }
+        let ptr = match self.slot.allocate(self.allocator, layout) {
+            Ok(p) => ptrCast::<U8, JsonObjectInner<A>>(p)
+            Err(error) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("cannot allocate json object storage")
+            }
+        }
+        let entries = if initialCapacity > 0 {
+            Vec::<JsonMember<A>, A>.withCapacityIn(initialCapacity, self.allocator)
+        } else {
+            Vec::<JsonMember<A>, A>.emptyIn(self.allocator)
+        }
+        let body = JsonObjectInner::<A> {
+            entries: move entries,
+            slots: Vec::<U32, A>.emptyIn(self.allocator),
+        }
+        trust { ptrWrite(ptr, move body) }
+        self.raw = move ptr
+    }
+
+    fun reserveEntries(mut self, additional: USize) {
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            self.ensureInner(additional)
+            return
+        }
+        var inner = self.innerMut()
+        inner.entries.reserve(additional)
+    }
+
+    @Pure @NoAlloc @NoPanic @Total
     pub fun len(self) -> USize {
-        return self.entries.len()
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return 0
+        }
+        return self.innerRef().entries.len()
     }
 
     @Pure @NoAlloc @NoPanic @Total
@@ -325,7 +404,7 @@ impl<A: Allocator + Copy> JsonObject<A> {
         ensures result ==> self.len() == 0
         ensures !result ==> self.len() > 0
     {
-        return self.entries.len() == 0
+        return self.len() == 0
     }
 
     /// Returns a read-only view borrowing this object.
@@ -333,7 +412,17 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun view(self) -> JsonObjectView<A>
         ensures true ==> result.len() == self.len()
     {
-        return JsonObjectView::<A> { entries: self.entries.view(), slots: self.slots.view() }
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return JsonObjectView::<A> {
+                entries: sliceFromRawParts::<JsonMember<A>>(constPtrFromAddr::<JsonMember<A>>(alignOf::<JsonMember<A>>()), 0),
+                slots: sliceFromRawParts::<U32>(constPtrFromAddr::<U32>(alignOf::<U32>()), 0),
+            }
+        }
+        let inner = self.innerRef()
+        return JsonObjectView::<A> {
+            entries: inner.entries.view(),
+            slots: inner.slots.view(),
+        }
     }
 
     /// Returns the index of `key`, or `None`. Small objects scan linearly; larger
@@ -342,7 +431,11 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun indexOf(self, key: Text) -> Option<USize>
         ensures result is Some(index) ==> index < self.len()
     {
-        return lookupMember::<A>(self.entries.view(), self.slots.view(), key)
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return None
+        }
+        let inner = self.innerRef()
+        return lookupMember::<A>(inner.entries.view(), inner.slots.view(), key)
     }
 
     /// Returns `true` if `key` is present.
@@ -356,7 +449,16 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun at(self, index: USize) -> JsonValue<A> from self
         requires index < self.len()
     {
-        return self.entries.at(index).value
+        return self.entries().at(index).value
+    }
+
+    @NoAlloc @NoPanic
+    fun entriesMut(mut self) -> MutSlice<JsonMember<A>> from self {
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return mutSliceFromRawParts::<JsonMember<A>>(ptrFromAddr::<JsonMember<A>>(alignOf::<JsonMember<A>>()), 0)
+        }
+        var inner = self.innerMut()
+        return inner.entries.viewMut()
     }
 
     /// Returns a unique mutable borrow of the member value at `index`.
@@ -365,7 +467,7 @@ impl<A: Allocator + Copy> JsonObject<A> {
         requires index < self.len()
         ensures true ==> self.len() == old(self.len())
     {
-        var entry = self.entries.atMut(index)
+        var entry = self.entriesMut().atMut(index)
         return mut entry.value
     }
 
@@ -374,7 +476,7 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun keyAt(self, index: USize) -> Text from self
         requires index < self.len()
     {
-        return self.entries.at(index).key.view()
+        return self.entries().at(index).key.view()
     }
 
     /// Returns a read-only slice over members in insertion order.
@@ -382,22 +484,29 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun entries(self) -> Slice<JsonMember<A>>
         ensures true ==> result.len() == self.len()
     {
-        return self.entries.view()
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return sliceFromRawParts::<JsonMember<A>>(constPtrFromAddr::<JsonMember<A>>(alignOf::<JsonMember<A>>()), 0)
+        }
+        return self.innerRef().entries.view()
     }
 
     @NoAlloc
     fun insertIntoIndex(mut self, entryIndex: USize) {
-        let slotCount = self.slots.len()
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return
+        }
+        var inner = self.innerMut()
+        let slotCount = inner.slots.len()
         if slotCount == 0 {
             return
         }
         let mask = slotCount - 1
-        let hash = hashJsonKey(self.entries.at(entryIndex).key.view())
+        let hash = hashJsonKey(inner.entries.at(entryIndex).key.view())
         var position = (hash as USize) & mask
         loop {
-            let slot = self.slots.at(position)
+            let slot = inner.slots.at(position)
             if slot == 0 {
-                var target = self.slots.atMut(position)
+                var target = inner.slots.atMut(position)
                 target = U32.truncate(entryIndex + 1)
                 return
             }
@@ -406,29 +515,43 @@ impl<A: Allocator + Copy> JsonObject<A> {
     }
 
     fun buildIndex(mut self, capacity: USize) {
-        var slots = Vec::<U32, A>.withCapacityIn(capacity, self.entries.copyAllocator())
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return
+        }
+        let allocator = self.allocator
+        var slots = Vec::<U32, A>.withCapacityIn(capacity, allocator)
         slots.fillBytesAndSetLen(capacity, 0)
-        self.slots = move slots
+        var count: USize = 0
+        if true {
+            var inner = self.innerMut()
+            inner.slots = move slots
+            count = inner.entries.len()
+        }
         var entryIndex: USize = 0
-        while entryIndex < self.entries.len() {
+        while entryIndex < count {
             self.insertIntoIndex(entryIndex)
             entryIndex += 1
         }
     }
 
     fun updateIndexAfterAppend(mut self, vacant: USize) {
-        let length = self.entries.len()
-        if self.slots.len() == 0 {
+        if isNull::<JsonObjectInner<A>>(self.raw) {
+            return
+        }
+        let length = self.innerRef().entries.len()
+        let slotLen = self.innerRef().slots.len()
+        if slotLen == 0 {
             if length > indexThreshold {
                 self.buildIndex(32)
             }
             return
         }
-        if length * 2 > self.slots.len() {
-            self.buildIndex(self.slots.len() * 2)
+        if length * 2 > slotLen {
+            self.buildIndex(slotLen * 2)
             return
         }
-        var target = self.slots.atMut(vacant)
+        var inner = self.innerMut()
+        var target = inner.slots.atMut(vacant)
         target = U32.truncate(length)
     }
 
@@ -437,7 +560,8 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun ensureMember(mut self, move key: String<A>) -> (USize, Bool)
         ensures true ==> self.len() >= old(self.len())
     {
-        let (index, vacant) = probeMember::<A>(self.entries.view(), self.slots.view(), key.view())
+        let view = self.view()
+        let (index, vacant) = probeMember::<A>(view.entries, view.slots, key.view())
         if index < self.len() { return (index, false) }
         self.appendNew(vacant, move key, JsonValue::<A>.Null)
         return (index, true)
@@ -447,7 +571,11 @@ impl<A: Allocator + Copy> JsonObject<A> {
     fun appendNew(mut self, vacant: USize, move key: String<A>, move value: JsonValue<A>)
         ensures true ==> self.len() == old(self.len()) + 1
     {
-        self.entries.push(JsonMember::<A> { key: move key, value: move value })
+        self.ensureInner(0)
+        if true {
+            var inner = self.innerMut()
+            inner.entries.push(JsonMember::<A> { key: move key, value: move value })
+        }
         self.updateIndexAfterAppend(vacant)
     }
 
@@ -456,9 +584,10 @@ impl<A: Allocator + Copy> JsonObject<A> {
         ensures result is Some(_) ==> self.len() == old(self.len())
         ensures result is None ==> self.len() == old(self.len()) + 1
     {
-        let (index, vacant) = probeMember::<A>(self.entries.view(), self.slots.view(), key.view())
+        let view = self.view()
+        let (index, vacant) = probeMember::<A>(view.entries, view.slots, key.view())
         if index < self.len() {
-            var entry = self.entries.atMut(index)
+            var entry = self.entriesMut().atMut(index)
             return Some(replace(mut entry.value, move value))
         }
         self.appendNew(vacant, move key, move value)
@@ -470,13 +599,13 @@ impl<A: Allocator + Copy> JsonObject<A> {
         ensures result is Some(_) ==> self.len() == old(self.len())
         ensures result is None ==> self.len() == old(self.len()) + 1
     {
-        let (index, vacant) = probeMember::<A>(self.entries.view(), self.slots.view(), key)
+        let view = self.view()
+        let (index, vacant) = probeMember::<A>(view.entries, view.slots, key)
         if index < self.len() {
-            var entry = self.entries.atMut(index)
+            var entry = self.entriesMut().atMut(index)
             return Some(replace(mut entry.value, move value))
         }
-        let allocator = self.entries.copyAllocator()
-        let ownedKey = String::<A>.fromIn(key, allocator)
+        let ownedKey = String::<A>.fromIn(key, self.allocator)
         self.appendNew(vacant, move ownedKey, move value)
         return None
     }
@@ -486,10 +615,16 @@ impl<A: Allocator + Copy> JsonObject<A> {
         requires index < self.len()
         ensures true ==> self.len() == old(self.len()) - 1
     {
-        let removed = self.entries.removeAt(index)
-        if self.slots.len() != 0 {
-            let capacity = self.slots.len()
-            self.buildIndex(capacity)
+        var rebuildCap: USize = 0
+        let removed = if !isNull::<JsonObjectInner<A>>(self.raw) {
+            var inner = self.innerMut()
+            rebuildCap = inner.slots.len()
+            inner.entries.removeAt(index)
+        } else {
+            panic("invalid json object index")
+        }
+        if rebuildCap != 0 {
+            self.buildIndex(rebuildCap)
         }
         return (move removed.key, move removed.value)
     }
@@ -512,14 +647,27 @@ impl<A: Allocator + Copy> JsonObject<A> {
     pub fun clear(mut self)
         ensures true ==> self.len() == 0
     {
-        self.entries.clear()
-        self.slots.clear()
+        if !isNull::<JsonObjectInner<A>>(self.raw) {
+            var inner = self.innerMut()
+            inner.entries.clear()
+            inner.slots.clear()
+        }
     }
 
     /// Consumes the object and returns its ordered member vector.
-    @Pure @NoAlloc @NoPanic @Total
+    @NoAlloc @NoPanic @Total
     pub fun intoEntries(move self) -> Vec<JsonMember<A>, A> {
-        return move self.entries
+        let JsonObject { raw, allocator, slot } = move self
+        var st = move slot
+        if isNull::<JsonObjectInner<A>>(raw) {
+            return Vec::<JsonMember<A>, A>.emptyIn(allocator)
+        }
+        let inner: JsonObjectInner<A> = trust { ptrReadMut(raw) }
+        st.deallocate(allocator, ptrCast::<JsonObjectInner<A>, U8>(raw), Layout {
+            size: sizeOf::<JsonObjectInner<A>>(),
+            align: alignOf::<JsonObjectInner<A>>(),
+        })
+        return move inner.entries
     }
 }
 
@@ -1048,7 +1196,7 @@ impl Clone for JsonValue {
 impl<A: Allocator + Copy> JsonObject<A> {
     @Pure @NoAlloc @NoPanic @Total
     pkg fun entriesAllocator(self) -> A {
-        return self.entries.copyAllocator()
+        return self.allocator
     }
 }
 
@@ -1713,7 +1861,7 @@ impl<A: Allocator + Copy> JsonDomParser<A> {
             self.depth -%= 1
             return Ok(JsonValue.Object(move object))
         }
-        object.entries.reserve(8)
+        object.reserveEntries(8)
         loop {
             if ptrRead::<U8>(constPtrAdd(self.base, self.pos)) != 34u8 {
                 self.depth -%= 1
@@ -1730,7 +1878,8 @@ impl<A: Allocator + Copy> JsonDomParser<A> {
             var exists = false
             var vacant: USize = 0
             if self.options.duplicateKeys != .LastWins {
-                let (index, slot) = probeMember::<A>(object.entries.view(), object.slots.view(), key.view())
+                let view = object.view()
+                let (index, slot) = probeMember::<A>(view.entries, view.slots, key.view())
                 exists = index < object.len()
                 vacant = slot
                 if exists && self.options.duplicateKeys == .Reject {
@@ -2318,7 +2467,7 @@ impl<A: Allocator + Copy> JsonDecoder<A> {
     }
 
     fun withPath(move object: JsonObject<A>, move path: String) -> JsonDecoder<A> {
-        let consumed = BitVec::<A>.emptyIn(object.entries.copyAllocator())
+        let consumed = BitVec::<A>.emptyIn(object.entriesAllocator())
         return JsonDecoder::<A> { object: move object, consumed: move consumed, path: move path }
     }
 
@@ -2431,8 +2580,8 @@ impl<A: Allocator + Copy> JsonDecoder<A> {
         }
         if self.consumed.test(index) { return None }
         self.consumed.set(index)
-        var entry = self.object.entries.atMut(index)
-        return Some(replace(mut entry.value, JsonValue::<A>.Null))
+        var val = self.object.atMut(index)
+        return Some(replace(mut val, JsonValue::<A>.Null))
     }
 
     /// Succeeds only after all members have been consumed.

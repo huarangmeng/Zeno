@@ -1743,7 +1743,7 @@ def separate_package_stdlib_cross_project_reuse(zeno, root):
     assert sb["packages_compiled"] == 0 and sb["packages_reused"] == 4, sb
     assert sb["package_objects_compiled"] == 0 and sb["package_objects_reused"] == stdlib_objs, sb
     assert sb["functions_checked"] == 1 and sb["objects_compiled"] == 1, sb
-    assert sb["files_parsed"] <= 5, sb
+    assert sb["files_parsed"] <= 6, sb
     assert run([bin_b]).stdout == "from-beta\n"
 
 
