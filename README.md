@@ -2,7 +2,7 @@
 
 Zeno 是一门面向原生程序的系统编程语言。编译器和宿主运行时都用 Zeno 编写。
 
-Zeno 的设计目标是让开发者掌控内存和运行成本，同时让第一次接手代码的人或 AI 能借助函数声明、直接依赖和可执行示例理解代码意图、验证改动。
+Zeno 的设计目标是把**函数接口变成完整且可机检的契约**：除了无 GC 的内存与并发安全外，调用者与 AI 仅凭函数声明、效果边界、行为契约和可执行示例就能判断资源归属、运行成本与合法前提，而不必通读实现。为守住低心智负担与确定性构建，Zeno 刻意不引入通用单值引用与生命周期参数、通用宏或地址固定（pinning），优先通过值语义、受限视图与函数级独立检查组织代码。
 
 ## 以函数为检查单元
 
@@ -49,4 +49,4 @@ zeno build examples/hello.zn -o out/hello
 - [系统设计总览](docs/README.md) · [规范与手册](docs/reference/README.md)
 - [语言规范](docs/reference/SPEC.md) · [所有权与视图](docs/reference/SAFETY.md) · [契约与效果](docs/reference/CONTRACTS.md) · [更多示例](examples/)
 - [增量编译](docs/reference/COMPILATION.md) · [自举与测试](docs/reference/TESTING.md) · [SDK 与编译包](docs/reference/COMPILED_PACKAGES.md)
-- [形式化验证](docs/FORMAL_VERIFICATION.md) · [AI 友好度](docs/AI_UNDERSTANDING.md)（长期设计目标）
+- [形式化验证](docs/FORMAL_VERIFICATION.md) · [AI 友好度](docs/AI_UNDERSTANDING.md)（持续演进目标）

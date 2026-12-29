@@ -25,4 +25,12 @@
 
 一个容易遗漏的边界是失败路径。例如 `Vec.tryPush` 遇到分配失败时，调用者需要取回原先传入的资源。测试要区分“取回同一个资源”和“取回一个值碰巧相等的替代品”；这属于公开行为，不是分配器内部细节。
 
+## 标准库 API 惯用法取舍
+
+标准库不试图把每一种复杂借用形态都封装成可长期保存的引用句柄，而是优先采用与语言边界一致的朴素惯用法：
+
+- **值语义与所有权交还优先**：可失败写入（如 `tryPush`、`tryInsert`）与跨挂起异步 IO（如 `read(mut self, move buf) -> (Result<USize, IoError>, Buffer)`）直接通过返回值交还资源，避免引入跨作用域可变借用或地址固定。
+- **受限视图与短回调替代自由内部引用**：切片、文本和守卫视图用于局部只读/独占访问；涉及分片锁或受保护容器（如 `ConcurrentMap.withValue`）时使用同步短回调，不把脱离锁边界的内部引用暴露给调用方。
+- **用契约暴露不变量，消除日常 `unwrap` 与防御性重复检查**：容器与文本 API（如 `startsWith`、`find`/`hasSlot`、长度关系）通过 `requires`/`ensures` 把结构不变量提供给事实系统，使调用方在 `@NoPanic` 下直接写出零额外分支的安全代码。
+
 详见[标准库接口](reference/STDLIB.md)、[并发模型](reference/CONCURRENCY.md)、[网络子系统](reference/NETWORKING.md)及[平台边界](reference/FFI.md)。
