@@ -1,0 +1,1958 @@
+//! Direct resident IDE semantic engine for `zeno lsp`.
+//!
+//! Maintains a bounded per-package-root LRU cache of warm `(ResolvedPackage, SemaState)`
+//! snapshots discovered automatically via nearest-ancestor `Zeno.toml` (falling back to
+//! single-file mode for standalone `.zn` files). All IDE navigation queries (`definition`,
+//! `references`, `hover`, `documentSymbol`, `inlayHint`, `codeLens`, `completion`) run
+//! directly against the in-memory semantic tables in milliseconds without re-invoking
+//! AI `context` queries or CLI JSON round-trips.
+
+use core.traits.Ordering
+use std.fs.{exists, readToString}
+use std.path.PathBuf
+use zeno.cache.packageArtifact.clonePackageArtifact
+use zeno.cache.store.canonicalPathOrRaw
+use zeno.cli.options.{CliOptions, appendDiagnostics, cloneCliOptions, cloneFileTable}
+use zeno.diag.{Diagnostic, FileId, FileTable, Position, Span}
+use zeno.driver.buildState.resolveCacheLayoutForOptions
+use zeno.driver.dependencyGraph.pathJoin
+use zeno.driver.packageAnalysis.{PackageRole, analyzePackage, defaultPackageAnalysisRequest}
+use zeno.driver.packageBuild.prepareUpstreamPackageArtifacts
+use zeno.hir.{
+    HirBodyId, HirDeclId, HirDeclKind, HirExprId, HirExprKind, HirFnId, HirGenericParam,
+    HirLocalId, HirTypeId, ModuleId, ResolvedPackage, ResolvedSymbolKind, SourceOverlay,
+    SymbolId, defaultSemaOptions, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirLocal,
+    noHirType, noModule, noSymbol,
+}
+use zeno.manifest.TargetProfile
+use zeno.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
+use zeno.resolve.loader.prepareSingleFileManifest
+use zeno.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
+use zeno.resolve.resolveEditorRequestWithCaches
+use zeno.resolve.types.{cloneManifest, pathIsDirectory, pathIsFile}
+use zeno.scheduler.BuildScheduler
+use zeno.sema.expr.materializePendingBodyByFnId
+use zeno.sema.querySearch.queryGenericNames
+use zeno.sema.signatures.{appendType, functionSignatureUsing, inferredEffects}
+use zeno.sema.decls.newSemaState
+use zeno.sema.state.SemaState
+use zeno.session.snapshot.{loadProjectRequest, projectRootDir}
+use zeno.session.sourceStage.SourceStage
+
+@Derive(Eq, Debug)
+pub copy struct LspPos {
+    pub line0: U64
+    pub char0: U64
+}
+
+@Derive(Eq, Debug)
+pub copy struct LspRange {
+    pub start: LspPos
+    pub end: LspPos
+}
+
+pub struct LspLocation {
+    pub absPath: String
+    pub range: LspRange
+}
+
+@Derive(Eq, Debug)
+pub copy enum LspTargetKind {
+    None
+    Function
+    Decl
+    Field
+    Variant
+    Local
+    Module
+}
+
+pub struct LspTarget {
+    pub kind: LspTargetKind
+    pub fnId: HirFnId
+    pub declId: HirDeclId
+    pub memberIndex: USize
+    pub localId: HirLocalId
+    pub symbolId: SymbolId
+    pub moduleId: ModuleId
+    pub defAbsPath: String
+    pub defRange: LspRange
+    pub label: String
+    pub signature: String
+    pub detail: String
+}
+
+pub struct LspSymbolInfo {
+    pub name: String
+    pub detail: String
+    pub kind: U64
+    pub range: LspRange
+    pub selectionRange: LspRange
+}
+
+pub struct LspInlayInfo {
+    pub line0: U64
+    pub char0: U64
+    pub label: String
+}
+
+pub struct LspCodeLensInfo {
+    pub line0: U64
+    pub endChar0: U64
+    pub title: String
+    pub command: String
+    pub arg1: String
+    pub arg2: String
+}
+
+pub struct LspCompletionItem {
+    pub label: String
+    pub kind: U64
+    pub detail: String
+    pub autoImport: String
+}
+
+pub struct LspRootSnapshot {
+    pub rootKey: String
+    pub isSingleFile: Bool
+    pub includeTests: Bool
+    pub valid: Bool
+    pub overlayRevision: U64
+    pub package: ResolvedPackage
+    pub state: SemaState
+    pub files: FileTable
+    pub diagnostics: Vec<Diagnostic>
+}
+
+pub struct LspEngineState {
+    pub workspace: String
+    pub baseOptions: CliOptions
+    pub openDocs: Vec<SourceOverlay>
+    pub overlayRevision: U64
+    pub memo: FileSummaryCache
+    pub modMemo: ModuleSummaryCache
+    pub snapshots: Vec<LspRootSnapshot>
+    pub shutdownRequested: Bool
+}
+
+pub fun emptyTarget() -> LspTarget {
+    let zeroPos = LspPos { line0: 0, char0: 0 }
+    return LspTarget {
+        kind: .None,
+        fnId: noHirFn,
+        declId: noHirDecl,
+        memberIndex: 0,
+        localId: noHirLocal,
+        symbolId: noSymbol,
+        moduleId: noModule,
+        defAbsPath: String.empty(),
+        defRange: LspRange { start: zeroPos, end: zeroPos },
+        label: String.empty(),
+        signature: String.empty(),
+        detail: String.empty(),
+    }
+}
+
+pub fun isIdentByte(b: U8) -> Bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+pub fun findProjectTargetForFile(filePath: Text) -> (String, Bool) {
+    let canonFile = canonicalPathOrRaw(filePath)
+    var pb = PathBuf.fromNormalized(canonFile.view())
+    loop {
+        match pb.parent() {
+            Some(parent) => {
+                let pText = parent.asText()
+                if pText.len() == 0 || pText == pb.asText() {
+                    break
+                }
+                let manifestPath = pathJoin(pText, "Zeno.toml")
+                if pathIsFile(manifestPath.view()) {
+                    return (canonicalPathOrRaw(pText), false)
+                }
+                pb = PathBuf.fromNormalized(pText)
+            }
+            None => break
+        }
+    }
+    return (move canonFile, true)
+}
+
+pub fun getDocText(state: LspEngineState, canonPath: Text) -> String {
+    for i in 0..state.openDocs.len() {
+        if canonicalPathOrRaw(state.openDocs.at(i).path.view()).view() == canonPath {
+            return String.from(state.openDocs.at(i).text.view())
+        }
+    }
+    match readToString(canonPath) {
+        Ok(s) => return move s
+        Err(_) => return String.empty()
+    }
+}
+
+pub fun lineCol0ToByteOffset(text: Text, targetLine0: U64, targetChar0: U64) -> USize {
+    var line: U64 = 0
+    var pos: USize = 0
+    let len = text.len()
+    while pos < len && line < targetLine0 {
+        if text.byteAt(pos) == b'\n' {
+            line += 1
+        }
+        pos += 1
+    }
+    var col: U64 = 0
+    while pos < len && col < targetChar0 {
+        let b = text.byteAt(pos)
+        if b == b'\n' || b == b'\r' {
+            break
+        }
+        pos += 1
+        col += 1
+    }
+    return pos
+}
+
+pub fun byteOffsetToLineCol0(text: Text, byteOff: USize) -> LspPos {
+    var line: U64 = 0
+    var col: U64 = 0
+    let limit = if byteOff <= text.len() { byteOff } else { text.len() }
+    for i in 0..limit {
+        if text.byteAt(i) == b'\n' {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    return LspPos { line0: line, char0: col }
+}
+
+pub fun lineTextAt0(docText: Text, targetLine0: U64) -> String {
+    var curLine: U64 = 0
+    var start: USize = 0
+    let len = docText.len()
+    for i in 0..len {
+        if docText.byteAt(i) == b'\n' {
+            if curLine == targetLine0 {
+                var end = i
+                if end > start && docText.byteAt(end - 1) == b'\r' { end -= 1 }
+                return String.from(docText.slice(start, end))
+            }
+            curLine += 1
+            start = i + 1
+        }
+    }
+    if curLine == targetLine0 && start <= len {
+        return String.from(docText.dropFirst(start))
+    }
+    return String.empty()
+}
+
+pub fun extractIdentAtByte(text: Text, byteOff: USize) -> (String, USize, USize) {
+    let len = text.len()
+    if len == 0 {
+        return (String.empty(), 0, 0)
+    }
+    var probe = if byteOff < len { byteOff } else { len - 1 }
+    if !isIdentByte(text.byteAt(probe)) {
+        if probe > 0 && isIdentByte(text.byteAt(probe - 1)) {
+            probe -= 1
+        } else {
+            return (String.empty(), byteOff, byteOff)
+        }
+    }
+    var start = probe
+    while start > 0 && isIdentByte(text.byteAt(start - 1)) {
+        start -= 1
+    }
+    var end = probe + 1
+    while end < len && isIdentByte(text.byteAt(end)) {
+        end += 1
+    }
+    return (String.from(text.slice(start, end)), start, end)
+}
+
+pub fun resolveSpanAbsPath(snap: LspRootSnapshot, workspace: Text, fileId: FileId) -> String {
+    for i in 0..snap.package.modules.len() {
+        let m = snap.package.modules.at(i)
+        if m.fileId == fileId && m.filePath.len() > 0 {
+            if exists(m.filePath.view()) {
+                return canonicalPathOrRaw(m.filePath.view())
+            }
+        }
+    }
+    let raw = snap.files.path(fileId)
+    if raw.len() == 0 {
+        return String.empty()
+    }
+    if exists(raw) {
+        return canonicalPathOrRaw(raw)
+    }
+    if !snap.isSingleFile && snap.rootKey.len() > 0 {
+        let joined = pathJoin(snap.rootKey.view(), raw)
+        if exists(joined.view()) {
+            return canonicalPathOrRaw(joined.view())
+        }
+    }
+    if workspace.len() > 0 {
+        let joinedWs = pathJoin(workspace, raw)
+        if exists(joinedWs.view()) {
+            return canonicalPathOrRaw(joinedWs.view())
+        }
+    }
+    return canonicalPathOrRaw(raw)
+}
+
+fun decZeroUsize(v: USize) -> U64 {
+    return if v > 0 { (v - 1) as U64 } else { 0 }
+}
+
+pub fun spanToLspRange(snap: LspRootSnapshot, workspace: Text, span: Span) -> LspRange {
+    if span.begin.line > 0 {
+        let sl = decZeroUsize(span.begin.line)
+        let sc = decZeroUsize(span.begin.column)
+        let el = if span.end.line > 0 { decZeroUsize(span.end.line) } else { sl }
+        let ec = if span.end.column > 0 { decZeroUsize(span.end.column) } else { sc + 1 }
+        return LspRange {
+            start: LspPos { line0: sl, char0: sc },
+            end: LspPos { line0: el, char0: ec },
+        }
+    }
+    // Fallback: compute line/col directly from file source bytes when span only holds byte offsets.
+    let abs = resolveSpanAbsPath(snap, workspace, span.file)
+    if abs.len() > 0 {
+        match readToString(abs.view()) {
+            Ok(src) => {
+                let sPos = byteOffsetToLineCol0(src.view(), span.begin.byte)
+                let ePos = byteOffsetToLineCol0(src.view(), if span.end.byte >= span.begin.byte { span.end.byte } else { span.begin.byte })
+                return LspRange { start: sPos, end: ePos }
+            }
+            Err(_) => {}
+        }
+    }
+    let z = LspPos { line0: 0, char0: 0 }
+    return LspRange { start: z, end: z }
+}
+
+fun effectiveLspProfile(package: ResolvedPackage) -> TargetProfile {
+    for i in 0..package.modules.len() {
+        if package.modules.at(i).isTest {
+            return TargetProfile.Hosted
+        }
+    }
+    return package.rootManifest.target.profile
+}
+
+fun isFileUnderTestsDir(rootKey: Text, filePath: Text) -> Bool {
+    if rootKey.len() == 0 { return false }
+    let testsPrefix = pathJoin(rootKey, "tests")
+    var prefixSlash = String.from(testsPrefix.view())
+    prefixSlash.pushChar('/')
+    return filePath.startsWith(prefixSlash.view())
+}
+
+fun cloneModifiedOverlaysForRoot(openDocs: Vec<SourceOverlay>, rootKey: Text, isSingleFile: Bool) -> Vec<SourceOverlay> {
+    var out = Vec::<SourceOverlay>.withCapacity(openDocs.len())
+    var rootPrefix = String.from(rootKey)
+    if rootPrefix.len() > 0 && rootPrefix.view().byteAt(rootPrefix.len() - 1) != b'/' {
+        rootPrefix.pushChar('/')
+    }
+    for i in 0..openDocs.len() {
+        let ov = openDocs.at(i)
+        let p = ov.path.view()
+        if isSingleFile {
+            if p != rootKey { continue }
+        } else if rootPrefix.len() > 0 && !p.startsWith(rootPrefix.view()) {
+            continue
+        }
+        // Skip overlay when its text is byte-identical to disk so file/query caches stay 100% warm.
+        match readToString(p) {
+            Ok(diskText) => {
+                if diskText.view() == ov.text.view() {
+                    continue
+                }
+            }
+            Err(_) => {}
+        }
+        out.push(SourceOverlay {
+            path: String.from(p),
+            text: String.from(ov.text.view()),
+        })
+    }
+    return move out
+}
+
+fun buildRootSnapshot(mut engine: LspEngineState, rootKey: Text, isSingleFile: Bool, includeTests: Bool) -> LspRootSnapshot {
+    var opts = cloneCliOptions(engine.baseOptions)
+    opts.input = String.from(rootKey)
+    opts.hasInput = true
+    var diagnostics = Vec::<Diagnostic>.withCapacity(8)
+    var files = FileTable.new()
+    match loadProjectRequest(opts, "check", mut diagnostics, mut files) {
+        Some(loaded) => {
+            var request = move loaded
+            request.includeExamples = true
+            request.includeTests = includeTests
+            request.allowIncomplete = true
+            request.overlays = cloneModifiedOverlaysForRoot(engine.openDocs, rootKey, isSingleFile)
+            let layout = resolveCacheLayoutForOptions(opts)
+            if layout.queryRoot.len() > 0 {
+                request.cacheDir = String.from(layout.queryRoot.view())
+                request.enableSummaryCache = true
+                request.readOnlySummaryCache = true
+            }
+            let scheduler = BuildScheduler.new(opts.jobs)
+            var effectiveManifest = if request.singleFile {
+                prepareSingleFileManifest(request.manifest, request)
+            } else {
+                cloneManifest(request.manifest)
+            }
+            if !request.singleFile && includeTests {
+                effectiveManifest.target.profile = .Hosted
+            }
+            let upstream = prepareUpstreamPackageArtifacts(
+                scheduler.share(), "check", opts, request, effectiveManifest, false, layout,
+            )
+            if upstream.ok && upstream.artifacts.len() > 0 {
+                for ai in 0..upstream.artifacts.len() {
+                    request.preloadedArtifacts.push(clonePackageArtifact(upstream.artifacts.at(ai)))
+                }
+            }
+            var resolved = resolveEditorRequestWithCaches(
+                request, SourceStage.new(0), true, mut engine.memo, mut engine.modMemo,
+            )
+            diagnostics.append(move resolved.diagnostics)
+            if !resolved.hasPackage && resolved.package.modules.len() == 0 {
+                let emptyPkg = ResolvedPackage.empty()
+                let emptyState = newSemaState(emptyPkg, defaultSemaOptions())
+                return LspRootSnapshot {
+                    rootKey: String.from(rootKey),
+                    isSingleFile: isSingleFile,
+                    includeTests: includeTests,
+                    valid: false,
+                    overlayRevision: engine.overlayRevision,
+                    package: move emptyPkg,
+                    state: move emptyState,
+                    files: move files,
+                    diagnostics: move diagnostics,
+                }
+            }
+            var package = move resolved.package
+            files = cloneFileTable(package.files)
+            var semaOptions = defaultSemaOptions()
+            semaOptions.checkOnly = true
+            semaOptions.includeExamples = true
+            semaOptions.buildTestHarness = false
+            semaOptions.collectPublicApi = true
+            semaOptions.profile = if includeTests { effectiveLspProfile(package) } else { package.rootManifest.target.profile }
+            var req = defaultPackageAnalysisRequest(.ReadOnlyQuery)
+            req.enableQueryReuse = layout.queryRoot.len() > 0 && !request.singleFile
+            let analysis = analyzePackage(scheduler.share(), opts, request, mut package, semaOptions, move req)
+            let state = move analysis.state
+            appendDiagnostics(mut diagnostics, state.diagnostics)
+            return LspRootSnapshot {
+                rootKey: String.from(rootKey),
+                isSingleFile: isSingleFile,
+                includeTests: includeTests,
+                valid: true,
+                overlayRevision: engine.overlayRevision,
+                package: move package,
+                state: move state,
+                files: move files,
+                diagnostics: move diagnostics,
+            }
+        }
+        None => {
+            let emptyPkg = ResolvedPackage.empty()
+            let emptyState = newSemaState(emptyPkg, defaultSemaOptions())
+            return LspRootSnapshot {
+                rootKey: String.from(rootKey),
+                isSingleFile: isSingleFile,
+                includeTests: includeTests,
+                valid: false,
+                overlayRevision: engine.overlayRevision,
+                package: move emptyPkg,
+                state: move emptyState,
+                files: move files,
+                diagnostics: move diagnostics,
+            }
+        }
+    }
+}
+
+/// Ensures a warm snapshot exists for the package root owning `filePath` and returns its index.
+pub fun ensureSnapshotIndexForFile(mut engine: LspEngineState, filePath: Text) -> USize {
+    let canonFile = canonicalPathOrRaw(filePath)
+    let (rootKey, isSingle) = findProjectTargetForFile(canonFile.view())
+    let needTests = !isSingle && isFileUnderTestsDir(rootKey.view(), canonFile.view())
+    var keepTests = needTests
+    for i in 0..engine.snapshots.len() {
+        let snap = engine.snapshots.at(i)
+        if snap.rootKey.view() == rootKey.view() {
+            if snap.includeTests { keepTests = true }
+            if snap.overlayRevision == engine.overlayRevision && (!needTests || snap.includeTests) {
+                return i
+            }
+        }
+    }
+    let fresh = buildRootSnapshot(mut engine, rootKey.view(), isSingle, keepTests)
+    for i in 0..engine.snapshots.len() {
+        if engine.snapshots.at(i).rootKey.view() == rootKey.view() {
+            let _ = engine.snapshots.replaceAt(i, move fresh)
+            return i
+        }
+    }
+    // Keep bounded LRU of up to 4 package roots in memory.
+    if engine.snapshots.len() >= 4 {
+        let _ = engine.snapshots.removeAt(0)
+    }
+    let idx = engine.snapshots.len()
+    engine.snapshots.push(move fresh)
+    return idx
+}
+
+/// Returns `true` if `filePath` is already loaded in a warm snapshot with identical content,
+/// allowing `didOpen` on unmodified files (e.g. jump-to-definition targets) to avoid re-analysis.
+pub fun isFileUnchangedInWarmSnapshot(engine: LspEngineState, filePath: Text, text: Text) -> Bool {
+    let canon = canonicalPathOrRaw(filePath)
+    let (rootKey, _) = findProjectTargetForFile(canon.view())
+    for i in 0..engine.snapshots.len() {
+        let snap = engine.snapshots.at(i)
+        if snap.rootKey.view() != rootKey.view() || !snap.valid || snap.overlayRevision != engine.overlayRevision {
+            continue
+        }
+        for m in 0..snap.package.modules.len() {
+            let modItem = snap.package.modules.at(m)
+            if canonicalPathOrRaw(modItem.filePath.view()).view() == canon.view() {
+                if modItem.sourceText.len() > 0 && modItem.sourceText.view() == text {
+                    return true
+                }
+                match readToString(canon.view()) {
+                    Ok(disk) => {
+                        if disk.view() == text {
+                            return true
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    return false
+}
+
+pub fun findModuleIndexForFile(snap: LspRootSnapshot, canonFile: Text) -> Option<USize> {
+    for i in 0..snap.package.modules.len() {
+        let m = snap.package.modules.at(i)
+        if m.osExcluded { continue }
+        if canonicalPathOrRaw(m.filePath.view()).view() == canonFile {
+            return Some(i)
+        }
+    }
+    for i in 0..snap.package.modules.len() {
+        let m = snap.package.modules.at(i)
+        if m.osExcluded { continue }
+        if m.displayPath.len() > 0 && canonFile.endsWith(m.displayPath.view()) {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+/// Maps a monomorphized function/method instance back to its generic template `HirFnId`
+/// so IDE Go-to-Definition, Hover, and Find References always target the canonical declaration.
+fun canonicalBaseFnId(snap: LspRootSnapshot, fnId: HirFnId) -> HirFnId {
+    if fnId == noHirFn || (fnId as USize) >= snap.state.fnMetas.len() {
+        return fnId
+    }
+    let meta = snap.state.fnMetas.at(fnId as USize)
+    if meta.baseDefId.len() == 0 || meta.instanceId.view() == meta.defId.view() {
+        return fnId
+    }
+    let targetBase = meta.baseDefId.view()
+    for fi in 0..snap.state.fnMetas.len() {
+        let cand = snap.state.fnMetas.at(fi)
+        if cand.defId.view() == targetBase &&
+            (cand.instanceId.len() == 0 || cand.instanceId.view() == cand.defId.view()) {
+            return cand.fnId
+        }
+    }
+    return fnId
+}
+
+fun buildFunctionTarget(snap: LspRootSnapshot, workspace: Text, rawFnId: HirFnId) -> LspTarget {
+    let fnId = canonicalBaseFnId(snap, rawFnId)
+    if fnId == noHirFn || (fnId as USize) >= snap.state.hir.functionCount() {
+        return emptyTarget()
+    }
+    let func = snap.state.hir.function(fnId)
+    let sig = functionSignatureUsing(snap.state, func, queryGenericNames(snap.state.hir, fnId))
+    var effs = Vec::<String>.withCapacity(4)
+    inferredEffects(func.effects, mut effs)
+    var detail = String.empty()
+    if effs.len() > 0 {
+        detail.push("Effects: `")
+        for i in 0..effs.len() {
+            if i > 0 { detail.push(", ") }
+            detail.push(effs.at(i).view())
+        }
+        detail.pushChar('`')
+    }
+    let defSpan = if (fnId as USize) < snap.state.fnMetas.len() && snap.state.fnMetas.at(fnId as USize).span.begin.line > 0 {
+        snap.state.fnMetas.at(fnId as USize).span
+    } else {
+        func.span
+    }
+    return LspTarget {
+        kind: .Function,
+        fnId: fnId,
+        declId: func.receiverDeclId,
+        memberIndex: 0,
+        localId: noHirLocal,
+        symbolId: func.symbolId,
+        moduleId: func.moduleId,
+        defAbsPath: resolveSpanAbsPath(snap, workspace, defSpan.file),
+        defRange: spanToLspRange(snap, workspace, defSpan),
+        label: String.from(func.qualifiedName.view()),
+        signature: move sig,
+        detail: move detail,
+    }
+}
+
+fun declKindLabel(kind: HirDeclKind) -> Text {
+    match kind {
+        .Struct => return "struct"
+        .Enum => return "enum"
+        .Interface => return "interface"
+        .TypeAlias => return "type"
+        .Const => return "const"
+        .Static => return "static"
+        .Function => return "fun"
+    }
+    return "type"
+}
+
+fun buildDeclTarget(snap: LspRootSnapshot, workspace: Text, declId: HirDeclId) -> LspTarget {
+    if declId == noHirDecl || (declId as USize) >= snap.state.hir.declCount() {
+        return emptyTarget()
+    }
+    let decl = snap.state.hir.decl(declId)
+    var sig = String.from(declKindLabel(decl.kind))
+    sig.pushChar(' ')
+    sig.push(decl.name.view())
+    if decl.genericParams.len() > 0 {
+        sig.pushChar('<')
+        for i in 0..decl.genericParams.len() {
+            if i > 0 { sig.push(", ") }
+            sig.push(decl.genericParams.at(i).name.view())
+        }
+        sig.pushChar('>')
+    }
+    var detail = String.empty()
+    if decl.kind == .Struct && decl.fields.len() > 0 {
+        detail.push("Fields: ")
+        let lim: USize = if decl.fields.len() > 6 { 6 } else { decl.fields.len() }
+        for i in 0..lim {
+            if i > 0 { detail.push(", ") }
+            detail.pushChar('`')
+            detail.push(decl.fields.at(i).name.view())
+            detail.pushChar('`')
+        }
+    } else if decl.kind == .Enum && decl.variants.len() > 0 {
+        detail.push("Variants: ")
+        let lim: USize = if decl.variants.len() > 8 { 8 } else { decl.variants.len() }
+        for i in 0..lim {
+            if i > 0 { detail.push(", ") }
+            detail.pushChar('`')
+            detail.push(decl.variants.at(i).name.view())
+            detail.pushChar('`')
+        }
+    }
+    return LspTarget {
+        kind: .Decl,
+        fnId: decl.fnId,
+        declId: declId,
+        memberIndex: 0,
+        localId: noHirLocal,
+        symbolId: decl.symbolId,
+        moduleId: decl.moduleId,
+        defAbsPath: resolveSpanAbsPath(snap, workspace, decl.span.file),
+        defRange: spanToLspRange(snap, workspace, decl.span),
+        label: String.from(decl.qualifiedName.view()),
+        signature: move sig,
+        detail: move detail,
+    }
+}
+
+fun buildFieldTarget(snap: LspRootSnapshot, workspace: Text, declId: HirDeclId, fieldIdx: USize) -> LspTarget {
+    if declId == noHirDecl || (declId as USize) >= snap.state.hir.declCount() {
+        return emptyTarget()
+    }
+    let decl = snap.state.hir.decl(declId)
+    if fieldIdx >= decl.fields.len() {
+        return buildDeclTarget(snap, workspace, declId)
+    }
+    let fld = decl.fields.at(fieldIdx)
+    var sig = String.from(fld.name.view())
+    sig.push(": ")
+    appendType(mut sig, snap.state, fld.typeId, decl.genericParams)
+    var label = String.from(decl.qualifiedName.view())
+    label.pushChar('.')
+    label.push(fld.name.view())
+    return LspTarget {
+        kind: .Field,
+        fnId: noHirFn,
+        declId: declId,
+        memberIndex: fieldIdx,
+        localId: noHirLocal,
+        symbolId: decl.symbolId,
+        moduleId: decl.moduleId,
+        defAbsPath: resolveSpanAbsPath(snap, workspace, fld.span.file),
+        defRange: spanToLspRange(snap, workspace, fld.span),
+        label: move label,
+        signature: move sig,
+        detail: String.from(decl.qualifiedName.view()),
+    }
+}
+
+fun buildVariantTarget(snap: LspRootSnapshot, workspace: Text, declId: HirDeclId, varIdx: USize) -> LspTarget {
+    if declId == noHirDecl || (declId as USize) >= snap.state.hir.declCount() {
+        return emptyTarget()
+    }
+    let decl = snap.state.hir.decl(declId)
+    if varIdx >= decl.variants.len() {
+        return buildDeclTarget(snap, workspace, declId)
+    }
+    let v = decl.variants.at(varIdx)
+    var sig = String.from(decl.name.view())
+    sig.pushChar('.')
+    sig.push(v.name.view())
+    if v.fields.len() > 0 {
+        sig.pushChar('(')
+        for i in 0..v.fields.len() {
+            if i > 0 { sig.push(", ") }
+            appendType(mut sig, snap.state, v.fields.at(i).typeId, decl.genericParams)
+        }
+        sig.pushChar(')')
+    }
+    var label = String.from(decl.qualifiedName.view())
+    label.pushChar('.')
+    label.push(v.name.view())
+    return LspTarget {
+        kind: .Variant,
+        fnId: noHirFn,
+        declId: declId,
+        memberIndex: varIdx,
+        localId: noHirLocal,
+        symbolId: decl.symbolId,
+        moduleId: decl.moduleId,
+        defAbsPath: resolveSpanAbsPath(snap, workspace, v.span.file),
+        defRange: spanToLspRange(snap, workspace, v.span),
+        label: move label,
+        signature: move sig,
+        detail: String.from(decl.qualifiedName.view()),
+    }
+}
+
+fun buildLocalTarget(snap: LspRootSnapshot, workspace: Text, fnId: HirFnId, localId: HirLocalId) -> LspTarget {
+    if fnId == noHirFn || (fnId as USize) >= snap.state.hir.functionCount() {
+        return emptyTarget()
+    }
+    let func = snap.state.hir.function(fnId)
+    for i in 0..func.locals.len() {
+        let loc = func.locals.at(i)
+        if loc.id == localId {
+            var sig = String.from(if loc.isParam { "param " } else if loc.isMutable { "var " } else { "let " })
+            sig.push(loc.name.view())
+            sig.push(": ")
+            appendType(mut sig, snap.state, loc.typeId, queryGenericNames(snap.state.hir, fnId))
+            return LspTarget {
+                kind: .Local,
+                fnId: fnId,
+                declId: noHirDecl,
+                memberIndex: 0,
+                localId: localId,
+                symbolId: noSymbol,
+                moduleId: func.moduleId,
+                defAbsPath: resolveSpanAbsPath(snap, workspace, loc.span.file),
+                defRange: spanToLspRange(snap, workspace, loc.span),
+                label: String.from(loc.name.view()),
+                signature: move sig,
+                detail: String.from(func.qualifiedName.view()),
+            }
+        }
+    }
+    return emptyTarget()
+}
+
+fun buildSymbolTarget(snap: LspRootSnapshot, workspace: Text, symId: SymbolId) -> LspTarget {
+    if symId == noSymbol || (symId as USize) >= snap.package.symbols.len() {
+        return emptyTarget()
+    }
+    let sym = snap.package.symbols.at(symId as USize)
+    if sym.kind == .Module {
+        if sym.moduleId < snap.package.modules.len() {
+            let m = snap.package.modules.at(sym.moduleId)
+            let zero = LspPos { line0: 0, char0: 0 }
+            return LspTarget {
+                kind: .Module,
+                fnId: noHirFn,
+                declId: noHirDecl,
+                memberIndex: 0,
+                localId: noHirLocal,
+                symbolId: symId,
+                moduleId: sym.moduleId,
+                defAbsPath: canonicalPathOrRaw(m.filePath.view()),
+                defRange: LspRange { start: zero, end: zero },
+                label: String.from(m.modulePath.view()),
+                signature: String.from(m.modulePath.view()),
+                detail: String.from("module"),
+            }
+        }
+        return emptyTarget()
+    }
+    if sym.kind == .Function || sym.kind == .Method {
+        for fi in 0..snap.state.hir.functionCount() {
+            let f = snap.state.hir.function(U32.truncate(fi as U64))
+            if f.symbolId == symId {
+                return buildFunctionTarget(snap, workspace, f.id)
+            }
+        }
+    }
+    for di in 0..snap.state.hir.declCount() {
+        let d = snap.state.hir.decl(U32.truncate(di as U64))
+        if d.symbolId == symId {
+            return buildDeclTarget(snap, workspace, d.id)
+        }
+    }
+    return LspTarget {
+        kind: .Decl,
+        fnId: noHirFn,
+        declId: noHirDecl,
+        memberIndex: 0,
+        localId: noHirLocal,
+        symbolId: symId,
+        moduleId: sym.moduleId,
+        defAbsPath: resolveSpanAbsPath(snap, workspace, sym.span.file),
+        defRange: spanToLspRange(snap, workspace, sym.span),
+        label: String.from(sym.qualifiedName.view()),
+        signature: String.from(sym.qualifiedName.view()),
+        detail: String.empty(),
+    }
+}
+
+fun spanContainsByte(span: Span, fileId: FileId, byteOff: USize) -> Bool {
+    if span.file != fileId { return false }
+    return byteOff >= span.begin.byte && byteOff <= span.end.byte
+}
+
+fun findTightestHirExprInExpr(
+    snap: LspRootSnapshot,
+    fileId: FileId,
+    exprId: HirExprId,
+    byteOff: USize,
+    mut bestExpr: HirExprId,
+    mut bestLen: USize,
+    depth: USize,
+) {
+    if exprId == noHirExpr || (exprId as USize) >= snap.state.hir.exprCount() || depth > 64 {
+        return
+    }
+    let expr = snap.state.hir.expr(exprId)
+    let sp = snap.state.hir.spanOf(expr.spanId)
+    let contains = spanContainsByte(sp, fileId, byteOff)
+    if contains {
+        let spLen = if sp.end.byte >= sp.begin.byte { sp.end.byte - sp.begin.byte } else { 0 }
+        if bestExpr == noHirExpr || spLen < bestLen {
+            bestExpr = exprId
+            bestLen = spLen
+        } else if spLen == bestLen && expr.kind != .Borrow && expr.kind != .Block {
+            bestExpr = exprId
+            bestLen = spLen
+        }
+    }
+    // Descend into children even if parent span is synthetic/empty so inner expressions are never missed.
+    if expr.lhs != noHirExpr {
+        findTightestHirExprInExpr(snap, fileId, expr.lhs, byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+    if expr.rhs != noHirExpr {
+        findTightestHirExprInExpr(snap, fileId, expr.rhs, byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+    if expr.third != noHirExpr {
+        findTightestHirExprInExpr(snap, fileId, expr.third, byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+    let argCount = snap.state.hir.exprArgCount(exprId)
+    for i in 0..argCount {
+        findTightestHirExprInExpr(snap, fileId, snap.state.hir.exprArgAt(exprId, i), byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+    if expr.bodyId != noHirBody {
+        findTightestHirExprInBody(snap, fileId, expr.bodyId, byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+    if expr.elseBodyId != noHirBody {
+        findTightestHirExprInBody(snap, fileId, expr.elseBodyId, byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+    let armCount = snap.state.hir.exprArmCount(exprId)
+    for i in 0..armCount {
+        let arm = snap.state.hir.exprArmAt(exprId, i)
+        if arm.hasGuard && arm.guardExpr != noHirExpr {
+            findTightestHirExprInExpr(snap, fileId, arm.guardExpr, byteOff, mut bestExpr, mut bestLen, depth + 1)
+        }
+        if arm.body != noHirBody {
+            findTightestHirExprInBody(snap, fileId, arm.body, byteOff, mut bestExpr, mut bestLen, depth + 1)
+        }
+    }
+}
+
+fun findTightestHirExprInBody(
+    snap: LspRootSnapshot,
+    fileId: FileId,
+    bodyId: HirBodyId,
+    byteOff: USize,
+    mut bestExpr: HirExprId,
+    mut bestLen: USize,
+    depth: USize,
+) {
+    if bodyId == noHirBody || (bodyId as USize) >= snap.state.hir.bodyCount() || depth > 64 {
+        return
+    }
+    let stmtCount = snap.state.hir.bodyStmtCount(bodyId)
+    for i in 0..stmtCount {
+        let st = snap.state.hir.bodyStmtAt(bodyId, i)
+        if st.expr != noHirExpr {
+            findTightestHirExprInExpr(snap, fileId, st.expr, byteOff, mut bestExpr, mut bestLen, depth + 1)
+        }
+    }
+    let body = snap.state.hir.body(bodyId)
+    if body.hasTail && body.tailExpr != noHirExpr {
+        findTightestHirExprInExpr(snap, fileId, body.tailExpr, byteOff, mut bestExpr, mut bestLen, depth + 1)
+    }
+}
+
+fun resolveTypeDeclId(snap: LspRootSnapshot, typeId: HirTypeId) -> HirDeclId {
+    if typeId == noHirType || (typeId as USize) >= snap.state.hir.typeCount() {
+        return noHirDecl
+    }
+    let ty = snap.state.hir.typeAt(typeId)
+    if ty.declId != noHirDecl {
+        return ty.declId
+    }
+    if ty.innerType != noHirType && ty.innerType != typeId {
+        return resolveTypeDeclId(snap, ty.innerType)
+    }
+    return noHirDecl
+}
+
+fun resolveScopeBindingByName(snap: LspRootSnapshot, modId: ModuleId, name: Text) -> SymbolId {
+    if modId >= snap.package.moduleScopes.len() || name.len() == 0 {
+        return noSymbol
+    }
+    let scope = snap.package.moduleScopes.at(modId)
+    for i in 0..scope.bindings.len() {
+        let b = scope.bindings.at(i)
+        if snap.package.scopeBindingName(b) == name {
+            return b.symbolId
+        }
+    }
+    return noSymbol
+}
+
+fun resolveQualifiedPathToTarget(snap: LspRootSnapshot, workspace: Text, qualified: Text) -> LspTarget {
+    if qualified.len() == 0 {
+        return emptyTarget()
+    }
+    // Exact symbol match (function, struct, enum, const, static, type alias, module).
+    for i in 0..snap.package.symbols.len() {
+        let sym = snap.package.symbols.at(i)
+        if sym.qualifiedName.view() == qualified {
+            return buildSymbolTarget(snap, workspace, sym.id)
+        }
+    }
+    // Exact module path match.
+    for i in 0..snap.package.modules.len() {
+        let m = snap.package.modules.at(i)
+        if m.modulePath.view() == qualified {
+            let zero = LspPos { line0: 0, char0: 0 }
+            return LspTarget {
+                kind: .Module,
+                fnId: noHirFn,
+                declId: noHirDecl,
+                memberIndex: 0,
+                localId: noHirLocal,
+                symbolId: noSymbol,
+                moduleId: m.id,
+                defAbsPath: canonicalPathOrRaw(m.filePath.view()),
+                defRange: LspRange { start: zero, end: zero },
+                label: String.from(m.modulePath.view()),
+                signature: String.from(m.modulePath.view()),
+                detail: String.from("module"),
+            }
+        }
+    }
+    return emptyTarget()
+}
+
+/// Checks if cursor lies inside a `use ...` import statement (single-line or multi-line `{ ... }`).
+fun resolveUseImportAtCursor(
+    snap: LspRootSnapshot,
+    workspace: Text,
+    modId: ModuleId,
+    docText: Text,
+    byteOff: USize,
+    ident: Text,
+    identStart: USize,
+    identEnd: USize,
+) -> LspTarget {
+    if ident.len() == 0 {
+        return emptyTarget()
+    }
+    // Scan backwards from identStart (bounded 512 bytes) to find if we are inside a `use ...` declaration.
+    let scanFloor: USize = if identStart > 512 { identStart - 512 } else { 0 }
+    var useStart: Option<USize> = None
+    var pos = identStart
+    while pos > scanFloor {
+        pos -= 1
+        let b = docText.byteAt(pos)
+        if b == b'}' {
+            break
+        }
+        if b == b'\n' {
+            let lineRest = docText.dropFirst(pos + 1).trimStart()
+            if lineRest.startsWith("use ") {
+                useStart = Some(pos + 1)
+                break
+            }
+            // If we hit a top-level keyword or blank line without `{`, stop scanning.
+            if lineRest.len() == 0 || lineRest.startsWith("pub ") || lineRest.startsWith("fun ") ||
+                lineRest.startsWith("struct ") || lineRest.startsWith("enum ") || lineRest.startsWith("impl ") {
+                break
+            }
+        }
+    }
+    if useStart.isNone() && scanFloor == 0 {
+        let head = docText.trimStart()
+        if head.startsWith("use ") {
+            useStart = Some(0)
+        }
+    }
+    let startPos = match useStart {
+        Some(s) => s
+        None => return emptyTarget(),
+    }
+    let sliceBefore = docText.slice(startPos, identEnd)
+    let trimmed = sliceBefore.trimStart()
+    if !trimmed.startsWith("use ") {
+        return emptyTarget()
+    }
+    let afterUse = trimmed.dropFirst(4).trimStart()
+
+    // Case 1: Inside a grouped import `use a.b.c.{foo, bar}` -> check if there is `{` before cursor.
+    var bracePos: Option<USize> = None
+    for i in 0..afterUse.len() {
+        if afterUse.byteAt(i) == b'{' {
+            bracePos = Some(i)
+            break
+        }
+    }
+    match bracePos {
+        Some(bp) => {
+            // Cursor is inside `{ ... }`: `prefix` is everything before `.{`
+            var prefixEnd = bp
+            while prefixEnd > 0 && (afterUse.byteAt(prefixEnd - 1) == b'.' || afterUse.byteAt(prefixEnd - 1) == b' ') {
+                prefixEnd -= 1
+            }
+            let modPrefix = afterUse.slice(0, prefixEnd).trim()
+            var full = String.from(modPrefix)
+            full.pushChar('.')
+            full.push(ident)
+            let byFull = resolveQualifiedPathToTarget(snap, workspace, full.view())
+            if byFull.kind != .None {
+                return move byFull
+            }
+            // Fallback: resolve imported local name via moduleScope (handles dependency key aliases!).
+            let symId = resolveScopeBindingByName(snap, modId, ident)
+            if symId != noSymbol {
+                return buildSymbolTarget(snap, workspace, symId)
+            }
+            return emptyTarget()
+        }
+        None => {
+            // Cursor is on a dotted path segment `use a.b.c.sym`
+            var clean = String.withCapacity(afterUse.len())
+            for i in 0..afterUse.len() {
+                let b = afterUse.byteAt(i)
+                if isIdentByte(b) || b == b'.' {
+                    clean.push(afterUse.slice(i, i + 1))
+                }
+            }
+            let byClean = resolveQualifiedPathToTarget(snap, workspace, clean.view())
+            if byClean.kind != .None {
+                return move byClean
+            }
+            // Fallback: if cursor is on the final imported identifier, check moduleScope.
+            let symId = resolveScopeBindingByName(snap, modId, ident)
+            if symId != noSymbol {
+                return buildSymbolTarget(snap, workspace, symId)
+            }
+            return emptyTarget()
+        }
+    }
+}
+
+/// Resolves the exact semantic target under `(line0, char0)` in `canonFile`.
+pub fun resolveCursorTarget(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    canonFile: Text,
+    docText: Text,
+    line0: U64,
+    char0: U64,
+) -> LspTarget {
+    if !snap.valid {
+        return emptyTarget()
+    }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return emptyTarget(),
+    }
+    let modItem = snap.package.modules.at(modIdx)
+    let fileId = modItem.fileId
+    let modId = modItem.id
+    let byteOff = lineCol0ToByteOffset(docText, line0, char0)
+    let (ident, identStart, identEnd) = extractIdentAtByte(docText, byteOff)
+
+    // 1. `use` import statements (single-line and multi-line grouped imports).
+    let useTarget = resolveUseImportAtCursor(snap, workspace, modId, docText, byteOff, ident.view(), identStart, identEnd)
+    if useTarget.kind != .None {
+        return move useTarget
+    }
+
+    // 2. Declaration headers (functions, methods, structs, enums, fields, variants, params).
+    if ident.len() > 0 {
+        for fi in 0..snap.state.fnMetas.len() {
+            let meta = snap.state.fnMetas.at(fi)
+            if meta.span.file != fileId { continue }
+            let headerEnd = if meta.bodyStartByte > meta.span.begin.byte { meta.bodyStartByte } else { meta.span.end.byte }
+            if byteOff >= meta.span.begin.byte && byteOff <= headerEnd && ident.view() == meta.name.view() {
+                return buildFunctionTarget(snap, workspace, meta.fnId)
+            }
+            if byteOff >= meta.span.begin.byte && byteOff <= headerEnd && (meta.fnId as USize) < snap.state.hir.functionCount() {
+                let f = snap.state.hir.function(meta.fnId)
+                for pi in 0..f.params.len() {
+                    let p = f.params.at(pi)
+                    if spanContainsByte(p.span, fileId, byteOff) && ident.view() == p.name.view() {
+                        return buildLocalTarget(snap, workspace, f.id, p.localId)
+                    }
+                }
+            }
+        }
+        for di in 0..snap.state.hir.declCount() {
+            let decl = snap.state.hir.decl(U32.truncate(di as U64))
+            if decl.span.file != fileId { continue }
+            if decl.span.begin.line > 0 && decZeroUsize(decl.span.begin.line) == line0 && ident.view() == decl.name.view() {
+                return buildDeclTarget(snap, workspace, decl.id)
+            }
+            for fi in 0..decl.fields.len() {
+                let fld = decl.fields.at(fi)
+                if spanContainsByte(fld.span, fileId, byteOff) && ident.view() == fld.name.view() {
+                    return buildFieldTarget(snap, workspace, decl.id, fi)
+                }
+            }
+            for vi in 0..decl.variants.len() {
+                let v = decl.variants.at(vi)
+                if spanContainsByte(v.span, fileId, byteOff) && ident.view() == v.name.view() {
+                    return buildVariantTarget(snap, workspace, decl.id, vi)
+                }
+            }
+        }
+    }
+
+    // 3. Inside a function / method / example body: lazily materialize ONLY this function's HIR body!
+    var enclosingFn: HirFnId = noHirFn
+    var enclosingLen: USize = 0
+    for fi in 0..snap.state.fnMetas.len() {
+        let meta = snap.state.fnMetas.at(fi)
+        if meta.span.file != fileId { continue }
+        let endB = if meta.bodyEndByte > meta.span.end.byte { meta.bodyEndByte } else { meta.span.end.byte }
+        if byteOff >= meta.span.begin.byte && byteOff <= endB {
+            let spanLen = endB - meta.span.begin.byte
+            if enclosingFn == noHirFn || spanLen < enclosingLen {
+                enclosingFn = meta.fnId
+                enclosingLen = spanLen
+            }
+        }
+    }
+
+    if enclosingFn != noHirFn && (enclosingFn as USize) < snap.state.hir.functionCount() {
+        // Note: query-reused functions have an empty placeholder body (`bodyId != noHirBody`),
+        // so always call `materializePendingBodyByFnId` (O(1) no-op when already lowered).
+        if snap.state.hir.function(enclosingFn).hasBody {
+            let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, enclosingFn)
+        }
+        let func = snap.state.hir.function(enclosingFn)
+        // Check local variable declaration sites first.
+        if ident.len() > 0 {
+            for li in 0..func.locals.len() {
+                let loc = func.locals.at(li)
+                if spanContainsByte(loc.span, fileId, byteOff) && ident.view() == loc.name.view() {
+                    return buildLocalTarget(snap, workspace, enclosingFn, loc.id)
+                }
+            }
+        }
+        if func.bodyId != noHirBody {
+            var bestExpr = noHirExpr
+            var bestLen: USize = 0
+            findTightestHirExprInBody(snap, fileId, func.bodyId, byteOff, mut bestExpr, mut bestLen, 0)
+            if bestExpr != noHirExpr {
+                let expr = snap.state.hir.expr(bestExpr)
+                match expr.kind {
+                    .Local => {
+                        return buildLocalTarget(snap, workspace, enclosingFn, expr.localId)
+                    }
+                    .FuncRef => {
+                        if expr.fnId != noHirFn {
+                            return buildFunctionTarget(snap, workspace, expr.fnId)
+                        }
+                    }
+                    .Call => {
+                        if expr.fnId != noHirFn && (expr.fnId as USize) < snap.state.hir.functionCount() {
+                            let baseId = canonicalBaseFnId(snap, expr.fnId)
+                            let callee = snap.state.hir.function(baseId)
+                            // If cursor is on the type prefix in `String.from(...)` (`ident != callee.name`),
+                            // let step 4 resolve the type name instead of jumping to `from`!
+                            if ident.len() == 0 || ident.view() == callee.name.view() {
+                                return buildFunctionTarget(snap, workspace, baseId)
+                            }
+                        }
+                    }
+                    .Field => {
+                        if expr.lhs != noHirExpr && (expr.lhs as USize) < snap.state.hir.exprCount() {
+                            let recvType = snap.state.hir.expr(expr.lhs).typeId
+                            let declId = resolveTypeDeclId(snap, recvType)
+                            if declId != noHirDecl {
+                                return buildFieldTarget(snap, workspace, declId, expr.indexValue as USize)
+                            }
+                        }
+                    }
+                    .StructInit => {
+                        if expr.declId != noHirDecl && (expr.declId as USize) < snap.state.hir.declCount() {
+                            let decl = snap.state.hir.decl(expr.declId)
+                            if ident.len() > 0 && ident.view() != decl.name.view() {
+                                for fi in 0..decl.fields.len() {
+                                    if decl.fields.at(fi).name.view() == ident.view() {
+                                        return buildFieldTarget(snap, workspace, expr.declId, fi)
+                                    }
+                                }
+                            }
+                            return buildDeclTarget(snap, workspace, expr.declId)
+                        }
+                    }
+                    .EnumInit => {
+                        if expr.declId != noHirDecl && (expr.declId as USize) < snap.state.hir.declCount() {
+                            let decl = snap.state.hir.decl(expr.declId)
+                            if ident.view() == decl.name.view() {
+                                return buildDeclTarget(snap, workspace, expr.declId)
+                            }
+                            return buildVariantTarget(snap, workspace, expr.declId, expr.indexValue as USize)
+                        }
+                    }
+                    .GlobalConst | .StaticRef => {
+                        if expr.declId != noHirDecl {
+                            return buildDeclTarget(snap, workspace, expr.declId)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 4. Module scope / type annotations / qualified member fallback (`Type.variant`, `mod.sym`, `CliOptions`).
+    if ident.len() > 0 {
+        // Check if preceded by `.` (`Prefix.ident`)
+        if identStart > 1 && docText.byteAt(identStart - 1) == b'.' {
+            let (prefixIdent, _, _) = extractIdentAtByte(docText, identStart - 2)
+            if prefixIdent.len() > 0 {
+                let prefixSym = resolveScopeBindingByName(snap, modId, prefixIdent.view())
+                if prefixSym != noSymbol && (prefixSym as USize) < snap.package.symbols.len() {
+                    let ps = snap.package.symbols.at(prefixSym as USize)
+                    var full = String.from(ps.qualifiedName.view())
+                    full.pushChar('.')
+                    full.push(ident.view())
+                    let memberTarget = resolveQualifiedPathToTarget(snap, workspace, full.view())
+                    if memberTarget.kind != .None {
+                        return move memberTarget
+                    }
+                    // Check enum variant on prefix decl
+                    for di in 0..snap.state.hir.declCount() {
+                        let d = snap.state.hir.decl(U32.truncate(di as U64))
+                        if d.symbolId == prefixSym {
+                            for vi in 0..d.variants.len() {
+                                if d.variants.at(vi).name.view() == ident.view() {
+                                    return buildVariantTarget(snap, workspace, d.id, vi)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let symId = resolveScopeBindingByName(snap, modId, ident.view())
+        if symId != noSymbol {
+            return buildSymbolTarget(snap, workspace, symId)
+        }
+        // Local module private declarations fallback.
+        for fi in 0..snap.state.hir.functionCount() {
+            let f = snap.state.hir.function(U32.truncate(fi as U64))
+            if f.moduleId == modId && f.name.view() == ident.view() {
+                return buildFunctionTarget(snap, workspace, f.id)
+            }
+        }
+        for di in 0..snap.state.hir.declCount() {
+            let d = snap.state.hir.decl(U32.truncate(di as U64))
+            if d.moduleId == modId && d.name.view() == ident.view() {
+                return buildDeclTarget(snap, workspace, d.id)
+            }
+        }
+    }
+    return emptyTarget()
+}
+
+fun pushUniqueLocation(mut out: Vec<LspLocation>, move loc: LspLocation) {
+    if loc.absPath.len() == 0 { return }
+    for i in 0..out.len() {
+        let e = out.at(i)
+        if e.absPath.view() == loc.absPath.view() &&
+            e.range.start.line0 == loc.range.start.line0 &&
+            e.range.start.char0 == loc.range.start.char0 {
+            return
+        }
+    }
+    out.push(move loc)
+}
+
+fun sortLocations(mut locs: Vec<LspLocation>) {
+    var i: USize = 1
+    while i < locs.len() {
+        var j = i
+        while j > 0 {
+            let a = locs.at(j - 1)
+            let b = locs.at(j)
+            var gt = false
+            let c = a.absPath.view().cmp(b.absPath.view())
+            if c == Ordering.Greater {
+                gt = true
+            } else if c == Ordering.Equal {
+                if a.range.start.line0 > b.range.start.line0 {
+                    gt = true
+                } else if a.range.start.line0 == b.range.start.line0 && a.range.start.char0 > b.range.start.char0 {
+                    gt = true
+                }
+            }
+            if !gt { break }
+            locs.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun collectLocalRefsInExpr(
+    snap: LspRootSnapshot,
+    workspace: Text,
+    exprId: HirExprId,
+    targetLocalId: HirLocalId,
+    mut out: Vec<LspLocation>,
+    depth: USize,
+) {
+    if exprId == noHirExpr || (exprId as USize) >= snap.state.hir.exprCount() || depth > 64 {
+        return
+    }
+    let expr = snap.state.hir.expr(exprId)
+    if expr.kind == .Local && expr.localId == targetLocalId {
+        let sp = snap.state.hir.spanOf(expr.spanId)
+        pushUniqueLocation(mut out, LspLocation {
+            absPath: resolveSpanAbsPath(snap, workspace, sp.file),
+            range: spanToLspRange(snap, workspace, sp),
+        })
+    }
+    if expr.lhs != noHirExpr {
+        collectLocalRefsInExpr(snap, workspace, expr.lhs, targetLocalId, mut out, depth + 1)
+    }
+    if expr.rhs != noHirExpr {
+        collectLocalRefsInExpr(snap, workspace, expr.rhs, targetLocalId, mut out, depth + 1)
+    }
+    if expr.third != noHirExpr {
+        collectLocalRefsInExpr(snap, workspace, expr.third, targetLocalId, mut out, depth + 1)
+    }
+    let argCount = snap.state.hir.exprArgCount(exprId)
+    for i in 0..argCount {
+        collectLocalRefsInExpr(snap, workspace, snap.state.hir.exprArgAt(exprId, i), targetLocalId, mut out, depth + 1)
+    }
+    if expr.bodyId != noHirBody {
+        collectLocalRefsInBody(snap, workspace, expr.bodyId, targetLocalId, mut out, depth + 1)
+    }
+    if expr.elseBodyId != noHirBody {
+        collectLocalRefsInBody(snap, workspace, expr.elseBodyId, targetLocalId, mut out, depth + 1)
+    }
+    let armCount = snap.state.hir.exprArmCount(exprId)
+    for i in 0..armCount {
+        let arm = snap.state.hir.exprArmAt(exprId, i)
+        if arm.hasGuard && arm.guardExpr != noHirExpr {
+            collectLocalRefsInExpr(snap, workspace, arm.guardExpr, targetLocalId, mut out, depth + 1)
+        }
+        if arm.body != noHirBody {
+            collectLocalRefsInBody(snap, workspace, arm.body, targetLocalId, mut out, depth + 1)
+        }
+    }
+}
+
+fun collectLocalRefsInBody(
+    snap: LspRootSnapshot,
+    workspace: Text,
+    bodyId: HirBodyId,
+    targetLocalId: HirLocalId,
+    mut out: Vec<LspLocation>,
+    depth: USize,
+) {
+    if bodyId == noHirBody || (bodyId as USize) >= snap.state.hir.bodyCount() || depth > 64 {
+        return
+    }
+    let stmtCount = snap.state.hir.bodyStmtCount(bodyId)
+    for i in 0..stmtCount {
+        let st = snap.state.hir.bodyStmtAt(bodyId, i)
+        if st.expr != noHirExpr {
+            collectLocalRefsInExpr(snap, workspace, st.expr, targetLocalId, mut out, depth + 1)
+        }
+    }
+    let body = snap.state.hir.body(bodyId)
+    if body.hasTail && body.tailExpr != noHirExpr {
+        collectLocalRefsInExpr(snap, workspace, body.tailExpr, targetLocalId, mut out, depth + 1)
+    }
+}
+
+fun findIdentOccurrencesInText(
+    absPath: Text,
+    text: Text,
+    needle: Text,
+    mut out: Vec<LspLocation>,
+) {
+    if needle.len() == 0 || text.len() < needle.len() {
+        return
+    }
+    var line0: U64 = 0
+    var col0: U64 = 0
+    var i: USize = 0
+    let nLen = needle.len()
+    let tLen = text.len()
+    while i < tLen {
+        let b = text.byteAt(i)
+        if b == b'\n' {
+            line0 += 1
+            col0 = 0
+            i += 1
+            continue
+        }
+        // Skip line comments `// ...`
+        if b == b'/' && i + 1 < tLen && text.byteAt(i + 1) == b'/' {
+            while i < tLen && text.byteAt(i) != b'\n' {
+                i += 1
+            }
+            continue
+        }
+        if i + nLen <= tLen && text.slice(i, i + nLen) == needle {
+            let leftOk = i == 0 || !isIdentByte(text.byteAt(i - 1))
+            let rightOk = i + nLen == tLen || !isIdentByte(text.byteAt(i + nLen))
+            if leftOk && rightOk {
+                pushUniqueLocation(mut out, LspLocation {
+                    absPath: String.from(absPath),
+                    range: LspRange {
+                        start: LspPos { line0: line0, char0: col0 },
+                        end: LspPos { line0: line0, char0: col0 + (nLen as U64) },
+                    },
+                })
+            }
+        }
+        col0 += 1
+        i += 1
+    }
+}
+
+/// Finds all accurate references across the package for the resolved cursor target.
+pub fun findReferencesForTarget(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    target: LspTarget,
+    includeDeclaration: Bool,
+) -> Vec<LspLocation> {
+    var out = Vec::<LspLocation>.withCapacity(16)
+    if !snap.valid || target.kind == .None {
+        return move out
+    }
+    if includeDeclaration && target.defAbsPath.len() > 0 {
+        pushUniqueLocation(mut out, LspLocation {
+            absPath: String.from(target.defAbsPath.view()),
+            range: target.defRange,
+        })
+    }
+
+    match target.kind {
+        .Function => {
+            let targetFnId = target.fnId
+            var targetDefId = String.empty()
+            var targetBaseDefId = String.empty()
+            var targetSymId = target.symbolId
+            if targetFnId != noHirFn && (targetFnId as USize) < snap.state.fnMetas.len() {
+                let tm = snap.state.fnMetas.at(targetFnId as USize)
+                targetDefId = String.from(tm.defId.view())
+                targetBaseDefId = String.from(tm.baseDefId.view())
+                if targetSymId == noSymbol { targetSymId = tm.symbolId }
+            }
+            // Pass 1: find all non-builtin caller functions that reference this function.
+            var matchedCallers = Vec::<HirFnId>.withCapacity(16)
+            for fi in 0..snap.state.fnMetas.len() {
+                let callerMeta = snap.state.fnMetas.at(fi)
+                if callerMeta.moduleId >= snap.package.modules.len() { continue }
+                let modItem = snap.package.modules.at(callerMeta.moduleId)
+                if modItem.builtin || modItem.osExcluded { continue }
+                var callsTarget = false
+                for ci in 0..callerMeta.calls.len() {
+                    let calleeId = callerMeta.calls.at(ci)
+                    var hit = calleeId == targetFnId
+                    if !hit && (calleeId as USize) < snap.state.fnMetas.len() {
+                        let cm = snap.state.fnMetas.at(calleeId as USize)
+                        if targetSymId != noSymbol && cm.symbolId == targetSymId {
+                            hit = true
+                        } else if targetBaseDefId.len() > 0 &&
+                            (cm.baseDefId.view() == targetBaseDefId.view() || cm.defId.view() == targetBaseDefId.view()) {
+                            hit = true
+                        } else if targetDefId.len() > 0 &&
+                            (cm.baseDefId.view() == targetDefId.view() || cm.defId.view() == targetDefId.view()) {
+                            hit = true
+                        }
+                    }
+                    if hit {
+                        callsTarget = true
+                        break
+                    }
+                }
+                if callsTarget {
+                    matchedCallers.push(callerMeta.fnId)
+                }
+            }
+            // Pass 2: lazily materialize only matched query-reused callers that lack exact `callSpans`,
+            // then emit every exact call-site span!
+            for mi in 0..matchedCallers.len() {
+                let callerFnId = matchedCallers.at(mi)
+                if (callerFnId as USize) >= snap.state.fnMetas.len() { continue }
+                let needMat = snap.state.fnMetas.at(callerFnId as USize).callSpans.len() <
+                    snap.state.fnMetas.at(callerFnId as USize).calls.len()
+                if needMat && (callerFnId as USize) < snap.state.hir.functionCount() &&
+                    snap.state.hir.function(callerFnId).hasBody {
+                    let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, callerFnId)
+                }
+                let callerMeta = snap.state.fnMetas.at(callerFnId as USize)
+                for ci in 0..callerMeta.calls.len() {
+                    let calleeId = callerMeta.calls.at(ci)
+                    var hit = calleeId == targetFnId
+                    if !hit && (calleeId as USize) < snap.state.fnMetas.len() {
+                        let cm = snap.state.fnMetas.at(calleeId as USize)
+                        if targetSymId != noSymbol && cm.symbolId == targetSymId {
+                            hit = true
+                        } else if targetBaseDefId.len() > 0 &&
+                            (cm.baseDefId.view() == targetBaseDefId.view() || cm.defId.view() == targetBaseDefId.view()) {
+                            hit = true
+                        } else if targetDefId.len() > 0 &&
+                            (cm.baseDefId.view() == targetDefId.view() || cm.defId.view() == targetDefId.view()) {
+                            hit = true
+                        }
+                    }
+                    if !hit { continue }
+                    let sp = if ci < callerMeta.callSpans.len() {
+                        callerMeta.callSpans.at(ci)
+                    } else {
+                        callerMeta.span
+                    }
+                    pushUniqueLocation(mut out, LspLocation {
+                        absPath: resolveSpanAbsPath(snap, workspace, sp.file),
+                        range: spanToLspRange(snap, workspace, sp),
+                    })
+                }
+            }
+        }
+        .Local => {
+            if target.fnId != noHirFn && (target.fnId as USize) < snap.state.hir.functionCount() {
+                if snap.state.hir.function(target.fnId).hasBody {
+                    let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, target.fnId)
+                }
+                let bid = snap.state.hir.function(target.fnId).bodyId
+                if bid != noHirBody {
+                    collectLocalRefsInBody(snap, workspace, bid, target.localId, mut out, 0)
+                }
+            }
+        }
+        .Decl | .Field | .Variant => {
+            var shortName = String.empty()
+            if target.declId != noHirDecl && (target.declId as USize) < snap.state.hir.declCount() {
+                let d = snap.state.hir.decl(target.declId)
+                if target.kind == .Field && target.memberIndex < d.fields.len() {
+                    shortName = String.from(d.fields.at(target.memberIndex).name.view())
+                } else if target.kind == .Variant && target.memberIndex < d.variants.len() {
+                    shortName = String.from(d.variants.at(target.memberIndex).name.view())
+                } else {
+                    shortName = String.from(d.name.view())
+                }
+            }
+            if shortName.len() > 0 {
+                for mi in 0..snap.package.modules.len() {
+                    let modItem = snap.package.modules.at(mi)
+                    if modItem.builtin || modItem.osExcluded { continue }
+                    // For non-field decls, filter to modules where the symbol is actually in scope (or declaring module).
+                    if target.kind == .Decl && target.symbolId != noSymbol && modItem.id != target.moduleId {
+                        if resolveScopeBindingByName(snap, modItem.id, shortName.view()) != target.symbolId {
+                            continue
+                        }
+                    }
+                    let abs = canonicalPathOrRaw(modItem.filePath.view())
+                    let src = if modItem.sourceText.len() > 0 {
+                        String.from(modItem.sourceText.view())
+                    } else {
+                        match readToString(abs.view()) {
+                            Ok(s) => move s
+                            Err(_) => String.empty()
+                        }
+                    }
+                    findIdentOccurrencesInText(abs.view(), src.view(), shortName.view(), mut out)
+                }
+            }
+        }
+        _ => {}
+    }
+
+    sortLocations(mut out)
+    return move out
+}
+
+pub fun formatHoverMarkdown(target: LspTarget) -> String {
+    if target.kind == .None {
+        return String.empty()
+    }
+    var md = String.withCapacity(256)
+    md.push("```zeno\n")
+    md.push(if target.signature.len() > 0 { target.signature.view() } else { target.label.view() })
+    md.push("\n```")
+    if target.label.len() > 0 && target.label.view() != target.signature.view() {
+        md.push("\n\n`")
+        md.push(target.label.view())
+        md.pushChar('`')
+    }
+    if target.detail.len() > 0 {
+        md.push("\n\n")
+        md.push(target.detail.view())
+    }
+    return move md
+}
+
+pub fun collectDocumentSymbols(snap: LspRootSnapshot, workspace: Text, canonFile: Text) -> Vec<LspSymbolInfo> {
+    var out = Vec::<LspSymbolInfo>.withCapacity(16)
+    if !snap.valid { return move out }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return move out,
+    }
+    let fileId = snap.package.modules.at(modIdx).fileId
+    let modId = snap.package.modules.at(modIdx).id
+    for di in 0..snap.state.hir.declCount() {
+        let d = snap.state.hir.decl(U32.truncate(di as U64))
+        if d.moduleId != modId || d.span.file != fileId { continue }
+        if d.kind == .Function { continue }
+        let kindNum: U64 = match d.kind {
+            .Struct => 23
+            .Enum => 10
+            .Interface => 11
+            .Const | .Static => 14
+            _ => 5
+        }
+        let r = spanToLspRange(snap, workspace, d.span)
+        out.push(LspSymbolInfo {
+            name: String.from(d.name.view()),
+            detail: String.from(declKindLabel(d.kind)),
+            kind: kindNum,
+            range: r,
+            selectionRange: r,
+        })
+    }
+    for fi in 0..snap.state.hir.functionCount() {
+        let f = snap.state.hir.function(U32.truncate(fi as U64))
+        if f.moduleId != modId || f.span.file != fileId { continue }
+        if f.name.view().startsWith("__closure_") { continue }
+        let r = spanToLspRange(snap, workspace, f.span)
+        let sig = functionSignatureUsing(snap.state, f, queryGenericNames(snap.state.hir, f.id))
+        out.push(LspSymbolInfo {
+            name: String.from(f.name.view()),
+            detail: move sig,
+            kind: if f.isMethod { 6 } else { 12 },
+            range: r,
+            selectionRange: r,
+        })
+    }
+    return move out
+}
+
+pub fun collectInlayHints(snap: LspRootSnapshot, workspace: Text, canonFile: Text, docText: Text) -> Vec<LspInlayInfo> {
+    var out = Vec::<LspInlayInfo>.withCapacity(8)
+    if !snap.valid { return move out }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return move out,
+    }
+    let fileId = snap.package.modules.at(modIdx).fileId
+    let modId = snap.package.modules.at(modIdx).id
+    for fi in 0..snap.state.hir.functionCount() {
+        let f = snap.state.hir.function(U32.truncate(fi as U64))
+        if f.moduleId != modId || f.span.file != fileId || f.isExample { continue }
+        if f.name.view().startsWith("__closure_") { continue }
+        var effs = Vec::<String>.withCapacity(4)
+        inferredEffects(f.effects, mut effs)
+        if effs.len() == 0 { continue }
+        var label = String.from("@May(")
+        for i in 0..effs.len() {
+            if i > 0 { label.push(", ") }
+            label.push(effs.at(i).view())
+        }
+        label.pushChar(')')
+        let r = spanToLspRange(snap, workspace, f.span)
+        let lineLen = lineTextAt0(docText, r.start.line0).len() as U64
+        out.push(LspInlayInfo {
+            line0: r.start.line0,
+            char0: lineLen,
+            label: move label,
+        })
+    }
+    return move out
+}
+
+pub fun collectCodeLenses(snap: LspRootSnapshot, workspace: Text, canonFile: Text, docText: Text) -> Vec<LspCodeLensInfo> {
+    var out = Vec::<LspCodeLensInfo>.withCapacity(8)
+    // Emit runnable lenses for `example <name>` blocks directly from document lines.
+    var lineNum: U64 = 0
+    var start: USize = 0
+    let len = docText.len()
+    var pos: USize = 0
+    while pos <= len {
+        if pos == len || docText.byteAt(pos) == b'\n' {
+            let line = docText.slice(start, pos).trim()
+            if line.startsWith("example ") {
+                let rest = line.dropFirst(8).trim()
+                var endName: USize = 0
+                while endName < rest.len() && isIdentByte(rest.byteAt(endName)) {
+                    endName += 1
+                }
+                if endName > 0 {
+                    out.push(LspCodeLensInfo {
+                        line0: lineNum,
+                        endChar0: endName as U64,
+                        title: String.from("Run example"),
+                        command: String.from("zeno.runExample"),
+                        arg1: String.from(canonFile),
+                        arg2: String.from(rest.slice(0, endName)),
+                    })
+                }
+            }
+            lineNum += 1
+            start = pos + 1
+        }
+        pos += 1
+    }
+    // Emit verify lenses for functions with `requires`/`ensures` clauses.
+    if snap.valid {
+        match findModuleIndexForFile(snap, canonFile) {
+            Some(modIdx) => {
+                let fileId = snap.package.modules.at(modIdx).fileId
+                let modId = snap.package.modules.at(modIdx).id
+                for fi in 0..snap.state.hir.functionCount() {
+                    let f = snap.state.hir.function(U32.truncate(fi as U64))
+                    if f.moduleId != modId || f.span.file != fileId || f.isExample { continue }
+                    var hasContract = false
+                    for ai in 0..f.annotations.len() {
+                        let an = f.annotations.at(ai).name.view()
+                        if an == "Requires" || an == "Ensures" || an == "Pure" || an == "Total" {
+                            hasContract = true
+                            break
+                        }
+                    }
+                    if !hasContract { continue }
+                    let r = spanToLspRange(snap, workspace, f.span)
+                    out.push(LspCodeLensInfo {
+                        line0: r.start.line0,
+                        endChar0: 1,
+                        title: String.from("Verify contracts"),
+                        command: String.from("zeno.verifyFunction"),
+                        arg1: String.from(canonFile),
+                        arg2: String.from(f.qualifiedName.view()),
+                    })
+                }
+            }
+            None => {}
+        }
+    }
+    return move out
+}
+
+fun asciiContainsIgnoreCase(haystack: Text, needle: Text) -> Bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        var matched = true
+        for j in 0..needle.len() {
+            var a = haystack.byteAt(i + j)
+            var b = needle.byteAt(j)
+            if a >= b'A' && a <= b'Z' { a += 32 }
+            if b >= b'A' && b <= b'Z' { b += 32 }
+            if a != b {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    return false
+}
+
+pub fun collectCompletions(
+    mut snap: LspRootSnapshot,
+    workspace: Text,
+    canonFile: Text,
+    docText: Text,
+    line0: U64,
+    char0: U64,
+) -> Vec<LspCompletionItem> {
+    var out = Vec::<LspCompletionItem>.withCapacity(24)
+    if !snap.valid { return move out }
+    let modIdx = match findModuleIndexForFile(snap, canonFile) {
+        Some(idx) => idx
+        None => return move out,
+    }
+    let modId = snap.package.modules.at(modIdx).id
+    let lineText = lineTextAt0(docText, line0)
+    let charIdx: USize = if (char0 as USize) <= lineText.len() { char0 as USize } else { lineText.len() }
+    var prefixStart = charIdx
+    while prefixStart > 0 && isIdentByte(lineText.view().byteAt(prefixStart - 1)) {
+        prefixStart -= 1
+    }
+    let prefix = lineText.view().slice(prefixStart, charIdx)
+    let isDot = prefixStart > 0 && lineText.view().byteAt(prefixStart - 1) == b'.'
+
+    if isDot && prefixStart >= 2 {
+        let recvTarget = resolveCursorTarget(mut snap, workspace, canonFile, docText, line0, (prefixStart - 2) as U64)
+        var recvDeclId = noHirDecl
+        if recvTarget.kind == .Local && recvTarget.fnId != noHirFn && (recvTarget.fnId as USize) < snap.state.hir.functionCount() {
+            let func = snap.state.hir.function(recvTarget.fnId)
+            for li in 0..func.locals.len() {
+                if func.locals.at(li).id == recvTarget.localId {
+                    recvDeclId = resolveTypeDeclId(snap, func.locals.at(li).typeId)
+                    break
+                }
+            }
+        } else if recvTarget.kind == .Decl {
+            recvDeclId = recvTarget.declId
+        }
+        if recvDeclId != noHirDecl && (recvDeclId as USize) < snap.state.hir.declCount() {
+            let decl = snap.state.hir.decl(recvDeclId)
+            for fi in 0..decl.fields.len() {
+                let fld = decl.fields.at(fi)
+                if !asciiContainsIgnoreCase(fld.name.view(), prefix) { continue }
+                var ft = String.empty()
+                appendType(mut ft, snap.state, fld.typeId, decl.genericParams)
+                out.push(LspCompletionItem {
+                    label: String.from(fld.name.view()),
+                    kind: 5,
+                    detail: move ft,
+                    autoImport: String.empty(),
+                })
+            }
+            for mi in 0..snap.state.methods.len() {
+                let m = snap.state.methods.at(mi)
+                if m.ownerDecl != recvDeclId { continue }
+                if !asciiContainsIgnoreCase(m.name.view(), prefix) { continue }
+                var sig = String.empty()
+                if (m.fnId as USize) < snap.state.hir.functionCount() {
+                    let mf = snap.state.hir.function(m.fnId)
+                    sig = functionSignatureUsing(snap.state, mf, queryGenericNames(snap.state.hir, m.fnId))
+                }
+                out.push(LspCompletionItem {
+                    label: String.from(m.name.view()),
+                    kind: 2,
+                    detail: move sig,
+                    autoImport: String.empty(),
+                })
+                if out.len() >= 50 { return move out }
+            }
+        }
+        return move out
+    }
+
+    // Top-level completion: in-scope bindings first, then public package symbols with auto-import!
+    if modId < snap.package.moduleScopes.len() {
+        let scope = snap.package.moduleScopes.at(modId)
+        for i in 0..scope.bindings.len() {
+            let b = scope.bindings.at(i)
+            let name = snap.package.scopeBindingName(b)
+            if !asciiContainsIgnoreCase(name, prefix) { continue }
+            var kindNum: U64 = 6
+            var detail = String.empty()
+            if b.symbolId != noSymbol && (b.symbolId as USize) < snap.package.symbols.len() {
+                let sym = snap.package.symbols.at(b.symbolId as USize)
+                detail = String.from(sym.qualifiedName.view())
+                kindNum = match sym.kind {
+                    .Function => 3
+                    .Method => 2
+                    .Record => 22
+                    .Enum => 13
+                    .Interface => 8
+                    .Constant | .Static => 21
+                    .Module => 9
+                    _ => 6
+                }
+            }
+            out.push(LspCompletionItem {
+                label: String.from(name),
+                kind: kindNum,
+                detail: move detail,
+                autoImport: String.empty(),
+            })
+            if out.len() >= 50 { return move out }
+        }
+    }
+    for i in 0..snap.package.symbols.len() {
+        if out.len() >= 50 { break }
+        let sym = snap.package.symbols.at(i)
+        if sym.visibility != .Public || sym.kind == .Module || sym.kind == .Method { continue }
+        if !asciiContainsIgnoreCase(sym.name.view(), prefix) { continue }
+        if resolveScopeBindingByName(snap, modId, sym.name.view()) != noSymbol { continue }
+        var imp = String.empty()
+        if sym.moduleId != modId && sym.qualifiedName.view().contains(".") &&
+            !docText.contains(sym.qualifiedName.view()) {
+            imp.push("use ")
+            imp.push(sym.qualifiedName.view())
+            imp.pushChar('\n')
+        }
+        let kindNum: U64 = match sym.kind {
+            .Function => 3
+            .Record => 22
+            .Enum => 13
+            .Interface => 8
+            .Constant | .Static => 21
+            _ => 6
+        }
+        out.push(LspCompletionItem {
+            label: String.from(sym.name.view()),
+            kind: kindNum,
+            detail: String.from(sym.qualifiedName.view()),
+            autoImport: move imp,
+        })
+    }
+    return move out
+}

@@ -73,5 +73,5 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): Thenable<void> | undefined {
-  return client?.stop();
+  return client?.stop(2000);
 }

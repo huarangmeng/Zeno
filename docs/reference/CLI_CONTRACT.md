@@ -247,7 +247,7 @@ zeno impls <path> <type-or-interface> [--deps] [--json]
 
 `zeno fmt <源文件.zn|目录> [--check] [--write|-w]` 对单文件默认将格式化源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1；`--write` 原子原地写回；传入目录时须配合 `--check` 或 `--write` 递归处理全部 `.zn` 源码（跳过 `build`/`out`/`target` 与隐藏目录）。格式化按括号深度统一缩进并折叠连续 3 行以上空行，不改写字面量与普通注释。可执行的[惯用法速查](../../examples/idioms.zn)（<4 KiB）随 examples 进入 CI。
 
-`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的薄 LSP 适配层，直接复用常驻编译器前端缓存与 `ResidentQueryPool` 提供 `publishDiagnostics`（支持未保存覆盖层）、`hover`、`definition`、`references`、`documentSymbol`、`codeAction`（映射诊断 `suggestions[].edits`）、`completion`（点号成员补全与带自动 `use` 导入的顶层符号补全）、`inlayHint`（声明效果与契约提示）与 `codeLens`（可运行的 `example` 与 `verify` 入口）。仓库内另提供薄 VS Code 扩展脚手架 [editors/vscode/](../../editors/vscode/README.md)。
+`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的常驻 IDE 语言服务：按每个打开文件的路径向上自动定位最近 `Zeno.toml`（无清单时自动回退单文件模式，原生支持无根清单的多包单仓），为最近 4 个包根常驻内存 `(ResolvedPackage, SemaState)` 快照并复用查询缓存，直接解析光标所在 `use` 导入、声明头、局部变量/参数、类型化 HIR 调用（含上游包泛型方法回溯至泛型模板声明）/字段/类型与模块作用域，毫秒级响应 `publishDiagnostics`（支持未保存覆盖层）、`hover`、`definition`、`references`（命中调用方按需物化精确 `callSpans`）、`documentSymbol`、`codeAction`（映射诊断 `suggestions[].edits`）、`completion`（点号成员补全与带自动 `use` 导入的顶层符号补全）、`inlayHint`（声明效果与契约提示）与 `codeLens`（可运行的 `example` 与 `verify` 入口）。仓库内另提供薄 VS Code 扩展脚手架 [editors/vscode/](../../editors/vscode/README.md)。
 
 ### 2.13 `zeno verify`
 
