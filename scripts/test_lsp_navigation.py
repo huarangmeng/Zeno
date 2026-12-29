@@ -426,9 +426,14 @@ def test_mini_two_file_package(compiler: Path) -> None:
             labels = {it["label"] for it in res["result"]}
             assert "sum" in labels and "x" in labels and "y" in labels, labels
 
-            # CodeLens finds `example basic`
+            # CodeLens finds `example basic` and passes the owning package root (NOT single .zn file!)
             res, _ = client.request("textDocument/codeLens", {"textDocument": {"uri": main_uri}})
-            assert any(cl["command"]["command"] == "zeno.runExample" and cl["command"]["arguments"][1] == "basic" for cl in res["result"]), res
+            assert any(
+                cl["command"]["command"] == "zeno.runExample"
+                and Path(cl["command"]["arguments"][0]).resolve() == pkg.resolve()
+                and cl["command"]["arguments"][1] == "basic"
+                for cl in res["result"]
+            ), res
 
             # Live didChange error detection
             broken = main_src.replace("doubleVal(10)", "missingFn(10)")
@@ -496,6 +501,10 @@ def test_advanced_ide_features(compiler: Path) -> None:
             "    fun measure(self) -> I32 {\n"
             "        return self.x + self.y\n"
             "    }\n"
+            "}\n\n"
+            "@Pure @NoAlloc @NoPanic @Total\n"
+            "pub fun plainPureGetter(p: Point) -> I32 {\n"
+            "    return p.x\n"
             "}\n\n"
             "pub fun addPair(a: I32, b: I32) -> I32\n"
             "    requires a >= 0\n"
@@ -619,11 +628,27 @@ def test_advanced_ide_features(compiler: Path) -> None:
             hint_labels = [h["label"] for h in res_inlay["result"]]
             assert any(": I32" in lbl for lbl in hint_labels), res_inlay
 
-            # 4i. CodeLens on bare `requires`/`ensures` contract function in model.zn
+            # 4i. CodeLens on bare `requires`/`ensures` contract function in model.zn passes package root
+            # (and does NOT emit spurious Verify lenses on plain `@Pure @Total` functions without contracts!),
+            # and executing the emitted `zeno verify <arg0> --filter <arg1>` succeeds with exit code 0!
             client.notify("textDocument/didOpen", {"textDocument": {"uri": model_uri, "languageId": "zeno", "version": 1, "text": model_src}})
             _ = client.wait_diagnostics(model_uri)
             res_cl, _ = client.request("textDocument/codeLens", {"textDocument": {"uri": model_uri}})
-            assert any(cl["command"]["command"] == "zeno.verifyFunction" and "addPair" in cl["command"]["arguments"][1] for cl in res_cl["result"]), res_cl
+            verify_lenses = [cl for cl in res_cl["result"] if cl["command"]["command"] == "zeno.verifyFunction"]
+            assert len(verify_lenses) == 1, res_cl
+            v_arg0, v_arg1 = verify_lenses[0]["command"]["arguments"]
+            assert Path(v_arg0).resolve() == pkg.resolve(), verify_lenses
+            assert "addPair" in v_arg1, verify_lenses
+            env_verify = os.environ.copy()
+            env_verify["ZENO_DAEMON_NESTED"] = "1"
+            v_run = subprocess.run(
+                [str(compiler), "verify", v_arg0, "--filter", v_arg1],
+                env=env_verify,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert v_run.returncode == 0 and "obligations:" in v_run.stdout, (v_run.returncode, v_run.stdout, v_run.stderr)
 
             # 4j. Safe PrepareRename + Rename `addPair` -> `sumPair` across model.zn & app.zn!
             res_prep, _ = client.request(
