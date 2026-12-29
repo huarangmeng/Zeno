@@ -11,8 +11,8 @@
 use core.char.parseI64
 use zeno.ast.{
     AccessMode, Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, ContractClause, ContractClauseKind,
-    DocComment, FunctionDecl, IfExpr, LiteralKind, LoopClause, LoopClauseKind, NodeId, PatternId, PatternKind, StatementKind, StmtId,
-    TypeId, TypeInvariant, UnaryOperator, Visibility, WriteTarget, noBlock, noNode, noPattern, noStmt, noType,
+    DocComment, FunctionDecl, IfExpr, LiteralKind, LoopClause, LoopClauseKind, MatchExpr, NodeId, PatternId, PatternKind, StatementKind, StmtId,
+    StructLiteralExpr, TypeId, TypeInvariant, UnaryOperator, Visibility, WriteTarget, noBlock, noNode, noPattern, noStmt, noType,
 }
 use zeno.diag.{FileId, Span}
 use zeno.hir.{
@@ -57,8 +57,16 @@ copy struct ResolvedCallInfo {
 
 struct HirFnSummary {
     ownerDeclId: HirDeclId
+    returnDeclId: HirDeclId
     paramNames: Vec<String>
+    requiresClauses: Vec<String>
     ensuresClauses: Vec<String>
+}
+
+struct StructInvariantSummary {
+    declId: HirDeclId
+    typeName: String
+    clauses: Vec<String>
 }
 
 struct GetterFieldMapping {
@@ -77,6 +85,7 @@ struct ResolvedEnumInit {
 struct HirMethodTable {
     fnNames: Vec<String>
     fnSummaries: Vec<HirFnSummary>
+    structInvariants: Vec<StructInvariantSummary>
     getterFields: Vec<GetterFieldMapping>
     readOnlyNames: Vec<String>
     lenPreservingNames: Vec<String>
@@ -93,6 +102,9 @@ struct HirMethodTable {
 struct FnVerifyEnv {
     fnDefId: String
     fnName: String
+    ownerTypeName: String
+    ownerDeclId: HirDeclId
+    takesSelf: Bool
     isNoPanic: Bool
     isTotal: Bool
     isSpecOrLemma: Bool
@@ -106,6 +118,7 @@ struct FnVerifyEnv {
     returnWidth: VcIntWidth
     trustDeps: Vec<String>
     immutableSelfMethods: Vec<String>
+    localWidths: Vec<(String, VcIntWidth)>
     resolvedCalls: Vec<ResolvedCallInfo>
     resolvedEnumInits: Vec<ResolvedEnumInit>
     nextLocalId: U32
@@ -830,15 +843,71 @@ fun stripMonoSuffix(raw: Text) -> Text {
     return raw
 }
 
-fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
+fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMethodTable {
     let fnCount = hir.functions.len()
     var fnNames = Vec::<String>.withCapacity(fnCount)
     var fnSummaries = Vec::<HirFnSummary>.withCapacity(fnCount)
+    var structInvariants = Vec::<StructInvariantSummary>.withCapacity(8)
     var getterFields = Vec::<GetterFieldMapping>.withCapacity(16)
     var fnReadOnly = Vec::<Bool>.withCapacity(fnCount)
     var fnPreservesLen = Vec::<Bool>.withCapacity(fnCount)
     var fnRequiresIdxLt = Vec::<Bool>.withCapacity(fnCount)
     var fnRetWidths = Vec::<VcIntWidth>.withCapacity(fnCount)
+
+    // Collect rendered struct/enum type invariants from all parsed modules in `package`
+    // and match them to their HIR declaration IDs so constructor/method calls inherit them.
+    for pmi in 0..package.modules.len() {
+        let pm = package.modules.at(pmi)
+        if !pm.parsed || pm.osExcluded || pm.arena.items.len() == 0 { continue }
+        let pArena = pm.arena
+        for pii in 0..pm.ast.items.len() {
+            let pItem = pArena.item(pm.ast.items.at(pii))
+            var recName = String.empty()
+            var invClauses = Vec::<String>.withCapacity(0)
+            match pItem.declaration {
+                .Record(rec) => {
+                    if rec.invariants.len() > 0 {
+                        recName = String.from(rec.name.name.view())
+                        for ki in 0..rec.invariants.len() {
+                            let rendered = renderContractExpr(pArena, rec.invariants.at(ki).expr)
+                            if rendered.len() > 0 {
+                                invClauses.push(move rendered)
+                            }
+                        }
+                    }
+                }
+                .Enum(en) => {
+                    if en.invariants.len() > 0 {
+                        recName = String.from(en.name.name.view())
+                        for ki in 0..en.invariants.len() {
+                            let rendered = renderContractExpr(pArena, en.invariants.at(ki).expr)
+                            if rendered.len() > 0 {
+                                invClauses.push(move rendered)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if invClauses.len() > 0 && recName.len() > 0 {
+                var matchedDecl = noHirDecl
+                for di in 0..hir.decls.len() {
+                    let decl = hir.decls.at(di)
+                    if (decl.kind == HirDeclKind.Struct || decl.kind == HirDeclKind.Enum) &&
+                        decl.name.view() == recName.view() &&
+                        decl.moduleId == pmi {
+                        matchedDecl = U32.truncate(di as U64)
+                        break
+                    }
+                }
+                structInvariants.push(StructInvariantSummary {
+                    declId: matchedDecl,
+                    typeName: move recName,
+                    clauses: move invClauses,
+                })
+            }
+        }
+    }
 
     // Aggregate universal method properties by simple method name (only used as conservative fallback
     // when an uninstantiated generic template has no lowered HIR expressions).
@@ -855,10 +924,18 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
         let hf = hir.functions.at(fi)
         let baseName = stripMonoSuffix(hf.name.view())
         fnNames.push(String.from(baseName))
+        var requiresClauses = Vec::<String>.withCapacity(0)
         var ensuresClauses = Vec::<String>.withCapacity(0)
         for ai in 0..hf.annotations.len() {
             let ann = hf.annotations.at(ai)
-            if ann.kind == HirAnnotationKind.Ensures {
+            if ann.kind == HirAnnotationKind.Requires {
+                for k in 0..ann.arguments.len() {
+                    let argTxt = ann.arguments.at(k).view()
+                    if argTxt.len() > 0 {
+                        requiresClauses.push(String.from(argTxt))
+                    }
+                }
+            } else if ann.kind == HirAnnotationKind.Ensures {
                 for k in 0..ann.arguments.len() {
                     let argTxt = ann.arguments.at(k).view()
                     if argTxt.len() > 0 {
@@ -867,8 +944,9 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
                 }
             }
         }
-        var pNames = Vec::<String>.withCapacity(if ensuresClauses.len() > 0 { hf.params.len() } else { 0 })
-        if ensuresClauses.len() > 0 {
+        let needParamNames = ensuresClauses.len() > 0 || requiresClauses.len() > 0
+        var pNames = Vec::<String>.withCapacity(if needParamNames { hf.params.len() } else { 0 })
+        if needParamNames {
             for pi in 0..hf.params.len() {
                 let p = hf.params.at(pi)
                 if p.isSelf {
@@ -883,9 +961,12 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
         } else {
             noHirDecl
         }
+        let returnDeclId = hirOwnerDeclIdOfType(hir, hf.returnType)
         fnSummaries.push(HirFnSummary {
             ownerDeclId: ownerDeclId,
+            returnDeclId: returnDeclId,
             paramNames: move pNames,
+            requiresClauses: move requiresClauses,
             ensuresClauses: move ensuresClauses,
         })
         let ro = hirFnReceiverIsReadOnly(hf)
@@ -1022,6 +1103,7 @@ fun buildHirMethodTable(hir: HirModule) -> HirMethodTable {
     return HirMethodTable {
         fnNames: move fnNames,
         fnSummaries: move fnSummaries,
+        structInvariants: move structInvariants,
         getterFields: move getterFields,
         readOnlyNames: move readOnlyNames,
         lenPreservingNames: move lenPreservingNames,
@@ -1173,8 +1255,14 @@ fun collectMutatedVarsInExprWith(
                     match ast.exprs.at(argId).kind {
                         .Access(a) => {
                             if a.access != AccessMode.Read {
-                                let target = rootPlaceName(ast, a.place)
-                                pushUniqueName(mut out, target.view())
+                                let targetPath = renderContractExpr(ast, a.place)
+                                let targetRoot = rootPlaceName(ast, a.place)
+                                if a.place != noNode && a.place < ast.exprs.len() &&
+                                    (ast.exprs.at(a.place).kind is .Field(_)) && targetPath.len() > 0 {
+                                    pushUniqueName(mut out, targetPath.view())
+                                } else {
+                                    pushUniqueName(mut out, targetRoot.view())
+                                }
                             }
                         }
                         _ => {}
@@ -1203,7 +1291,14 @@ fun collectMutatedVarsInExprWith(
                     let st = ast.statement(arm.statementBody)
                     match st.kind {
                         .Assignment(a) => {
-                            pushUniqueName(mut out, rootPlaceName(ast, a.target).view())
+                            let targetPath = renderContractExpr(ast, a.target)
+                            let targetRoot = rootPlaceName(ast, a.target)
+                            if a.target != noNode && a.target < ast.exprs.len() &&
+                                (ast.exprs.at(a.target).kind is .Field(_)) && targetPath.len() > 0 {
+                                pushUniqueName(mut out, targetPath.view())
+                            } else {
+                                pushUniqueName(mut out, targetRoot.view())
+                            }
                             collectMutatedVarsInExprWith(ast, a.value, env, hirTable, mut out, mut lenPreserved, depth + 1)
                         }
                         .Return(r) => {
@@ -1983,6 +2078,39 @@ fun parseEnsuresClauseToVcProp(
     return prop
 }
 
+fun injectStructInvariantsForTerm(
+    declId: HirDeclId,
+    typeName: Text,
+    termId: VcTermId,
+    hirTable: HirMethodTable,
+    mut assumptions: Vec<VcPropId>,
+    mut arena: VcArena,
+) {
+    if termId == noVcTerm { return }
+    for si in 0..hirTable.structInvariants.len() {
+        let sInv = hirTable.structInvariants.at(si)
+        let matched = (declId != noHirDecl && sInv.declId == declId) ||
+            (declId == noHirDecl && typeName.len() > 0 && sInv.typeName.view() == typeName)
+        if !matched { continue }
+        var invB = Vec::<VarBinding>.withCapacity(1)
+        updateBindingTerm(mut invB, "self", 0, termId, arena.term(termId).width)
+        for ci in 0..sInv.clauses.len() {
+            let prop = parseEnsuresClauseToVcProp(
+                sInv.clauses.at(ci).view(),
+                hirTable,
+                invB,
+                invB,
+                termId,
+                mut arena,
+            )
+            if prop != noVcProp {
+                assumptions.push(prop)
+            }
+        }
+        return
+    }
+}
+
 fun injectCallEnsures(
     ast: AstArena,
     callNodeInit: NodeId,
@@ -2014,6 +2142,17 @@ fun injectCallEnsures(
                 Some(rc) => {
                     if rc.fnId == noHirFn || (rc.fnId as USize) >= hirTable.fnSummaries.len() { return }
                     let summary = hirTable.fnSummaries.at(rc.fnId as USize)
+                    // Inherit struct type invariants on the returned value (e.g. `let r = BufReader.new(...)`).
+                    if resultTerm != noVcTerm && summary.returnDeclId != noHirDecl {
+                        injectStructInvariantsForTerm(
+                            summary.returnDeclId,
+                            "",
+                            resultTerm,
+                            hirTable,
+                            mut state.assumptions,
+                            mut arena,
+                        )
+                    }
                     if summary.ensuresClauses.len() == 0 { return }
                     var preB = Vec::<VarBinding>.withCapacity(summary.paramNames.len())
                     var postB = Vec::<VarBinding>.withCapacity(summary.paramNames.len())
@@ -2162,6 +2301,142 @@ fun injectReadOnlyCallsEnsuresInExpr(
     }
 }
 
+fun unsignedWidthBits(w: VcIntWidth, ptrBits: U8) -> U8 {
+    match w {
+        .U8 => return 8
+        .U16 => return 16
+        .U32 => return 32
+        .U64 => return 64
+        .USize => return ptrBits
+        _ => return 0
+    }
+}
+
+fun isBoundedProgramTerm(arena: VcArena, termId: VcTermId, targetBits: U8, ptrBits: U8) -> Bool {
+    if termId == noVcTerm || (termId as USize) >= arena.terms.len() { return false }
+    let t = arena.terms.at(termId as USize)
+    if t.kind == .ConstInt {
+        if t.intVal < 0 { return false }
+        if targetBits >= 64 { return true }
+        if targetBits == 32 { return t.intVal <= 4294967295 }
+        if targetBits == 16 { return t.intVal <= 65535 }
+        if targetBits == 8 { return t.intVal <= 255 }
+        return false
+    }
+    match t.kind {
+        .Var | .Field | .Call | .Index | .Old | .Result => {
+            let bits = unsignedWidthBits(t.width, ptrBits)
+            return bits > 0 && bits <= targetBits
+        }
+        _ => return false
+    }
+}
+
+fun pushUniqueTermId(mut out: Vec<VcTermId>, id: VcTermId) {
+    if id == noVcTerm || out.len() >= 12 { return }
+    for i in 0..out.len() {
+        if out.at(i) == id { return }
+    }
+    out.push(id)
+}
+
+fun collectRelatedUpperBoundsFromProp(
+    arena: VcArena,
+    propId: VcPropId,
+    lhsKey: Text,
+    rhsKey: Text,
+    targetBits: U8,
+    ptrBits: U8,
+    mut out: Vec<VcTermId>,
+    depth: USize,
+) {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 8 || out.len() >= 4 {
+        return
+    }
+    let p = arena.props.at(propId as USize)
+    match p.kind {
+        .Cmp => {
+            if p.cmpOp == .Lt || p.cmpOp == .Le {
+                if isBoundedProgramTerm(arena, p.rhsTerm, targetBits, ptrBits) {
+                    let lk = formatVcTerm(arena, p.lhsTerm, 0)
+                    if lk.view() == lhsKey || lk.view() == rhsKey ||
+                        lk.view().contains(lhsKey) || (rhsKey.len() > 1 && lk.view().contains(rhsKey)) {
+                        pushUniqueTermId(mut out, p.rhsTerm)
+                    }
+                }
+            } else if p.cmpOp == .Gt || p.cmpOp == .Ge {
+                if isBoundedProgramTerm(arena, p.lhsTerm, targetBits, ptrBits) {
+                    let rk = formatVcTerm(arena, p.rhsTerm, 0)
+                    if rk.view() == lhsKey || rk.view() == rhsKey ||
+                        rk.view().contains(lhsKey) || (rhsKey.len() > 1 && rk.view().contains(rhsKey)) {
+                        pushUniqueTermId(mut out, p.lhsTerm)
+                    }
+                }
+            }
+        }
+        .And => {
+            collectRelatedUpperBoundsFromProp(arena, p.lhsProp, lhsKey, rhsKey, targetBits, ptrBits, mut out, depth + 1)
+            collectRelatedUpperBoundsFromProp(arena, p.rhsProp, lhsKey, rhsKey, targetBits, ptrBits, mut out, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+/// Checks if unsigned `lhsTerm + rhsTerm` of width `width` is provably overflow-free.
+/// Soundness: every real program term `u` of unsigned width <= `width` satisfies `u <= MAX(width)`,
+/// so proving `lhsTerm + rhsTerm <= u` (or `<= maxVal`) guarantees no unsigned wraparound.
+/// Records a proved `ArithmeticOverflow` obligation ONLY when proved so unguarded additions keep runtime checks.
+fun checkUnsignedAddOverflow(
+    lhsTerm: VcTermId,
+    rhsTerm: VcTermId,
+    width: VcIntWidth,
+    span: Span,
+    env: FnVerifyEnv,
+    state: PathState,
+    mut report: VerificationReport,
+) {
+    if lhsTerm == noVcTerm || rhsTerm == noVcTerm || !isUnsignedWidth(width) { return }
+    let targetBits = unsignedWidthBits(width, env.ptrBits)
+    if targetBits == 0 { return }
+    let sumTerm = report.arena.addBinary(.Add, lhsTerm, rhsTerm, .MathInt)
+    let bounds = intWidthBounds(width, env.ptrBits)
+    if bounds.hasMax {
+        let maxTerm = report.arena.addConstInt(bounds.maxVal, .MathInt)
+        let goal = report.arena.addCmp(.Le, sumTerm, maxTerm)
+        let solved = solveObligationDeterministic(report.arena, state.assumptions, goal, env.ptrBits)
+        if solved.status == ProofStatus.Proved {
+            recordObligation(
+                mut report, env, .ArithmeticOverflow, span, state.pathTag.view(),
+                state.assumptions, goal, Some(.Proved), solved.rule.view(), false,
+            )
+            return
+        }
+    }
+    let lhsKey = formatVcTerm(report.arena, lhsTerm, 0)
+    let rhsKey = formatVcTerm(report.arena, rhsTerm, 0)
+    var candidates = Vec::<VcTermId>.withCapacity(4)
+    var ai = state.assumptions.len()
+    while ai > 0 && candidates.len() < 4 {
+        ai -= 1
+        collectRelatedUpperBoundsFromProp(
+            report.arena, state.assumptions.at(ai), lhsKey.view(), rhsKey.view(), targetBits, env.ptrBits, mut candidates, 0,
+        )
+    }
+    for ci in 0..candidates.len() {
+        let boundTerm = candidates.at(ci)
+        let goal = report.arena.addCmp(.Le, sumTerm, boundTerm)
+        let solved = solveObligationDeterministic(report.arena, state.assumptions, goal, env.ptrBits)
+        if solved.status == ProofStatus.Proved {
+            recordObligation(
+                mut report, env, .ArithmeticOverflow, span, state.pathTag.view(),
+                state.assumptions, goal, Some(.Proved), solved.rule.view(), false,
+            )
+            return
+        }
+    }
+    report.blockedElimSpans.push(span)
+}
+
 fun checkExprObligations(
     ast: AstArena,
     nodeId: NodeId,
@@ -2216,6 +2491,19 @@ fun checkExprObligations(
                     )
                 }
             }
+            // Checked unsigned addition overflow check (`lhs + rhs <= U` for bounded unsigned `U`).
+            if b.op == .Add {
+                let lhsTerm = lowerExprToVcTerm(ast, b.left, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                let rhsTerm = lowerExprToVcTerm(ast, b.right, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                if lhsTerm != noVcTerm && rhsTerm != noVcTerm {
+                    let lw = report.arena.term(lhsTerm).width
+                    let rw = report.arena.term(rhsTerm).width
+                    let effW: VcIntWidth = if isUnsignedWidth(lw) { lw } else if isUnsignedWidth(rw) { rw } else { .MathInt }
+                    if isUnsignedWidth(effW) {
+                        checkUnsignedAddOverflow(lhsTerm, rhsTerm, effW, expr.span, env, state, mut report)
+                    }
+                }
+            }
         }
         .Index(idx) => {
             checkExprObligations(ast, idx.object, mut env, hirTable, state, entryBindings, mut report, depth + 1)
@@ -2239,11 +2527,13 @@ fun checkExprObligations(
                 checkExprObligations(ast, call.arguments.at(ai), mut env, hirTable, state, entryBindings, mut report, depth + 1)
             }
             // Check index bounds obligation for any HIR-resolved method whose `requires` states `idx < self.len()`.
+            var checkedBoundsCall = false
             if call.callee != noNode && call.callee < ast.exprs.len() {
                 match ast.exprs.at(call.callee).kind {
                     .Field(f) => {
                         let mName = f.name.name.view()
                         if call.arguments.len() == 1 && callRequiresIdxLtSelfLen(env, hirTable, expr.span, mName) {
+                            checkedBoundsCall = true
                             let argNode = call.arguments.at(0)
                             let objTerm = lowerExprToVcTerm(
                                 ast, f.object, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
@@ -2265,6 +2555,100 @@ fun checkExprObligations(
                         }
                     }
                     _ => {}
+                }
+            }
+            // General precondition verification for HIR-resolved calls with `requires` clauses
+            // (e.g. `slice(start, end)`, `dropFirst(n)`, `swap(i, j)`, `setByteLength(n)`, and user contracts).
+            if !checkedBoundsCall {
+                let renderedCallee = renderContractExpr(ast, call.callee)
+                let expectedCallee = leafSegment(renderedCallee.view())
+                match lookupResolvedCall(env, hirTable, expr.span, expectedCallee) {
+                    Some(rc) => {
+                        if rc.fnId != noHirFn && (rc.fnId as USize) < hirTable.fnSummaries.len() {
+                            let summary = hirTable.fnSummaries.at(rc.fnId as USize)
+                            if summary.requiresClauses.len() > 0 {
+                                var callB = Vec::<VarBinding>.withCapacity(summary.paramNames.len())
+                                var argOffset: USize = 0
+                                var recvOk = true
+                                if summary.paramNames.len() > 0 && summary.paramNames.at(0).view() == "self" {
+                                    recvOk = false
+                                    if call.callee != noNode && call.callee < ast.exprs.len() {
+                                        match ast.exprs.at(call.callee).kind {
+                                            .Field(f) => {
+                                                let recvTerm = lowerExprToVcTerm(
+                                                    ast, f.object, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                                                )
+                                                if recvTerm != noVcTerm {
+                                                    updateBindingTerm(mut callB, "self", 0, recvTerm, report.arena.term(recvTerm).width)
+                                                    argOffset = 1
+                                                    recvOk = true
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if recvOk {
+                                    for ai in 0..call.arguments.len() {
+                                        let pi = argOffset + ai
+                                        if pi >= summary.paramNames.len() { break }
+                                        let argTerm = lowerExprToVcTerm(
+                                            ast, call.arguments.at(ai), env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                                        )
+                                        if argTerm != noVcTerm {
+                                            updateBindingTerm(mut callB, summary.paramNames.at(pi).view(), 0, argTerm, report.arena.term(argTerm).width)
+                                        }
+                                    }
+                                    var parsedProps = Vec::<VcPropId>.withCapacity(summary.requiresClauses.len())
+                                    var allParsed = true
+                                    for ri in 0..summary.requiresClauses.len() {
+                                        let rText = summary.requiresClauses.at(ri).view()
+                                        if rText.contains("hasSlot(") {
+                                            allParsed = false
+                                            break
+                                        }
+                                        let prop = parseEnsuresClauseToVcProp(
+                                            rText, hirTable, callB, callB, noVcTerm, mut report.arena,
+                                        )
+                                        if prop == noVcProp {
+                                            allParsed = false
+                                            break
+                                        }
+                                        parsedProps.push(prop)
+                                    }
+                                    if allParsed && parsedProps.len() > 0 {
+                                        var allProved = true
+                                        var provedRules = Vec::<String>.withCapacity(parsedProps.len())
+                                        for pi in 0..parsedProps.len() {
+                                            let sol = solveObligationDeterministic(
+                                                report.arena, state.assumptions, parsedProps.at(pi), env.ptrBits,
+                                            )
+                                            if sol.status != ProofStatus.Proved {
+                                                allProved = false
+                                                break
+                                            }
+                                            provedRules.push(move sol.rule)
+                                        }
+                                        if allProved {
+                                            for pi in 0..parsedProps.len() {
+                                                recordObligation(
+                                                    mut report, env, .Precondition, expr.span, state.pathTag.view(),
+                                                    state.assumptions, parsedProps.at(pi), Some(.Proved), provedRules.at(pi).view(), false,
+                                                )
+                                            }
+                                        } else {
+                                            report.blockedElimSpans.push(expr.span)
+                                        }
+                                    } else {
+                                        report.blockedElimSpans.push(expr.span)
+                                    }
+                                } else {
+                                    report.blockedElimSpans.push(expr.span)
+                                }
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             // Recursive call decreases check for functions with `decreases`.
@@ -2308,6 +2692,69 @@ fun checkExprObligations(
     }
 }
 
+fun unwrapParensAndAccess(ast: AstArena, nodeInit: NodeId) -> NodeId {
+    var cur = nodeInit
+    var hops: USize = 0
+    while cur != noNode && cur < ast.exprs.len() && hops < 16 {
+        match ast.exprs.at(cur).kind {
+            .Paren(p) => { cur = p.operand }
+            .Access(a) => { cur = a.place }
+            _ => break
+        }
+        hops += 1
+    }
+    return cur
+}
+
+fun bindStructLiteralFields(
+    ast: AstArena,
+    recLit: StructLiteralExpr,
+    selfPrefix: Text,
+    resPrefix: Text,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    stateBindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    mut exitBindings: Vec<VarBinding>,
+    mut vc: VcArena,
+    depth: USize,
+) {
+    if depth > 6 { return }
+    for fi in 0..recLit.entries.len() {
+        let fld = recLit.entries.at(fi)
+        if !fld.hasValue { continue }
+        let fName = fld.key.name.name.view()
+        var selfField = String.from(selfPrefix)
+        selfField.push(fName)
+        var resField = String.from(resPrefix)
+        resField.push(fName)
+        let fTerm = lowerExprToVcTerm(
+            ast, fld.value, env, hirTable, stateBindings, entryBindings, noVcTerm, mut vc, 0,
+        )
+        if fTerm != noVcTerm {
+            let fw = vc.term(fTerm).width
+            updateBindingTerm(mut exitBindings, selfField.view(), 0, fTerm, fw)
+            updateBindingTerm(mut exitBindings, resField.view(), 0, fTerm, fw)
+        }
+        let innerVal = unwrapParensAndAccess(ast, fld.value)
+        if innerVal != noNode && innerVal < ast.exprs.len() {
+            match ast.exprs.at(innerVal).kind {
+                .StructLiteral(nestedLit) => {
+                    var nextSelf = String.from(selfField.view())
+                    nextSelf.pushChar('.')
+                    var nextRes = String.from(resField.view())
+                    nextRes.pushChar('.')
+                    bindStructLiteralFields(
+                        ast, nestedLit, nextSelf.view(), nextRes.view(),
+                        env, hirTable, stateBindings, entryBindings, mut exitBindings, mut vc, depth + 1,
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fun verifyReturnExit(
     ast: AstArena,
     returnExpr: NodeId,
@@ -2318,6 +2765,7 @@ fun verifyReturnExit(
     entryBindings: Vec<VarBinding>,
     mut report: VerificationReport,
 ) {
+    let cleanRet = unwrapParensAndAccess(ast, returnExpr)
     let resTerm = if returnExpr != noNode {
         lowerExprToVcTerm(ast, returnExpr, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
     } else {
@@ -2325,36 +2773,53 @@ fun verifyReturnExit(
     }
     var postState = clonePathState(state)
     if returnExpr != noNode {
+        let preRetBindings = cloneBindings(state.bindings)
         havocMutatedInExpr(ast, returnExpr, mut env, hirTable, mut postState, mut report.arena)
+        injectCallEnsures(
+            ast, returnExpr, resTerm, preRetBindings, env, hirTable, mut postState, entryBindings, mut report.arena,
+        )
     }
     var exitBindings = move postState.bindings
     var exitAssumptions = move postState.assumptions
-    // If returning a struct literal (constructor), bind `self.<field>` to each field value
+    // If returning a struct literal (constructor), bind `self.<field>` (recursively for nested literals)
     // so struct `invariant self.<field> ...` is verified directly against constructor outputs.
     var retVariantName = String.empty()
     var retPayloadTerm = noVcTerm
-    if returnExpr != noNode && returnExpr < ast.exprs.len() {
-        match ast.exprs.at(returnExpr).kind {
+    if cleanRet != noNode && cleanRet < ast.exprs.len() {
+        match ast.exprs.at(cleanRet).kind {
             .StructLiteral(recLit) => {
-                for fi in 0..recLit.entries.len() {
-                    let fld = recLit.entries.at(fi)
-                    if !fld.hasValue { continue }
-                    let fTerm = lowerExprToVcTerm(
-                        ast, fld.value, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
-                    )
-                    if fTerm != noVcTerm {
-                        var selfField = String.from("self.")
-                        selfField.push(fld.key.name.name.view())
-                        let fw = report.arena.term(fTerm).width
-                        updateBindingTerm(mut exitBindings, selfField.view(), 0, fTerm, fw)
-                        var resField = String.from("result.")
-                        resField.push(fld.key.name.name.view())
-                        updateBindingTerm(mut exitBindings, resField.view(), 0, fTerm, fw)
-                    }
-                }
+                bindStructLiteralFields(
+                    ast, recLit, "self.", "result.",
+                    env, hirTable, state.bindings, entryBindings, mut exitBindings, mut report.arena, 0,
+                )
             }
             .Name(ident) => {
-                let candidate = match lookupResolvedEnumInit(env, ast.exprs.at(returnExpr).span) {
+                // Static constructor returning a local variable (e.g. `return move queue`):
+                // bind `self` and any `<ident>.<field>` bindings onto `self.<field>` for TypeInvariantExit.
+                if !env.takesSelf && env.typeInvariants.len() > 0 && resTerm != noVcTerm {
+                    updateBindingTerm(mut exitBindings, "self", 0, resTerm, report.arena.term(resTerm).width)
+                    var varPrefix = String.from(ident.name.view())
+                    varPrefix.pushChar('.')
+                    let preCount = exitBindings.len()
+                    var mirrored = Vec::<(String, VcTermId, VcIntWidth)>.withCapacity(4)
+                    for bi in 0..preCount {
+                        let b = exitBindings.at(bi)
+                        if b.name.view().startsWith(varPrefix.view()) {
+                            let suffix = b.name.view().dropFirst(varPrefix.len())
+                            mirrored.push((String.from(suffix), b.termId, b.width))
+                        }
+                    }
+                    for mi in 0..mirrored.len() {
+                        let m = mirrored.at(mi)
+                        var sf = String.from("self.")
+                        sf.push(m.0.view())
+                        updateBindingTerm(mut exitBindings, sf.view(), 0, m.1, m.2)
+                        var rf = String.from("result.")
+                        rf.push(m.0.view())
+                        updateBindingTerm(mut exitBindings, rf.view(), 0, m.1, m.2)
+                    }
+                }
+                let candidate = match lookupResolvedEnumInit(env, ast.exprs.at(cleanRet).span) {
                     Some(vn) => String.from(vn)
                     None => if listHasName(hirTable.enumVariantNames, ident.name.view()) {
                         String.from(ident.name.view())
@@ -2368,7 +2833,7 @@ fun verifyReturnExit(
                 }
             }
             .Field(fld) => {
-                let candidate = match lookupResolvedEnumInit(env, ast.exprs.at(returnExpr).span) {
+                let candidate = match lookupResolvedEnumInit(env, ast.exprs.at(cleanRet).span) {
                     Some(vn) => String.from(vn)
                     None => if listHasName(hirTable.enumVariantNames, fld.name.name.view()) {
                         String.from(fld.name.name.view())
@@ -2382,9 +2847,42 @@ fun verifyReturnExit(
                 }
             }
             .Call(call) => {
+                // Static constructor delegating to another constructor returning `Self` (e.g. `return Vec.emptyIn(...)`):
+                // bind `self -> resTerm` and inherit `Self`'s type invariants proved by the callee!
+                if !env.takesSelf && env.typeInvariants.len() > 0 && resTerm != noVcTerm {
+                    let cn0 = renderContractExpr(ast, call.callee)
+                    let leaf0 = leafSegment(cn0.view())
+                    var calleeReturnsSelf = false
+                    match lookupResolvedCall(env, hirTable, ast.exprs.at(cleanRet).span, leaf0) {
+                        Some(rc) => {
+                            if rc.fnId != noHirFn && (rc.fnId as USize) < hirTable.fnSummaries.len() {
+                                let sum = hirTable.fnSummaries.at(rc.fnId as USize)
+                                if env.ownerDeclId != noHirDecl && sum.returnDeclId == env.ownerDeclId {
+                                    calleeReturnsSelf = true
+                                }
+                            }
+                        }
+                        None => {
+                            if env.ownerTypeName.len() > 0 && cn0.view().startsWith(env.ownerTypeName.view()) {
+                                calleeReturnsSelf = true
+                            }
+                        }
+                    }
+                    if calleeReturnsSelf {
+                        updateBindingTerm(mut exitBindings, "self", 0, resTerm, report.arena.term(resTerm).width)
+                        injectStructInvariantsForTerm(
+                            env.ownerDeclId,
+                            env.ownerTypeName.view(),
+                            resTerm,
+                            hirTable,
+                            mut exitAssumptions,
+                            mut report.arena,
+                        )
+                    }
+                }
                 let cn = renderContractExpr(ast, call.callee)
                 let leaf = leafSegment(cn.view())
-                let candidate = match lookupResolvedEnumInit(env, ast.exprs.at(returnExpr).span) {
+                let candidate = match lookupResolvedEnumInit(env, ast.exprs.at(cleanRet).span) {
                     Some(vn) => String.from(vn)
                     None => if listHasName(hirTable.enumVariantNames, leaf) {
                         String.from(leaf)
@@ -2403,7 +2901,7 @@ fun verifyReturnExit(
                 }
             }
             _ => {
-                match lookupResolvedEnumInit(env, ast.exprs.at(returnExpr).span) {
+                match lookupResolvedEnumInit(env, ast.exprs.at(cleanRet).span) {
                     Some(vn) => {
                         exitAssumptions.push(report.arena.addIsVariant(resTerm, vn))
                         retVariantName = String.from(vn)
@@ -2468,7 +2966,597 @@ fun verifyReturnExit(
     }
 }
 
-/// Walks an `if / else if / else` chain, returning all continuing `PathState`s (bounded to 16).
+fun extractSingleExprFromBlock(ast: AstArena, blockId: BlockId) -> NodeId {
+    if blockId == noBlock || blockId >= ast.blocks.len() {
+        return noNode
+    }
+    let blk = ast.block(blockId)
+    if blk.statements.len() != 1 {
+        return noNode
+    }
+    let st = ast.statement(blk.statements.at(0))
+    match st.kind {
+        .Expression(op) => return op.operand
+        _ => return noNode
+    }
+}
+
+struct DirectBound {
+    anchor: VcTermId
+    anchorKey: String
+    isUpper: Bool
+    isStrict: Bool
+}
+
+fun pushDirectBound(mut out: Vec<DirectBound>, arena: VcArena, anchor: VcTermId, isUpper: Bool, isStrict: Bool) {
+    if anchor == noVcTerm || out.len() >= 12 { return }
+    let key = formatVcTerm(arena, anchor, 0)
+    for i in 0..out.len() {
+        let ex = out.at(i)
+        if ex.isUpper == isUpper && ex.anchorKey.view() == key.view() {
+            if isStrict && !ex.isStrict {
+                let _ = out.replaceAt(i, DirectBound {
+                    anchor: anchor,
+                    anchorKey: move key,
+                    isUpper: isUpper,
+                    isStrict: true,
+                })
+            }
+            return
+        }
+    }
+    out.push(DirectBound {
+        anchor: anchor,
+        anchorKey: move key,
+        isUpper: isUpper,
+        isStrict: isStrict,
+    })
+}
+
+struct UnwrappedCmp {
+    valid: Bool
+    op: VcCmpOp
+    lhs: VcTermId
+    rhs: VcTermId
+}
+
+fun unwrapCmpProp(arena: VcArena, pid: VcPropId) -> UnwrappedCmp {
+    if pid == noVcProp || (pid as USize) >= arena.props.len() {
+        return UnwrappedCmp { valid: false, op: .Eq, lhs: noVcTerm, rhs: noVcTerm }
+    }
+    let p = arena.prop(pid)
+    if p.kind == .Cmp && p.lhsTerm != noVcTerm && p.rhsTerm != noVcTerm {
+        return UnwrappedCmp { valid: true, op: p.cmpOp, lhs: p.lhsTerm, rhs: p.rhsTerm }
+    }
+    if p.kind == .Not && p.lhsProp != noVcProp && (p.lhsProp as USize) < arena.props.len() {
+        let inner = arena.prop(p.lhsProp)
+        if inner.kind == .Cmp && inner.lhsTerm != noVcTerm && inner.rhsTerm != noVcTerm {
+            match inner.cmpOp {
+                .Le => return UnwrappedCmp { valid: true, op: .Gt, lhs: inner.lhsTerm, rhs: inner.rhsTerm }
+                .Lt => return UnwrappedCmp { valid: true, op: .Ge, lhs: inner.lhsTerm, rhs: inner.rhsTerm }
+                .Ge => return UnwrappedCmp { valid: true, op: .Lt, lhs: inner.lhsTerm, rhs: inner.rhsTerm }
+                .Gt => return UnwrappedCmp { valid: true, op: .Le, lhs: inner.lhsTerm, rhs: inner.rhsTerm }
+                .Ne => return UnwrappedCmp { valid: true, op: .Eq, lhs: inner.lhsTerm, rhs: inner.rhsTerm }
+                .Eq => return UnwrappedCmp { valid: true, op: .Ne, lhs: inner.lhsTerm, rhs: inner.rhsTerm }
+                _ => {}
+            }
+        }
+    }
+    return UnwrappedCmp { valid: false, op: .Eq, lhs: noVcTerm, rhs: noVcTerm }
+}
+
+/// Fast O(assumptions) syntactic extraction of direct upper/lower bounds on `termId`
+/// (including `!(a >= b)` negation unwrapping and one-step alias expansion `termId == rhs`).
+fun collectDirectBoundsForTerm(
+    arena: VcArena,
+    assumptions: Vec<VcPropId>,
+    termId: VcTermId,
+) -> Vec<DirectBound> {
+    var out = Vec::<DirectBound>.withCapacity(8)
+    let termKey = formatVcTerm(arena, termId, 0)
+    let termUnsigned = termId != noVcTerm && (termId as USize) < arena.terms.len() && isUnsignedWidth(arena.term(termId).width)
+    var aliasKey = String.empty()
+    var aliasTerm = noVcTerm
+    for i in 0..assumptions.len() {
+        let cmp = unwrapCmpProp(arena, assumptions.at(i))
+        if !cmp.valid { continue }
+        let lk = formatVcTerm(arena, cmp.lhs, 0)
+        let rk = formatVcTerm(arena, cmp.rhs, 0)
+        if lk.view() == termKey.view() {
+            match cmp.op {
+                .Eq => {
+                    pushDirectBound(mut out, arena, cmp.rhs, true, false)
+                    pushDirectBound(mut out, arena, cmp.rhs, false, false)
+                    aliasTerm = cmp.rhs
+                    aliasKey = String.from(rk.view())
+                }
+                .Ne => {
+                    if termUnsigned && cmp.rhs != noVcTerm && (cmp.rhs as USize) < arena.terms.len() &&
+                        arena.term(cmp.rhs).kind == .ConstInt && arena.term(cmp.rhs).intVal == 0 {
+                        pushDirectBound(mut out, arena, cmp.rhs, false, true)
+                    }
+                }
+                .Le => pushDirectBound(mut out, arena, cmp.rhs, true, false)
+                .Lt => pushDirectBound(mut out, arena, cmp.rhs, true, true)
+                .Ge => pushDirectBound(mut out, arena, cmp.rhs, false, false)
+                .Gt => pushDirectBound(mut out, arena, cmp.rhs, false, true)
+                _ => {}
+            }
+        } else if rk.view() == termKey.view() {
+            match cmp.op {
+                .Eq => {
+                    pushDirectBound(mut out, arena, cmp.lhs, true, false)
+                    pushDirectBound(mut out, arena, cmp.lhs, false, false)
+                    aliasTerm = cmp.lhs
+                    aliasKey = String.from(lk.view())
+                }
+                .Ne => {
+                    if termUnsigned && cmp.lhs != noVcTerm && (cmp.lhs as USize) < arena.terms.len() &&
+                        arena.term(cmp.lhs).kind == .ConstInt && arena.term(cmp.lhs).intVal == 0 {
+                        pushDirectBound(mut out, arena, cmp.lhs, false, true)
+                    }
+                }
+                .Ge => pushDirectBound(mut out, arena, cmp.lhs, true, false)
+                .Gt => pushDirectBound(mut out, arena, cmp.lhs, true, true)
+                .Le => pushDirectBound(mut out, arena, cmp.lhs, false, false)
+                .Lt => pushDirectBound(mut out, arena, cmp.lhs, false, true)
+                _ => {}
+            }
+        }
+    }
+    if aliasTerm != noVcTerm && aliasKey.len() > 0 {
+        for i in 0..assumptions.len() {
+            let cmp = unwrapCmpProp(arena, assumptions.at(i))
+            if !cmp.valid { continue }
+            let lk = formatVcTerm(arena, cmp.lhs, 0)
+            let rk = formatVcTerm(arena, cmp.rhs, 0)
+            if lk.view() == aliasKey.view() && rk.view() != termKey.view() {
+                match cmp.op {
+                    .Eq => {
+                        pushDirectBound(mut out, arena, cmp.rhs, true, false)
+                        pushDirectBound(mut out, arena, cmp.rhs, false, false)
+                    }
+                    .Ne => {
+                        if termUnsigned && cmp.rhs != noVcTerm && (cmp.rhs as USize) < arena.terms.len() &&
+                            arena.term(cmp.rhs).kind == .ConstInt && arena.term(cmp.rhs).intVal == 0 {
+                            pushDirectBound(mut out, arena, cmp.rhs, false, true)
+                        }
+                    }
+                    .Le => pushDirectBound(mut out, arena, cmp.rhs, true, false)
+                    .Lt => pushDirectBound(mut out, arena, cmp.rhs, true, true)
+                    .Ge => pushDirectBound(mut out, arena, cmp.rhs, false, false)
+                    .Gt => pushDirectBound(mut out, arena, cmp.rhs, false, true)
+                    _ => {}
+                }
+            } else if rk.view() == aliasKey.view() && lk.view() != termKey.view() {
+                match cmp.op {
+                    .Eq => {
+                        pushDirectBound(mut out, arena, cmp.lhs, true, false)
+                        pushDirectBound(mut out, arena, cmp.lhs, false, false)
+                    }
+                    .Ne => {
+                        if termUnsigned && cmp.lhs != noVcTerm && (cmp.lhs as USize) < arena.terms.len() &&
+                            arena.term(cmp.lhs).kind == .ConstInt && arena.term(cmp.lhs).intVal == 0 {
+                            pushDirectBound(mut out, arena, cmp.lhs, false, true)
+                        }
+                    }
+                    .Ge => pushDirectBound(mut out, arena, cmp.lhs, true, false)
+                    .Gt => pushDirectBound(mut out, arena, cmp.lhs, true, true)
+                    .Le => pushDirectBound(mut out, arena, cmp.lhs, false, false)
+                    .Lt => pushDirectBound(mut out, arena, cmp.lhs, false, true)
+                    _ => {}
+                }
+            }
+        }
+    }
+    return move out
+}
+
+fun lookupLocalWidth(env: FnVerifyEnv, name: Text) -> VcIntWidth {
+    for i in 0..env.localWidths.len() {
+        if env.localWidths.at(i).0.view() == name {
+            return env.localWidths.at(i).1
+        }
+    }
+    return .MathInt
+}
+
+struct PhiVarEntry {
+    name: String
+    term1: VcTermId
+    key1: String
+    term2: VcTermId
+    key2: String
+    phiTerm: VcTermId
+    width: VcIntWidth
+}
+
+/// Fast O(N) sound Phi-join merge of two control-flow `PathState`s (zero solver calls):
+/// - Keeps all assumptions present in both states.
+/// - For any variable whose SSA version differs between `s1` and `s2`, allocates a fresh
+///   joined SSA variable `v#phi` and intersects all direct shared upper/lower linear bounds
+///   (both against unchanged anchors AND relational bounds `X#phi <= Y#phi` between changed vars)!
+fun mergeTwoPathStates(
+    s1: PathState,
+    s2: PathState,
+    mut env: FnVerifyEnv,
+    mut arena: VcArena,
+) -> PathState {
+    var commonAssumptions = Vec::<VcPropId>.withCapacity(s1.assumptions.len())
+    for i in 0..s1.assumptions.len() {
+        let p1 = s1.assumptions.at(i)
+        let txt1 = formatVcProp(arena, p1, 0)
+        for j in 0..s2.assumptions.len() {
+            let p2 = s2.assumptions.at(j)
+            if p1 == p2 || formatVcProp(arena, p2, 0).view() == txt1.view() {
+                commonAssumptions.push(p1)
+                break
+            }
+        }
+    }
+    var mergedBindings = Vec::<VarBinding>.withCapacity(s1.bindings.len())
+    var changedNames = Vec::<String>.withCapacity(4)
+    var phiEntries = Vec::<PhiVarEntry>.withCapacity(4)
+    for i in 0..s1.bindings.len() {
+        let b1 = s1.bindings.at(i)
+        match lookupBinding(s2.bindings, b1.name.view()) {
+            Some(b2) => {
+                if b1.termId == b2.termId {
+                    mergedBindings.push(VarBinding {
+                        name: String.from(b1.name.view()),
+                        localId: b1.localId,
+                        version: b1.version,
+                        width: b1.width,
+                        termId: b1.termId,
+                    })
+                } else {
+                    let w: VcIntWidth = if b1.width == b2.width { b1.width } else { .MathInt }
+                    env.nextVersion += 1
+                    let phiTerm = arena.addVar(b1.localId, env.nextVersion, b1.name.view(), w)
+                    mergedBindings.push(VarBinding {
+                        name: String.from(b1.name.view()),
+                        localId: b1.localId,
+                        version: env.nextVersion,
+                        width: w,
+                        termId: phiTerm,
+                    })
+                    changedNames.push(String.from(b1.name.view()))
+                    phiEntries.push(PhiVarEntry {
+                        name: String.from(b1.name.view()),
+                        term1: b1.termId,
+                        key1: formatVcTerm(arena, b1.termId, 0),
+                        term2: b2.termId,
+                        key2: formatVcTerm(arena, b2.termId, 0),
+                        phiTerm: phiTerm,
+                        width: w,
+                    })
+                }
+            }
+            None => {}
+        }
+    }
+    for pi in 0..phiEntries.len() {
+        let pe = phiEntries.at(pi)
+        if !isIntegerWidth(pe.width) { continue }
+        let bounds1 = collectDirectBoundsForTerm(arena, s1.assumptions, pe.term1)
+        let bounds2 = collectDirectBoundsForTerm(arena, s2.assumptions, pe.term2)
+        for bi1 in 0..bounds1.len() {
+            let d1 = bounds1.at(bi1)
+            // Case 0: self-clamping (`if x > limit { x = limit }` => `x#new <= x#old`, and `x#old <= x#old` => `x#phi <= x#old`).
+            if d1.anchorKey.view() == pe.key2.view() {
+                let cmpOp: VcCmpOp = if d1.isUpper { .Le } else { .Ge }
+                commonAssumptions.push(arena.addCmp(cmpOp, pe.phiTerm, pe.term2))
+                continue
+            }
+            // Case 1: relational bound against another changed variable Y (`X1 <= Y1` && `X2 <= Y2` ==> `X#phi <= Y#phi`).
+            var matchedPhiAnchor = false
+            for qi in 0..phiEntries.len() {
+                if qi == pi { continue }
+                let qe = phiEntries.at(qi)
+                if d1.anchorKey.view() == qe.key1.view() {
+                    matchedPhiAnchor = true
+                    for bi2 in 0..bounds2.len() {
+                        let d2 = bounds2.at(bi2)
+                        if d1.isUpper == d2.isUpper && d2.anchorKey.view() == qe.key2.view() {
+                            let strict = d1.isStrict && d2.isStrict
+                            let cmpOp: VcCmpOp = if d1.isUpper {
+                                if strict { .Lt } else { .Le }
+                            } else {
+                                if strict { .Gt } else { .Ge }
+                            }
+                            commonAssumptions.push(arena.addCmp(cmpOp, pe.phiTerm, qe.phiTerm))
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            if matchedPhiAnchor { continue }
+            // Case 2: bound against an unchanged anchor term or constant.
+            if listHasName(changedNames, d1.anchorKey.view()) { continue }
+            for bi2 in 0..bounds2.len() {
+                let d2 = bounds2.at(bi2)
+                if d1.isUpper == d2.isUpper && d1.anchorKey.view() == d2.anchorKey.view() {
+                    let strict = d1.isStrict && d2.isStrict
+                    let cmpOp: VcCmpOp = if d1.isUpper {
+                        if strict { .Lt } else { .Le }
+                    } else {
+                        if strict { .Gt } else { .Ge }
+                    }
+                    commonAssumptions.push(arena.addCmp(cmpOp, pe.phiTerm, d1.anchor))
+                    break
+                }
+            }
+        }
+        // Symmetric Case 0 for `bounds2` vs `pe.term1`.
+        for bi2 in 0..bounds2.len() {
+            let d2 = bounds2.at(bi2)
+            if d2.anchorKey.view() == pe.key1.view() {
+                let cmpOp: VcCmpOp = if d2.isUpper { .Le } else { .Ge }
+                commonAssumptions.push(arena.addCmp(cmpOp, pe.phiTerm, pe.term1))
+            }
+        }
+        // Case 3: constant interval join (`[lo1, hi1] ⊔ [lo2, hi2] = [min(lo1, lo2), max(hi1, hi2)]`).
+        var hasHi1 = false
+        var hi1: I64 = 0
+        var hasLo1 = false
+        var lo1: I64 = 0
+        for bi1 in 0..bounds1.len() {
+            let d1 = bounds1.at(bi1)
+            if d1.anchor != noVcTerm && (d1.anchor as USize) < arena.terms.len() &&
+                arena.term(d1.anchor).kind == .ConstInt {
+                let cv = arena.term(d1.anchor).intVal
+                if d1.isUpper {
+                    let eff = if d1.isStrict { cv -% 1 } else { cv }
+                    if !hasHi1 || eff < hi1 {
+                        hi1 = eff
+                        hasHi1 = true
+                    }
+                } else {
+                    let eff = if d1.isStrict { cv +% 1 } else { cv }
+                    if !hasLo1 || eff > lo1 {
+                        lo1 = eff
+                        hasLo1 = true
+                    }
+                }
+            }
+        }
+        var hasHi2 = false
+        var hi2: I64 = 0
+        var hasLo2 = false
+        var lo2: I64 = 0
+        for bi2 in 0..bounds2.len() {
+            let d2 = bounds2.at(bi2)
+            if d2.anchor != noVcTerm && (d2.anchor as USize) < arena.terms.len() &&
+                arena.term(d2.anchor).kind == .ConstInt {
+                let cv = arena.term(d2.anchor).intVal
+                if d2.isUpper {
+                    let eff = if d2.isStrict { cv -% 1 } else { cv }
+                    if !hasHi2 || eff < hi2 {
+                        hi2 = eff
+                        hasHi2 = true
+                    }
+                } else {
+                    let eff = if d2.isStrict { cv +% 1 } else { cv }
+                    if !hasLo2 || eff > lo2 {
+                        lo2 = eff
+                        hasLo2 = true
+                    }
+                }
+            }
+        }
+        if hasHi1 && hasHi2 {
+            let joinHi = if hi1 > hi2 { hi1 } else { hi2 }
+            let hiTerm = arena.addConstInt(joinHi, .MathInt)
+            commonAssumptions.push(arena.addCmp(.Le, pe.phiTerm, hiTerm))
+        }
+        if hasLo1 && hasLo2 {
+            let joinLo = if lo1 < lo2 { lo1 } else { lo2 }
+            let loTerm = arena.addConstInt(joinLo, .MathInt)
+            commonAssumptions.push(arena.addCmp(.Ge, pe.phiTerm, loTerm))
+        }
+    }
+    return PathState {
+        bindings: move mergedBindings,
+        assumptions: move commonAssumptions,
+        pathTag: String.from(s1.pathTag.view()),
+    }
+}
+
+fun compactPathStates(
+    mut states: Vec<PathState>,
+    mut env: FnVerifyEnv,
+    mut arena: VcArena,
+    maxCount: USize,
+) {
+    while states.len() > maxCount && states.len() >= 2 {
+        match states.pop() {
+            Some(s2) => {
+                match states.pop() {
+                    Some(s1) => {
+                        let merged = mergeTwoPathStates(s1, s2, mut env, mut arena)
+                        states.push(move merged)
+                    }
+                    None => {
+                        states.push(move s2)
+                        break
+                    }
+                }
+            }
+            None => break
+        }
+    }
+}
+
+fun pushStateBoundedWithCap(
+    mut states: Vec<PathState>,
+    move st: PathState,
+    mut env: FnVerifyEnv,
+    mut arena: VcArena,
+    maxCount: USize,
+) {
+    states.push(move st)
+    if states.len() > maxCount {
+        compactPathStates(mut states, mut env, mut arena, maxCount)
+    }
+}
+
+fun pushStateBounded(
+    mut states: Vec<PathState>,
+    move st: PathState,
+    mut env: FnVerifyEnv,
+    mut arena: VcArena,
+) {
+    pushStateBoundedWithCap(mut states, move st, mut env, mut arena, 4)
+}
+
+/// Multi-path `match` verifier: walks each arm with its variant assumption, payload binding,
+/// guard assumption, and statement/block/expression body so arms that `return`/`continue`/`break`
+/// do NOT cause spurious fallthrough join-havocs!
+fun verifyMatchExpr(
+    ast: AstArena,
+    matchExpr: MatchExpr,
+    paramNames: Vec<String>,
+    mut env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    mut outStates: Vec<PathState>,
+    depth: USize,
+) {
+    if depth > 24 {
+        return
+    }
+    var baseState = clonePathState(state)
+    checkExprObligations(ast, matchExpr.scrutinee, mut env, hirTable, baseState, entryBindings, mut report, 0)
+    let preScrutBindings = cloneBindings(baseState.bindings)
+    let scrutTerm = lowerExprToVcTerm(
+        ast, matchExpr.scrutinee, env, hirTable, baseState.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+    )
+    havocMutatedInExpr(ast, matchExpr.scrutinee, mut env, hirTable, mut baseState, mut report.arena)
+    injectCallEnsures(
+        ast, matchExpr.scrutinee, scrutTerm, preScrutBindings, env, hirTable, mut baseState, entryBindings, mut report.arena,
+    )
+    let armOutCap: USize = if matchExpr.arms.len() > 8 {
+        1
+    } else if matchExpr.arms.len() > 4 {
+        2
+    } else {
+        4
+    }
+    var seenVariants = Vec::<String>.withCapacity(matchExpr.arms.len())
+    for ai in 0..matchExpr.arms.len() {
+        let arm = matchExpr.arms.at(ai)
+        var armState = clonePathState(baseState)
+        if arm.pattern != noPattern && (arm.pattern as USize) < ast.patterns.len() {
+            let pat = ast.patterns.at(arm.pattern as USize)
+            match pat.kind {
+                .Wildcard => {
+                    if scrutTerm != noVcTerm {
+                        for svi in 0..seenVariants.len() {
+                            let prevV = report.arena.addIsVariant(scrutTerm, seenVariants.at(svi).view())
+                            armState.assumptions.push(report.arena.addNot(prevV))
+                        }
+                    }
+                }
+                .Binding(bIdent) => {
+                    let bName = bIdent.name.view()
+                    let isKnownVar = listHasName(hirTable.enumVariantNames, bName)
+                    if isKnownVar && scrutTerm != noVcTerm {
+                        armState.assumptions.push(report.arena.addIsVariant(scrutTerm, bName))
+                        seenVariants.push(String.from(bName))
+                    } else if scrutTerm != noVcTerm {
+                        let sw = report.arena.term(scrutTerm).width
+                        env.nextVersion += 1
+                        let bindTerm = report.arena.addVar(env.nextLocalId, env.nextVersion, bName, sw)
+                        env.nextLocalId += 1
+                        updateBindingTerm(mut armState.bindings, bName, env.nextVersion, bindTerm, sw)
+                        armState.assumptions.push(report.arena.addCmp(.Eq, bindTerm, scrutTerm))
+                    }
+                }
+                .Path(pp) => {
+                    let vName = patternVariantName(ast, arm.pattern)
+                    if vName.len() > 0 && scrutTerm != noVcTerm {
+                        armState.assumptions.push(report.arena.addIsVariant(scrutTerm, vName.view()))
+                        seenVariants.push(String.from(vName.view()))
+                    }
+                    // Bind positional payload variables (e.g. `Some(idx)`, `Ok(n)`) with HIR-derived widths!
+                    for pi in 0..pp.positional.len() {
+                        let posPat = pp.positional.at(pi)
+                        if posPat != noPattern && (posPat as USize) < ast.patterns.len() {
+                            match ast.patterns.at(posPat as USize).kind {
+                                .Binding(pIdent) => {
+                                    let pw = lookupLocalWidth(env, pIdent.name.view())
+                                    env.nextVersion += 1
+                                    let pTerm = report.arena.addVar(env.nextLocalId, env.nextVersion, pIdent.name.view(), pw)
+                                    env.nextLocalId += 1
+                                    updateBindingTerm(mut armState.bindings, pIdent.name.view(), env.nextVersion, pTerm, pw)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if arm.hasGuard && arm.guard != noNode {
+            checkExprObligations(ast, arm.guard, mut env, hirTable, armState, entryBindings, mut report, 0)
+            let gProp = lowerExprToVcProp(ast, arm.guard, env, hirTable, armState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            armState.assumptions.push(gProp)
+        }
+        if arm.hasStatementBody && arm.statementBody != noStmt {
+            let cont = verifySingleStmt(
+                ast, arm.statementBody, paramNames, mut env, hirTable, mut armState, entryBindings, mut report, depth + 1,
+            )
+            if cont {
+                pushStateBoundedWithCap(mut outStates, move armState, mut env, mut report.arena, armOutCap)
+            }
+        } else if arm.body != noNode && arm.body < ast.exprs.len() {
+            match ast.exprs.at(arm.body).kind {
+                .Block(bRef) => {
+                    var armExits = Vec::<PathState>.withCapacity(2)
+                    verifyBlockMulti(
+                        ast, bRef.block, paramNames, mut env, hirTable, move armState, entryBindings, mut report, mut armExits, depth + 1,
+                    )
+                    for ei in 0..armExits.len() {
+                        pushStateBoundedWithCap(mut outStates, clonePathState(armExits.at(ei)), mut env, mut report.arena, armOutCap)
+                    }
+                }
+                .If(nestedIf) => {
+                    verifyIfExpr(
+                        ast, nestedIf, paramNames, mut env, hirTable, move armState, entryBindings, mut report, mut outStates, depth + 1,
+                    )
+                    if outStates.len() > armOutCap {
+                        compactPathStates(mut outStates, mut env, mut report.arena, armOutCap)
+                    }
+                }
+                .Match(nestedMatch) => {
+                    verifyMatchExpr(
+                        ast, nestedMatch, paramNames, mut env, hirTable, move armState, entryBindings, mut report, mut outStates, depth + 1,
+                    )
+                    if outStates.len() > armOutCap {
+                        compactPathStates(mut outStates, mut env, mut report.arena, armOutCap)
+                    }
+                }
+                _ => {
+                    checkExprObligations(ast, arm.body, mut env, hirTable, armState, entryBindings, mut report, 0)
+                    let preArmB = cloneBindings(armState.bindings)
+                    havocMutatedInExpr(ast, arm.body, mut env, hirTable, mut armState, mut report.arena)
+                    injectCallEnsures(
+                        ast, arm.body, noVcTerm, preArmB, env, hirTable, mut armState, entryBindings, mut report.arena,
+                    )
+                    pushStateBoundedWithCap(mut outStates, move armState, mut env, mut report.arena, armOutCap)
+                }
+            }
+        } else {
+            pushStateBoundedWithCap(mut outStates, move armState, mut env, mut report.arena, armOutCap)
+        }
+    }
+}
+
+/// Walks an `if / else if / else` chain, returning all continuing `PathState`s (compacted via Phi-join at 16).
 fun verifyIfExpr(
     ast: AstArena,
     ifExpr: IfExpr,
@@ -2481,7 +3569,7 @@ fun verifyIfExpr(
     mut outStates: Vec<PathState>,
     depth: USize,
 ) {
-    if depth > 24 || outStates.len() >= 16 {
+    if depth > 24 {
         return
     }
     var condState = clonePathState(state)
@@ -2494,44 +3582,57 @@ fun verifyIfExpr(
     thenState.assumptions.push(condProp)
     var thenExits = Vec::<PathState>.withCapacity(2)
     verifyBlockMulti(ast, ifExpr.thenBlock, paramNames, mut env, hirTable, move thenState, entryBindings, mut report, mut thenExits, depth + 1)
-    for ti in 0..thenExits.len() {
-        if outStates.len() < 16 {
-            outStates.push(clonePathState(thenExits.at(ti)))
-        }
-    }
 
     var elseState = clonePathState(condState)
     elseState.assumptions.push(notCond)
+    if !ifExpr.hasElseBlock && !ifExpr.hasElseIf {
+        if thenExits.len() == 0 {
+            // Early-return/break/continue guard: keep exact `!cond` on the sole surviving path.
+            pushStateBounded(mut outStates, move elseState, mut env, mut report.arena)
+        } else {
+            // One-armed fallthrough `if`: immediately Phi-join `then` and `else` so sequential
+            // optional `if` blocks stay O(1) paths while preserving common & interval bounds!
+            thenExits.push(move elseState)
+            compactPathStates(mut thenExits, mut env, mut report.arena, 1)
+            for ti in 0..thenExits.len() {
+                pushStateBounded(mut outStates, clonePathState(thenExits.at(ti)), mut env, mut report.arena)
+            }
+        }
+        return
+    }
+    var localExits = Vec::<PathState>.withCapacity(4)
+    for ti in 0..thenExits.len() {
+        pushStateBoundedWithCap(mut localExits, clonePathState(thenExits.at(ti)), mut env, mut report.arena, 2)
+    }
     if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
         var elseExits = Vec::<PathState>.withCapacity(2)
         verifyBlockMulti(ast, ifExpr.elseBlock, paramNames, mut env, hirTable, move elseState, entryBindings, mut report, mut elseExits, depth + 1)
         for ei in 0..elseExits.len() {
-            if outStates.len() < 16 {
-                outStates.push(clonePathState(elseExits.at(ei)))
-            }
+            pushStateBoundedWithCap(mut localExits, clonePathState(elseExits.at(ei)), mut env, mut report.arena, 2)
         }
     } else if ifExpr.hasElseIf && ifExpr.elseIf != noNode && ifExpr.elseIf < ast.exprs.len() {
         match ast.exprs.at(ifExpr.elseIf).kind {
             .If(nestedIf) => {
                 verifyIfExpr(
-                    ast, nestedIf, paramNames, mut env, hirTable, move elseState, entryBindings, mut report, mut outStates, depth + 1,
+                    ast, nestedIf, paramNames, mut env, hirTable, move elseState, entryBindings, mut report, mut localExits, depth + 1,
                 )
             }
             _ => {
                 checkExprObligations(ast, ifExpr.elseIf, mut env, hirTable, elseState, entryBindings, mut report, 0)
-                if outStates.len() < 16 {
-                    outStates.push(move elseState)
-                }
+                pushStateBoundedWithCap(mut localExits, move elseState, mut env, mut report.arena, 2)
             }
         }
-    } else {
-        if outStates.len() < 16 {
-            outStates.push(move elseState)
-        }
+    }
+    let joinCap: USize = if depth >= 5 { 1 } else { 2 }
+    if localExits.len() > joinCap {
+        compactPathStates(mut localExits, mut env, mut report.arena, joinCap)
+    }
+    for li in 0..localExits.len() {
+        pushStateBounded(mut outStates, clonePathState(localExits.at(li)), mut env, mut report.arena)
     }
 }
 
-/// Multi-path block verifier: walks statements across live path states (capped at 16).
+/// Multi-path block verifier: walks statements across live path states (compacted via Phi-join at 16).
 fun verifyBlockMulti(
     ast: AstArena,
     blockId: BlockId,
@@ -2545,7 +3646,7 @@ fun verifyBlockMulti(
     depth: USize,
 ) {
     if blockId == noBlock || blockId >= ast.blocks.len() || depth > 24 {
-        outStates.push(clonePathState(initState))
+        pushStateBounded(mut outStates, clonePathState(initState), mut env, mut report.arena)
         return
     }
     var active = Vec::<PathState>.withCapacity(2)
@@ -2557,41 +3658,247 @@ fun verifyBlockMulti(
         }
         let stId = blk.statements.at(si)
         let st = ast.statement(stId)
+        // Before stepping into a loop or multi-arm `match`, compact incoming path states to prevent
+        // multiplicative path blowup across large compiler AST/HIR/MIR dispatches.
+        match st.kind {
+            .While(_) | .For(_) => {
+                if active.len() > 2 {
+                    compactPathStates(mut active, mut env, mut report.arena, 2)
+                }
+            }
+            .Expression(op) => {
+                let preOp = unwrapParensAndAccess(ast, op.operand)
+                if preOp != noNode && preOp < ast.exprs.len() {
+                    match ast.exprs.at(preOp).kind {
+                        .Match(me) => {
+                            if me.arms.len() > 8 && active.len() > 1 {
+                                compactPathStates(mut active, mut env, mut report.arena, 1)
+                            } else if me.arms.len() > 4 && active.len() > 2 {
+                                compactPathStates(mut active, mut env, mut report.arena, 2)
+                            }
+                        }
+                        .If(ie) => {
+                            if ie.hasElseIf && active.len() > 2 {
+                                compactPathStates(mut active, mut env, mut report.arena, 2)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
         var nextActive = Vec::<PathState>.withCapacity(active.len())
         for ai in 0..active.len() {
             var cur = clonePathState(active.at(ai))
-            var isIfStmt = false
+            var handledMulti = false
             match st.kind {
                 .Expression(op) => {
-                    if op.operand != noNode && op.operand < ast.exprs.len() {
-                        match ast.exprs.at(op.operand).kind {
+                    let cleanOp = unwrapParensAndAccess(ast, op.operand)
+                    if cleanOp != noNode && cleanOp < ast.exprs.len() {
+                        match ast.exprs.at(cleanOp).kind {
                             .If(ifExpr) => {
-                                isIfStmt = true
+                                handledMulti = true
                                 verifyIfExpr(
                                     ast, ifExpr, paramNames, mut env, hirTable, cur, entryBindings, mut report, mut nextActive, depth + 1,
+                                )
+                            }
+                            .Match(matchExpr) => {
+                                handledMulti = true
+                                verifyMatchExpr(
+                                    ast, matchExpr, paramNames, mut env, hirTable, cur, entryBindings, mut report, mut nextActive, depth + 1,
                                 )
                             }
                             _ => {}
                         }
                     }
                 }
+                .Binding(binding) => {
+                    if !binding.isSpec && binding.hasInitializer && binding.initializer != noNode {
+                        let cleanInit = unwrapParensAndAccess(ast, binding.initializer)
+                        if cleanInit != noNode && cleanInit < ast.exprs.len() {
+                            match ast.exprs.at(cleanInit).kind {
+                                .If(ie) => {
+                                    if ie.hasElseBlock && !ie.hasElseIf {
+                                        let thenVal = extractSingleExprFromBlock(ast, ie.thenBlock)
+                                        let elseVal = extractSingleExprFromBlock(ast, ie.elseBlock)
+                                        if thenVal != noNode && elseVal != noNode {
+                                            match ast.patterns.at(binding.pattern as USize).kind {
+                                                .Binding(ident) => {
+                                                    handledMulti = true
+                                                    var condState = clonePathState(cur)
+                                                    injectReadOnlyCallsEnsuresInExpr(ast, ie.condition, env, hirTable, mut condState, entryBindings, mut report.arena, 0)
+                                                    checkExprObligations(ast, ie.condition, mut env, hirTable, condState, entryBindings, mut report, 0)
+                                                    let condProp = lowerExprToVcProp(ast, ie.condition, env, hirTable, condState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                                    let notCond = report.arena.addNot(condProp)
+
+                                                    // Then branch binding
+                                                    var tState = clonePathState(condState)
+                                                    tState.assumptions.push(condProp)
+                                                    checkExprObligations(ast, thenVal, mut env, hirTable, tState, entryBindings, mut report, 0)
+                                                    let tPre = cloneBindings(tState.bindings)
+                                                    let tTerm = lowerExprToVcTerm(ast, thenVal, env, hirTable, tState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                                    var tw = if binding.hasType { vcWidthForAstType(ast, binding.typeId) } else { VcIntWidth.MathInt }
+                                                    if tw == .MathInt && tTerm != noVcTerm { tw = report.arena.term(tTerm).width }
+                                                    env.nextVersion += 1
+                                                    let tVar = report.arena.addVar(env.nextLocalId, env.nextVersion, ident.name.view(), tw)
+                                                    env.nextLocalId += 1
+                                                    updateBindingTerm(mut tState.bindings, ident.name.view(), env.nextVersion, tVar, tw)
+                                                    if tTerm != noVcTerm { tState.assumptions.push(report.arena.addCmp(.Eq, tVar, tTerm)) }
+                                                    havocMutatedInExpr(ast, thenVal, mut env, hirTable, mut tState, mut report.arena)
+                                                    injectCallEnsures(ast, thenVal, tVar, tPre, env, hirTable, mut tState, entryBindings, mut report.arena)
+                                                    pushStateBounded(mut nextActive, move tState, mut env, mut report.arena)
+
+                                                    // Else branch binding
+                                                    var eState = clonePathState(condState)
+                                                    eState.assumptions.push(notCond)
+                                                    checkExprObligations(ast, elseVal, mut env, hirTable, eState, entryBindings, mut report, 0)
+                                                    let ePre = cloneBindings(eState.bindings)
+                                                    let eTerm = lowerExprToVcTerm(ast, elseVal, env, hirTable, eState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                                    var ew = if binding.hasType { vcWidthForAstType(ast, binding.typeId) } else { VcIntWidth.MathInt }
+                                                    if ew == .MathInt && eTerm != noVcTerm { ew = report.arena.term(eTerm).width }
+                                                    env.nextVersion += 1
+                                                    let eVar = report.arena.addVar(env.nextLocalId, env.nextVersion, ident.name.view(), ew)
+                                                    env.nextLocalId += 1
+                                                    updateBindingTerm(mut eState.bindings, ident.name.view(), env.nextVersion, eVar, ew)
+                                                    if eTerm != noVcTerm { eState.assumptions.push(report.arena.addCmp(.Eq, eVar, eTerm)) }
+                                                    havocMutatedInExpr(ast, elseVal, mut env, hirTable, mut eState, mut report.arena)
+                                                    injectCallEnsures(ast, elseVal, eVar, ePre, env, hirTable, mut eState, entryBindings, mut report.arena)
+                                                    pushStateBounded(mut nextActive, move eState, mut env, mut report.arena)
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                .Assignment(assign) => {
+                    if assign.op == AssignOperator.Assign {
+                        let cleanVal = unwrapParensAndAccess(ast, assign.value)
+                        if cleanVal != noNode && cleanVal < ast.exprs.len() {
+                            match ast.exprs.at(cleanVal).kind {
+                                .If(ie) => {
+                                    if ie.hasElseBlock && !ie.hasElseIf {
+                                        let thenVal = extractSingleExprFromBlock(ast, ie.thenBlock)
+                                        let elseVal = extractSingleExprFromBlock(ast, ie.elseBlock)
+                                        let targetFull = renderContractExpr(ast, assign.target)
+                                        if thenVal != noNode && elseVal != noNode && targetFull.len() > 0 {
+                                            handledMulti = true
+                                            let targetRoot = rootPlaceName(ast, assign.target)
+                                            let isFieldPath = targetFull.view() != targetRoot.view()
+                                            let bindKey: Text = if isFieldPath { targetFull.view() } else { targetRoot.view() }
+                                            if env.hasExplicitWrites && isLocalParamName(paramNames, targetRoot.view()) {
+                                                let allowed = writeAllowedByFrame(env.writeRules, targetRoot.view(), targetFull.view())
+                                                let frameGoal = report.arena.addBoolProp(allowed)
+                                                let forceSt: Option<ProofStatus> = if allowed { Some(.Proved) } else { Some(.Refuted) }
+                                                let ruleName: Text = if allowed { "writes-frame-allowed" } else { "writes-frame-violation" }
+                                                recordObligation(
+                                                    mut report, env, .FrameWrite, st.span, targetFull.view(),
+                                                    cur.assumptions, frameGoal, forceSt, ruleName, true,
+                                                )
+                                            }
+                                            var condState = clonePathState(cur)
+                                            injectReadOnlyCallsEnsuresInExpr(ast, ie.condition, env, hirTable, mut condState, entryBindings, mut report.arena, 0)
+                                            checkExprObligations(ast, ie.condition, mut env, hirTable, condState, entryBindings, mut report, 0)
+                                            let condProp = lowerExprToVcProp(ast, ie.condition, env, hirTable, condState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                            let notCond = report.arena.addNot(condProp)
+                                            let oldWidth: VcIntWidth = match lookupBinding(condState.bindings, bindKey) {
+                                                Some(ob) => ob.width
+                                                None => .MathInt
+                                            }
+
+                                            // Then branch assignment
+                                            var tState = clonePathState(condState)
+                                            tState.assumptions.push(condProp)
+                                            checkExprObligations(ast, thenVal, mut env, hirTable, tState, entryBindings, mut report, 0)
+                                            let tPre = cloneBindings(tState.bindings)
+                                            let tTerm = lowerExprToVcTerm(ast, thenVal, env, hirTable, tState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                            let tw: VcIntWidth = if oldWidth != .MathInt { oldWidth } else if tTerm != noVcTerm { report.arena.term(tTerm).width } else { .MathInt }
+                                            if isFieldPath { bumpParentAggregateBindings(mut env, mut tState, mut report.arena, bindKey) }
+                                            env.nextVersion += 1
+                                            let tVar = report.arena.addVar(0, env.nextVersion, bindKey, tw)
+                                            updateBindingTerm(mut tState.bindings, bindKey, env.nextVersion, tVar, tw)
+                                            if tTerm != noVcTerm { tState.assumptions.push(report.arena.addCmp(.Eq, tVar, tTerm)) }
+                                            havocMutatedInExpr(ast, thenVal, mut env, hirTable, mut tState, mut report.arena)
+                                            injectCallEnsures(ast, thenVal, tVar, tPre, env, hirTable, mut tState, entryBindings, mut report.arena)
+                                            pushStateBounded(mut nextActive, move tState, mut env, mut report.arena)
+
+                                            // Else branch assignment
+                                            var eState = clonePathState(condState)
+                                            eState.assumptions.push(notCond)
+                                            checkExprObligations(ast, elseVal, mut env, hirTable, eState, entryBindings, mut report, 0)
+                                            let ePre = cloneBindings(eState.bindings)
+                                            let eTerm = lowerExprToVcTerm(ast, elseVal, env, hirTable, eState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                            let ew: VcIntWidth = if oldWidth != .MathInt { oldWidth } else if eTerm != noVcTerm { report.arena.term(eTerm).width } else { .MathInt }
+                                            if isFieldPath { bumpParentAggregateBindings(mut env, mut eState, mut report.arena, bindKey) }
+                                            env.nextVersion += 1
+                                            let eVar = report.arena.addVar(0, env.nextVersion, bindKey, ew)
+                                            updateBindingTerm(mut eState.bindings, bindKey, env.nextVersion, eVar, ew)
+                                            if eTerm != noVcTerm { eState.assumptions.push(report.arena.addCmp(.Eq, eVar, eTerm)) }
+                                            havocMutatedInExpr(ast, elseVal, mut env, hirTable, mut eState, mut report.arena)
+                                            injectCallEnsures(ast, elseVal, eVar, ePre, env, hirTable, mut eState, entryBindings, mut report.arena)
+                                            pushStateBounded(mut nextActive, move eState, mut env, mut report.arena)
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                .Return(ret) => {
+                    if ret.hasValue && ret.value != noNode {
+                        let cleanRetVal = unwrapParensAndAccess(ast, ret.value)
+                        if cleanRetVal != noNode && cleanRetVal < ast.exprs.len() {
+                            match ast.exprs.at(cleanRetVal).kind {
+                                .If(ie) => {
+                                    if ie.hasElseBlock && !ie.hasElseIf {
+                                        let thenVal = extractSingleExprFromBlock(ast, ie.thenBlock)
+                                        let elseVal = extractSingleExprFromBlock(ast, ie.elseBlock)
+                                        if thenVal != noNode && elseVal != noNode {
+                                            handledMulti = true
+                                            var condState = clonePathState(cur)
+                                            injectReadOnlyCallsEnsuresInExpr(ast, ie.condition, env, hirTable, mut condState, entryBindings, mut report.arena, 0)
+                                            checkExprObligations(ast, ie.condition, mut env, hirTable, condState, entryBindings, mut report, 0)
+                                            let condProp = lowerExprToVcProp(ast, ie.condition, env, hirTable, condState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                            let notCond = report.arena.addNot(condProp)
+
+                                            var tState = clonePathState(condState)
+                                            tState.assumptions.push(condProp)
+                                            checkExprObligations(ast, thenVal, mut env, hirTable, tState, entryBindings, mut report, 0)
+                                            verifyReturnExit(ast, thenVal, st.span, mut env, hirTable, tState, entryBindings, mut report)
+
+                                            var eState = clonePathState(condState)
+                                            eState.assumptions.push(notCond)
+                                            checkExprObligations(ast, elseVal, mut env, hirTable, eState, entryBindings, mut report, 0)
+                                            verifyReturnExit(ast, elseVal, st.span, mut env, hirTable, eState, entryBindings, mut report)
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
-            if !isIfStmt {
+            if !handledMulti {
                 let cont = verifySingleStmt(
                     ast, stId, paramNames, mut env, hirTable, mut cur, entryBindings, mut report, depth,
                 )
-                if cont && nextActive.len() < 16 {
-                    nextActive.push(move cur)
+                if cont {
+                    pushStateBounded(mut nextActive, move cur, mut env, mut report.arena)
                 }
             }
         }
         active = move nextActive
     }
     for ai in 0..active.len() {
-        if outStates.len() < 16 {
-            outStates.push(clonePathState(active.at(ai)))
-        }
+        pushStateBounded(mut outStates, clonePathState(active.at(ai)), mut env, mut report.arena)
     }
 }
 
@@ -2642,7 +3949,7 @@ fun verifySingleStmt(
                             let initTerm = lowerExprToVcTerm(
                                 ast, binding.initializer, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
                             )
-                            var w = if binding.hasType { vcWidthForAstType(ast, binding.typeId) } else { VcIntWidth.MathInt }
+                            var w = if binding.hasType { vcWidthForAstType(ast, binding.typeId) } else { lookupLocalWidth(env, ident.name.view()) }
                             if w == .MathInt && initTerm != noVcTerm {
                                 w = report.arena.term(initTerm).width
                             }
@@ -2653,6 +3960,32 @@ fun verifySingleStmt(
                             updateBindingTerm(mut state.bindings, ident.name.view(), env.nextVersion, varTerm, w)
                             if initTerm != noVcTerm {
                                 state.assumptions.push(report.arena.addCmp(.Eq, varTerm, initTerm))
+                            }
+                            let cleanInitExpr = unwrapParensAndAccess(ast, binding.initializer)
+                            if cleanInitExpr != noNode && cleanInitExpr < ast.exprs.len() {
+                                var isBoolInit = false
+                                match ast.exprs.at(cleanInitExpr).kind {
+                                    .Binary(bb) => {
+                                        isBoolInit = bb.op == .Equal || bb.op == .NotEqual ||
+                                            bb.op == .Less || bb.op == .LessEqual ||
+                                            bb.op == .Greater || bb.op == .GreaterEqual ||
+                                            bb.op == .LogicalAnd || bb.op == .LogicalOr
+                                    }
+                                    .Unary(uu) => {
+                                        isBoolInit = uu.op == .LogicalNot
+                                    }
+                                    .Is(_) => {
+                                        isBoolInit = true
+                                    }
+                                    _ => {}
+                                }
+                                if isBoolInit {
+                                    let initProp = lowerExprToVcProp(
+                                        ast, cleanInitExpr, env, hirTable, preBindings, entryBindings, noVcTerm, mut report.arena, 0,
+                                    )
+                                    let varProp = report.arena.addPred(varTerm)
+                                    state.assumptions.push(report.arena.addPropBin(.Iff, varProp, initProp))
+                                }
                             }
                         }
                         _ => {}
@@ -2700,6 +4033,18 @@ fun verifySingleStmt(
                     let valTerm = lowerExprToVcTerm(
                         ast, assign.value, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
                     )
+                    // Checked compound assignment overflow/underflow checks (`+=` and `-=` on unsigned operands).
+                    if assign.op == AssignOperator.Subtract && oldTerm != noVcTerm &&
+                        valTerm != noVcTerm && isUnsignedWidth(width) {
+                        let subGoal = report.arena.addCmp(.Ge, oldTerm, valTerm)
+                        recordObligation(
+                            mut report, env, .ArithmeticOverflow, st.span, state.pathTag.view(),
+                            state.assumptions, subGoal, None, "", false,
+                        )
+                    } else if assign.op == AssignOperator.Add && oldTerm != noVcTerm &&
+                        valTerm != noVcTerm && isUnsignedWidth(width) {
+                        checkUnsignedAddOverflow(oldTerm, valTerm, width, st.span, env, state, mut report)
+                    }
                     let rhsTerm: VcTermId = if assign.op == AssignOperator.Assign {
                         valTerm
                     } else if assign.op == .Add || assign.op == .AddWrapping {
@@ -3010,6 +4355,8 @@ fun verifySingleFunction(
     annotations: Vec<Annotation>,
     fnDefId: Text,
     fnName: Text,
+    ownerTypeName: Text,
+    ownerDeclId: HirDeclId,
     ownerInvariants: Vec<TypeInvariant>,
     ownerFieldWidths: Vec<(String, VcIntWidth)>,
     immutSelfMethods: Vec<String>,
@@ -3069,11 +4416,34 @@ fun verifySingleFunction(
     }
     var returnWidth = VcIntWidth.MathInt
     var trustDeps = Vec::<String>.withCapacity(0)
+    var localWidths = Vec::<(String, VcIntWidth)>.withCapacity(8)
     if hirFnId != noHirFn {
         let hf = hir.function(hirFnId)
         returnWidth = vcWidthForHirType(hir, hf.returnType)
         if hf.trustLevel != HirTrustLevel.Safe {
             trustDeps.push(String.from(hf.qualifiedName.view()))
+        }
+        for li in 0..hf.locals.len() {
+            let loc = hf.locals.at(li)
+            let lw = vcWidthForHirType(hir, loc.typeId)
+            if isIntegerWidth(lw) && lw != .MathInt && loc.name.len() > 0 {
+                localWidths.push((String.from(loc.name.view()), lw))
+            }
+        }
+    }
+    if localWidths.len() == 0 {
+        for fi in 0..hir.functions.len() {
+            let cand = hir.functions.at(fi)
+            if cand.locals.len() > 0 && stripMonoSuffix(cand.qualifiedName.view()) == fnName {
+                for li in 0..cand.locals.len() {
+                    let loc = cand.locals.at(li)
+                    let lw = vcWidthForHirType(hir, loc.typeId)
+                    if isIntegerWidth(lw) && lw != .MathInt && loc.name.len() > 0 {
+                        localWidths.push((String.from(loc.name.view()), lw))
+                    }
+                }
+                break
+            }
         }
     }
     var selfEntryTerm = noVcTerm
@@ -3117,9 +4487,13 @@ fun verifySingleFunction(
         }
     }
 
+    let takesSelf = fnDecl.signature.parameters.len() > 0 && fnDecl.signature.parameters.at(0).isSelf
     var env = FnVerifyEnv {
         fnDefId: String.from(fnDefId),
         fnName: String.from(fnName),
+        ownerTypeName: String.from(ownerTypeName),
+        ownerDeclId: ownerDeclId,
+        takesSelf: takesSelf,
         isNoPanic: isNoPanic,
         isTotal: isTotal,
         isSpecOrLemma: fnDecl.isSpec || fnDecl.isLemma,
@@ -3133,6 +4507,7 @@ fun verifySingleFunction(
         returnWidth: returnWidth,
         trustDeps: move trustDeps,
         immutableSelfMethods: cloneStrings(immutSelfMethods),
+        localWidths: move localWidths,
         resolvedCalls: collectFnResolvedCalls(hirTable, fnDecl.span),
         resolvedEnumInits: collectFnResolvedEnumInits(hirTable, fnDecl.span),
         nextLocalId: U32.truncate((fnDecl.signature.parameters.len() + 1) as U64),
@@ -3264,7 +4639,7 @@ fun verifyResolvedPackageModules(
     onlyModuleIdx: USize,
 ) -> VerificationReport {
     var report = emptyVerificationReport(package.rootPackage.view(), targetTriple, "builtin-deterministic")
-    let hirTable = buildHirMethodTable(hir)
+    let hirTable = buildHirMethodTable(package, hir)
     for mi in 0..package.modules.len() {
         if onlyModuleIdx != 18446744073709551615 && mi != onlyModuleIdx {
             continue
@@ -3409,6 +4784,7 @@ fun verifyResolvedPackageModules(
                     }
                     verifySingleFunction(
                         arena, hir, hirTable, fnDecl, item.annotations, qName.view(), qName.view(),
+                        "", noHirDecl,
                         Vec::<TypeInvariant>.withCapacity(0),
                         Vec::<(String, VcIntWidth)>.withCapacity(0),
                         Vec::<String>.withCapacity(0),
@@ -3524,8 +4900,21 @@ fun verifyResolvedPackageModules(
                                     let mc = modConsts.at(ci)
                                     mcCopy.push((String.from(mc.0.view()), mc.1, mc.2))
                                 }
+                                var resolvedOwnerDecl = noHirDecl
+                                if targetName.len() > 0 {
+                                    for di in 0..hir.decls.len() {
+                                        let decl = hir.decls.at(di)
+                                        if (decl.kind == HirDeclKind.Struct || decl.kind == HirDeclKind.Enum) &&
+                                            decl.name.view() == targetName.view() &&
+                                            decl.moduleId == mi {
+                                            resolvedOwnerDecl = U32.truncate(di as U64)
+                                            break
+                                        }
+                                    }
+                                }
                                 verifySingleFunction(
                                     arena, hir, hirTable, fnDecl, mem.annotations, qName.view(), qName.view(),
+                                    targetName.view(), resolvedOwnerDecl,
                                     move invCopy, move fwCopy, move immCopy, move mcCopy, mut report,
                                 )
                             }

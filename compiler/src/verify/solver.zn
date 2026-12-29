@@ -55,6 +55,7 @@ struct SolverContext {
     trueProps: Vec<VcPropId>
     falseProps: Vec<VcPropId>
     implications: Vec<(VcPropId, VcPropId)>
+    disjunctions: Vec<(VcPropId, VcPropId)>
     quantifiers: Vec<VcPropId>
     variants: Vec<(String, String)>
 }
@@ -68,6 +69,7 @@ fun emptySolverContext(ptrBits: U8) -> SolverContext {
         trueProps: Vec::<VcPropId>.withCapacity(16),
         falseProps: Vec::<VcPropId>.withCapacity(8),
         implications: Vec::<(VcPropId, VcPropId)>.withCapacity(8),
+        disjunctions: Vec::<(VcPropId, VcPropId)>.withCapacity(4),
         quantifiers: Vec::<VcPropId>.withCapacity(4),
         variants: Vec::<(String, String)>.withCapacity(4),
     }
@@ -340,27 +342,48 @@ fun collectDomainBoundsForTerm(arena: VcArena, termId: VcTermId, mut ctx: Solver
             }
         }
     }
-    // Bitwise mask upper bound: `(a & mask) <= mask` when `mask >= 0`, and `(a & mask) >= 0`.
-    if t.kind == .BitAnd && t.rhs != noVcTerm {
-        let rTerm = arena.terms.at(t.rhs as USize)
-        if rTerm.kind == .ConstInt && rTerm.intVal >= 0 {
-            let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
-            if selfForm.valid {
-                pushLeqUnique(mut ctx.leqs, LinearLeq {
-                    constant: selfForm.constant -% rTerm.intVal,
-                    atoms: cloneAtoms(selfForm.atoms),
-                })
-                var negAtoms = Vec::<LinearAtom>.withCapacity(selfForm.atoms.len())
-                for i in 0..selfForm.atoms.len() {
-                    negAtoms.push(LinearAtom {
-                        key: String.from(selfForm.atoms.at(i).key.view()),
-                        coeff: 0 -% selfForm.atoms.at(i).coeff,
-                    })
-                }
+    // Bitwise mask upper bound (sound for all signed/unsigned two's-complement integers):
+    // If `mask >= 0`, then `0 <= (a & mask) <= mask` (e.g., `hash & (len - 1) <= len - 1 < len` when `len > 0`).
+    // Symmetrically, if `a >= 0`, then `0 <= (a & b) <= a`.
+    if t.kind == .BitAnd && t.lhs != noVcTerm && t.rhs != noVcTerm {
+        let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
+        if selfForm.valid {
+            let lTerm = arena.terms.at(t.lhs as USize)
+            let rTerm = arena.terms.at(t.rhs as USize)
+            let rForm = toLinearForm(arena, t.rhs, ctx.equalities, 0)
+            let rNonNeg = isUnsignedWidth(rTerm.width) ||
+                (rTerm.kind == .ConstInt && rTerm.intVal >= 0) ||
+                (rForm.valid && isLeqEntailed(ctx.leqs, LinearLeq {
+                    constant: 0 -% rForm.constant,
+                    atoms: negateAtomsOnly(rForm.atoms),
+                }))
+            if rNonNeg {
+                // 0 <= (a & b)
                 pushLeqUnique(mut ctx.leqs, LinearLeq {
                     constant: 0 -% selfForm.constant,
-                    atoms: move negAtoms,
+                    atoms: negateAtomsOnly(selfForm.atoms),
                 })
+                if rForm.valid {
+                    // (a & b) <= b
+                    pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, rForm, 0))
+                }
+            }
+            let lForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
+            let lNonNeg = isUnsignedWidth(lTerm.width) ||
+                (lTerm.kind == .ConstInt && lTerm.intVal >= 0) ||
+                (lForm.valid && isLeqEntailed(ctx.leqs, LinearLeq {
+                    constant: 0 -% lForm.constant,
+                    atoms: negateAtomsOnly(lForm.atoms),
+                }))
+            if lNonNeg {
+                pushLeqUnique(mut ctx.leqs, LinearLeq {
+                    constant: 0 -% selfForm.constant,
+                    atoms: negateAtomsOnly(selfForm.atoms),
+                })
+                if lForm.valid {
+                    // (a & b) <= a
+                    pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, lForm, 0))
+                }
             }
         }
     }
@@ -489,6 +512,56 @@ fun assumeCmp(arena: VcArena, op: VcCmpOp, lhsId: VcTermId, rhsId: VcTermId, mut
     }
 }
 
+fun collectEqualitiesFromProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: SolverContext, depth: USize) {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 32 {
+        return
+    }
+    let p = arena.props.at(propId as USize)
+    match p.kind {
+        .Cmp => {
+            let effOp = if positive { p.cmpOp } else { negateCmpOp(p.cmpOp) }
+            if effOp == .Eq && isAtomicForCongruence(arena, p.lhsTerm) && isAtomicForCongruence(arena, p.rhsTerm) {
+                let lk = formatVcTerm(arena, p.lhsTerm, 0)
+                let rk = formatVcTerm(arena, p.rhsTerm, 0)
+                if lk.view() != rk.view() && ctx.equalities.len() < 128 {
+                    var dupEq = false
+                    for ei in 0..ctx.equalities.len() {
+                        let ex = ctx.equalities.at(ei)
+                        if (ex.lhsKey.view() == lk.view() && ex.rhsKey.view() == rk.view()) ||
+                            (ex.lhsKey.view() == rk.view() && ex.rhsKey.view() == lk.view()) {
+                            dupEq = true
+                            break
+                        }
+                    }
+                    if !dupEq {
+                        ctx.equalities.push(EqPair { lhsKey: move lk, rhsKey: move rk, lhsId: p.lhsTerm, rhsId: p.rhsTerm })
+                    }
+                }
+            }
+        }
+        .Not => collectEqualitiesFromProp(arena, p.lhsProp, !positive, mut ctx, depth + 1)
+        .And => {
+            if positive {
+                collectEqualitiesFromProp(arena, p.lhsProp, true, mut ctx, depth + 1)
+                collectEqualitiesFromProp(arena, p.rhsProp, true, mut ctx, depth + 1)
+            }
+        }
+        .Or => {
+            if !positive {
+                collectEqualitiesFromProp(arena, p.lhsProp, false, mut ctx, depth + 1)
+                collectEqualitiesFromProp(arena, p.rhsProp, false, mut ctx, depth + 1)
+            }
+        }
+        .Implies => {
+            if !positive {
+                collectEqualitiesFromProp(arena, p.lhsProp, true, mut ctx, depth + 1)
+                collectEqualitiesFromProp(arena, p.rhsProp, false, mut ctx, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
 fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: SolverContext, depth: USize) {
     if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 32 {
         return
@@ -520,7 +593,9 @@ fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: Solver
             }
         }
         .Or => {
-            if !positive {
+            if positive {
+                ctx.disjunctions.push((p.lhsProp, p.rhsProp))
+            } else {
                 assumeProp(arena, p.lhsProp, false, mut ctx, depth + 1)
                 assumeProp(arena, p.rhsProp, false, mut ctx, depth + 1)
             }
@@ -1067,6 +1142,7 @@ fun cloneSolverContext(src: SolverContext) -> SolverContext {
     for i in 0..src.trueProps.len() { out.trueProps.push(src.trueProps.at(i)) }
     for i in 0..src.falseProps.len() { out.falseProps.push(src.falseProps.at(i)) }
     for i in 0..src.implications.len() { out.implications.push(src.implications.at(i)) }
+    for i in 0..src.disjunctions.len() { out.disjunctions.push(src.disjunctions.at(i)) }
     for i in 0..src.quantifiers.len() { out.quantifiers.push(src.quantifiers.at(i)) }
     for i in 0..src.variants.len() {
         out.variants.push((
@@ -1077,18 +1153,19 @@ fun cloneSolverContext(src: SolverContext) -> SolverContext {
     return move out
 }
 
-/// Checks whether a set of path assumptions is contradictory (vacuous truth detection).
-pub fun areAssumptionsContradictory(arena: VcArena, assumptions: Vec<VcPropId>, ptrBits: U8) -> Bool {
-    var ctx = emptySolverContext(ptrBits)
-    for i in 0..assumptions.len() {
-        assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
-    }
-    for i in 0..assumptions.len() {
-        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
-    }
-    closeLinearInequalities(mut ctx.leqs)
+/// Checks whether `ctx` is directly contradictory across linear inequalities,
+/// disequalities (`x == 0 && x != 0`), propositional atoms (`P && !P`), or mutually exclusive enum variants.
+fun isContextContradictory(arena: VcArena, ctx: SolverContext) -> Bool {
     if leqsContradict(ctx.leqs) {
         return true
+    }
+    for ni in 0..ctx.neqs.len() {
+        let neq = ctx.neqs.at(ni)
+        let leZero = LinearLeq { constant: neq.constant, atoms: cloneAtoms(neq.atoms) }
+        let geZero = negateLeq(neq, 0)
+        if isLeqDirectHit(ctx.leqs, leZero) && isLeqDirectHit(ctx.leqs, geZero) {
+            return true
+        }
     }
     for i in 0..ctx.trueProps.len() {
         let tp = ctx.trueProps.at(i)
@@ -1098,7 +1175,32 @@ pub fun areAssumptionsContradictory(arena: VcArena, assumptions: Vec<VcPropId>, 
             }
         }
     }
+    for i in 0..ctx.variants.len() {
+        let v1 = ctx.variants.at(i)
+        for j in (i + 1)..ctx.variants.len() {
+            let v2 = ctx.variants.at(j)
+            if v1.0.view() == v2.0.view() && variantsMutuallyExclusive(v1.1.view(), v2.1.view()) {
+                return true
+            }
+        }
+    }
     return false
+}
+
+/// Checks whether a set of path assumptions is contradictory (vacuous truth detection).
+pub fun areAssumptionsContradictory(arena: VcArena, assumptions: Vec<VcPropId>, ptrBits: U8) -> Bool {
+    var ctx = emptySolverContext(ptrBits)
+    for i in 0..assumptions.len() {
+        collectEqualitiesFromProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
+    for i in 0..assumptions.len() {
+        assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
+    for i in 0..assumptions.len() {
+        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
+    }
+    closeLinearInequalities(mut ctx.leqs)
+    return isContextContradictory(arena, ctx)
 }
 
 fun isLeqDirectHit(leqs: Vec<LinearLeq>, target: LinearLeq) -> Bool {
@@ -1258,6 +1360,10 @@ pub fun solveObligationDeterministic(
     ptrBits: U8,
 ) -> SolveOutcome {
     var ctx = emptySolverContext(ptrBits)
+    // Pre-collect all atomic equalities first so every linear inequality uses the same canonical atom key.
+    for i in 0..assumptions.len() {
+        collectEqualitiesFromProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
     for i in 0..assumptions.len() {
         assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
     }
@@ -1271,15 +1377,32 @@ pub fun solveObligationDeterministic(
     if tightenNeqsFast(mut ctx) {
         closeLinearInequalities(mut ctx.leqs)
     }
-    // Fast modus ponens + contrapositive saturation (bounded to 2 iterations & fired-tracked for O(N) speed).
+    // Fast modus ponens + contrapositive + disjunctive syllogism saturation (bounded to 2 iterations for O(N) speed).
     let rawImpCount = ctx.implications.len()
     let impCap: USize = if rawImpCount > 48 { 48 } else { rawImpCount }
     var fired = Vec::<Bool>.withCapacity(impCap)
     for _ in 0..impCap { fired.push(false) }
+    let rawDisjCount = ctx.disjunctions.len()
+    let disjCap: USize = if rawDisjCount > 24 { 24 } else { rawDisjCount }
+    var disjFired = Vec::<Bool>.withCapacity(disjCap)
+    for _ in 0..disjCap { disjFired.push(false) }
     var mpStep: USize = 0
-    while mpStep < 2 && impCap > 0 {
+    while mpStep < 2 && (impCap > 0 || disjCap > 0) {
         var changed = false
         let leqsBefore = ctx.leqs.len()
+        for di in 0..disjCap {
+            if disjFired.at(di) { continue }
+            let dpair = ctx.disjunctions.at(di)
+            if fastCheckPropInContext(arena, dpair.0, ctx, 0) == .Refuted {
+                let _ = disjFired.replaceAt(di, true)
+                assumeProp(arena, dpair.1, true, mut ctx, 0)
+                changed = true
+            } else if fastCheckPropInContext(arena, dpair.1, ctx, 0) == .Refuted {
+                let _ = disjFired.replaceAt(di, true)
+                assumeProp(arena, dpair.0, true, mut ctx, 0)
+                changed = true
+            }
+        }
         for ii in 0..impCap {
             if fired.at(ii) { continue }
             let pair = ctx.implications.at(ii)
@@ -1308,13 +1431,27 @@ pub fun solveObligationDeterministic(
         }
         mpStep += 1
     }
-    // Re-collect division/midpoint bounds now that `num >= 0` may have been derived.
-    collectDomainBoundsForProp(arena, goal, mut ctx, 0)
-    closeLinearInequalities(mut ctx.leqs)
-    if leqsContradict(ctx.leqs) {
+    if isContextContradictory(arena, ctx) {
         return SolveOutcome { status: .Proved, rule: String.from("unreachable-path") }
     }
-    return checkPropInContext(arena, goal, ctx, 0)
+    let firstPass = checkPropInContext(arena, goal, ctx, 0)
+    if firstPass.status != ProofStatus.Unknown {
+        return move firstPass
+    }
+    // Re-collect division/midpoint & bitmask bounds now that `num >= 0` or `len - 1 >= 0` may have been derived.
+    let leqsBeforeDomain = ctx.leqs.len()
+    for i in 0..assumptions.len() {
+        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
+    }
+    collectDomainBoundsForProp(arena, goal, mut ctx, 0)
+    if ctx.leqs.len() > leqsBeforeDomain {
+        closeLinearInequalities(mut ctx.leqs)
+        if isContextContradictory(arena, ctx) {
+            return SolveOutcome { status: .Proved, rule: String.from("unreachable-path") }
+        }
+        return checkPropInContext(arena, goal, ctx, 0)
+    }
+    return move firstPass
 }
 
 example deterministicKernelProvesLinearAndMidpointAndVacuity {
@@ -1369,4 +1506,30 @@ example deterministicKernelRespectsTargetBitWidth {
     let signedGoal = arena.addCmp(.Ge, signedX, zero)
     let outSigned = solveObligationDeterministic(arena, empty, signedGoal, 64)
     expect outSigned.status == ProofStatus.Unknown
+
+    // General bitmask lemma: `hash & (len - 1) < len` when `len > 0`, and `sx & 63 < 64` for signed `sx`!
+    let hash = arena.addVar(20, 0, "hash", .USize)
+    let len = arena.addVar(21, 0, "len", .USize)
+    let one = arena.addConstInt(1, .MathInt)
+    let mask = arena.addBinary(.Sub, len, one, .MathInt)
+    let masked = arena.addBinary(.BitAnd, hash, mask, .MathInt)
+    var lenPosAssump = Vec::<VcPropId>.withCapacity(1)
+    lenPosAssump.push(arena.addCmp(.Gt, len, zero))
+    let maskGoal = arena.addCmp(.Lt, masked, len)
+    let outMask = solveObligationDeterministic(arena, lenPosAssump, maskGoal, 64)
+    expect outMask.status == ProofStatus.Proved
+
+    // Fault injection: without `len > 0`, `hash & (len - 1) < len` must NOT be proved.
+    let outMaskNoPos = solveObligationDeterministic(arena, empty, maskGoal, 64)
+    expect outMaskNoPos.status == ProofStatus.Unknown
+
+    let c63 = arena.addConstInt(63, .MathInt)
+    let c64 = arena.addConstInt(64, .MathInt)
+    let signedMasked = arena.addBinary(.BitAnd, signedX, c63, .MathInt)
+    let outSignedMask = solveObligationDeterministic(
+        arena, empty,
+        arena.addPropBin(.And, arena.addCmp(.Ge, signedMasked, zero), arena.addCmp(.Lt, signedMasked, c64)),
+        64,
+    )
+    expect outSignedMask.status == ProofStatus.Proved
 }

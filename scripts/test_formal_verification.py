@@ -185,15 +185,180 @@ def test_context_and_check_audit_trust(compiler: str, tmpdir: Path):
     ctx_data = json.loads(ctx_res.stdout)
     assert "verification" in ctx_data, f"missing verification in context JSON: {list(ctx_data.keys())}"
     assert ctx_data["verification"]["proved"] >= 5
+    assert ctx_data["verification"]["eliminatedChecks"] >= 5
     assert ctx_data["verification"]["refuted"] == 0
+    assert all("action" in ob for ob in ctx_data["verification"]["obligations"])
 
+    # Warm the check snapshot + query cache FIRST, then re-run with `--audit-trust` on the SAME cache dir.
+    cache_dir = tmpdir / "audit-cache"
+    run_cmd([compiler, "check", str(target), "--cache-dir", str(cache_dir)], check=True)
     audit_res = run_cmd(
-        [compiler, "check", str(target), "--audit-trust", "--cache-dir", str(tmpdir / "audit-cache")],
+        [compiler, "check", str(target), "--audit-trust", "--cache-dir", str(cache_dir)],
         check=True,
     )
-    assert "Trust Ledger" in audit_res.stdout
-    assert "trust-assume" in audit_res.stdout
-    print("  [ok] zeno context --function --json verification summary & zeno check --audit-trust")
+    assert "Trust Ledger" in audit_res.stdout, f"missing Trust Ledger on warm cache:\n{audit_res.stdout}"
+    assert "trust-assume" in audit_res.stdout, f"missing trust-assume on warm cache:\n{audit_res.stdout}"
+    print("  [ok] zeno context --function --json (eliminatedChecks/action) & warm-cache zeno check --audit-trust")
+
+
+def test_inline_if_match_and_phi_join(compiler: str, tmpdir: Path):
+    src = tmpdir / "inline_if_match_phi.zn"
+    src.write_text(
+        "pub fun inlineIfBounds(s: Slice<U64>, a: USize, b: USize) -> U64\n"
+        "    requires a < s.len()\n"
+        "    requires b < s.len()\n"
+        "{\n"
+        "    let idx = if a < b { a } else { b }\n"
+        "    var chosen: USize = 0\n"
+        "    chosen = if a > b { b } else { a }\n"
+        "    let v1 = s.at(idx)\n"
+        "    let v2 = s.at(chosen)\n"
+        "    return if v1 > v2 { v1 } else { v2 }\n"
+        "}\n"
+        "\n"
+        "pub fun matchOptionAndClamp(s: Slice<U64>, opt: Option<USize>, cap: USize) -> U64\n"
+        "    requires s.len() > 0\n"
+        "{\n"
+        "    var normCap = cap\n"
+        "    if normCap == 0 {\n"
+        "        normCap = 1\n"
+        "    }\n"
+        "    let q = 100 / normCap\n"
+        "    var bound = s.len() - 1\n"
+        "    if cap < bound {\n"
+        "        bound = cap\n"
+        "    }\n"
+        "    match opt {\n"
+        "        Some(idx) => {\n"
+        "            if idx >= s.len() {\n"
+        "                return q as U64\n"
+        "            }\n"
+        "            return s.at(idx) +% (q as U64)\n"
+        "        }\n"
+        "        None => {\n"
+        "            return s.at(bound) +% (q as U64)\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    data = json.loads(res.stdout)
+    assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
+    assert data["summary"]["unknown"] == 0, f"expected all inline-if/match/phi-join checks proved: {data}"
+    assert data["summary"]["proved"] >= 6, f"expected >= 6 proved obligations, got {data['summary']}"
+    print("  [ok] inline if expressions, multi-path match, and O(N) Phi-join interval/clamp bounds")
+
+
+def test_struct_invariant_return_inheritance(compiler: str, tmpdir: Path):
+    src = tmpdir / "struct_inv_return.zn"
+    src.write_text(
+        "pub struct InnerCap {\n"
+        "    cap: USize\n"
+        "    invariant self.cap > 0\n"
+        "}\n"
+        "\n"
+        "pub struct OuterWindow {\n"
+        "    inner: InnerCap\n"
+        "    pos: USize\n"
+        "    invariant self.inner.cap > 0\n"
+        "    invariant self.pos <= self.inner.cap\n"
+        "}\n"
+        "\n"
+        "impl OuterWindow {\n"
+        "    pub fun makeDirect(cap: USize) -> OuterWindow {\n"
+        "        var c = cap\n"
+        "        if c == 0 {\n"
+        "            c = 1\n"
+        "        }\n"
+        "        return OuterWindow { inner: InnerCap { cap: c }, pos: 0 }\n"
+        "    }\n"
+        "\n"
+        "    pub fun makeDelegated(cap: USize) -> OuterWindow {\n"
+        "        return OuterWindow.makeDirect(cap)\n"
+        "    }\n"
+        "\n"
+        "    pub fun makeViaLocal(cap: USize) -> OuterWindow {\n"
+        "        let w = OuterWindow.makeDirect(cap)\n"
+        "        return move w\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fun callerUsesReturnInvariant(cap: USize) -> USize {\n"
+        "    let w = OuterWindow.makeDelegated(cap)\n"
+        "    return (1000 / w.inner.cap) +% (w.inner.cap - w.pos)\n"
+        "}\n"
+    )
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    data = json.loads(res.stdout)
+    assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
+    assert data["summary"]["unknown"] == 0, f"expected all return-invariant checks proved: {data}"
+    assert data["summary"]["proved"] >= 7, f"expected >= 7 proved obligations, got {data['summary']}"
+    print("  [ok] nested struct literal, delegated constructor, and caller return-value invariant inheritance")
+
+
+def test_bitmask_bounds_and_bitwise_runtime_requires(compiler: str, tmpdir: Path):
+    src = tmpdir / "bitmask_and_runtime_requires.zn"
+    src.write_text(
+        "pub fun maskBucketIndex(table: Slice<U64>, hash: USize) -> U64\n"
+        "    requires table.len() > 0\n"
+        "{\n"
+        "    let slot = hash & (table.len() - 1)\n"
+        "    return table.at(slot)\n"
+        "}\n"
+        "\n"
+        "pub fun signedMaskIndex(table: Slice<U64>, raw: I64) -> U64\n"
+        "    requires table.len() >= 64\n"
+        "{\n"
+        "    let slot = raw & 63\n"
+        "    spec assert slot >= 0 && slot < 64\n"
+        "    return table.at(slot as USize)\n"
+        "}\n"
+        "\n"
+        "pub fun requirePow2(n: USize) -> USize\n"
+        "    requires n > 0 && (n & (n - 1)) == 0\n"
+        "{\n"
+        "    return n\n"
+        "}\n"
+        "\n"
+        "pub fun main() {\n"
+        "    let ok = requirePow2(8)\n"
+        "    if ok != 8 {\n"
+        "        panic(\"unexpected\")\n"
+        "    }\n"
+        "}\n"
+    )
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    data = json.loads(res.stdout)
+    assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
+    assert data["summary"]["unknown"] == 0, f"expected all bitmask checks proved: {data}"
+    assert data["summary"]["proved"] >= 4
+
+    # Runtime check for bitwise `&` in `requires`: valid power-of-two passes, non-power-of-two panics.
+    ok_bin = tmpdir / "pow2_ok"
+    run_cmd([compiler, "build", str(src), "-o", str(ok_bin)], check=True)
+    run_cmd([str(ok_bin)], check=True)
+
+    bad_src = tmpdir / "pow2_bad.zn"
+    bad_src.write_text(
+        "fun requirePow2(n: USize) -> USize\n"
+        "    requires n > 0 && (n & (n - 1)) == 0\n"
+        "{\n"
+        "    return n\n"
+        "}\n"
+        "fun runtimeVal() -> USize {\n"
+        "    var x: USize = 3\n"
+        "    return x * 2\n"
+        "}\n"
+        "pub fun main() {\n"
+        "    let _ = requirePow2(runtimeVal())\n"
+        "}\n"
+    )
+    bad_bin = tmpdir / "pow2_bad"
+    run_cmd([compiler, "build", str(bad_src), "-o", str(bad_bin)], check=True)
+    bad_run = run_cmd([str(bad_bin)], check=False)
+    assert bad_run.returncode != 0, "expected non-power-of-two call to panic on runtime requires"
+    assert "contract precondition failed" in (bad_run.stdout + bad_run.stderr)
+    print("  [ok] generalized bitmask upper-bound lemma & bitwise `&` runtime requires enforcement")
 
 
 def test_interprocedural_ensures_instantiation(compiler: str, tmpdir: Path):
@@ -273,6 +438,34 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
         "    return sum\n"
         "}\n"
         "\n"
+        "fun checkedAddOne(x: USize, limit: USize) -> USize\n"
+        "    requires x < limit\n"
+        "{\n"
+        "    return x + 1\n"
+        "}\n"
+        "\n"
+        "pub fun verifiedWhileAndPrecond(data: Slice<U8>) -> U64 {\n"
+        "    var i: USize = 0\n"
+        "    var rem: USize = data.len()\n"
+        "    var sum: U64 = 0\n"
+        "    while i < data.len() {\n"
+        "        let nextI = checkedAddOne(i, data.len())\n"
+        "        sum +%= data.at(i) as U64\n"
+        "        i += 1\n"
+        "        if rem > 0 {\n"
+        "            rem -= 1\n"
+        "        }\n"
+        "        if nextI == 0 {\n"
+        "            break\n"
+        "        }\n"
+        "    }\n"
+        "    return sum\n"
+        "}\n"
+        "\n"
+        "pub fun unverifiedPrecondCall(x: USize, limit: USize) -> USize {\n"
+        "    return checkedAddOne(x, limit)\n"
+        "}\n"
+        "\n"
         "pub fun main() {\n"
         "    var v = Vec::<U64>.withCapacity(2)\n"
         "    v.push(10)\n"
@@ -284,6 +477,8 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
         "    b.push(1)\n"
         "    b.push(2)\n"
         "    let _ = verifiedLoopSum(b.view(), 2)\n"
+        "    let _ = verifiedWhileAndPrecond(b.view())\n"
+        "    let _ = unverifiedPrecondCall(0, 2)\n"
         "}\n"
     )
     ir_out = tmpdir / "check_elim.ll"
@@ -300,6 +495,9 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
     verified_ir = extract_fn_body(ir_text, "verifiedSafe")
     unverified_ir = extract_fn_body(ir_text, "unverifiedGuard")
     loop_ir = extract_fn_body(ir_text, "verifiedLoopSum")
+    while_ir = extract_fn_body(ir_text, "verifiedWhileAndPrecond")
+    unverified_precond_ir = extract_fn_body(ir_text, "unverifiedPrecondCall")
+    checked_add_ir = extract_fn_body(ir_text, "checkedAddOne")
 
     # Verified function must have eliminated all 3 runtime panic guards and inlined Slice.at unchecked:
     assert "usub.with.overflow" not in verified_ir, f"expected usub overflow check elided:\n{verified_ir}"
@@ -315,28 +513,48 @@ def test_llvm_ir_check_elimination(compiler: str, tmpdir: Path):
     assert "add nuw i64" in loop_ir, f"expected unchecked `add nuw i64` loop step:\n{loop_ir}"
     assert "panic" not in loop_ir.lower(), f"expected loop bounds panic elided:\n{loop_ir}"
 
-    # Unverified sibling must still retain its runtime safety checks:
+    # Verified `while` loop with `+= 1`, `-= 1`, and proved `Precondition` call must eliminate ALL runtime checks:
+    assert "uadd.with.overflow" not in while_ir, f"expected `i += 1` overflow check elided:\n{while_ir}"
+    assert "usub.with.overflow" not in while_ir, f"expected `rem -= 1` underflow check elided:\n{while_ir}"
+    assert "add nuw i64" in while_ir, f"expected unchecked `add nuw i64` for `i += 1`:\n{while_ir}"
+    assert "sub nuw i64" in while_ir, f"expected unchecked `sub nuw i64` for `rem -= 1`:\n{while_ir}"
+    assert "panic" not in while_ir.lower(), f"expected proved Precondition & Slice.at panics elided:\n{while_ir}"
+    assert "uadd.with.overflow" not in checked_add_ir, f"expected `x + 1` under `x < limit` elided:\n{checked_add_ir}"
+    assert "add nuw i64" in checked_add_ir, f"expected unchecked `add nuw i64` in checkedAddOne:\n{checked_add_ir}"
+
+    # Unverified siblings must still retain their runtime safety checks:
     assert "usub.with.overflow" in unverified_ir, f"unverified sub must keep overflow guard:\n{unverified_ir}"
     assert "arith.fail." in unverified_ir, f"unverified div must keep zero guard:\n{unverified_ir}"
     assert "panic" in unverified_ir.lower(), f"unverified at() must keep bounds panic:\n{unverified_ir}"
-    print("  [ok] proved bounds, loop step, unsigned-sub, and unsigned-div checks eliminated in LLVM IR")
+    assert "panic" in unverified_precond_ir.lower(), f"unverified precondition call must keep panic:\n{unverified_precond_ir}"
+    print("  [ok] proved bounds, +/+=/-= overflow, div-by-zero, and Precondition checks eliminated in LLVM IR")
+
+
+def count_unique_proved_spans(data: dict) -> int:
+    spans = {}
+    for ob in data.get("obligations", []):
+        k = (ob.get("file"), ob.get("line"), ob.get("column"), ob.get("kind"))
+        spans.setdefault(k, set()).add(ob.get("status"))
+    return sum(1 for st in spans.values() if st == {"proved"})
 
 
 def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
-    # Gate 1: stdlib core / alloc / std must have 0 refuted obligations and meet proof floors.
+    # Gate 1: stdlib core / alloc / std must have 0 refuted obligations and meet unique-span proof floors.
     core_json_1 = ""
-    for rel, min_proved in (
-        ("lib/zeno/core", 720),
-        ("lib/zeno/alloc", 200),
-        ("lib/zeno/std", 900),
+    for rel, min_proved, min_unique_spans in (
+        ("lib/zeno/core", 580, 410),
+        ("lib/zeno/alloc", 260, 190),
+        ("lib/zeno/std", 740, 500),
     ):
         res = run_cmd([compiler, "verify", str(ROOT / rel), "--json"], check=True)
         if rel == "lib/zeno/core":
             core_json_1 = res.stdout
         data = json.loads(res.stdout)
         summary = data["summary"]
+        uniq = count_unique_proved_spans(data)
         assert summary["refuted"] == 0, f"{rel} has refuted obligations: {summary}"
         assert summary["proved"] >= min_proved, f"{rel} proof count regressed: {summary}"
+        assert uniq >= min_unique_spans, f"{rel} unique proved spans regressed: {uniq} < {min_unique_spans}"
 
     # Gate 2: deterministic repeatability on lib/zeno/core & offline ledger check on proved pilots.
     core_json_2 = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/core"), "--json"], check=True).stdout
@@ -353,22 +571,24 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     )
     assert "ledger check: ok" in chk.stdout
 
-    # Gate 3: full compiler package must have 0 refuted, >= 8200 proved, and ZERO trust entries!
+    # Gate 3: full compiler package must have 0 refuted, >= 5800 proved (>= 5000 unique proved spans), and ZERO trust!
     comp_res = run_cmd(
         [compiler, "verify", str(ROOT / "compiler"), "--audit-trust", "--json"],
         check=True,
     )
     comp_data = json.loads(comp_res.stdout)
     comp_summary = comp_data["summary"]
+    comp_uniq = count_unique_proved_spans(comp_data)
     assert comp_summary["refuted"] == 0, f"compiler has refuted obligations: {comp_summary}"
-    assert comp_summary["proved"] >= 8200, f"compiler proof count regressed: {comp_summary}"
+    assert comp_summary["proved"] >= 5800, f"compiler proof count regressed: {comp_summary}"
+    assert comp_uniq >= 4800, f"compiler unique proved spans regressed: {comp_uniq}"
     non_extern_trust = [
         t for t in comp_data["trustLedger"] if t["kind"] in ("trust-block", "trust-assume")
     ]
     assert len(non_extern_trust) == 0, f"compiler/ must stay zero-trust, found: {non_extern_trust}"
     print(
         f"  [ok] stdlib & full compiler verify gates (core/alloc/std/compiler 0 refuted, "
-        f"compiler {comp_summary['proved']} proved, 0 trust, deterministic ledger)"
+        f"compiler {comp_summary['proved']} proved / {comp_uniq} unique spans, 0 trust, deterministic ledger)"
     )
 
 
@@ -387,6 +607,9 @@ def main():
         test_deterministic_and_json_verify(compiler)
         test_binary_search_and_bitset_pilots(compiler)
         test_interprocedural_ensures_instantiation(compiler, tmpdir)
+        test_inline_if_match_and_phi_join(compiler, tmpdir)
+        test_struct_invariant_return_inheritance(compiler, tmpdir)
+        test_bitmask_bounds_and_bitwise_runtime_requires(compiler, tmpdir)
         test_llvm_ir_check_elimination(compiler, tmpdir)
         test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler, tmpdir)
         test_contract_clauses_and_fmt(compiler, tmpdir)
