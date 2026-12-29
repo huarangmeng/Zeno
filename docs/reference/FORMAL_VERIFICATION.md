@@ -1,6 +1,6 @@
 # Zeno 形式化验证：语言、语法与工具链总体设计
 
-**状态：已落地（V1–V4 核心闭环已实现并纳入验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、纯 Zeno 确定性求解内核、`zeno verify` CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`）、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）、`zeno context`/`lsp` 集成与 `zeno check --fix --migrate-contracts` 均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。旧 `@Requires`/`@Ensures` 注解在自举种子更新前作为兼容过渡路径保留并降级到同一表示。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
+**状态：已落地（V1–V4 核心闭环已实现并纳入验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、纯 Zeno 确定性求解内核、`zeno verify` CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`）、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）与 `zeno context`/`lsp` 集成均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
 
 **核心目标：让库作者能说明一个操作对所有合法输入承诺什么，让调用者不看实现也能可靠地依赖这一承诺。** 第一个检验是：更换实现但保留承诺，调用方证明仍然有效；削弱承诺、扩大写入或新增信任假设，依赖它的证明必须失效。这个目标不依赖 AI、编辑器或在线服务。
 
@@ -30,7 +30,7 @@
 为避免语言长期并存两套契约写法与反复重构语法，表面语法按**唯一规范形式**一次性完整设计：
 
 - **统一采用后置裸子句**（延续 v0.3 将 `@From` 迁入签名后 `from` 的设计），把契约放在签名、循环头和类型字段之后，彻底解决注解写在声明之前导致的**作用域倒置**（如引用尚未声明的参数、结构体字段或 `for` 循环变量）以及 `spec { ... } { ... }` 的相邻大括号视觉冲突；
-- **一次性迁移淘汰 `@Requires` / `@Ensures`**：新语法落地后经 `zeno fix` 批量迁移标准库与测试，随即将旧注解从接受规则中移除并给出明确迁移诊断，不保留双轨；
+- **唯一规范语法，无双轨并存**：所有函数与方法契约均使用签名后裸子句，语言内只保留一套清晰一致的写法；
 - **语法一次到位，后端分期解锁**：词法、解析器、AST、`zeno fmt` 和 `Zeno.api` 一次性完整支持全部语法，语义层做完整名称解析与类型检查；尚未接入求解器的理论在验证期明确报 `Unknown`，绝不拒绝合法语法，也绝不悄悄跳过或误标已证。
 
 ### 2.1 最小正交概念集

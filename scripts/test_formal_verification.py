@@ -116,33 +116,24 @@ def test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler: str, tmp
     print("  [ok] V4 SMT (z3) proof promotion, offline ledger lockfile + drift check, counterexample synthesis")
 
 
-def test_fix_migrate_contracts_and_fmt(compiler: str, tmpdir: Path):
-    src_file = tmpdir / "legacy_contract.zn"
-    src_file.write_text(
-        "@Requires(x <= limit)\n"
-        "@Ensures(result <= limit)\n"
-        "pub fun clampOne(x: USize, limit: USize) -> USize {\n"
+def test_contract_clauses_and_fmt(compiler: str, tmpdir: Path):
+    clause_file = tmpdir / "clause_contract.zn"
+    clause_file.write_text(
+        "pub fun clampOne(x: USize, limit: USize) -> USize\n"
+        "    requires x <= limit\n"
+        "    ensures result <= limit\n"
+        "{\n"
         "    return x\n"
         "}\n"
     )
-    out_file = tmpdir / "migrated_contract.zn"
-    res = run_cmd(
-        [compiler, "check", str(src_file), "--fix", "--migrate-contracts", "-o", str(out_file)],
-        check=True,
-    )
-    migrated = out_file.read_text()
-    assert "@Requires" not in migrated and "@Ensures" not in migrated
-    assert "requires x<=limit" in migrated or "requires x <= limit" in migrated
-    assert "ensures result<=limit" in migrated or "ensures result <= limit" in migrated
-    # Ensure migrated file passes `zeno check` and `zeno verify --strict`!
-    run_cmd([compiler, "verify", str(out_file), "--strict"], check=True)
+    run_cmd([compiler, "verify", str(clause_file), "--strict"], check=True)
     # Ensure `zeno fmt` is idempotent on post-signature clauses.
-    fmt1 = run_cmd([compiler, "fmt", str(out_file)], check=True).stdout
+    fmt1 = run_cmd([compiler, "fmt", str(clause_file)], check=True).stdout
     fmt_file = tmpdir / "formatted_contract.zn"
     fmt_file.write_text(fmt1)
     fmt2 = run_cmd([compiler, "fmt", str(fmt_file)], check=True).stdout
     assert fmt1 == fmt2, "zeno fmt was not idempotent on post-signature contract clauses"
-    print("  [ok] zeno check --fix --migrate-contracts & zeno fmt idempotency")
+    print("  [ok] post-signature contract clauses & zeno fmt idempotency")
 
 
 def test_preview_writes_and_trust_compatibility(compiler: str, tmpdir: Path):
@@ -234,7 +225,7 @@ def main():
         test_deterministic_and_json_verify(compiler)
         test_binary_search_and_bitset_pilots(compiler)
         test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler, tmpdir)
-        test_fix_migrate_contracts_and_fmt(compiler, tmpdir)
+        test_contract_clauses_and_fmt(compiler, tmpdir)
         test_preview_writes_and_trust_compatibility(compiler, tmpdir)
         test_context_and_check_audit_trust(compiler)
         test_stdlib_and_compiler_verify(compiler)

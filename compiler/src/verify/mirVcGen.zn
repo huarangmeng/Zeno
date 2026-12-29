@@ -10,7 +10,7 @@
 
 use core.char.parseI64
 use zeno.ast.{
-    Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, ContractClause, ContractClauseKind,
+    AccessMode, Annotation, AssignOperator, AstArena, BinaryOperator, BlockId, ContractClause, ContractClauseKind,
     DocComment, FunctionDecl, IfExpr, LiteralKind, LoopClause, LoopClauseKind, NodeId, PatternId, PatternKind, StatementKind, StmtId,
     TypeId, TypeInvariant, UnaryOperator, Visibility, WriteTarget, noBlock, noNode, noPattern, noStmt, noType,
 }
@@ -591,6 +591,126 @@ fun writeAllowedByFrame(rules: Vec<WriteRule>, targetRoot: Text, targetFull: Tex
     return false
 }
 
+fun pushUniqueName(mut out: Vec<String>, name: Text) {
+    if name.len() == 0 { return }
+    for k in 0..out.len() {
+        if out.at(k).view() == name { return }
+    }
+    out.push(String.from(name))
+}
+
+fun isKnownPureMethodName(mName: Text) -> Bool {
+    return mName == "len" || mName == "capacity" || mName == "isEmpty" ||
+        mName == "at" || mName == "get" || mName == "view" || mName == "asBytes" ||
+        mName == "hasSlot" || mName == "isCharBoundary" || mName == "startsWith" ||
+        mName == "endsWith" || mName == "contains" || mName == "eq" || mName == "ne" ||
+        mName == "cmp" || mName == "asU64" || mName == "asI64" || mName == "asU32" ||
+        mName == "asI32" || mName == "asUSize" || mName == "test" || mName == "count" ||
+        mName == "firstSet" || mName == "buffered" || mName == "position" ||
+        mName == "remaining" || mName == "byteAt" || mName == "find" ||
+        mName == "findByte" || mName == "rfindByte"
+}
+
+fun collectMutatedVarsInExpr(ast: AstArena, nodeId: NodeId, mut out: Vec<String>, depth: USize) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 24 {
+        return
+    }
+    match ast.exprs.at(nodeId).kind {
+        .Call(call) => {
+            collectMutatedVarsInExpr(ast, call.callee, mut out, depth + 1)
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Field(f) => {
+                        if !isKnownPureMethodName(f.name.name.view()) {
+                            let recv = rootPlaceName(ast, f.object)
+                            pushUniqueName(mut out, recv.view())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for ai in 0..call.arguments.len() {
+                let argId = call.arguments.at(ai)
+                if argId != noNode && argId < ast.exprs.len() {
+                    match ast.exprs.at(argId).kind {
+                        .Access(a) => {
+                            if a.access != AccessMode.Read {
+                                let target = rootPlaceName(ast, a.place)
+                                pushUniqueName(mut out, target.view())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                collectMutatedVarsInExpr(ast, argId, mut out, depth + 1)
+            }
+        }
+        .If(ie) => {
+            collectMutatedVarsInExpr(ast, ie.condition, mut out, depth + 1)
+            collectAssignedVarsInBlock(ast, ie.thenBlock, mut out, depth + 1)
+            if ie.hasElseBlock { collectAssignedVarsInBlock(ast, ie.elseBlock, mut out, depth + 1) }
+            if ie.hasElseIf { collectMutatedVarsInExpr(ast, ie.elseIf, mut out, depth + 1) }
+        }
+        .Loop(le) => collectAssignedVarsInBlock(ast, le.body, mut out, depth + 1)
+        .Binary(b) => {
+            collectMutatedVarsInExpr(ast, b.left, mut out, depth + 1)
+            collectMutatedVarsInExpr(ast, b.right, mut out, depth + 1)
+        }
+        .Unary(u) => collectMutatedVarsInExpr(ast, u.operand, mut out, depth + 1)
+        .Paren(p) => collectMutatedVarsInExpr(ast, p.operand, mut out, depth + 1)
+        .Try(t) => collectMutatedVarsInExpr(ast, t.operand, mut out, depth + 1)
+        .Access(a) => collectMutatedVarsInExpr(ast, a.place, mut out, depth + 1)
+        .Field(f) => collectMutatedVarsInExpr(ast, f.object, mut out, depth + 1)
+        .Index(idx) => {
+            collectMutatedVarsInExpr(ast, idx.object, mut out, depth + 1)
+            collectMutatedVarsInExpr(ast, idx.index, mut out, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+fun havocVarRoot(mut env: FnVerifyEnv, mut state: PathState, mut arena: VcArena, rootName: Text) {
+    if rootName.len() == 0 { return }
+    let oldW = match lookupBinding(state.bindings, rootName) {
+        Some(b) => b.width
+        None => VcIntWidth.MathInt
+    }
+    env.nextVersion += 1
+    let freshRoot = arena.addVar(0, env.nextVersion, rootName, oldW)
+    updateBindingTerm(mut state.bindings, rootName, env.nextVersion, freshRoot, oldW)
+
+    // Also havoc any cached field-path bindings rooted at `<rootName>.<field>` (e.g. `counter.value`).
+    var prefix = String.from(rootName)
+    prefix.pushChar('.')
+    var fieldKeys = Vec::<(String, VcIntWidth)>.withCapacity(2)
+    for bi in 0..state.bindings.len() {
+        let b = state.bindings.at(bi)
+        if b.name.view().startsWith(prefix.view()) {
+            fieldKeys.push((String.from(b.name.view()), b.width))
+        }
+    }
+    for fi in 0..fieldKeys.len() {
+        let pair = fieldKeys.at(fi)
+        env.nextVersion += 1
+        let freshF = arena.addVar(0, env.nextVersion, pair.0.view(), pair.1)
+        updateBindingTerm(mut state.bindings, pair.0.view(), env.nextVersion, freshF, pair.1)
+    }
+}
+
+fun havocMutatedInExpr(
+    ast: AstArena,
+    nodeId: NodeId,
+    mut env: FnVerifyEnv,
+    mut state: PathState,
+    mut arena: VcArena,
+) {
+    var mutated = Vec::<String>.withCapacity(2)
+    collectMutatedVarsInExpr(ast, nodeId, mut mutated, 0)
+    for mi in 0..mutated.len() {
+        havocVarRoot(mut env, mut state, mut arena, mutated.at(mi).view())
+    }
+}
+
 fun collectAssignedVarsInBlock(ast: AstArena, blockId: BlockId, mut out: Vec<String>, depth: USize) {
     if blockId == noBlock || blockId >= ast.blocks.len() || depth > 24 {
         return
@@ -601,30 +721,29 @@ fun collectAssignedVarsInBlock(ast: AstArena, blockId: BlockId, mut out: Vec<Str
         match st.kind {
             .Assignment(a) => {
                 let root = rootPlaceName(ast, a.target)
-                if root.len() > 0 {
-                    var seen = false
-                    for k in 0..out.len() {
-                        if out.at(k).view() == root.view() {
-                            seen = true
-                            break
-                        }
-                    }
-                    if !seen { out.push(move root) }
+                pushUniqueName(mut out, root.view())
+                collectMutatedVarsInExpr(ast, a.value, mut out, depth + 1)
+            }
+            .Binding(b) => {
+                if b.hasInitializer {
+                    collectMutatedVarsInExpr(ast, b.initializer, mut out, depth + 1)
                 }
             }
-            .While(w) => collectAssignedVarsInBlock(ast, w.body, mut out, depth + 1)
-            .For(f) => collectAssignedVarsInBlock(ast, f.body, mut out, depth + 1)
-            .Expression(op) => {
-                if op.operand != noNode && op.operand < ast.exprs.len() {
-                    match ast.exprs.at(op.operand).kind {
-                        .If(ie) => {
-                            collectAssignedVarsInBlock(ast, ie.thenBlock, mut out, depth + 1)
-                            if ie.hasElseBlock { collectAssignedVarsInBlock(ast, ie.elseBlock, mut out, depth + 1) }
-                        }
-                        .Loop(le) => collectAssignedVarsInBlock(ast, le.body, mut out, depth + 1)
-                        _ => {}
-                    }
+            .Return(r) => {
+                if r.hasValue {
+                    collectMutatedVarsInExpr(ast, r.value, mut out, depth + 1)
                 }
+            }
+            .While(w) => {
+                collectMutatedVarsInExpr(ast, w.condition, mut out, depth + 1)
+                collectAssignedVarsInBlock(ast, w.body, mut out, depth + 1)
+            }
+            .For(f) => {
+                collectMutatedVarsInExpr(ast, f.iterable, mut out, depth + 1)
+                collectAssignedVarsInBlock(ast, f.body, mut out, depth + 1)
+            }
+            .Expression(op) => {
+                collectMutatedVarsInExpr(ast, op.operand, mut out, depth + 1)
             }
             _ => {}
         }
@@ -1016,6 +1135,9 @@ fun verifySingleStmt(
                         }
                         _ => {}
                     }
+                    if !binding.isSpec {
+                        havocMutatedInExpr(ast, binding.initializer, mut env, mut state, mut report.arena)
+                    }
                 }
             }
             .Assignment(assign) => {
@@ -1075,6 +1197,7 @@ fun verifySingleStmt(
                         state.assumptions.push(report.arena.addCmp(.Eq, newVar, rhsTerm))
                     }
                 }
+                havocMutatedInExpr(ast, assign.value, mut env, mut state, mut report.arena)
             }
             .Return(ret) => {
                 if ret.hasValue && ret.value != noNode {
@@ -1150,19 +1273,12 @@ fun verifySingleStmt(
                         decExprs.push((cl.decreasesList.at(0), cl.span))
                     }
                 }
-                // 2) Havoc variables assigned in the loop body to fresh SSA versions.
+                // 2) Havoc variables assigned or mutated in the loop body to fresh SSA versions.
                 var modified = Vec::<String>.withCapacity(4)
                 collectAssignedVarsInBlock(ast, w.body, mut modified, 0)
                 var bodyState = clonePathState(state)
                 for mi in 0..modified.len() {
-                    let mName = modified.at(mi).view()
-                    let oldW = match lookupBinding(bodyState.bindings, mName) {
-                        Some(b) => b.width
-                        None => VcIntWidth.MathInt
-                    }
-                    env.nextVersion += 1
-                    let freshV = report.arena.addVar(0, env.nextVersion, mName, oldW)
-                    updateBindingTerm(mut bodyState.bindings, mName, env.nextVersion, freshV, oldW)
+                    havocVarRoot(mut env, mut bodyState, mut report.arena, modified.at(mi).view())
                 }
                 // Assume invariants + loop condition at start of arbitrary iteration.
                 for ii in 0..invExprs.len() {
@@ -1209,14 +1325,7 @@ fun verifySingleStmt(
                 }
                 // 4) After loop exit: havoc modified vars + assume invariants + `!cond`.
                 for mi in 0..modified.len() {
-                    let mName = modified.at(mi).view()
-                    let oldW = match lookupBinding(state.bindings, mName) {
-                        Some(b) => b.width
-                        None => VcIntWidth.MathInt
-                    }
-                    env.nextVersion += 1
-                    let postV = report.arena.addVar(0, env.nextVersion, mName, oldW)
-                    updateBindingTerm(mut state.bindings, mName, env.nextVersion, postV, oldW)
+                    havocVarRoot(mut env, mut state, mut report.arena, modified.at(mi).view())
                 }
                 for ii in 0..invExprs.len() {
                     let postInv = lowerExprToVcProp(ast, invExprs.at(ii).0, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
@@ -1227,7 +1336,12 @@ fun verifySingleStmt(
             }
             .For(f) => {
                 checkExprObligations(ast, f.iterable, mut env, state, entryBindings, mut report, 0)
+                var modified = Vec::<String>.withCapacity(4)
+                collectAssignedVarsInBlock(ast, f.body, mut modified, 0)
                 var bodyState = clonePathState(state)
+                for mi in 0..modified.len() {
+                    havocVarRoot(mut env, mut bodyState, mut report.arena, modified.at(mi).view())
+                }
                 // Synthesize range bounds `a <= i && i < b` for `for i in a..b`.
                 if f.pattern != noPattern && (f.pattern as USize) < ast.patterns.len() {
                     match ast.patterns.at(f.pattern as USize).kind {
@@ -1267,10 +1381,15 @@ fun verifySingleStmt(
                     }
                 }
                 let _ = verifyBlock(ast, f.body, paramNames, mut env, mut bodyState, entryBindings, mut report, depth + 1)
+                // After loop exit: havoc any variables modified or mutated inside the loop body.
+                for mi in 0..modified.len() {
+                    havocVarRoot(mut env, mut state, mut report.arena, modified.at(mi).view())
+                }
             }
             .Expression(op) => {
                 if op.operand != noNode && op.operand < ast.exprs.len() {
                     checkExprObligations(ast, op.operand, mut env, state, entryBindings, mut report, 0)
+                    havocMutatedInExpr(ast, op.operand, mut env, mut state, mut report.arena)
                 }
             }
             _ => {}
@@ -1326,11 +1445,6 @@ fun verifySingleFunction(
         let nm = ann.name.name.view()
         if nm == "NoPanic" { isNoPanic = true }
         else if nm == "Total" { isTotal = true }
-        else if nm == "Requires" && ann.arguments.len() == 1 {
-            requiresExprs.push((ann.arguments.at(0), ann.span))
-        } else if nm == "Ensures" && ann.arguments.len() == 1 {
-            ensuresExprs.push((ann.arguments.at(0), ann.span))
-        }
     }
     for ci in 0..fnDecl.contracts.len() {
         let cl = fnDecl.contracts.at(ci)

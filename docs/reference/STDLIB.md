@@ -26,9 +26,9 @@
 | 单个值 | `-> T from ...`（借用返回） | `-> mut T from ...`（可写借用返回） | `Box<T>` / `Shared<T>` | 值本身 |
 | 状态到值 | `table[.State]` | `table[.State] = v`（可写位置） | `Map<K, V>`（`find` + `at`/`atMut`） | `Table<K, V>` 用于封闭键集 |
 
-- `len()` 和 `capacity()` 是方法，都标有 `@Pure @NoPanic @Total`，可以出现在契约和事实中。切片长度用元素计，文本长度用字节计，类型均为 `USize`。`view()` 与 `viewMut()` 借用已有存储，`MutSlice.splitAt(move self, mid)` 消费并拆分为两段互不重叠的可写切片。`Text.dropFirst(n)` 从字节偏移开始取后缀，`Text.slice(start, end)` 取字节区间，二者的 `@Requires` 要求不越界且落在字符边界。`startsWith(prefix)` 的 `@Ensures` 给出这两项事实。
+- `len()` 和 `capacity()` 是方法，都标有 `@Pure @NoPanic @Total`，可以出现在契约和事实中。切片长度用元素计，文本长度用字节计，类型均为 `USize`。`view()` 与 `viewMut()` 借用已有存储，`MutSlice.splitAt(move self, mid)` 消费并拆分为两段互不重叠的可写切片。`Text.dropFirst(n)` 从字节偏移开始取后缀，`Text.slice(start, end)` 取字节区间，二者的 `requires` 要求不越界且落在字符边界。`startsWith(prefix)` 的 `ensures` 给出这两项事实。
 - `Text`、`Slice` 和 `MutSlice` 不能用结构体字面量构造。空文本使用 `""`，空字节视图可用 `"".asBytes()`，可写切片由已有存储的 `viewMut()` 等接口取得。
-- `Vec`、`Slice`、`MutSlice` 对 `T: Copy` 提供 `get(i) -> Option<T>`，对任意元素类型提供 `@Requires(i < self.len())` 的 `at(i) -> T from self`、`atMut(i) -> mut T from self` 及下标 `a[i]`（越界 panic，经事实系统证明时消除检查）。`Bytes.readU16Le(i)` 与 `readU16Be(i)` 的前置条件是 `i + 2 <= self.len()`，能证明时不做运行期检查，不要求自然对齐。`Array` 字面量从预期元素类型和元素数获得类型。
+- `Vec`、`Slice`、`MutSlice` 对 `T: Copy` 提供 `get(i) -> Option<T>`，对任意元素类型提供带 `requires i < self.len()` 的 `at(i) -> T from self`、`atMut(i) -> mut T from self` 及下标 `a[i]`（越界 panic，经事实系统证明时消除检查）。`Bytes.readU16Le(i)` 与 `readU16Be(i)` 的前置条件是 `i + 2 <= self.len()`，能证明时不做运行期检查，不要求自然对齐。`Array` 字面量从预期元素类型和元素数获得类型。
 - 向量、切片和数组按元素比较。判等要求长度相同且对应元素相等；排序取第一个不同元素的顺序，共同前缀相等时较短的序列在前。比较使用元素的 `Eq` 或 `Ord`，不比较元素的内存表示。浮点 `cmp` 和排序将 NaN 放在数值之后，所有 NaN 排序等价；标量浮点运算符仍遵循 IEEE 的无序比较规则。
 - `Array`、切片、`Vec` 与 `Text` 的整数下标在访问前校验范围；`Text` 下标读取单个字节，创建子文本则额外检查 UTF-8 字符边界。`Table` 使用对应枚举类型的键，判等和排序均按键的声明顺序比较各键对应的值。值类型满足 `Eq` 或 `Ord` 时，表也满足对应约束，并提供 `eq` / `ne` 或 `cmp` 方法。
 - 元组及使用派生比较的记录、枚举载荷按字段声明顺序比较。遇到第一个不相等的字段便返回判等或排序结果，此后的字段比较不执行。
@@ -71,7 +71,7 @@
 
 ### 形式契约覆盖
 
-`core`、`alloc` 与 `std` 的常用公开接口在文档之外同时声明机器可读的 `@Requires` / `@Ensures`，供 `check`、`context` 与 `preview` 共用（`runtime` 导出接口改为以 `@May(...)` 与 `@NoAlloc`/`@NoPanic`/`@NoBlock` 声明效果边界）：
+`core`、`alloc` 与 `std` 的常用公开接口在文档之外同时声明机器可读的 `requires` / `ensures` 契约子句，供 `check`、`verify`、`context` 与 `preview` 共用（`runtime` 导出接口改为以 `@May(...)` 与 `@NoAlloc`/`@NoPanic`/`@NoBlock` 声明效果边界）：
 
 - `core.slice`：`Slice`/`MutSlice` 的 `get`、`view`、`startsWith`/`endsWith`、长度保持操作，以及 `Text` 的 `find`/`findByte`/`rfindByte`、`contains`、`trim*`、`isCharBoundary`、`fromUtf8`、`asBytes`、`slice` 的长度和结果约束。
 - `alloc.string` / `alloc.vec` / `alloc.deque`：`push`/`pushChar`/`truncate`、`tryPush`/`tryReserve`、`writeU16Le`/`writeU32Le`/`writeU64Le`、`pop`/`clear`、`setByteLength` 等操作的旧长度、增长量、容量和边界保证。
@@ -79,7 +79,7 @@
 - `core.hex` / `core.base64`：`encode`/`decode` 成功时写出长度满足 `encodedLength`/`decodedCapacity` 的关系。Base64 的 `decodedCapacity` 给出上界；解码带填充的合法输入只需容纳实际结果，目标过小时在写入前返回 `OutputTooSmall`。
 - `std.buffered`：`BufReader.consume` 对缓冲长度的裁剪关系，以及 `ByteCursor` 的长度、位置、剩余量和 `setPosition`/`clear`/`writeAll` 状态约束。
 
-后置条件按结果形态使用布尔蕴含（`result ==>`、`!result ==>`）、选项/结果模式蕴含（`result is Some(value) ==> ...`、`result is Ok(written) ==> ...`）或无前置分段（`true ==> ...`、`old(...) == 0`/`> 0`）；`@Requires` 同时用于正式调用检查、`context` 候选过滤与 `preview` 契约兼容性比较。契约只表达纯查询项、线性关系、布尔谓词、`hasSlot` 与常量折叠可处理的性质；路径内容、序列顺序、成员关系和并发时序仍由文档与行为测试承担。
+后置条件按结果形态使用布尔蕴含（`result ==>`、`!result ==>`）、选项/结果模式蕴含（`result is Some(value) ==> ...`、`result is Ok(written) ==> ...`）或无前置分段（`true ==> ...`、`old(...) == 0`/`> 0`）；`requires` 同时用于正式调用检查、`context` 候选过滤与 `preview` 契约兼容性比较。契约只表达纯查询项、线性关系、布尔谓词、`hasSlot` 与常量折叠可处理的性质；路径内容、序列顺序、成员关系和并发时序仍由文档与行为测试承担。
 
 ## 标准库核心能力分层
 

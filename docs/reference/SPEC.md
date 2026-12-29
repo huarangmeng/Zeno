@@ -159,9 +159,10 @@ fun report(name: Text, count: USize) {
 
 ```zeno
 @Pure
-@Requires(min <= max)
-@Ensures(result >= min && result <= max)
-pub fun clamp(value: I32, min: I32, max: I32) -> I32 {
+pub fun clamp(value: I32, min: I32, max: I32) -> I32
+    requires min <= max
+    ensures result >= min && result <= max
+{
     if value < min {
         return min
     }

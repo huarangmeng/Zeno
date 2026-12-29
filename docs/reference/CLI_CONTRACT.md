@@ -33,7 +33,7 @@ zeno check <dir> --benchmark
 - `--audit-trust` 在检查通过后输出该包的 Trust Ledger（汇总所有 `trust block`、`trust extern` 与 `trust assume`）。
 - `--benchmark` 递归检查包内 `benchmark/**/*.zn` 和生产源码，不加载 `tests/`，不执行用户代码。基准模块使用 `[benchmark.dependencies]`，无需入口函数。
 
-`zeno check <单文件或包> --fix [--migrate-contracts] [--diff] [--write] [-o <新文件>]` 对顶层函数中解析器标出的语句分隔分号提出换行替换，并在无语法阻塞时收集前端诊断中的 `machine_applicable` 编辑（如唯一可见公开声明的缺失 `use` 导入）；传 `--migrate-contracts` 时自动将旧 `@Requires(...)`/`@Ensures(...)` 注解批量迁移为签名后 `requires`/`ensures` 裸子句。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。默认输出输入与原文指纹及 UTF-8 字节编辑；`--diff` 输出标准 unified diff；`--write` 在语义复核与输入指纹复核全部通过后原子写回源文件；`-o <新.zn|.json>` 发布新文件（与 `--write` 互斥）。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
+`zeno check <单文件或包> --fix [--diff] [--write] [-o <新文件>]` 对顶层函数中解析器标出的语句分隔分号提出换行替换，并在无语法阻塞时收集前端诊断中的 `machine_applicable` 编辑（如唯一可见公开声明的缺失 `use` 导入）。包模式只修复根包生产源码，将所有编辑一起放入覆盖层，运行正式语义检查并复核输入清单及内容。默认输出输入与原文指纹及 UTF-8 字节编辑；`--diff` 输出标准 unified diff；`--write` 在语义复核与输入指纹复核全部通过后原子写回源文件；`-o <新.zn|.json>` 发布新文件（与 `--write` 互斥）。其他语法错误、候选类型错误、测试内编辑或复核时输入变化，均整组拒绝。
 
 ### 2.2 `zeno build`
 
