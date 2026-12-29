@@ -63,7 +63,7 @@ def build(exe, project, work, release, source, export=False, base_env=None):
     env["ZENO_STATS_JSON"] = str(stats)
     start = time.perf_counter_ns()
     invoke(
-        [exe, "build", project, *(["--release"] if release else []), "--cache-dir", cache, "-o", binary],
+        [exe, "build", project, "--release" if release else "--debug", "--cache-dir", cache, "-o", binary],
         work,
         env,
     )
@@ -378,7 +378,7 @@ def pack(args):
         invoke(["ar", "rcs", runtime / "libzeno-runtime.a", work / "runtime.o"], work, env)
         project = work / "warm.zn"
         project.write_text('use std.io\npub fun main() { io.println("warm") }\n')
-        for mode in ("dev", "release"):
+        for mode in ("debug", "release"):
             warm = work / mode
             _, stats, _ = build(exe, project, warm, mode == "release", True, export=True, base_env=env)
             if stats["packages_compiled"] != 4 or stats["package_objects_compiled"] == 0:
@@ -409,7 +409,7 @@ def pack(args):
         (target / "target.toml").write_text(
             f'triple = "{triple}"\n'
             f'abi_version = 1\n'
-            f'variants = ["dev", "release"]\n'
+            f'variants = ["debug", "release"]\n'
             f'content = "{digest.hexdigest()}"\n'
         )
         assert not list(target.rglob("*.zti")) and not list(target.rglob("*.zn"))
@@ -427,7 +427,7 @@ def pack(args):
             for p, bits in permissions.items():
                 p.chmod(bits & ~0o222)
             invoke([rel_exe, "check", project, "--cache-dir", work / "check"], work, env)
-            for mode in ("dev", "release"):
+            for mode in ("debug", "release"):
                 _, stats, binary = build(rel_exe, project, work / ("smoke-" + mode),
                                          mode == "release", False, base_env=env)
                 if (stats["packages_reused"], stats["package_objects_compiled"]) != (4, 0):
@@ -502,18 +502,8 @@ def main():
     p.add_argument("--project", type=Path, required=True)
     p.add_argument("--release", action="store_true")
     p.add_argument("--runs", type=int, default=5)
-    p = sub.add_parser("package", help="publish a library .zpkg closure via native `zeno package`")
-    p.add_argument("--compiler", type=Path, required=True)
-    p.add_argument("--project", type=Path, required=True)
-    p.add_argument("--dest", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "package":
-        subprocess.run(
-            [str(args.compiler.resolve()), "package", "--project", str(args.project), "--dest", str(args.dest)],
-            check=True,
-        )
-    else:
-        (pack if args.command == "pack" else bench)(args)
+    (pack if args.command == "pack" else bench)(args)
 
 
 if __name__ == "__main__":

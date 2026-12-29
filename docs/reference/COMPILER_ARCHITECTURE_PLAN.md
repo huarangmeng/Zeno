@@ -16,7 +16,7 @@
 | S4 / S9 | [查询探测](../../compiler/src/driver/queryProbe.zn)与[效果求解](../../compiler/src/sema/effects.zn)按变动集合局部重建反向边并在受影响锥体内运行迭代 Tarjan SCC（支持新增与递归撤回，不扫描全包） | `scripts/test_build_pipeline.py`、`scripts/test_incremental_scaling.py` |
 | S5 / S10 | [单元规划](../../compiler/src/driver/unitPlan.zn)在常驻池内增量缓存并复用未脏单元成员与内容摘要，仅对脏单元重算哈希并提交编译 | `scripts/test_incremental_scaling.py`、`scripts/test_compiler_incremental_ir.py` |
 | S11 | 新增 [compilePlan.zn](../../compiler/src/driver/compilePlan.zn) 统一描述检查义务、写权限与 `CoverageProof`，收口 `check` / `context` / `preview` 覆盖判定 | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
-| S6 / S12 | [inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn) 与 [emitPipeline.zn](../../compiler/src/backend/emitPipeline.zn) 实现 `zeno-daemon` 内存 IR 零临时文件直投，[zmirLower.zn](../../packages/daemon/src/zmirLower.zn) 拆分能力预检/SSA 降级并提供 A/B/C 三组自测，[linkPlan.zn](../../compiler/src/backend/linkPlan.zn) 支持可选隔离增量链接 | `out/dev/zeno-daemon --self-test-zmir`、`scripts/test_daemon.py`、`scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` |
+| S6 / S12 | [inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn) 与 [emitPipeline.zn](../../compiler/src/backend/emitPipeline.zn) 实现 `zeno-daemon` 内存 IR 零临时文件直投，[zmirLower.zn](../../packages/daemon/src/zmirLower.zn) 拆分能力预检/SSA 降级并提供 A/B/C 三组自测，[linkPlan.zn](../../compiler/src/backend/linkPlan.zn) 支持可选隔离增量链接 | `out/debug/zeno-daemon --self-test-zmir`、`scripts/test_daemon.py`、`scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` |
 
 ## S0–S6 原始方案
 
@@ -50,7 +50,7 @@
 
 1. 输入内容变化，整次请求的旧回执失效。重读变更文件，核对声明骨架，复用未变声明和其他文件的有效索引。
 2. 重查该函数，更新实现摘要。调用方读取的事实都没变，传播到此结束。`check` 仍须证明整包检查覆盖完整。
-3. Dev 构建更新该实例和所属代码生成单元（CGU）。同组干净函数可恢复有效 `BodyMir`。只编译一个根对象，复用上游对象，按需要链接。运行新产物必须看到新文本。
+3. Debug 构建更新该实例和所属代码生成单元（CGU）。同组干净函数可恢复有效 `BodyMir`。只编译一个根对象，复用上游对象，按需要链接。运行新产物必须看到新文本。
 4. 若改为在该函数中引入分配，读取其效果的调用方需要重新验证。若随后撤销分配，原有诊断也必须消失。这两次编辑与字面量编辑共用同一传播规则。
 
 ## 二、统一编译执行模型
@@ -116,7 +116,7 @@ flowchart TD
 测试计划统一计算输入身份、筛选条件、有序清单和执行环境。探测键覆盖源码和测试树、清单与锁、测试依赖、内建测试库、编译器、目标、运行时、执行 ABI 和选择条件。清单及可执行产物都要校验。**可缓存的是运行测试所需的程序，每次请求都实际执行用例。**
 
 - 保留 `runSourceCommandInner` 中已有的前置探测，把原生测试程序（harness）与 `.tests` 清单的校验、发布和失败续跑收敛到同一套流程。未命中才选择构建方式。修复输出时若发生了重链接，单独记为修复，不能计入零链接的 `test-hit`。
-- 保留支持平台首次 Dev 执行的 MCJIT 隔离。优先验证能否复用同次代码生成得到的可链接对象，生成与清单绑定的持久化 harness。首次准备成本全部计入请求。已命中时直接启动验证过的 harness，进程重启后也可命中。只保留 `.jit.ll`、再次交给 LLVM 的路径不能报告 `test-hit`。
+- 保留支持平台首次 Debug 执行的 MCJIT 隔离。优先验证能否复用同次代码生成得到的可链接对象，生成与清单绑定的持久化 harness。首次准备成本全部计入请求。已命中时直接启动验证过的 harness，进程重启后也可命中。只保留 `.jit.ll`、再次交给 LLVM 的路径不能报告 `test-hit`。
 - 若 JIT 产物无法满足原生重定位、运行时绑定或隔离要求，禁止把它当原生对象复用。先保留旧执行器并记录未命中。改用单次原生构建作为默认路径需要先评估首次延迟、更新 CLI 约定和 MCJIT 回归，再切换。不得为了命中率默认做两次完整代码生成。
 - 发布时区分构建成功与用例成败。用例 panic 后按现有协议在新进程从下一项续跑，保持失败报告、退出码和执行顺序，不复用用户程序运行后的进程状态。
 
@@ -189,7 +189,7 @@ State   = (verifiedAt, changedAtByFacet, coverage, dependencyVersion)
 
 [单元规划](../../compiler/src/driver/unitPlan.zn)消费实例和可达边的增删集合，维护正反向成员索引、稳定分组与单元摘要。根或边删除时对有关子图重新判断从根是否可达，处理无外部入口的环。泛型共享代表失效时，重选代表并更新引用它的单元。分组规则、目标或配置变化允许重规划。冷构建和热构建必须得到相同成员与顺序，禁止为了保持旧分组破坏可复现性。
 
-保留 Dev 多态泛型共享、包级动态库策略以及 Release 完整单态化、ThinLTO 与运行时 Bitcode 要求。对干净 CGU 直接复用验证过的对象。对脏 CGU 内部的干净函数按需恢复 `BodyMir`，单独统计实际重查、物化、降级和发射。只有相关单元内容变化时才做后端工作。输出丢失或损坏时，优先恢复或重新链接已验证对象。
+保留 Debug 多态泛型共享、包级动态库策略以及 Release 完整单态化、ThinLTO 与运行时 Bitcode 要求。对干净 CGU 直接复用验证过的对象。对脏 CGU 内部的干净函数按需恢复 `BodyMir`，单独统计实际重查、物化、降级和发射。只有相关单元内容变化时才做后端工作。输出丢失或损坏时，优先恢复或重新链接已验证对象。
 
 ## 四、并发、发布和后端边界
 
@@ -313,7 +313,7 @@ S0 → S1 后分两路推进。S2 迁移命令，S3 建立常驻层，两者共�
 
 **放行条件**
 
-- 第六节功能矩阵无未解释差异。macOS、Linux、Windows 验证已有支持范围内的 Dev 与 Release、独立进程和常驻路径。运行时与编译器双不动点、跨代规格、Release 清单和可复现二进制门禁全部通过。
+- 第六节功能矩阵无未解释差异。macOS、Linux、Windows 验证已有支持范围内的 Debug 与 Release、独立进程和常驻路径。运行时与编译器双不动点、跨代规格、Release 清单和可复现二进制门禁全部通过。
 - 在预先固定的验收环境达到第六节全部时延和结构预算。冷启动、失败路径、常驻内存和后台代价均有对照。不得以后台排队或缩小检查覆盖换取前台达标。
 - 源码检视确认每个入口仅生成计划并处理专属输出，只有一套包分析编排和一套发布协议。丢弃所有常驻数据后仍可完整编译。所有临时双跑逻辑退出生产路径。
 
@@ -355,8 +355,8 @@ S0 → S1 后分两路推进。S2 迁移命令，S3 建立常驻层，两者共�
 | --- | --- |
 | 热缓存局部函数检查 | p95 < 30 ms，固定局部查询入口与覆盖，不能用整包检查混算 |
 | 热缓存单文件检查 | p95 < 100 ms |
-| 10 万行工程私有普通函数编辑后 Dev 构建 | p95 < 500 ms，包含必要链接 |
-| 同工程冷缓存全量 Dev 构建 | p95 < 5 s |
+| 10 万行工程私有普通函数编辑后 Debug 构建 | p95 < 500 ms，包含必要链接 |
+| 同工程冷缓存全量 Debug 构建 | p95 < 5 s |
 | 输出有效的原样重复构建 | 后端、链接、新对象均为 0 |
 | 固定小测试包原样复跑，含相同过滤与精确选择 | p95 < 100 ms，`cache_hit_kind="test-hit"`，`files_parsed`、`functions_checked`、LLVM 任务、`objects_compiled`、`link_time` 全为 0，实际用例按选择重新执行 |
 
@@ -374,13 +374,13 @@ scripts/dev_verify.sh --with-runtime
 scripts/build_daemon.sh
 
 # S0、S1、S3、S4、S5 的构建、常驻、编译包与 IR 对照
-python3 scripts/test_build_pipeline.py --compiler out/dev/zeno --jobs 8
-python3 scripts/test_daemon.py --compiler out/dev/zeno --daemon out/dev/zeno-daemon
-python3 scripts/test_compiled_package.py --compiler out/dev/zeno
-python3 scripts/test_compiler_incremental_ir.py --compiler out/dev/zeno --edits 3
+python3 scripts/test_build_pipeline.py --compiler out/debug/zeno --jobs 8
+python3 scripts/test_daemon.py --compiler out/debug/zeno --daemon out/debug/zeno-daemon
+python3 scripts/test_compiled_package.py --compiler out/debug/zeno
+python3 scripts/test_compiler_incremental_ir.py --compiler out/debug/zeno --edits 3
 
 # S2 的语义工具回归，测试执行器还需上面的常驻与构建回归
-python3 scripts/test_ai_maintenance.py --compiler out/dev/zeno
+python3 scripts/test_ai_maintenance.py --compiler out/debug/zeno
 
 # S6 和关键语义、代码生成切换前的完整门禁
 scripts/verify_bootstrap.sh
@@ -563,14 +563,14 @@ S0 先在[构建流水线回归](../../scripts/test_build_pipeline.py)与[常驻
 
 ### 增量维护实例、单元和链接输入
 
-[unitPlan.zn](../../compiler/src/driver/unitPlan.zn) 的 `planDevCodegenUnitsWithDigests` 负责可达性、分组、全局项、排序、摘要和对象探测。现在每次进入规划都可能扫描函数、实例和所有单元成员。保留此函数的完整计算作为基准，按三步交付增量路径。
+[unitPlan.zn](../../compiler/src/driver/unitPlan.zn) 的 `planCodegenUnitsWithDigests` 负责可达性、分组、全局项、排序、摘要和对象探测。现在每次进入规划都可能扫描函数、实例和所有单元成员。保留此函数的完整计算作为基准，按三步交付增量路径。
 
 #### S10.1　维护可达性与实例身份
 
 - 首次规划从现有语义根建立可达集合。覆盖程序入口、测试选择、导出、静态初始化、函数指针、闭包、析构、虚表、失败处理入口和无入口库的保留规则。单独记录语义检查集合，清理不可达对象不得删除仍有检查义务的声明。
 - 按包、模板、规范化实参、选中的实现和目标投影定位实例。维护根集合、正反向引用和实例到共享代表的映射。只处理 S9 交付的实现、边、根和布局变更。新可达节点向外展开，现有节点只有实际读到的输入发生变化才重新物化。
 - 删除边时，单纯引用计数无法回收自引用或互相引用的环。从被删边指向的节点收集受影响子图，找出仍然是根或仍被外部可达节点引用的入口，从这些入口重新标记，移除其余节点。边界不确定时完整重算可达性。
-- Dev 共享泛型必须遵守 [genericShare.zn](../../compiler/src/llvm/genericShare.zn) 的布局、调用约定和析构条件。删除共享代表或实现选择变化时按冷构建的稳定规则重选，更新所有实际引用代表符号的单元。Release 全单态化和上游预编译实例使用各自身份。
+- Debug 共享泛型必须遵守 [genericShare.zn](../../compiler/src/llvm/genericShare.zn) 的布局、调用约定和析构条件。删除共享代表或实现选择变化时按冷构建的稳定规则重选，更新所有实际引用代表符号的单元。Release 全单态化和上游预编译实例使用各自身份。
 
 #### S10.2　按增删集合更新 CGU
 
@@ -673,8 +673,8 @@ AnalysisResult  = 证明 + 诊断与位置 + 接口及事实变更 + 按需交�
 
 先用 [linkPlan.zn](../../compiler/src/backend/linkPlan.zn) 的链接输入和 [linkConfig.zn](../../compiler/src/backend/linkConfig.zn) 的实际工具选择建立对照。分别测量完全跳过链接、已有对象重链、只变一个叶包、只变一个根对象、大规模 ABI 变化和 Release 全量。只比较链接输入确实改变的场景来判断增量链接收益。
 
-1. 将链接输入按稳定次序记录为对象或库摘要、导出与依赖、运行时身份、链接器版本与参数、目标和影响结果的环境。跟踪哪些库或最终产物实际需要更新。保留已有 Dev 包动态库拆分和无改动跳过策略。
-2. 对选定目标检测实际工具支持的可复用链接状态，按工具、版本、目标与配置隔离。先验证一个宿主目标，再逐平台扩展。缺失能力时继续完整链接。Dev 动态库复用、工具自身增量链接与 Release ThinLTO 缓存三项分开记录。
+1. 将链接输入按稳定次序记录为对象或库摘要、导出与依赖、运行时身份、链接器版本与参数、目标和影响结果的环境。跟踪哪些库或最终产物实际需要更新。保留已有 Debug 包动态库拆分和无改动跳过策略。
+2. 对选定目标检测实际工具支持的可复用链接状态，按工具、版本、目标与配置隔离。先验证一个宿主目标，再逐平台扩展。缺失能力时继续完整链接。Debug 动态库复用、工具自身增量链接与 Release ThinLTO 缓存三项分开记录。
 3. 在独立临时输出上做增量更新。检查导出、依赖加载、运行时 ABI 和产物完整性后再原子替换。状态过期、对象删除或工具变更时丢弃不兼容状态，用同一批已验证对象完整重链。普通未定义符号等真实链接错误应原样报告。
 4. 覆盖库替换、导出变更、链接参数变化、运行时升级、调试信息和平台签名要求。确认增量产物与完整链接程序行为一致。Release 的字节一致性由现有门禁判定。
 
@@ -689,7 +689,7 @@ S7 新增可重复的工程生成器和编辑序列。建议落在 `scripts/test
 - 分别生成约 1 万、10 万、100 万行工程。固定普通非泛型目标函数、读者、调用深度、逻辑分组及受测单元成员。无关模块必须进入完整语义覆盖。用其独立包扩容时，额外保留同一包内扩容组，防止只测出包接口截断。
 - 测试前记录活动模块、直接依赖、受测 CGU 成员和配置摘要。组内若拓扑或成员漂移则该样本不能用于固定分组断言，转入分组变更用例。为单包扩容组预选稳定分组的成员，必要时用测试驱动固定逻辑单元策略。另用默认分组实测端到端。
 - 充分预热并确认在预算内驻留，等长替换每轮不同的私有字面量。每次都改变输出并运行程序确认。规模超过预算时单独测逐出与补读，不能把超预算结果混作驻留结果，也不能删除超预算记录。
-- 结构验收按每次编辑逐项断言。语义重查数在独立 `check` 或 `build` 序列中统计，连续 `check → build` 可以进一步复用。对象列限 Dev 多单元构建。计数包含因该请求触发的后台工作，文件内容复核、物理分片维护与必要链接另列。
+- 结构验收按每次编辑逐项断言。语义重查数在独立 `check` 或 `build` 序列中统计，连续 `check → build` 可以进一步复用。对象列限 Debug 多单元构建。计数包含因该请求触发的后台工作，文件内容复核、物理分片维护与必要链接另列。
 
 | 单次等长私有编辑，工作集可驻留且分组固定 | 1 万行 | 10 万行 | 100 万行 | 生效阶段 |
 | --- | ---: | ---: | ---: | --- |
@@ -705,7 +705,7 @@ S7 新增可重复的工程生成器和编辑序列。建议落在 `scripts/test
 
 每个阶段使用同一编辑序列，对照空缓存、仅磁盘、热服务、重启、低预算和损坏恢复。正确性差异优先于性能。完整清单和跟踪另跑，不把强制发射计入普通请求。热测试排除首建和预热，冷测试使用全新缓存、输出与常驻状态。固定机器、工具链、目标、并发度、电源、页缓存条件与标准库来源。新旧版本独立缓存、交替先跑，每个场景至少 30 个有效样本，报告中位数、按升序第 `ceil(0.95 × N)` 项的 p95 和最慢值。失败、回退与超预算逐项保留。
 
-继续使用[现有性能预算](PERFORMANCE.md)。局部函数检查 p95 小于 30 ms，热单文件检查小于 100 ms，10 万行多包工程增量 Dev 构建含必要链接小于 500 ms，同工程冷 Dev 构建小于 5 s，固定小包重复测试含执行小于 100 ms。无改动且输出有效的构建零后端、零链接、零新对象。整包检查不冒充局部函数查询。100 万行组用于检查工作量随规模的变化，不外推绝对时延。
+继续使用[现有性能预算](PERFORMANCE.md)。局部函数检查 p95 小于 30 ms，热单文件检查小于 100 ms，10 万行多包工程增量 Debug 构建含必要链接小于 500 ms，同工程冷 Debug 构建小于 5 s，固定小包重复测试含执行小于 100 ms。无改动且输出有效的构建零后端、零链接、零新对象。整包检查不冒充局部函数查询。100 万行组用于检查工作量随规模的变化，不外推绝对时延。
 
 ### 现有验证入口
 
@@ -717,14 +717,14 @@ scripts/dev_verify.sh --with-runtime
 scripts/build_daemon.sh
 
 # S7–S11 的回归基础
-python3 scripts/test_daemon.py --compiler out/dev/zeno --daemon out/dev/zeno-daemon
-python3 scripts/test_build_pipeline.py --compiler out/dev/zeno --jobs 8
-python3 scripts/test_compiled_package.py --compiler out/dev/zeno
-python3 scripts/test_compiler_incremental_ir.py --compiler out/dev/zeno --edits 32
-python3 scripts/test_ai_maintenance.py --compiler out/dev/zeno
+python3 scripts/test_daemon.py --compiler out/debug/zeno --daemon out/debug/zeno-daemon
+python3 scripts/test_build_pipeline.py --compiler out/debug/zeno --jobs 8
+python3 scripts/test_compiled_package.py --compiler out/debug/zeno
+python3 scripts/test_compiler_incremental_ir.py --compiler out/debug/zeno --edits 32
+python3 scripts/test_ai_maintenance.py --compiler out/debug/zeno
 
 # S12 的协议自测与切换默认路径前的完整门禁
-out/dev/zeno-daemon --self-test-zmir
+out/debug/zeno-daemon --self-test-zmir
 scripts/verify_bootstrap.sh
 scripts/verify_bootstrap.sh --release --compare-spec --verify-binary
 ```

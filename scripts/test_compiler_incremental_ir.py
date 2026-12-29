@@ -80,7 +80,7 @@ def main():
         clang = subprocess.check_output([os.environ.get("ZENO_LLVM_CLANG") or "clang", "--version"], text=True)
         args.stats_out.write_text(json.dumps(dict(platform=platform.platform(), machine=platform.machine(),
             clang_version=clang.splitlines()[0], logical_cpus=os.cpu_count(),
-            compiler_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), profile="dev", jobs=8,
+            compiler_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(), profile="debug", jobs=8,
             commit=os.environ.get("GITHUB_SHA"), samples=samples), indent=2) + "\n")
 
 

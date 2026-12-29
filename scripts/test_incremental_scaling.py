@@ -199,8 +199,8 @@ def verify_scaling(zeno: Path, daemon_bin: Path | None, target_lines: int) -> No
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--compiler", type=Path, default=ROOT / "out/dev/zeno")
-    ap.add_argument("--daemon", type=Path, default=ROOT / "out/dev/zeno-daemon")
+    ap.add_argument("--compiler", type=Path, default=ROOT / "out/debug/zeno")
+    ap.add_argument("--daemon", type=Path, default=ROOT / "out/debug/zeno-daemon")
     ap.add_argument("--lines", type=int, default=10000)
     args = ap.parse_args()
     zeno = args.compiler.resolve()

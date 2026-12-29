@@ -295,7 +295,7 @@ def builds(zeno, root):
     log = root / "calls"
     env = dict(os.environ, REAL_CLANG=os.environ.get("ZENO_LLVM_CLANG", "clang"),
                CALL_LOG=str(log), ZENO_LLVM_CLANG=str(script),
-               ZENO_DEBUG_BACKEND="clang", ZENO_DEBUG_DEV_STATIC="1")
+               ZENO_DEBUG_BACKEND="clang", ZENO_DEBUG_STATIC="1")
     script.write_text('#!/bin/sh\necho call >> "$CALL_LOG"\nexec "$REAL_CLANG" "$@"\n')
     script.chmod(0o755)
     args = [zeno, "build", src, "--cache-dir", cache, "--timings",
@@ -375,7 +375,7 @@ def backend_cases(zeno, root):
     assert "deadHelper" not in text and "liveHelper" in text
     for invalid in ("0", "33", "12345678901234567890", "x"):
         run([zeno, "build", src, "--jobs", invalid], 2)
-    dest = root / "dev"
+    dest = root / "debug"
     args = [zeno, "build", src, "--explain-rebuild", "--cache-dir", root / "parallel", "-o", dest]
     serial = run([*args, "--jobs=1"])
     assert "objects=1 links=1" in serial.stderr
@@ -2075,9 +2075,9 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     #   2. `zeno build` places:
     #        - cross-project builtin stdlib (`core`, `alloc`, `std`) in `$HOME/.zeno/cache/v1/packages/<pkg>/`
     #          (NEVER polluting `lib/zeno/*/build/`),
-    #        - shared Dev dylibs in `$HOME/.zeno/cache/v1/dylib/`,
+    #        - shared Debug dylibs in `$HOME/.zeno/cache/v1/dylib/`,
     #        - in-project local path dep in `<dep>/build/`,
-    #        - root app cache AND default output binary in `<app>/build/` (`<app>/build/dev/<app>`).
+    #        - root app cache AND default output binary in `<app>/build/` (`<app>/build/debug/<app>`).
     #   3. Deleting query subdirs of `$HOME/.zeno/cache/v1` leaves `packages/` & `<pkg>/build/` intact (pure relink works!).
     #   4. Deleting `<app>/build/` leaves `$HOME/.zeno/cache/v1` intact (`check` hits!).
     #   5. Deleting ONLY `<dep>/build/` rebuilds ONLY `<dep>` while global stdlib + app reuse cache.
@@ -2156,7 +2156,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
         'use std.io\nuse mathDep.calc.answer\npub fun main() { let v = answer()\n io.println("{v}") }\n'
     )
     sj = ws / "dual.stats.json"
-    default_out_bin = app_dir / "build" / "dev" / "myApp"
+    default_out_bin = app_dir / "build" / "debug" / "myApp"
 
     # 1. Pure CLI check writes ONLY to global ~/.zeno/cache/v1 and NEVER creates any `<pkg>/build/`!
     assert_run([local_zeno, "check", app_dir], stats_json=sj)
@@ -2169,13 +2169,13 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     assert not (app_dir / "build").exists(), "check must not create app/build"
     assert not (app_dir / ".zeno-cache").exists(), "must not create project .zeno-cache"
 
-    # 2. Build (with NO -o flag!) outputs binary under `<app>/build/dev/myApp`, places builtin
+    # 2. Build (with NO -o flag!) outputs binary under `<app>/build/debug/myApp`, places builtin
     #    stdlib in global `~/.zeno/cache/v1/packages/<pkg>/`, and keeps local `mathDep` in `mathDep/build/`!
     assert_run([local_zeno, "build", app_dir], stats_json=sj)
     sb = json.loads(sj.read_text())
     total_pkg_objs = sb["package_objects_compiled"]
     assert sb["packages_compiled"] == 4 and sb["packages_reused"] == 1 and total_pkg_objs >= 4, sb
-    assert default_out_bin.is_file(), f"expected default output under build/dev/: {default_out_bin}"
+    assert default_out_bin.is_file(), f"expected default output under build/debug/: {default_out_bin}"
     assert assert_run([default_out_bin]).stdout == "42\n"
     for pkg in ("core", "alloc", "std"):
         assert not (ws_stdlib / pkg / "build").exists(), f"cross-project {pkg} must not pollute lib/zeno/{pkg}/build"
@@ -2261,7 +2261,7 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     (ro_app / "src" / "main.zn").write_text(
         'use std.io\nuse roDep.val.roVal\npub fun main() { let v = roVal()\n io.println("{v}") }\n'
     )
-    ro_bin = ro_app / "build" / "dev" / "roApp"
+    ro_bin = ro_app / "build" / "debug" / "roApp"
     os.chmod(ro_dep, 0o555)
     try:
         assert_run([local_zeno, "build", ro_app], stats_json=sj)
@@ -2279,7 +2279,13 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     finally:
         os.chmod(ro_dep, 0o755)
 
-    # 7. `zeno clean` (local, --deps, and --global including legacy pre-v1 cleanup).
+    # 7. Legacy `<app>/build/dev/` is safely cleaned by `cache prune` + `zeno clean` works across domains.
+    legacy_dev_dir = app_dir / "build" / "dev"
+    legacy_dev_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dev_dir / "myApp").write_bytes(b"stale-dev-binary")
+    prune_res = json.loads(assert_run([local_zeno, "cache", "prune", app_dir, "--scope", "build", "--json"]).stdout)
+    assert not legacy_dev_dir.exists() and prune_res["removed_files"] >= 1, prune_res
+
     legacy_dir = fake_home / ".zeno" / "cache" / "objects-v1"
     legacy_dir.mkdir(parents=True, exist_ok=True)
     (legacy_dir / "old.blob").write_bytes(b"legacy-v1-data")

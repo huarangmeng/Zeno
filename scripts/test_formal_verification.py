@@ -594,7 +594,7 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--compiler", default=str(ROOT / "out/dev/zeno-fv"))
+    parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
     args = parser.parse_args()
     compiler = args.compiler
     if not os.path.exists(compiler):

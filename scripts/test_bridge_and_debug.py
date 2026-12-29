@@ -148,7 +148,7 @@ def main() -> int:
             encoding="utf-8",
         )
         c_exe = d / "c_caller"
-        rt_archive = Path("out/dev/libzeno-runtime.a").resolve()
+        rt_archive = Path("out/debug/libzeno-runtime.a").resolve()
         run([clang, "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{d}", str(c_main), str(obj), str(rt_archive), "-o", str(c_exe)])
         c_out = run([str(c_exe)]).stdout.strip()
         assert c_out == "C_BRIDGE_OK", c_out

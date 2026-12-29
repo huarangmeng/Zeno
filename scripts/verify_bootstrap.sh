@@ -491,7 +491,7 @@ FINAL_RT="$OUT_PATH/libzeno-runtime.a"
 FINAL_RT_BC="$OUT_PATH/libzeno-runtime.bc"
 
 MODE_ARGS=()
-MODE_LABEL="dev (-O0)"
+MODE_LABEL="debug (-O0)"
 CLANG_OPT="-O0"
 if [[ "$RELEASE_MODE" -eq 1 ]]; then
     MODE_ARGS=(--release)
@@ -758,7 +758,7 @@ build_standalone_cli() {
     mkdir -p "$cache" "$(dirname "$output")"
     (
         cd "$ROOT"
-        ZENO_DEBUG_DEV_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
+        ZENO_DEBUG_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
             ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --jobs "$SPEC_JOBS" \
             --cache-dir "$cache" -o "$output"
@@ -793,7 +793,7 @@ if [[ "$PGO_MODE" -eq 1 ]]; then
     rm -rf "$PGO_DIR"
     mkdir -p "$PGO_RAW_DIR"
     echo "==> [PGO 1/3] 构建带插桩的 Release CLI -> $PGO_GEN_BIN"
-    if ! (cd "$ROOT" && ZENO_PGO_GENERATE="$PGO_RAW_DIR" ZENO_DEBUG_DEV_STATIC=1 \
+    if ! (cd "$ROOT" && ZENO_PGO_GENERATE="$PGO_RAW_DIR" ZENO_DEBUG_STATIC=1 \
         ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build packages/cli --release \
         --jobs "$SPEC_JOBS" --cache-dir "$PGO_DIR/cache-gen" -o "$PGO_GEN_BIN"); then
         if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
@@ -802,12 +802,12 @@ if [[ "$PGO_MODE" -eq 1 ]]; then
     fi
     echo "==> [PGO 2/3] 用编译器自检与自编采集热路径 Profile"
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_DEBUG_BACKEND=clang \
-        "$PGO_GEN_BIN" build compiler --cache-dir "$PGO_DIR/cache-train-dev" -o "$PGO_DIR/train-out") >/dev/null
+        "$PGO_GEN_BIN" build compiler --cache-dir "$PGO_DIR/cache-train-debug" -o "$PGO_DIR/train-out") >/dev/null
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_DEBUG_BACKEND=clang \
         "$PGO_GEN_BIN" test compiler --cache-dir "$PGO_DIR/cache-train-test") >/dev/null
     "$LLVM_PROFDATA_BIN" merge -o "$PGO_PROF" "$PGO_RAW_DIR"/*.profraw
     echo "==> [PGO 3/3] 使用 Profile 构建 PGO+ThinLTO 优化 CLI -> $CLI2_BIN"
-    if ! (cd "$ROOT" && ZENO_PGO_USE="$PGO_PROF" ZENO_DEBUG_DEV_STATIC=1 \
+    if ! (cd "$ROOT" && ZENO_PGO_USE="$PGO_PROF" ZENO_DEBUG_STATIC=1 \
         ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build packages/cli --release \
         --jobs "$SPEC_JOBS" --cache-dir "$CLI2_CACHE" -o "$CLI2_BIN"); then
         if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
@@ -986,9 +986,9 @@ if [[ "$ZENO_BENCHES" != "none" && -n "$ZENO_BENCHES" ]]; then
     )
 fi
 # The full bootstrap checks cross-generation determinism above. Also check the
-# different invariant that edits to this compiler reproduce a clean Dev build.
+# different invariant that edits to this compiler reproduce a clean Debug build.
 if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
-    echo "==> 大工程增量与干净 Dev 构建 IR 清单对照"
+    echo "==> 大工程增量与干净 Debug 构建 IR 清单对照"
     (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
         "$PYTHON_BIN" "$SCRIPT_DIR/test_compiler_incremental_ir.py" \
         --compiler "$CLI2_BIN" --project "$ROOT/compiler")

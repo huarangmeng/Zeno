@@ -52,8 +52,8 @@ def make_env(daemon_dir: Path, zeno_daemon: Path | None, extra: dict[str, str] |
     env["ZENO_DAEMON_DIR"] = str(daemon_dir)
     if zeno_daemon is not None:
         env["ZENO_DAEMON_BIN"] = str(zeno_daemon)
-    if (ROOT / "out/dev/libzeno-runtime.a").exists():
-        env.setdefault("ZENO_RUNTIME_DIR", str(ROOT / "out/dev"))
+    if (ROOT / "out/debug/libzeno-runtime.a").exists():
+        env.setdefault("ZENO_RUNTIME_DIR", str(ROOT / "out/debug"))
     elif (ROOT / "out/bootstrap/libzeno-runtime.a").exists():
         env.setdefault("ZENO_RUNTIME_DIR", str(ROOT / "out/bootstrap"))
     if extra:
@@ -124,7 +124,7 @@ def test_1_daemon_probe_and_zmir(daemon_bin: Path, env: dict[str, str]) -> None:
 
 
 def test_2_single_instance_multi_workspace_and_dylib(zeno: Path, daemon_bin: Path, tmp: Path) -> None:
-    print("[2/6] Testing single-instance multi-workspace zeno-daemon, inproc LLVM, LRU, and Dev dylib...")
+    print("[2/6] Testing single-instance multi-workspace zeno-daemon, inproc LLVM, LRU, and Debug dylib...")
     daemon_dir = tmp / "d_multi"
     env = make_env(daemon_dir, daemon_bin)
     _, app_a = create_multi_pkg_workspace(tmp / "ws_a", "appA")
@@ -139,8 +139,8 @@ def test_2_single_instance_multi_workspace_and_dylib(zeno: Path, daemon_bin: Pat
             env=env,
             check=True,
         )
-        assert "zeno dev-dylib built=" in r_a.stderr, r_a.stderr
-        assert "zeno worker-backend" in r_a.stderr or "zeno dev-dylib" in r_a.stderr, r_a.stderr
+        assert "zeno debug-dylib built=" in r_a.stderr, r_a.stderr
+        assert "zeno worker-backend" in r_a.stderr or "zeno debug-dylib" in r_a.stderr, r_a.stderr
         ex_a, _ = run_cmd([str(bin_a)], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, cwd=Path("/tmp"), check=True)
         assert ex_a.stdout.strip() == "val=40", ex_a.stdout
 
@@ -171,7 +171,7 @@ def test_2_single_instance_multi_workspace_and_dylib(zeno: Path, daemon_bin: Pat
             env=env,
             check=True,
         )
-        assert "zeno dev-dylib built=0 reused=" in r_warm.stderr, r_warm.stderr
+        assert "zeno debug-dylib built=0 reused=" in r_warm.stderr, r_warm.stderr
         ex_a2, _ = run_cmd([str(bin_a)], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, cwd=Path("/tmp"), check=True)
         assert ex_a2.stdout.strip() == "val=140", ex_a2.stdout
 
@@ -286,7 +286,7 @@ def test_3_mcjit_tests_and_panic_isolation(zeno: Path, daemon_bin: Path, tmp: Pa
 
 
 def test_4_poly_generics_and_equivalence(zeno: Path, daemon_bin: Path, tmp: Path) -> None:
-    print("[4/6] Testing Stage 4 Dev polymorphic generics (>=50% IR reduction & 4-way equivalence)...")
+    print("[4/6] Testing Stage 4 Debug polymorphic generics (>=50% IR reduction & 4-way equivalence)...")
     proj = tmp / "poly_proj"
     (proj / "src").mkdir(parents=True)
     (proj / "Zeno.toml").write_text(
@@ -313,8 +313,8 @@ def test_4_poly_generics_and_equivalence(zeno: Path, daemon_bin: Path, tmp: Path
 
     daemon_dir = tmp / "d_poly"
     env_poly = make_env(daemon_dir, daemon_bin)
-    env_mono = make_env(daemon_dir, daemon_bin, {"ZENO_DEBUG_DEV_MONO": "1", "ZENO_DEBUG_DEV_STATIC": "1"})
-    env_clang = make_env(daemon_dir, daemon_bin, {"ZENO_DEBUG_BACKEND": "clang", "ZENO_DEBUG_DEV_STATIC": "1"})
+    env_mono = make_env(daemon_dir, daemon_bin, {"ZENO_DEBUG_MONO": "1", "ZENO_DEBUG_STATIC": "1"})
+    env_clang = make_env(daemon_dir, daemon_bin, {"ZENO_DEBUG_BACKEND": "clang", "ZENO_DEBUG_STATIC": "1"})
     try:
         ir_poly = tmp / "poly.ll"
         ir_mono = tmp / "mono.ll"
@@ -332,9 +332,9 @@ def test_4_poly_generics_and_equivalence(zeno: Path, daemon_bin: Path, tmp: Path
         # 4-way runtime equivalence
         outs = {}
         for label, flags, e in (
-            ("dev_poly_inproc_dylib", ["--cache-dir", str(tmp / "c_a")], env_poly),
-            ("dev_mono_static", ["--cache-dir", str(tmp / "c_b")], env_mono),
-            ("dev_poly_clang", ["--cache-dir", str(tmp / "c_c")], env_clang),
+            ("debug_poly_inproc_dylib", ["--cache-dir", str(tmp / "c_a")], env_poly),
+            ("debug_mono_static", ["--cache-dir", str(tmp / "c_b")], env_mono),
+            ("debug_poly_clang", ["--cache-dir", str(tmp / "c_c")], env_clang),
             ("release_o2", ["--release", "-O2", "--cache-dir", str(tmp / "c_d")], env_poly),
         ):
             bp = tmp / f"bin_{label}"
@@ -468,8 +468,8 @@ def test_6_stdio_daemon_and_editor_session(zeno: Path, daemon_bin: Path, tmp: Pa
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "out/dev/zeno")
-    parser.add_argument("--daemon", type=Path, default=ROOT / "out/dev/zeno-daemon")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "out/debug/zeno")
+    parser.add_argument("--daemon", type=Path, default=ROOT / "out/debug/zeno-daemon")
     args = parser.parse_args()
     zeno = args.compiler.resolve(strict=True)
     daemon_bin = args.daemon.resolve(strict=True)

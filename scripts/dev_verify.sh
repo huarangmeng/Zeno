@@ -2,9 +2,9 @@
 # Zeno 日常快速自验证脚本（单趟构建 + 编译器自查/自测 + 定向测试，不触发完整自举重建）。
 #
 # 默认（不带 --test / --spec）执行 L2 编译器自验证闭环：
-#   1. 本地种子单趟构建独立 CLI（packages/cli，含编译器内核）-> out/dev/zeno
-#   2. 新 out/dev/zeno 反向 check compiler（自查自身源码）
-#   3. 新 out/dev/zeno test compiler（执行编译器全部内置单元测试）
+#   1. 本地种子单趟构建独立 CLI（packages/cli，含编译器内核）-> out/debug/zeno
+#   2. 新 out/debug/zeno 反向 check compiler（自查自身源码）
+#   3. 新 out/debug/zeno test compiler（执行编译器全部内置单元测试）
 #   4. test_build_pipeline.py 验证真实增量、缓存与公开摘要回归
 #
 # 分层约定见 docs/reference/TESTING.md：
@@ -19,7 +19,7 @@
 # 示例：
 #   scripts/dev_verify.sh                                   # L2：单趟构建 + 反向 check + 编译器自测 + 流水线回归
 #   scripts/dev_verify.sh --check-only                      # L0：仅用种子快速 check compiler
-#   scripts/dev_verify.sh --self-build                      # L2：额外让 out/dev/zeno 发射自身 LLVM IR 验 codegen
+#   scripts/dev_verify.sh --self-build                      # L2：额外让 out/debug/zeno 发射自身 LLVM IR 验 codegen
 #   scripts/dev_verify.sh --test packages/cli               # L1/L2：构建并定向运行 CLI 包测试
 #   scripts/dev_verify.sh --test packages/cli --filter bench      # 按过滤条件定向跑 CLI 基准分析测试
 #   scripts/dev_verify.sh --spec --category compile-pass    # 构建并跑指定分类 spec
@@ -43,8 +43,8 @@ SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME_DIR="${ZENO_SEED_RUNTIME_DIR:-}"
 COMPILER_ARG="compiler"
 RUNTIME_ARG="lib/zeno/runtime"
-OUT_BIN="out/dev/zeno"
-OUT_RT="out/dev/libzeno-runtime.a"
+OUT_BIN="out/debug/zeno"
+OUT_RT="out/debug/libzeno-runtime.a"
 RELEASE_MODE=0
 CHECK_ONLY=0
 WITH_RUNTIME=0
@@ -113,12 +113,12 @@ usage() {
                        ~/.zeno/bootstrap/zeno、out/release/zeno）
   --seed-runtime-dir DIR   种子链接用运行时目录（含 libzeno-runtime.{a,bc}，未指定时自动探测）
   --check-only         L0：只用种子执行 `check compiler`，不生成二进制
-  --release            以 --release (-O3 + ThinLTO) 构建 out/dev/zeno（默认 -O0 更快）
+  --release            以 --release (-O3 + ThinLTO) 构建 out/debug/zeno（默认 -O0 更快）
   --self-check         强制执行新编译器反向 `check compiler`（无 --test/--spec 时默认开启）
   --self-test          强制执行新编译器 `test compiler`（无 --test/--spec 时默认开启）
-  --self-build         让新编译器自编译发射一次 `out/dev/self.ll`，快速验证 codegen 路径
-  --no-self            只构建 out/dev/zeno，不运行反向自查与编译器自测
-  --with-runtime       按编译顺序重建纯 Zeno 运行时到 out/dev/libzeno-runtime.{a,bc}，再构建链接新运行时的 CLI，并用新 CLI 重验运行时与烟雾测试
+  --self-build         让新编译器自编译发射一次 `out/debug/self.ll`，快速验证 codegen 路径
+  --no-self            只构建 out/debug/zeno，不运行反向自查与编译器自测
+  --with-runtime       按编译顺序重建纯 Zeno 运行时到 out/debug/libzeno-runtime.{a,bc}，再构建链接新运行时的 CLI，并用新 CLI 重验运行时与烟雾测试
   --changed            按当前 Git 改动面自动收窄验证范围（调用 scripts/classify_changes.py；默认仅检查 benchmark/ 编译不跑计时）
   --with-bench         配合 --changed 本地额外串行执行受影响的计时基准（如 std net benchmark / runtime net_bench）
   --dry-run            配合 --changed 仅打印按改动面推导出的验证计划，不执行构建或测试
@@ -132,7 +132,7 @@ usage() {
   --pipeline           构建后运行真实增量/缓存/摘要端到端回归 test_build_pipeline.py
   --no-pipeline        明确跳过端到端回归（--test/--spec 默认跳过）
   -j, --jobs N         规格与流水线并发数（默认 min(8, CPU 核数)）
-  -o, --out PATH       输出编译器二进制路径（默认 out/dev/zeno）
+  -o, --out PATH       输出编译器二进制路径（默认 out/debug/zeno）
   -h, --help           显示本帮助
 
 提示: 若本地尚无零 C++ 种子，请先一次性执行:
@@ -469,7 +469,7 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     fi
     if [[ "$CROSS_OS_MODE" != "none" ]]; then
         echo "==> [L2/runtime] 并发跨平台语义检查 ($CROSS_OS_MODE: Darwin / Linux / Windows-gnu / Windows-msvc)"
-        CROSS_LOGS="$ROOT/out/dev/.cross-logs"
+        CROSS_LOGS="$ROOT/out/debug/.cross-logs"
         mkdir -p "$CROSS_LOGS"
         CROSS_TRIPLES=(
             aarch64-apple-darwin
@@ -512,7 +512,7 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
     fi
 fi
 
-DEV_LOGS="$ROOT/out/dev/.verify-logs"
+DEV_LOGS="$ROOT/out/debug/.verify-logs"
 mkdir -p "$DEV_LOGS"
 DEV_PIDS=()
 DEV_TITLES=()
@@ -537,7 +537,7 @@ if [[ "$SELF_TEST" -eq 1 ]]; then
 fi
 
 if [[ "$SELF_BUILD" -eq 1 ]]; then
-    SELF_LL="out/dev/self.ll"
+    SELF_LL="out/debug/self.ll"
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL")

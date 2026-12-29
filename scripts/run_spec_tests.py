@@ -899,7 +899,7 @@ def run_example_case(
         with tempfile.TemporaryDirectory(prefix="zeno-spec-hello-") as temp_dir:
             temp_root = Path(temp_dir)
             target_rel = compiler_arg(case.path, root)
-            for mode, release in (("dev", False), ("release", True)):
+            for mode, release in (("debug", False), ("release", True)):
                 output_path = temp_root / f"hello-{mode}"
                 build_argv = [compiler, "build", target_rel]
                 if release:
@@ -957,9 +957,9 @@ def run_example_case(
                             expected.decode("utf-8", errors="replace"),
                         )
                     )
-        if "dev" in run_outputs and "release" in run_outputs:
-            if run_outputs["dev"] != run_outputs["release"]:
-                reasons.append("hello.zn: Dev 与 Release 的运行输出不一致")
+        if "debug" in run_outputs and "release" in run_outputs:
+            if run_outputs["debug"] != run_outputs["release"]:
+                reasons.append("hello.zn: Debug 与 Release 的运行输出不一致")
 
     return CaseResult(
         category=case.category,

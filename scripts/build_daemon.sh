@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-ZENO_BIN="${ZENO_BIN:-$ROOT_DIR/out/dev/zeno}"
-OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/dev/zeno-daemon}"
-RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT_DIR/out/dev}"
+ZENO_BIN="${ZENO_BIN:-$ROOT_DIR/out/debug/zeno}"
+OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/debug/zeno-daemon}"
+RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT_DIR/out/debug}"
 
 if [[ ! -x "$ZENO_BIN" ]]; then
   echo "error: Zeno compiler not found at $ZENO_BIN" >&2
@@ -56,7 +56,7 @@ echo "==> Building unified zeno-daemon (LLVM $LLVM_VER at $LLVM_LIBDIR, flags=${
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_LLVM_CLANG="$LLVM_CLANG" \
 ZENO_DEBUG_BACKEND=clang \
-ZENO_DEBUG_DEV_STATIC=1 \
+ZENO_DEBUG_STATIC=1 \
   "$ZENO_BIN" build packages/daemon \
   "${BUILD_MODE_FLAGS[@]}" \
   --link-arg "-L$LLVM_LIBDIR" \

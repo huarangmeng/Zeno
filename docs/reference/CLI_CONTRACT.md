@@ -40,7 +40,7 @@ zeno check <dir> --benchmark
 编译为目标产物或中间表示：
 
 ```sh
-zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] [-g | --debug-info] \
+zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--debug | --release] [-g | --debug-info] \
   [-O0|-O1|-O2|-O3|-Os|-Oz] [-flto|-flto=thin|-fno-lto] \
   [--emit llvm-ir|ir-manifest|obj|bc|bin|c-header] [--c-header <path>] \
   [--ir-manifest <manifest-path>] [-o <output-path>] \
@@ -59,22 +59,23 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--release] [-g | --debug-in
 | `-Os` / `-Oz` | `optimization = Os/Oz` | 优化体积（`Oz` 更激进） |
 | `-flto` / `-flto=thin` | `lto = Thin` | 在全部支持目标（macOS/Linux/Windows）启用 ThinLTO（Linux/Windows 自动选用 `lld`），链接时使用 `libzeno-runtime.bc` |
 | `-fno-lto`（默认） | `lto = Off` | 关闭 LTO，链接 `libzeno-runtime.a` |
-| `--release` | 预设 `releaseProfile = true` 与 `compile = { O3, Thin }` | 同时选择 Release 布局/输出目录（`<pkg>/build/release/`）与优化预设 |
+| `--debug`（默认） | 预设 `profile = Debug` 与 `compile = { O0, Off }` | 选择 Debug 布局/输出目录（`<pkg>/build/debug/`）与低延迟优化预设 |
+| `--release` | 预设 `profile = Release` 与 `compile = { O3, Thin }` | 同时选择 Release 布局/输出目录（`<pkg>/build/release/`）与优化预设 |
 
-- 同一字段重复出现时后者覆盖前者；显式 `-O*`/LTO 选项优先于 `--release` 预设且与出现顺序无关：`--release -O2` 与 `-O2 --release` 都表示 Release 布局 + `-O2` + ThinLTO，`--release -fno-lto` 表示 Release 布局 + `-O3` 且无 LTO；仅写 `-O2` 不会改变默认输出目录或 Release 布局，仍走 Dev 布局但以 `-O2` 生成代码；
+- 同一字段重复出现时后者覆盖前者；`--debug` 与 `--release` 在 `build`/`test` 中互斥；显式 `-O*`/LTO 选项优先于 `--debug`/`--release` 预设且与出现顺序无关：`--release -O2` 与 `-O2 --release` 都表示 Release 布局 + `-O2` + ThinLTO，`--release -fno-lto` 表示 Release 布局 + `-O3` 且无 LTO；仅写 `-O2` 不会改变默认输出目录或 Release 布局，仍走 Debug 布局但以 `-O2` 生成代码；
 - `CompileConfig` 当前只负责优化级别与 LTO；目标 triple、运行环境 profile、panic/OOM 策略与栈展开等仍由 `Zeno.toml` 目标/策略配置决定，新增编译配置应统一加入 `CompileConfig` 并同步纳入后端参数与缓存键；
 - `CompileConfig`、后端编译/链接参数、运行时 `.bc` 选择、快照与包产物缓存键（`O0+off`、`O2+thin`、`O3+thin` 等）始终由编译配置派生，切换优化级别或 LTO 模式不会复用错误的缓存对象；
 - `--emit obj` 输出原生目标文件并忽略 ThinLTO（使用所选优化级别）；`--emit bc` 输出 ThinLTO 兼容的 LLVM Bitcode；
 - 优化/LTO 选项仅适用于 `build` 与 `test`；`test` 固定关闭 LTO，但保留所选优化级别。
 
 - 默认 `--emit bin`（生成可执行文件或库产物）；
-- `--emit llvm-ir` 输出确定性文本 `.ll`（Dev 双不动点门禁直接比对 `.ll` 的 SHA-256）；
+- `--emit llvm-ir` 输出确定性文本 `.ll`（Debug 双不动点门禁直接比对 `.ll` 的 SHA-256）；
 - `--emit ir-manifest` / `--ir-manifest <path>` 走与 `--emit bin` 相同的多单元与独立包流水线，流式计算全部上游包及根包 CGU 的纯 LLVM IR 256 位摘要并输出无路径依赖的 `zeno-ir-manifest 1` 清单（`--emit ir-manifest` 不调用 `clang` 或链接器，供 Release ThinLTO 跨代跨并发多单元不动点门禁使用）；
 - `--emit obj` 输出原生目标文件（`-O0` / Release `-O3`，不带 ThinLTO，适配静态归档 `libzeno-runtime.a` 与 C FFI）；`--emit bc` 输出 ThinLTO LLVM Bitcode（`.bc`，用于运行时 `libzeno-runtime.bc` 等跨包内联产物）；
-- Dev 使用 LLVM 低延迟配置（`-O0`）并严格链接 `libzeno-runtime.a`；全部宿主目标（macOS/Linux/Windows）的 `--release` 统一使用 `-O3` + 全平台并行 ThinLTO（`-flto=thin`）：Linux/Windows 自动选用 `lld`、macOS 优先探测并使用 `ld64.lld`（缺失或 `--linker default` 时回退 Apple `ld`），按 `--jobs`（默认 `all`）显式传递并行 ThinLTO 与链接线程参数（ELF/Mach-O/MinGW `lld` 使用 `--thinlto-jobs` + `--threads`，MSVC `lld-link` 使用 `/opt:lldltojobs` + `/threads`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache` 与 2 GiB/336h 淘汰策略，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none` / Windows GNU `-Wl,--no-insert-timestamp` / Windows MSVC `-Wl,/Brepro`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`out/{bootstrap,release,dev}` 探测）；
+- Debug 使用 LLVM 低延迟配置（`-O0`）并严格链接 `libzeno-runtime.a`；全部宿主目标（macOS/Linux/Windows）的 `--release` 统一使用 `-O3` + 全平台并行 ThinLTO（`-flto=thin`）：Linux/Windows 自动选用 `lld`、macOS 优先探测并使用 `ld64.lld`（缺失或 `--linker default` 时回退 Apple `ld`），按 `--jobs`（默认 `all`）显式传递并行 ThinLTO 与链接线程参数（ELF/Mach-O/MinGW `lld` 使用 `--thinlto-jobs` + `--threads`，MSVC `lld-link` 使用 `/opt:lldltojobs` + `/threads`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache` 与 2 GiB/336h 淘汰策略，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none` / Windows GNU `-Wl,--no-insert-timestamp` / Windows MSVC `-Wl,/Brepro`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`build/{bootstrap,release,debug}`、`out/{bootstrap,release,debug}` 探测）；
 - 安装版从可执行文件定位 `toolchain.toml`，只使用所选 `targets/<triple>/runtime/`；不跨目标搜索宿主运行时。常规 `build` 与 `check` 可直接读取 `targets/<triple>/packages/`，`--cache-dir` 只改变可写缓存位置。`ZENO_STDLIB_FROM_SOURCE=1` 禁用已安装的标准包以验证源码构建；配合新建的空缓存可测量完全冷编译。若输入项目位于包含 `lib/zeno` 的源码工作区，则优先使用工作区的标准库源码并从源码编译标准包，不复用 SDK 的 `sources/stdlib` 或已安装包；自举 Stage 0 会脱离 SDK 目录运行种子编译器，以编译当前仓库源码并支持 `ZENO_RUNTIME_DIR` 回退。
 - 编译器可通过环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径（macOS 默认自动探测 Homebrew LLVM 23）；链接器通过 `--linker auto|mold|wild|lld|default`（或 `ZENO_LINKER`）与 `--link-arg <arg>` 控制（Linux/Windows ThinLTO 自动保证使用 `lld`）。
-- **零开关极速默认路径**：`check`/`build`/`test`/`api`/`outline`/`search`/`callers`/`impls`/`context`/`preview`/`diff` 始终透明接入统一单实例多工作区常驻服务 `zeno-daemon`（按 `(compilerDigest, toolchainEnv)` 全局共享、有界 LRU 多工作区缓存池、1024 MiB 默认内存预算、空闲 `60s` 自动收缩冷工作区、`300s` 自动退出、POSIX `kill(pid, 0)` 0ms 僵死锁清理与崩溃自动单次重试），所有查询命令均在 daemon 进程内直接复用常驻文件/模块摘要及 L2 查询池；Dev 构建在 `zeno-daemon` 进程内经 `Condvar` 零二次 IPC 直调 `libLLVM-23` 多线程编译 CGU，并默认启用多态泛型代码共享（`polyGeneric`）与多包动态库拆分缓存（单文件与 `--release` 自动静态链接）；`zeno test` 在 Dev 宿主环境下默认由 `zeno-daemon` 按需托管单线程 fork 隔离 MCJIT 子进程执行（退出时自动回收，缺失 `zeno-daemon` 或 `--release`/Windows 时自动回退测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
+- **零开关极速默认路径**：`check`/`build`/`test`/`api`/`outline`/`search`/`callers`/`impls`/`context`/`preview`/`diff` 始终透明接入统一单实例多工作区常驻服务 `zeno-daemon`（按 `(compilerDigest, toolchainEnv)` 全局共享、有界 LRU 多工作区缓存池、1024 MiB 默认内存预算、空闲 `60s` 自动收缩冷工作区、`300s` 自动退出、POSIX `kill(pid, 0)` 0ms 僵死锁清理与崩溃自动单次重试），所有查询命令均在 daemon 进程内直接复用常驻文件/模块摘要及 L2 查询池；Debug 构建在 `zeno-daemon` 进程内经 `Condvar` 零二次 IPC 直调 `libLLVM-23` 多线程编译 CGU，并默认启用多态泛型代码共享（`polyGeneric`）与多包动态库拆分缓存（单文件与 `--release` 自动静态链接）；`zeno test` 在 Debug 宿主环境下默认由 `zeno-daemon` 按需托管单线程 fork 隔离 MCJIT 子进程执行（退出时自动回收，缺失 `zeno-daemon` 或 `--release`/Windows 时自动回退测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
 
 ### 2.3 `zeno test`
 
@@ -104,7 +105,7 @@ zeno test <file.zn | dir> [--manifest <Zeno.toml>] [--filter <pattern>] [--exact
 ```sh
 zeno benchmark <pkg>... [--list] [--filter <pattern>] [--exact] [--quick] \
   [--samples <N>] [--replicates <N>] [--warmup-ms <N>] [--target-ms <N>] [--save <dir>] [--json] \
-  [--jobs <N>] [--build-only] [--dev|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
+  [--jobs <N>] [--build-only] [--debug|--release] [-O0|-O1|-O2|-O3|-Os|-Oz] \
   [-flto=thin|-fno-lto] [--out <path>] [-- <runner args>]
 zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
   [--gate never|regression|non-equivalent|strict] [--threshold <ratio>] [--band <ratio>] \
@@ -114,7 +115,7 @@ zeno benchmark compare <baseline-dir> <candidate-dir> [--json] \
 zeno benchmark promote <run-dir> <baseline-dir> [--force]
 ```
 
-- `<pkg>...` 默认以 Release（`-O3` + ThinLTO）构建：当包存在 `benchmark/` 目录时自动走 `build-benchmark` 并由编译器合成基准 harness（无需 `main.zn` 与外部 `packages/bench` 依赖，常规 `build`/`check`/`test` 不加载 `benchmark/`）；无 `benchmark/` 目录时兼容构建独立 `application` 基准包。`--dev` 切换为 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 覆盖优化选项，`--jobs <N>` 控制编译并发度。传入多个包路径时自动采用**并行编译 + 严格串行采样**流水线（多包模式不接受 `--out`）。`--build-only` 仅构建并输出可执行文件路径。
+- `<pkg>...` 默认以 Release（`-O3` + ThinLTO）构建：当包存在 `benchmark/` 目录时自动走 `build-benchmark` 并由编译器合成基准 harness（无需 `main.zn` 与外部 `packages/bench` 依赖，常规 `build`/`check`/`test` 不加载 `benchmark/`）；无 `benchmark/` 目录时兼容构建独立 `application` 基准包。`--debug` 切换为 `-O0` + 关闭 LTO；可用 `-O*` 与 `-flto=thin`/`-fno-lto` 覆盖优化选项，`--jobs <N>` 控制编译并发度。传入多个包路径时自动采用**并行编译 + 严格串行采样**流水线（多包模式不接受 `--out`）。`--build-only` 仅构建并输出可执行文件路径。
 - 常用运行参数（`--list`、`--filter`、`--exact`、`--quick`、`--samples`、`--replicates`、`--warmup-ms`、`--target-ms`、`--save`/`--output-dir`、`--json`）可直接传递无需 `--`；终端直接输出对齐的中位数、MAD 与吞吐表，`--save <dir>` 写出 `zeno.bench.report/1` 目录供 `compare` / `promote` 离线分析（未显式指定 `--replicates` 时，`--save` 自动采集 3 轮独立 replicate 以满足 `compare` 配对统计要求）；`--` 后的额外参数仍原样透传给底层 runner。
 - 驱动将实际编译配置通过 `ZENO_BENCH_OPTIMIZE`（如 `O2`、`Oz`）与 `ZENO_BENCH_LTO`（`off`/`thin`）传给 runner，用于 `run.json` 的构建元数据与跨配置比较。
 - `compare` 读取两个 run 目录，默认以 `regression` 门禁判定：失败返回 `1`，输入/格式/环境错误返回 `2`，否则返回 `0`。机器可读 JSON 包含比较方法版本、策略参数、每用例的 `verdict`、配对 replicate 数、几何均值比值与 bootstrap 区间，以及门禁计数。
@@ -132,8 +133,8 @@ zeno package-check <package-root-dir> [--frozen] [--json]
 
 - `new <dir>` 创建新包目录、`Zeno.toml`、`src/main.zn`（或 `--lib` 的 `src/lib.zn`）与 `.gitignore`；`init [dir]` 在已有目录初始化脚手架（若已存在 `Zeno.toml` 则拒绝覆盖）。
 - `fetch [dir]` 递归拉取清单中带固定提交 `rev` 的 Git 依赖到内容寻址本地缓存（默认 `~/.zeno/cache/v1/git/<hash(url)[0..16]>/<rev>/`，可通过 `ZENO_GIT_CACHE_DIR` 覆盖），剔除 `.git` 元数据后原子写入确定性 `Zeno.lock` 并立即校验传递 `[trust]` 与内容哈希。`check`/`build`/`test` 始终完全离线，支持 `--frozen` 强制校验锁文件与缓存内容哈希；未执行 `zeno fetch` 的 Git 依赖报 `E9002` 并提示运行 `zeno fetch`。
-- `clean [path] [--deps] [--global|--cache] [--all] [--cache-dir <dir>] [--json]` 清理当前模块 `<pkg>/build/`（含 `dev/`、`release/`、`test/` 输出与本地构建缓存）；`--deps` 同时清理本地路径依赖的 `<dep>/build/`；`--global`/`--cache` 清理全局 `~/.zeno/cache/v1/` 及历史 pre-v1 残留目录；`--all` 一次性清理全部。
-- `package <dir> -o <dest.zpkg> [--json]`（兼容 `--project <dir> --dest <dest.zpkg>`）原生发布可搬迁、无源码的 `.zpkg` 编译包闭包（含 Dev/Release 便携代码变体，零 Python 依赖）。
+- `clean [path] [--deps] [--global|--cache] [--all] [--cache-dir <dir>] [--json]` 清理当前模块 `<pkg>/build/`（含 `debug/`、`release/`、`out/`、`test/` 输出与本地构建缓存）；`--deps` 同时清理本地路径依赖的 `<dep>/build/`；`--global`/`--cache` 清理全局 `~/.zeno/cache/v1/` 及历史 pre-v1 残留目录；`--all` 一次性清理全部。
+- `package [path] [--target <triple>] [--debug] [--release] [-o <out>] [--force] [--verify|--no-verify] [--dry-run] [--jobs <N>] [--json]` 原生发布可搬迁、无源码的 `.zpkg` 编译包闭包（零 Python 依赖）。路径可省略默认当前包根目录；默认使用当前 SDK/宿主目标，未指定 `--debug`/`--release` 时同时产出 `<pkgRoot>/build/out/<target-triple>/{debug,release}/<name>-<version>.zpkg`（缺省 `version` 默认 `"0.0.0"`）；`-o <dest.zpkg>` 产出单个合并 `.zpkg`，`-o <dir>` 按 `<dir>/<target>/<profile>/` 分层输出；默认拒绝覆盖已有输出（需 `--force`）并启用全新缓存消费方自验（`--no-verify` 可跳过）。详见 [可发布编译包](COMPILED_PACKAGES.md)。
 - `manifest-check`、`package-check`、`layout-check`、`incremental-check` 为内部规格测试子命令（已从用户 `--help` 隐藏，仅供 `run_spec_tests.py` 调用）；
 - `manifest-check` 仅校验单个 TOML 清单的语法、字段、目标能力与授权策略，不读取源码；
 - `package-check` 校验清单、本地依赖图、`Zeno.lock` 一致性与传递授权（未获取的远程 Git 或未实现的 Registry 依赖报 `E9002`）。
@@ -316,6 +317,6 @@ zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 
 ## 5. 验证脚本契约（`scripts/dev_verify.sh` 与 `scripts/verify_bootstrap.sh`）
 
-- 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/dev/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物，`--with-runtime` 同时产出 `libzeno-runtime.a` 与 `libzeno-runtime.bc`。
+- 日常快速自验证：`scripts/dev_verify.sh` 默认以 `-O0` 单趟构建 `out/debug/zeno`，并用新编译器反向 `check compiler` 与执行 `test compiler`（全部内置单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物，`--with-runtime` 同时产出 `libzeno-runtime.a` 与 `libzeno-runtime.bc`。
 - 完整双不动点门禁：`scripts/verify_bootstrap.sh` 默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。门禁验证运行时与编译器双不动点（`runtime1.ll == runtime2.ll`、`compiler2.ll == compiler3.ll`）、无 C++ 运行时动态库依赖、运行时与 C ABI 烟雾测试、编译器自测与真实构建及增量回归。通过后发布 `out/bootstrap/zeno`、`out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。详见[验收文档](TESTING.md)。
 - 当前仍以显式诊断门控的延后特性：未获取的远程 Git / 未接入的 Registry 依赖（`E9002`，固定 `rev` 的 Git 依赖经 `zeno fetch` 物化到本地缓存后支持完全离线构建与校验）、`panic = unwind`（`E9003`）、将 `core.panic.panic` 或 `core.panic.oom` 当作函数值（`E9006`，这两个入口可直接调用）、将需要按地址传递参数或返回借用地址的具名函数当作函数值（`E9009`，可直接调用）；`@Abi(BridgeC)` 导出包装与 C99 头文件生成及 `@Derive(Debug)` 均已支持（不可派生类型回退 `E9008`）。

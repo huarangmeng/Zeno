@@ -18,8 +18,8 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SEED_BIN="${ZENO_SEED:-$ROOT/out/dev/zeno}"
-RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT/out/dev}"
+SEED_BIN="${ZENO_SEED:-$ROOT/out/debug/zeno}"
+RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT/out/debug}"
 OUT_BIN="$ROOT/out/release/zeno-pgo"
 WORK_DIR="$ROOT/out/pgo-work"
 
