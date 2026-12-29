@@ -3,19 +3,186 @@
 //! Exports the stable `runtime.alloc.*` symbols consumed by `core`, `alloc`,
 //! and hosted programs through the compiler's runtime declarations.
 
-use core.ffi.CPointer
+use core.ffi.{CFunction, CPointer}
 use core.mem.{alignOf, sizeOf}
 use core.raw.{
-    constPtrFromAddr, isNull, nullPtr, ptrAddr, ptrAsConst, ptrCopyNonOverlapping, ptrFromAddr,
-    ptrRead, ptrWrite, ptrWriteBytes,
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, constPtrFromAddr,
+    isNull, nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrCast, ptrCopyNonOverlapping, ptrFromAddr,
+    ptrRead, ptrReadMut, ptrWrite, ptrWriteBytes,
 }
 use runtime.sys.mem.{
     allocBytes, allocZeroedBytes, freeBytes, mapBytes, mapMemory, protectMemory, reallocBytes,
     unmapBytes, unmapMemory,
 }
+use runtime.sys.thread.{threadOk, tlsCreateWithDestructor, tlsGet, tlsSet}
 
 /// Largest alignment served by the host byte allocator fast path.
 const fastAllocMaxAlign: USize = 16
+/// Largest payload size served by the thread-local small-object cache.
+const tlsSmallMaxBytes: USize = 256
+/// Number of small-object size classes (`16, 32, 48, 64, 96, 128, 192, 256`).
+const tlsNumClasses: USize = 8
+/// Maximum number of recycled blocks kept per size class on each thread.
+const tlsMaxPerClass: U32 = 64
+/// Byte size of one `TlsSmallCache` block (`8` head words + `8` count words = 128 bytes).
+const tlsCacheBytes: USize = 16 * sizeOf::<U64>()
+
+static tlsAllocKeyState: U64 = 0
+static tlsAllocKeyValue: U64 = 0
+
+@Inline(always) @Pure @NoAlloc @NoPanic @Total
+fun smallSizeClass(req: USize) -> USize {
+    if req <= 64 {
+        return (req -% 1) >> 4
+    }
+    if req <= 96 { return 4 }
+    if req <= 128 { return 5 }
+    if req <= 192 { return 6 }
+    return 7
+}
+
+@Inline(always) @Pure @NoAlloc @NoPanic @Total
+fun smallClassBytes(cls: USize) -> USize {
+    if cls < 4 {
+        return (cls +% 1) << 4
+    }
+    if cls == 4 { return 96 }
+    if cls == 5 { return 128 }
+    if cls == 6 { return 192 }
+    return 256
+}
+
+@Abi(C) @NoPanic
+fun destroyTlsSmallCache(raw: CPointer<U8>) {
+    if isNull::<U8>(raw) {
+        return
+    }
+    trust {
+        let words = ptrCast::<U8, U64>(raw)
+        var c: USize = 0
+        while c < tlsNumClasses {
+            var nodeAddr = ptrReadMut::<U64>(ptrAdd::<U64>(words, c)) as USize
+            while nodeAddr != 0 {
+                let node = ptrFromAddr::<U8>(nodeAddr)
+                let nextAddr = ptrReadMut::<U64>(ptrCast::<U8, U64>(node)) as USize
+                freeBytes(node)
+                nodeAddr = nextAddr
+            }
+            c += 1
+        }
+        freeBytes(raw)
+    }
+}
+
+@Cold @Inline(never) @NoPanic
+fun initTlsAllocKey() -> Bool {
+    trust {
+        let statePtr = addressOfMut::<U64>(mut tlsAllocKeyState)
+        loop {
+            let st = atomicLoadU64(ptrAsConst::<U64>(statePtr))
+            if st == 2u64 {
+                return true
+            }
+            if st == 3u64 {
+                return false
+            }
+            if st == 0u64 {
+                let (exchanged, _) = atomicCompareExchangeU64(statePtr, 0u64, 1u64)
+                if exchanged {
+                    var key: U64 = 0
+                    let rc = tlsCreateWithDestructor(
+                        addressOfMut::<U64>(mut key),
+                        destroyTlsSmallCache as CFunction<fun(CPointer<U8>) -> Unit>,
+                    )
+                    if rc == threadOk {
+                        ptrWrite::<U64>(addressOfMut::<U64>(mut tlsAllocKeyValue), key)
+                        atomicStoreU64(statePtr, 2u64)
+                        return true
+                    }
+                    atomicStoreU64(statePtr, 3u64)
+                    return false
+                }
+            }
+        }
+    }
+}
+
+@Cold @Inline(never) @NoPanic
+fun allocThreadSmallCache(key: U64) -> CPointer<U64> {
+    let raw = allocZeroedBytes(tlsCacheBytes)
+    if isNull::<U8>(raw) {
+        return nullPtr::<U64>()
+    }
+    if tlsSet(key, raw) != threadOk {
+        freeBytes(raw)
+        return nullPtr::<U64>()
+    }
+    return trust { ptrCast::<U8, U64>(raw) }
+}
+
+@Inline @NoPanic
+fun currentSmallCache(createIfMissing: Bool) -> CPointer<U64> {
+    trust {
+        let statePtr = addressOfMut::<U64>(mut tlsAllocKeyState)
+        if atomicLoadU64(ptrAsConst::<U64>(statePtr)) != 2u64 {
+            if !createIfMissing || !initTlsAllocKey() {
+                return nullPtr::<U64>()
+            }
+        }
+        let key = ptrReadMut::<U64>(addressOfMut::<U64>(mut tlsAllocKeyValue))
+        let existing = tlsGet(key)
+        if !isNull::<U8>(existing) {
+            return ptrCast::<U8, U64>(existing)
+        }
+        if !createIfMissing {
+            return nullPtr::<U64>()
+        }
+        return allocThreadSmallCache(key)
+    }
+}
+
+@Inline @NoPanic
+fun tlsPopSmall(cls: USize) -> CPointer<U8> {
+    let cache = currentSmallCache(true)
+    if isNull::<U64>(cache) {
+        return nullPtr::<U8>()
+    }
+    trust {
+        let headPtr = ptrAdd::<U64>(cache, cls)
+        let headAddr = ptrReadMut::<U64>(headPtr) as USize
+        if headAddr == 0 {
+            return nullPtr::<U8>()
+        }
+        let node = ptrFromAddr::<U8>(headAddr)
+        let nextAddr = ptrReadMut::<U64>(ptrCast::<U8, U64>(node))
+        ptrWrite::<U64>(headPtr, nextAddr)
+        let countPtr = ptrAdd::<U64>(cache, tlsNumClasses +% cls)
+        let prevCount = ptrReadMut::<U64>(countPtr)
+        ptrWrite::<U64>(countPtr, prevCount -% 1u64)
+        return node
+    }
+}
+
+@Inline @NoPanic
+fun tlsPushSmall(cls: USize, pointer: CPointer<U8>) -> Bool {
+    let cache = currentSmallCache(true)
+    if isNull::<U64>(cache) {
+        return false
+    }
+    trust {
+        let countPtr = ptrAdd::<U64>(cache, tlsNumClasses +% cls)
+        let curCount = ptrReadMut::<U64>(countPtr)
+        if curCount >= (tlsMaxPerClass as U64) {
+            return false
+        }
+        let headPtr = ptrAdd::<U64>(cache, cls)
+        let headAddr = ptrReadMut::<U64>(headPtr)
+        ptrWrite::<U64>(ptrCast::<U8, U64>(pointer), headAddr)
+        ptrWrite::<U64>(headPtr, ptrAddr::<U8>(pointer) as U64)
+        ptrWrite::<U64>(countPtr, curCount +% 1u64)
+        return true
+    }
+}
 /// Maximum `USize` value used as the overflow ceiling for request sizing.
 const maxUsize: USize = 18446744073709551615
 
@@ -69,6 +236,14 @@ fun allocateBlock(size: USize, alignment: USize) -> CPointer<U8> {
         let req = fastRequestSize(size, alignment)
         if req == 0 {
             return nullPtr::<U8>()
+        }
+        if req <= tlsSmallMaxBytes {
+            let cls = smallSizeClass(req)
+            let cached = tlsPopSmall(cls)
+            if !isNull::<U8>(cached) {
+                return cached
+            }
+            return allocBytes(smallClassBytes(cls))
         }
         return allocBytes(req)
     }
@@ -160,11 +335,17 @@ pub fun runtimeAllocatorDeallocatePages(pointer: CPointer<U8>) {
 /// Null pointers are ignored. `size` is unused; `alignment` selects between a
 /// direct byte free and reading the over-aligned header.
 fun deallocateBlock(pointer: CPointer<U8>, size: USize, alignment: USize) {
-    let _ = size
     if isNull::<U8>(pointer) {
         return
     }
     if alignment <= fastAllocMaxAlign {
+        let req = fastRequestSize(size, alignment)
+        if req != 0 && req <= tlsSmallMaxBytes {
+            let cls = smallSizeClass(req)
+            if tlsPushSmall(cls, pointer) {
+                return
+            }
+        }
         freeBytes(pointer)
         return
     }
@@ -206,7 +387,27 @@ fun reallocateBlock(
         if req == 0 {
             return nullPtr::<U8>()
         }
-        return reallocBytes(pointer, req)
+        let oldReq = fastRequestSize(oldSize, oldAlignment)
+        if oldReq != 0 && oldReq <= tlsSmallMaxBytes && req <= tlsSmallMaxBytes {
+            let oldCls = smallSizeClass(oldReq)
+            let newCls = smallSizeClass(req)
+            if oldCls == newCls {
+                return pointer
+            }
+            let replacement = tlsPopSmall(newCls)
+            let dst = if !isNull::<U8>(replacement) { replacement } else { allocBytes(smallClassBytes(newCls)) }
+            if isNull::<U8>(dst) {
+                return nullPtr::<U8>()
+            }
+            let copySize = if oldReq < req { oldReq } else { req }
+            trust { ptrCopyNonOverlapping::<U8>(ptrAsConst::<U8>(pointer), dst, copySize) }
+            if !tlsPushSmall(oldCls, pointer) {
+                freeBytes(pointer)
+            }
+            return dst
+        }
+        let actualReq = if req <= tlsSmallMaxBytes { smallClassBytes(smallSizeClass(req)) } else { req }
+        return reallocBytes(pointer, actualReq)
     }
     let replacement = allocateBlock(newSize, newAlignment)
     if isNull::<U8>(replacement) {
@@ -289,6 +490,15 @@ pub fun runtimeAllocatorAllocateZeroed(size: USize, alignment: USize) -> CPointe
         let req = fastRequestSize(size, alignment)
         if req == 0 {
             return nullPtr::<U8>()
+        }
+        if req <= tlsSmallMaxBytes {
+            let cls = smallSizeClass(req)
+            let cached = tlsPopSmall(cls)
+            if !isNull::<U8>(cached) {
+                trust { ptrWriteBytes(cached, 0, req) }
+                return cached
+            }
+            return allocZeroedBytes(smallClassBytes(cls))
         }
         return allocZeroedBytes(req)
     }

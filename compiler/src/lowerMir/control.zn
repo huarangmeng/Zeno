@@ -103,9 +103,12 @@ impl MirLowerContext {
                 let operand = self.readExprOperand(exprId)
                 if !mutableBorrowInit && !isMutable && operand.kind == MirOperandKind.Copy &&
                     !self.isCopyType(self.typeOfLocal(mirLocal)) {
-                    self.disableDropFor(mirLocal)
+                    self.markBorrowLocal(mirLocal)
+                    let dst = self.localPlace(span, mirLocal, .Write)
+                    self.emitAssignBorrow(span, dst, .BorrowShared, operand.place, self.typeOfLocal(mirLocal))
+                } else {
+                    self.emitAssignOperand(span, mirLocal, operand)
                 }
-                self.emitAssignOperand(span, mirLocal, operand)
             }
             return
         }
@@ -116,17 +119,21 @@ impl MirLowerContext {
             let sourceLocal = self.newTemp(span, sourceType)
             var splitCustomOwner = false
             if sourceBorrowed && !self.isCopyType(sourceType) {
-                self.disableDropFor(sourceLocal)
-            } else if !sourceBorrowed && (patternKind == HirPatternKind.Struct || patternKind == HirPatternKind.Tuple) {
-                if patternKind == HirPatternKind.Struct && (sourceType as USize) < self.hir.types.len() {
-                    let ty = self.hir.typeAt(sourceType)
-                    splitCustomOwner = ty.kind == HirTypeKind.Named && (ty.declId as USize) < self.hir.decls.len() &&
-                        (self.hir.decl(ty.declId).hasDestroyFn ||
-                            self.hir.decl(ty.declId).builtinRole == .MutexGuard)
+                self.markBorrowLocal(sourceLocal)
+                let dst = self.localPlace(span, sourceLocal, .Write)
+                self.emitAssignBorrow(span, dst, .BorrowShared, sourceOperand.place, sourceType)
+            } else {
+                if !sourceBorrowed && (patternKind == HirPatternKind.Struct || patternKind == HirPatternKind.Tuple) {
+                    if patternKind == HirPatternKind.Struct && (sourceType as USize) < self.hir.types.len() {
+                        let ty = self.hir.typeAt(sourceType)
+                        splitCustomOwner = ty.kind == HirTypeKind.Named && (ty.declId as USize) < self.hir.decls.len() &&
+                            (self.hir.decl(ty.declId).hasDestroyFn ||
+                                self.hir.decl(ty.declId).builtinRole == .MutexGuard)
+                    }
+                    self.prepareDestroyFields(span, sourceLocal, sourceType, splitCustomOwner, false)
                 }
-                self.prepareDestroyFields(span, sourceLocal, sourceType, splitCustomOwner, false)
+                self.emitAssignOperand(span, sourceLocal, sourceOperand)
             }
-            self.emitAssignOperand(span, sourceLocal, sourceOperand)
             let basePlace = self.localPlace(span, sourceLocal, .Read)
             self.lowerIrrefutablePattern(patternId, basePlace, sourceType, sourceBorrowed)
             if splitCustomOwner && self.currentFn.local(sourceLocal).fieldDropStart ==
@@ -163,10 +170,11 @@ impl MirLowerContext {
                     self.markBorrowLocal(mirLocal)
                     let dst = self.localPlace(span, mirLocal, .Write)
                     self.emitAssignBorrow(span, dst, .BorrowMutable, basePlace, baseType)
+                } else if borrowed && !isCopy {
+                    self.markBorrowLocal(mirLocal)
+                    let dst = self.localPlace(span, mirLocal, .Write)
+                    self.emitAssignBorrow(span, dst, .BorrowShared, basePlace, baseType)
                 } else if borrowed || isCopy {
-                    if borrowed && !isCopy {
-                        self.disableDropFor(mirLocal)
-                    }
                     self.emitAssignOperand(span, mirLocal, copyOperand(basePlace))
                 } else {
                     self.emitAssignOperand(span, mirLocal, moveOperand(basePlace))
@@ -336,11 +344,15 @@ impl MirLowerContext {
         let scrutineeType = self.typeOfExpr(scrutineeExpr)
         let scrutineeLocal = self.newTemp(span, scrutineeType)
         if scrutineeBorrowed && !self.isCopyType(scrutineeType) {
-            self.disableDropFor(scrutineeLocal)
-        } else if !scrutineeBorrowed {
-            self.prepareDestroyFields(span, scrutineeLocal, scrutineeType, false, false)
+            self.markBorrowLocal(scrutineeLocal)
+            let dst = self.localPlace(span, scrutineeLocal, .Write)
+            self.emitAssignBorrow(span, dst, .BorrowShared, scrutineeOperand.place, scrutineeType)
+        } else {
+            if !scrutineeBorrowed {
+                self.prepareDestroyFields(span, scrutineeLocal, scrutineeType, false, false)
+            }
+            self.emitAssignOperand(span, scrutineeLocal, scrutineeOperand)
         }
-        self.emitAssignOperand(span, scrutineeLocal, scrutineeOperand)
         let result = self.newTemp(span, typeId)
         let endBlock = self.currentFn.addBlock(span, false)
         var armIndex: USize = 0
@@ -359,7 +371,7 @@ impl MirLowerContext {
             self.enterBlock(bodyBlock)
             self.pushScope()
             if hasGuard && guardExpr != noHirExpr {
-                self.previewPatternBindings(armSpan, bindings)
+                self.previewPatternBindings(armSpan, bindings, scrutineeBorrowed)
                 let guardMark = self.liveLocals.len()
                 self.pushScope()
                 let guardOperand = self.readExprOperand(guardExpr)
@@ -689,11 +701,10 @@ impl MirLowerContext {
             self.lowerPlacePattern(valuePattern, valuePlace, valueType, true, true)
         } else if exclusive {
             self.lowerPlacePattern(patternId, elementPlace, elementType, true, true)
+        } else if !self.isCopyType(elementType) {
+            self.lowerPlacePattern(patternId, elementPlace, elementType, true, false)
         } else {
             let iterationLocal = self.newTemp(span, elementType)
-            if !self.isCopyType(elementType) {
-                self.disableDropFor(iterationLocal)
-            }
             self.emitAssignOperand(span, iterationLocal, copyOperand(elementPlace))
             self.bindLoopPattern(span, patternId, iterationLocal, elementType, true)
         }
@@ -907,10 +918,11 @@ impl MirLowerContext {
         let okSrc = self.localPlace(span, sourceLocal, if successCopy { .Read } else { .Move })
         let successPayload = self.appendPlaceProjection(okSrc, downcast)
         let successPlace = self.appendFieldProjection(successPayload, 0, typeId)
-        if successCopy || sourceBorrowed {
-            if sourceBorrowed && !successCopy {
-                self.disableDropFor(result)
-            }
+        if sourceBorrowed && !successCopy {
+            self.markBorrowLocal(result)
+            let dst = self.localPlace(span, result, .Write)
+            self.emitAssignBorrow(span, dst, .BorrowShared, successPlace, typeId)
+        } else if successCopy || sourceBorrowed {
             self.emitAssignOperand(span, result, copyOperand(successPlace))
         } else {
             self.emitAssignOperand(span, result, moveOperand(successPlace))

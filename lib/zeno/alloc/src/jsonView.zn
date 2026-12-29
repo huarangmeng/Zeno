@@ -1,0 +1,1129 @@
+//! Zero-copy borrowed-input JSON document view (`JsonView`).
+//!
+//! Parses RFC 8259 JSON into a flat, cache-friendly arena of compact 24-byte nodes.
+//! Unescaped strings and object keys borrow directly from the original input [Text] slice
+//! by storing `(offset, length)` indices — incurring zero string allocations and zero string
+//! copies. Only strings containing `\` escape sequences allocate an unescaped [String] inside
+//! the document's side table.
+//!
+//! Because all arrays and objects share flat contiguous node/member/element tables, parsing a
+//! multi-object JSON payload performs only a handful of bulk allocations (or zero heap
+//! allocations when backed by [alloc.arena.RequestArena] / [core.alloc.ArenaAllocator]).
+
+use core.alloc.{Allocator, GlobalAllocator}
+use core.char.parseF64
+use core.ffi.CConstPointer
+use core.json.{JsonError, JsonErrorKind, JsonNumber, JsonPosition}
+use core.raw.{constPtrAdd, mutSliceAsPtr, ptrAdd, ptrCast, ptrCopyNonOverlapping, ptrRead, ptrWrite, sliceAsPtr}
+use core.slice.{Slice, Text}
+use alloc.json.ParseOptions
+use alloc.string.String
+use alloc.vec.Vec
+
+const kindNull: U8 = 0
+const kindBool: U8 = 1
+const kindI64: U8 = 2
+const kindU64: U8 = 3
+const kindF64: U8 = 4
+const kindStrBorrowed: U8 = 5
+const kindStrEscaped: U8 = 6
+const kindArray: U8 = 7
+const kindObject: U8 = 8
+
+const viewMaxU64Div10: U64 = 1844674407370955161
+const viewMaxSafePositive: U64 = 9223372036854775807
+
+/// Compact flat node stored inside [JsonView].
+copy struct JsonViewNode {
+    kind: U8
+    dataA: U64
+    dataB: U64
+    floatVal: F64
+}
+
+/// Compact object member entry (`key` slice or escaped index + child node index).
+copy struct JsonViewMember {
+    keyIsEscaped: Bool
+    keyStart: U32
+    keyLen: U32
+    valueNode: U32
+}
+
+/// Zero-copy borrowed JSON document view.
+///
+/// Unescaped strings and keys borrow directly from `input`.
+pub view struct JsonView<A: Allocator + Copy = GlobalAllocator> {
+    input: Text
+    nodes: Vec<JsonViewNode, A>
+    members: Vec<JsonViewMember, A>
+    elements: Vec<U32, A>
+    escaped: Vec<String<A>, A>
+    root: U32
+}
+
+/// Lightweight `Copy` handle referencing one JSON value inside a [JsonView].
+pub copy view struct JsonViewRef<A: Allocator + Copy = GlobalAllocator> {
+    input: Text
+    nodes: Slice<JsonViewNode>
+    members: Slice<JsonViewMember>
+    elements: Slice<U32>
+    escaped: Slice<String<A>>
+    nodeIndex: U32
+}
+
+impl<A: Allocator + Copy> JsonView<A> {
+    /// Returns a [JsonViewRef] pointing at the root JSON value of this document.
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun root(self) -> JsonViewRef<A> from self {
+        return JsonViewRef::<A> {
+            input: self.input,
+            nodes: self.nodes.view(),
+            members: self.members.view(),
+            elements: self.elements.view(),
+            escaped: self.escaped.view(),
+            nodeIndex: self.root,
+        }
+    }
+
+    /// Returns the total number of JSON value nodes parsed.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun nodeCount(self) -> USize {
+        return self.nodes.len()
+    }
+
+    /// Returns the number of strings that required escape decoding (allocated).
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun escapedStringCount(self) -> USize {
+        return self.escaped.len()
+    }
+}
+
+impl<A: Allocator + Copy> JsonViewRef<A> {
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun node(self) -> JsonViewNode {
+        return self.nodes.at(self.nodeIndex as USize)
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun child(self, idx: U32) -> JsonViewRef<A> {
+        return JsonViewRef::<A> {
+            input: self.input,
+            nodes: self.nodes,
+            members: self.members,
+            elements: self.elements,
+            escaped: self.escaped,
+            nodeIndex: idx,
+        }
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun memberKeyText(self, m: JsonViewMember) -> Text from self {
+        if m.keyIsEscaped {
+            return self.escaped.at(m.keyStart as USize).view()
+        }
+        let start = m.keyStart as USize
+        return self.input.slice(start, start +% (m.keyLen as USize))
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun isNull(self) -> Bool {
+        return self.node().kind == kindNull
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun asBool(self) -> Option<Bool> {
+        let n = self.node()
+        if n.kind == kindBool {
+            return Some(n.dataA != 0u64)
+        }
+        return None
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun asI64(self) -> Option<I64> {
+        let n = self.node()
+        if n.kind == kindI64 {
+            return Some(n.dataA as I64)
+        }
+        if n.kind == kindU64 && n.dataA <= viewMaxSafePositive {
+            return Some(n.dataA as I64)
+        }
+        return None
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun asU64(self) -> Option<U64> {
+        let n = self.node()
+        if n.kind == kindU64 {
+            return Some(n.dataA)
+        }
+        if n.kind == kindI64 && (n.dataA as I64) >= 0 {
+            return Some(n.dataA)
+        }
+        return None
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun asF64(self) -> Option<F64> {
+        let n = self.node()
+        if n.kind == kindF64 {
+            return Some(n.floatVal)
+        }
+        if n.kind == kindI64 {
+            return Some(F64.truncate(n.dataA as I64))
+        }
+        if n.kind == kindU64 {
+            return Some(F64.truncate(n.dataA))
+        }
+        return None
+    }
+
+    /// Returns the string value as a zero-copy [Text] slice when unescaped (or a view into the
+    /// document's escaped-string side table when escaped).
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun asString(self) -> Option<Text> from self {
+        let n = self.node()
+        if n.kind == kindStrBorrowed {
+            let start = n.dataA as USize
+            return Some(self.input.slice(start, start +% (n.dataB as USize)))
+        }
+        if n.kind == kindStrEscaped {
+            return Some(self.escaped.at(n.dataA as USize).view())
+        }
+        return None
+    }
+
+    /// Returns `true` if this value is a zero-copy borrowed string directly referencing input text.
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun isBorrowedString(self) -> Bool {
+        return self.node().kind == kindStrBorrowed
+    }
+
+    /// Returns the number of elements (for an array) or members (for an object), or `0` otherwise.
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun len(self) -> USize {
+        let n = self.node()
+        if n.kind == kindArray || n.kind == kindObject {
+            return n.dataB as USize
+        }
+        return 0
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun isArray(self) -> Bool {
+        return self.node().kind == kindArray
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun isObject(self) -> Bool {
+        return self.node().kind == kindObject
+    }
+
+    /// Returns the element at `index` if `self` is an array and `index < self.len()`.
+    @Inline @Pure @NoAlloc @NoPanic @Total
+    pub fun at(self, index: USize) -> Option<JsonViewRef<A>> {
+        let n = self.node()
+        if n.kind != kindArray || index >= (n.dataB as USize) {
+            return None
+        }
+        let childIdx = self.elements.at((n.dataA as USize) +% index)
+        return Some(self.child(childIdx))
+    }
+
+    /// Returns the member key at `index` if `self` is an object and `index < self.len()`.
+    @Inline @Pure @NoAlloc @NoPanic @Total
+    pub fun keyAt(self, index: USize) -> Option<Text> from self {
+        let n = self.node()
+        if n.kind != kindObject || index >= (n.dataB as USize) {
+            return None
+        }
+        return Some(self.memberKeyText(self.members.at((n.dataA as USize) +% index)))
+    }
+
+    /// Returns the member value at `index` if `self` is an object and `index < self.len()`.
+    @Inline @Pure @NoAlloc @NoPanic @Total
+    pub fun valueAt(self, index: USize) -> Option<JsonViewRef<A>> {
+        let n = self.node()
+        if n.kind != kindObject || index >= (n.dataB as USize) {
+            return None
+        }
+        let m = self.members.at((n.dataA as USize) +% index)
+        return Some(self.child(m.valueNode))
+    }
+
+    /// Looks up a member by `key` if `self` is an object.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun get(self, key: Text) -> Option<JsonViewRef<A>> {
+        let n = self.node()
+        if n.kind != kindObject {
+            return None
+        }
+        let start = n.dataA as USize
+        let count = n.dataB as USize
+        var i: USize = 0
+        while i < count {
+            let m = self.members.at(start +% i)
+            if self.memberKeyText(m) == key {
+                return Some(self.child(m.valueNode))
+            }
+            i += 1
+        }
+        return None
+    }
+}
+
+@Inline(always) @NoAlloc @NoPanic
+fun readU64UnalignedView(ptr: CConstPointer<U8>) -> U64 {
+    var out: Array<U64, 1> = [0u64]
+    trust {
+        ptrCopyNonOverlapping(ptr, ptrCast::<U64, U8>(mutSliceAsPtr(out.viewMut())), 8)
+    }
+    return out[0]
+}
+
+@Inline(always) @NoAlloc @NoPanic
+fun scanPlainRunView(base: CConstPointer<U8>, startPos: USize, length: USize) -> USize {
+    var pos = startPos
+    while pos +% 8 <= length {
+        let w = readU64UnalignedView(trust { constPtrAdd(base, pos) })
+        let ctrl = (w -% 0x2020202020202020u64) & ~w & 0x8080808080808080u64
+        let q = w ^ 0x2222222222222222u64
+        let hasQuote = (q -% 0x0101010101010101u64) & ~q & 0x8080808080808080u64
+        let s = w ^ 0x5C5C5C5C5C5C5C5Cu64
+        let hasSlash = (s -% 0x0101010101010101u64) & ~s & 0x8080808080808080u64
+        if (ctrl | hasQuote | hasSlash) != 0u64 {
+            break
+        }
+        pos +%= 8
+    }
+    return pos
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun isViewDelimiterByte(b: U8) -> Bool {
+    return b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' || b == b']' || b == b'}'
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun parseViewHexNibble(b: U8) -> U32 {
+    if b -% b'0' <= 9u8 { return (b -% b'0') as U32 }
+    if b -% b'a' <= 5u8 { return ((b -% b'a') +% 10u8) as U32 }
+    if b -% b'A' <= 5u8 { return ((b -% b'A') +% 10u8) as U32 }
+    return 16u32
+}
+
+view struct JsonViewParser<A: Allocator + Copy> {
+    input: Text
+    base: CConstPointer<U8>
+    length: USize
+    pos: USize
+    line: USize
+    column: USize
+    depth: USize
+    maxDepth: USize
+    options: ParseOptions
+    allocator: A
+    nodes: Vec<JsonViewNode, A>
+    members: Vec<JsonViewMember, A>
+    elements: Vec<U32, A>
+    escaped: Vec<String<A>, A>
+    scratchMembers: Vec<JsonViewMember, A>
+    scratchElements: Vec<U32, A>
+}
+
+impl<A: Allocator + Copy> JsonViewParser<A> {
+    @Pure @NoAlloc @NoPanic @Total
+    fun position(self) -> JsonPosition {
+        return JsonPosition { offset: self.pos, line: self.line, column: self.column }
+    }
+
+    @NoAlloc @NoPanic
+    fun skipWhitespace(mut self) {
+        var pos = self.pos
+        let length = self.length
+        let base = self.base
+        while pos < length {
+            let b = ptrRead::<U8>(constPtrAdd(base, pos))
+            if b == b' ' || b == b'\t' {
+                pos +%= 1
+                self.column +%= 1
+            } else if b == b'\n' {
+                pos +%= 1
+                self.line +%= 1
+                self.column = 1
+            } else if b == b'\r' {
+                pos +%= 1
+                if pos < length && ptrRead::<U8>(constPtrAdd(base, pos)) == b'\n' {
+                    pos +%= 1
+                }
+                self.line +%= 1
+                self.column = 1
+            } else {
+                break
+            }
+        }
+        self.pos = pos
+    }
+
+    fun expectLiteral(mut self, literal: Text) -> Result<Unit, JsonError> {
+        let litBytes = literal.asBytes()
+        let litLen = litBytes.len()
+        if self.pos +% litLen > self.length {
+            return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+        }
+        let litPtr = sliceAsPtr(litBytes)
+        var i: USize = 0
+        while i < litLen {
+            if ptrRead::<U8>(constPtrAdd(self.base, self.pos +% i)) != ptrRead::<U8>(constPtrAdd(litPtr, i)) {
+                return Err(JsonError { kind: .LiteralMismatch, position: self.position() })
+            }
+            i += 1
+        }
+        self.pos +%= litLen
+        self.column +%= litLen
+        return Ok(())
+    }
+
+    fun parseHex4(mut self) -> Result<U32, JsonError> {
+        if self.pos +% 4 > self.length {
+            return Err(JsonError { kind: .InvalidUnicodeEscape, position: self.position() })
+        }
+        var value: U32 = 0
+        var i: USize = 0
+        while i < 4 {
+            let nibble = parseViewHexNibble(ptrRead::<U8>(constPtrAdd(self.base, self.pos +% i)))
+            if nibble >= 16u32 {
+                return Err(JsonError { kind: .InvalidUnicodeEscape, position: self.position() })
+            }
+            value = (value << 4) | nibble
+            i += 1
+        }
+        self.pos +%= 4
+        self.column +%= 4
+        return Ok(value)
+    }
+
+    @Cold @Inline(never)
+    fun parseEscaped(mut self, start: USize, contentStart: USize, firstSlash: USize) -> Result<U32, JsonError> {
+        let length = self.length
+        let base = self.base
+        var out = String::<A>.withCapacityIn(firstSlash -% contentStart +% 16, self.allocator)
+        var chunkStart = contentStart
+        var pos = firstSlash
+        var col = self.column +% (firstSlash -% start)
+        while pos < length {
+            let b = ptrRead::<U8>(constPtrAdd(base, pos))
+            if b == b'"' {
+                if pos > chunkStart {
+                    out.push(self.input.slice(chunkStart, pos))
+                }
+                self.pos = pos +% 1
+                self.column = col +% 1
+                let idx = U32.truncate(self.escaped.len())
+                self.escaped.push(move out)
+                return Ok(idx)
+            }
+            if b == b'\\' {
+                if pos > chunkStart {
+                    out.push(self.input.slice(chunkStart, pos))
+                }
+                pos +%= 1
+                col +%= 1
+                if pos >= length {
+                    self.pos = pos
+                    self.column = col
+                    return Err(JsonError {
+                        kind: .UnexpectedEnd,
+                        position: JsonPosition { offset: pos, line: self.line, column: col },
+                    })
+                }
+                let esc = ptrRead::<U8>(constPtrAdd(base, pos))
+                let escPos = JsonPosition { offset: pos, line: self.line, column: col }
+                pos +%= 1
+                col +%= 1
+                if esc == b'"' { out.push("\"") }
+                else if esc == b'\\' { out.push("\\") }
+                else if esc == b'/' { out.push("/") }
+                else if esc == b'b' { out.pushChar('\u{0008}') }
+                else if esc == b'f' { out.pushChar('\u{000C}') }
+                else if esc == b'n' { out.push("\n") }
+                else if esc == b'r' { out.push("\r") }
+                else if esc == b't' { out.push("\t") }
+                else if esc == b'u' {
+                    self.pos = pos
+                    self.column = col
+                    let code = self.parseHex4()?
+                    pos = self.pos
+                    col = self.column
+                    if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                        return Err(JsonError { kind: .UnpairedSurrogate, position: escPos })
+                    }
+                    if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                        if pos +% 2 > length ||
+                            ptrRead::<U8>(constPtrAdd(base, pos)) != b'\\' ||
+                            ptrRead::<U8>(constPtrAdd(base, pos +% 1)) != b'u' {
+                            return Err(JsonError {
+                                kind: .UnpairedSurrogate,
+                                position: JsonPosition { offset: pos, line: self.line, column: col },
+                            })
+                        }
+                        let lowPos = JsonPosition { offset: pos +% 1, line: self.line, column: col +% 1 }
+                        self.pos = pos +% 2
+                        self.column = col +% 2
+                        let low = self.parseHex4()?
+                        pos = self.pos
+                        col = self.column
+                        if low < 0xDC00u32 || low > 0xDFFFu32 {
+                            return Err(JsonError { kind: .UnpairedSurrogate, position: lowPos })
+                        }
+                        let scalar = 0x10000u32 +% ((code -% 0xD800u32) << 10) +% (low -% 0xDC00u32)
+                        match Char.fromU32(scalar) {
+                            Some(ch) => out.pushChar(ch),
+                            None => return Err(JsonError { kind: .UnpairedSurrogate, position: lowPos }),
+                        }
+                    } else {
+                        match Char.fromU32(code) {
+                            Some(ch) => out.pushChar(ch),
+                            None => return Err(JsonError { kind: .InvalidUnicodeEscape, position: escPos }),
+                        }
+                    }
+                } else {
+                    self.pos = pos
+                    self.column = col
+                    return Err(JsonError {
+                        kind: .InvalidEscape,
+                        position: JsonPosition { offset: pos, line: self.line, column: col },
+                    })
+                }
+                chunkStart = pos
+                continue
+            }
+            if b < b' ' {
+                self.pos = pos
+                self.column = col
+                return Err(JsonError {
+                    kind: .UnescapedControl,
+                    position: JsonPosition { offset: pos, line: self.line, column: col },
+                })
+            }
+            pos +%= 1
+            col +%= 1
+        }
+        self.pos = pos
+        self.column = col
+        return Err(JsonError {
+            kind: .UnexpectedEnd,
+            position: JsonPosition { offset: pos, line: self.line, column: col },
+        })
+    }
+
+    // Returns `(isEscaped, startOrIdx, length)`. Zero allocations when unescaped.
+    @Inline
+    fun parseStringToken(mut self) -> Result<(Bool, U32, U32), JsonError> {
+        let start = self.pos
+        let contentStart = start +% 1
+        let length = self.length
+        let base = self.base
+        var pos = contentStart
+        while pos < length {
+            let b = ptrRead::<U8>(constPtrAdd(base, pos))
+            if b == b'"' {
+                let innerLen = pos -% contentStart
+                self.pos = pos +% 1
+                self.column = self.column +% (pos +% 1 -% start)
+                return Ok((false, U32.truncate(contentStart), U32.truncate(innerLen)))
+            }
+            if b == b'\\' {
+                let idx = self.parseEscaped(start, contentStart, pos)?
+                return Ok((true, idx, 0u32))
+            }
+            if b < b' ' {
+                let errCol = self.column +% (pos -% start)
+                self.pos = pos
+                self.column = errCol
+                return Err(JsonError {
+                    kind: .UnescapedControl,
+                    position: JsonPosition { offset: pos, line: self.line, column: errCol },
+                })
+            }
+            pos +%= 1
+            if pos -% contentStart == 8 && pos +% 8 <= length {
+                pos = scanPlainRunView(base, pos, length)
+            }
+        }
+        let endCol = self.column +% (pos -% start)
+        self.pos = pos
+        self.column = endCol
+        return Err(JsonError {
+            kind: .UnexpectedEnd,
+            position: JsonPosition { offset: pos, line: self.line, column: endCol },
+        })
+    }
+
+    fun parseNumberNode(mut self) -> Result<JsonViewNode, JsonError> {
+        let start = self.pos
+        let startPos = self.position()
+        let length = self.length
+        let base = self.base
+        var pos = start
+        var negative = false
+        if ptrRead::<U8>(constPtrAdd(base, pos)) == b'-' {
+            negative = true
+            pos +%= 1
+            if pos >= length {
+                self.pos = pos
+                self.column = startPos.column +% (pos -% start)
+                return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+            }
+        }
+        let first = ptrRead::<U8>(constPtrAdd(base, pos))
+        var magnitude: U64 = 0
+        var overflowed = false
+        if first == b'0' {
+            pos +%= 1
+            if pos < length && ptrRead::<U8>(constPtrAdd(base, pos)) -% b'0' <= 9u8 {
+                return Err(JsonError {
+                    kind: .InvalidNumber,
+                    position: JsonPosition { offset: pos, line: self.line, column: startPos.column +% (pos -% start) },
+                })
+            }
+        } else if first -% b'1' <= 8u8 {
+            while pos < length {
+                let d = ptrRead::<U8>(constPtrAdd(base, pos)) -% b'0'
+                if d > 9u8 {
+                    break
+                }
+                let digit = d as U64
+                if magnitude > viewMaxU64Div10 || (magnitude == viewMaxU64Div10 && digit > 5u64) {
+                    overflowed = true
+                } else {
+                    magnitude = magnitude *% 10u64 +% digit
+                }
+                pos +%= 1
+            }
+        } else {
+            return Err(JsonError {
+                kind: .InvalidNumber,
+                position: JsonPosition { offset: pos, line: self.line, column: startPos.column +% (pos -% start) },
+            })
+        }
+
+        var isFloat = false
+        if pos < length && ptrRead::<U8>(constPtrAdd(base, pos)) == b'.' {
+            isFloat = true
+            pos +%= 1
+            if pos >= length || ptrRead::<U8>(constPtrAdd(base, pos)) -% b'0' > 9u8 {
+                return Err(JsonError {
+                    kind: .InvalidNumber,
+                    position: JsonPosition { offset: pos, line: self.line, column: startPos.column +% (pos -% start) },
+                })
+            }
+            pos +%= 1
+            while pos < length && ptrRead::<U8>(constPtrAdd(base, pos)) -% b'0' <= 9u8 {
+                pos +%= 1
+            }
+        }
+        if pos < length {
+            let e = ptrRead::<U8>(constPtrAdd(base, pos))
+            if e == b'e' || e == b'E' {
+                isFloat = true
+                pos +%= 1
+                if pos < length {
+                    let sign = ptrRead::<U8>(constPtrAdd(base, pos))
+                    if sign == b'+' || sign == b'-' {
+                        pos +%= 1
+                    }
+                }
+                if pos >= length || ptrRead::<U8>(constPtrAdd(base, pos)) -% b'0' > 9u8 {
+                    return Err(JsonError {
+                        kind: .InvalidNumber,
+                        position: JsonPosition { offset: pos, line: self.line, column: startPos.column +% (pos -% start) },
+                    })
+                }
+                pos +%= 1
+                while pos < length && ptrRead::<U8>(constPtrAdd(base, pos)) -% b'0' <= 9u8 {
+                    pos +%= 1
+                }
+            }
+        }
+        if pos < length && !isViewDelimiterByte(ptrRead::<U8>(constPtrAdd(base, pos))) {
+            return Err(JsonError {
+                kind: .InvalidNumber,
+                position: JsonPosition { offset: pos, line: self.line, column: startPos.column +% (pos -% start) },
+            })
+        }
+        self.pos = pos
+        self.column = startPos.column +% (pos -% start)
+
+        if !isFloat {
+            if !overflowed {
+                if !negative {
+                    if magnitude <= viewMaxSafePositive {
+                        return Ok(JsonViewNode { kind: kindI64, dataA: magnitude, dataB: 0u64, floatVal: 0.0 })
+                    }
+                    return Ok(JsonViewNode { kind: kindU64, dataA: magnitude, dataB: 0u64, floatVal: 0.0 })
+                }
+                if magnitude == 0u64 {
+                    return Ok(JsonViewNode { kind: kindI64, dataA: 0u64, dataB: 0u64, floatVal: 0.0 })
+                }
+                if magnitude <= 9223372036854775808u64 {
+                    let negVal: U64 = 0u64 -% magnitude
+                    return Ok(JsonViewNode { kind: kindI64, dataA: negVal, dataB: 0u64, floatVal: 0.0 })
+                }
+            }
+            if self.options.numberOverflow == .Reject {
+                return Err(JsonError { kind: .NumberOutOfRange, position: startPos })
+            }
+        }
+        let slice = self.input.slice(start, pos)
+        match parseF64(slice) {
+            Ok(f) => {
+                match JsonNumber.fromF64(f) {
+                    Some(_) => return Ok(JsonViewNode { kind: kindF64, dataA: 0u64, dataB: 0u64, floatVal: f }),
+                    None => return Err(JsonError { kind: .NumberOutOfRange, position: startPos }),
+                }
+            }
+            Err(_) => return Err(JsonError { kind: .NumberOutOfRange, position: startPos }),
+        }
+    }
+
+    fun memberKeyView(self, m: JsonViewMember) -> Text from self {
+        if m.keyIsEscaped {
+            return self.escaped.at(m.keyStart as USize).view()
+        }
+        let s = m.keyStart as USize
+        return self.input.slice(s, s +% (m.keyLen as USize))
+    }
+
+    fun parseArray(mut self) -> Result<U32, JsonError> {
+        let startPos = self.position()
+        if self.depth >= self.maxDepth {
+            return Err(JsonError { kind: .NestingTooDeep, position: startPos })
+        }
+        self.depth +%= 1
+        self.pos +%= 1
+        self.column +%= 1
+        self.skipWhitespace()
+        if self.pos >= self.length {
+            self.depth -%= 1
+            return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+        }
+        if ptrRead::<U8>(constPtrAdd(self.base, self.pos)) == b']' {
+            self.pos +%= 1
+            self.column +%= 1
+            self.depth -%= 1
+            let nodeIdx = U32.truncate(self.nodes.len())
+            self.nodes.push(JsonViewNode { kind: kindArray, dataA: 0u64, dataB: 0u64, floatVal: 0.0 })
+            return Ok(nodeIdx)
+        }
+        let scratchMark = self.scratchElements.len()
+        loop {
+            let childIdx = match self.parseValue() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.scratchElements.truncate(scratchMark)
+                    self.depth -%= 1
+                    return Err(move e)
+                }
+            }
+            self.scratchElements.push(childIdx)
+            self.skipWhitespace()
+            if self.pos >= self.length {
+                self.scratchElements.truncate(scratchMark)
+                self.depth -%= 1
+                return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+            }
+            let sep = ptrRead::<U8>(constPtrAdd(self.base, self.pos))
+            if sep == b',' {
+                self.pos +%= 1
+                self.column +%= 1
+                self.skipWhitespace()
+                if self.pos >= self.length {
+                    self.scratchElements.truncate(scratchMark)
+                    self.depth -%= 1
+                    return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+                }
+                continue
+            }
+            if sep == b']' {
+                self.pos +%= 1
+                self.column +%= 1
+                self.depth -%= 1
+                let count = self.scratchElements.len() -% scratchMark
+                let elemStart = self.elements.len()
+                self.elements.reserve(count)
+                var i: USize = 0
+                while i < count {
+                    self.elements.pushUnchecked(self.scratchElements.at(scratchMark +% i))
+                    i += 1
+                }
+                self.scratchElements.truncate(scratchMark)
+                let nodeIdx = U32.truncate(self.nodes.len())
+                self.nodes.push(JsonViewNode { kind: kindArray, dataA: elemStart as U64, dataB: count as U64, floatVal: 0.0 })
+                return Ok(nodeIdx)
+            }
+            self.scratchElements.truncate(scratchMark)
+            self.depth -%= 1
+            return Err(JsonError { kind: .ExpectedComma, position: self.position() })
+        }
+    }
+
+    fun parseObject(mut self) -> Result<U32, JsonError> {
+        let startPos = self.position()
+        if self.depth >= self.maxDepth {
+            return Err(JsonError { kind: .NestingTooDeep, position: startPos })
+        }
+        self.depth +%= 1
+        self.pos +%= 1
+        self.column +%= 1
+        self.skipWhitespace()
+        if self.pos >= self.length {
+            self.depth -%= 1
+            return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+        }
+        if ptrRead::<U8>(constPtrAdd(self.base, self.pos)) == b'}' {
+            self.pos +%= 1
+            self.column +%= 1
+            self.depth -%= 1
+            let nodeIdx = U32.truncate(self.nodes.len())
+            self.nodes.push(JsonViewNode { kind: kindObject, dataA: 0u64, dataB: 0u64, floatVal: 0.0 })
+            return Ok(nodeIdx)
+        }
+        let scratchMark = self.scratchMembers.len()
+        loop {
+            if ptrRead::<U8>(constPtrAdd(self.base, self.pos)) != b'"' {
+                self.scratchMembers.truncate(scratchMark)
+                self.depth -%= 1
+                return Err(JsonError { kind: .UnexpectedByte, position: self.position() })
+            }
+            let keyPos = self.position()
+            let (isEsc, keyStart, keyLen) = match self.parseStringToken() {
+                Ok(tok) => tok,
+                Err(e) => {
+                    self.scratchMembers.truncate(scratchMark)
+                    self.depth -%= 1
+                    return Err(move e)
+                }
+            }
+            let curCount = self.scratchMembers.len() -% scratchMark
+            var dupIndex = curCount
+            if self.options.duplicateKeys != .LastWins || curCount > 0 {
+                let candidateKey = if isEsc {
+                    self.escaped.at(keyStart as USize).view()
+                } else {
+                    self.input.slice(keyStart as USize, (keyStart as USize) +% (keyLen as USize))
+                }
+                var k: USize = 0
+                while k < curCount {
+                    if self.memberKeyView(self.scratchMembers.at(scratchMark +% k)) == candidateKey {
+                        dupIndex = k
+                        break
+                    }
+                    k += 1
+                }
+                if dupIndex < curCount && self.options.duplicateKeys == .Reject {
+                    self.scratchMembers.truncate(scratchMark)
+                    self.depth -%= 1
+                    return Err(JsonError { kind: .DuplicateKey, position: keyPos })
+                }
+            }
+            self.skipWhitespace()
+            if self.pos >= self.length {
+                self.scratchMembers.truncate(scratchMark)
+                self.depth -%= 1
+                return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+            }
+            if ptrRead::<U8>(constPtrAdd(self.base, self.pos)) != b':' {
+                self.scratchMembers.truncate(scratchMark)
+                self.depth -%= 1
+                return Err(JsonError { kind: .ExpectedColon, position: self.position() })
+            }
+            self.pos +%= 1
+            self.column +%= 1
+            self.skipWhitespace()
+            let valueNode = match self.parseValue() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.scratchMembers.truncate(scratchMark)
+                    self.depth -%= 1
+                    return Err(move e)
+                }
+            }
+            if dupIndex < curCount {
+                if self.options.duplicateKeys == .LastWins {
+                    let prev = self.scratchMembers.at(scratchMark +% dupIndex)
+                    let updated = JsonViewMember {
+                        keyIsEscaped: prev.keyIsEscaped,
+                        keyStart: prev.keyStart,
+                        keyLen: prev.keyLen,
+                        valueNode: valueNode,
+                    }
+                    trust {
+                        ptrWrite(ptrAdd(self.scratchMembers.rawDataMutPtr(), scratchMark +% dupIndex), updated)
+                    }
+                }
+            } else {
+                self.scratchMembers.push(JsonViewMember {
+                    keyIsEscaped: isEsc,
+                    keyStart: keyStart,
+                    keyLen: keyLen,
+                    valueNode: valueNode,
+                })
+            }
+            self.skipWhitespace()
+            if self.pos >= self.length {
+                self.scratchMembers.truncate(scratchMark)
+                self.depth -%= 1
+                return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+            }
+            let sep = ptrRead::<U8>(constPtrAdd(self.base, self.pos))
+            if sep == b',' {
+                self.pos +%= 1
+                self.column +%= 1
+                self.skipWhitespace()
+                if self.pos >= self.length {
+                    self.scratchMembers.truncate(scratchMark)
+                    self.depth -%= 1
+                    return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+                }
+                continue
+            }
+            if sep == b'}' {
+                self.pos +%= 1
+                self.column +%= 1
+                self.depth -%= 1
+                let count = self.scratchMembers.len() -% scratchMark
+                let memberStart = self.members.len()
+                self.members.reserve(count)
+                var i: USize = 0
+                while i < count {
+                    self.members.pushUnchecked(self.scratchMembers.at(scratchMark +% i))
+                    i += 1
+                }
+                self.scratchMembers.truncate(scratchMark)
+                let nodeIdx = U32.truncate(self.nodes.len())
+                self.nodes.push(JsonViewNode { kind: kindObject, dataA: memberStart as U64, dataB: count as U64, floatVal: 0.0 })
+                return Ok(nodeIdx)
+            }
+            self.scratchMembers.truncate(scratchMark)
+            self.depth -%= 1
+            return Err(JsonError { kind: .ExpectedComma, position: self.position() })
+        }
+    }
+
+    fun parseValue(mut self) -> Result<U32, JsonError> {
+        if self.pos >= self.length {
+            return Err(JsonError { kind: .UnexpectedEnd, position: self.position() })
+        }
+        let b = ptrRead::<U8>(constPtrAdd(self.base, self.pos))
+        if b == b'"' {
+            let (isEsc, startOrIdx, len) = self.parseStringToken()?
+            let nodeIdx = U32.truncate(self.nodes.len())
+            if isEsc {
+                self.nodes.push(JsonViewNode { kind: kindStrEscaped, dataA: startOrIdx as U64, dataB: 0u64, floatVal: 0.0 })
+            } else {
+                self.nodes.push(JsonViewNode { kind: kindStrBorrowed, dataA: startOrIdx as U64, dataB: len as U64, floatVal: 0.0 })
+            }
+            return Ok(nodeIdx)
+        }
+        if b == b'{' {
+            return self.parseObject()
+        }
+        if b == b'[' {
+            return self.parseArray()
+        }
+        if b == b'-' || b -% b'0' <= 9u8 {
+            let node = self.parseNumberNode()?
+            let nodeIdx = U32.truncate(self.nodes.len())
+            self.nodes.push(node)
+            return Ok(nodeIdx)
+        }
+        if b == b't' {
+            self.expectLiteral("true")?
+            let nodeIdx = U32.truncate(self.nodes.len())
+            self.nodes.push(JsonViewNode { kind: kindBool, dataA: 1u64, dataB: 0u64, floatVal: 0.0 })
+            return Ok(nodeIdx)
+        }
+        if b == b'f' {
+            self.expectLiteral("false")?
+            let nodeIdx = U32.truncate(self.nodes.len())
+            self.nodes.push(JsonViewNode { kind: kindBool, dataA: 0u64, dataB: 0u64, floatVal: 0.0 })
+            return Ok(nodeIdx)
+        }
+        if b == b'n' {
+            self.expectLiteral("null")?
+            let nodeIdx = U32.truncate(self.nodes.len())
+            self.nodes.push(JsonViewNode { kind: kindNull, dataA: 0u64, dataB: 0u64, floatVal: 0.0 })
+            return Ok(nodeIdx)
+        }
+        return Err(JsonError { kind: .UnexpectedByte, position: self.position() })
+    }
+}
+
+/// Parses one complete JSON document into a zero-copy [JsonView] using default options.
+pub fun parseJsonView(text: Text) -> Result<JsonView, JsonError> from text {
+    return parseJsonViewWith(text, ParseOptions.default())
+}
+
+/// Parses one complete JSON document into a zero-copy [JsonView] using `options`.
+pub fun parseJsonViewWith(text: Text, options: ParseOptions) -> Result<JsonView, JsonError> from text {
+    let bytes = text.asBytes()
+    let length = bytes.len()
+    let base = sliceAsPtr(bytes)
+    var maxDepth = options.maxDepth
+    if maxDepth > 128 {
+        maxDepth = 128
+    }
+    var startPos: USize = 0
+    if length >= 3 && ptrRead::<U8>(base) == 0xEFu8 &&
+        ptrRead::<U8>(constPtrAdd(base, 1)) == 0xBBu8 &&
+        ptrRead::<U8>(constPtrAdd(base, 2)) == 0xBFu8 {
+        if !options.allowBom {
+            return Err(JsonError {
+                kind: .UnexpectedByte,
+                position: JsonPosition { offset: 0, line: 1, column: 1 },
+            })
+        }
+        startPos = 3
+    }
+    let estNodes = (length / 8) +% 8
+    let estMembers = (length / 16) +% 8
+    let alloc = GlobalAllocator {}
+    var parser = JsonViewParser::<GlobalAllocator> {
+        input: text,
+        base: base,
+        length: length,
+        pos: startPos,
+        line: 1,
+        column: 1,
+        depth: 0,
+        maxDepth: maxDepth,
+        options: options,
+        allocator: alloc,
+        nodes: Vec::<JsonViewNode, GlobalAllocator>.withCapacityIn(estNodes, alloc),
+        members: Vec::<JsonViewMember, GlobalAllocator>.withCapacityIn(estMembers, alloc),
+        elements: Vec::<U32, GlobalAllocator>.withCapacityIn(estMembers / 2 +% 4, alloc),
+        escaped: Vec::<String<GlobalAllocator>, GlobalAllocator>.emptyIn(alloc),
+        scratchMembers: Vec::<JsonViewMember, GlobalAllocator>.withCapacityIn(16, alloc),
+        scratchElements: Vec::<U32, GlobalAllocator>.withCapacityIn(16, alloc),
+    }
+    parser.skipWhitespace()
+    let root = parser.parseValue()?
+    parser.skipWhitespace()
+    if parser.pos < parser.length {
+        return Err(JsonError { kind: .TrailingData, position: parser.position() })
+    }
+    let JsonViewParser {
+        input: _,
+        base: _,
+        length: _,
+        pos: _,
+        line: _,
+        column: _,
+        depth: _,
+        maxDepth: _,
+        options: _,
+        allocator: _,
+        nodes,
+        members,
+        elements,
+        escaped,
+        scratchMembers: _,
+        scratchElements: _,
+    } = move parser
+    return Ok(JsonView::<GlobalAllocator> {
+        input: text,
+        nodes: move nodes,
+        members: move members,
+        elements: move elements,
+        escaped: move escaped,
+        root: root,
+    })
+}
+
+/// Parses one complete JSON document into a zero-copy [JsonView] backed by `allocator`.
+pub fun parseJsonViewIn<A: Allocator + Copy>(
+    text: Text,
+    options: ParseOptions,
+    allocator: A,
+) -> Result<JsonView<A>, JsonError> from text, allocator {
+    return parseJsonViewCore::<A>(text, options, allocator)
+}
+
+fun parseJsonViewCore<A: Allocator + Copy>(
+    text: Text,
+    options: ParseOptions,
+    allocator: A,
+) -> Result<JsonView<A>, JsonError> from text, allocator {
+    let bytes = text.asBytes()
+    let length = bytes.len()
+    let base = sliceAsPtr(bytes)
+    var maxDepth = options.maxDepth
+    if maxDepth > 128 {
+        maxDepth = 128
+    }
+    var startPos: USize = 0
+    if length >= 3 && ptrRead::<U8>(base) == 0xEFu8 &&
+        ptrRead::<U8>(constPtrAdd(base, 1)) == 0xBBu8 &&
+        ptrRead::<U8>(constPtrAdd(base, 2)) == 0xBFu8 {
+        if !options.allowBom {
+            return Err(JsonError {
+                kind: .UnexpectedByte,
+                position: JsonPosition { offset: 0, line: 1, column: 1 },
+            })
+        }
+        startPos = 3
+    }
+    let estNodes = (length / 8) +% 8
+    let estMembers = (length / 16) +% 8
+    var parser = JsonViewParser::<A> {
+        input: text,
+        base: base,
+        length: length,
+        pos: startPos,
+        line: 1,
+        column: 1,
+        depth: 0,
+        maxDepth: maxDepth,
+        options: options,
+        allocator: allocator,
+        nodes: Vec::<JsonViewNode, A>.withCapacityIn(estNodes, allocator),
+        members: Vec::<JsonViewMember, A>.withCapacityIn(estMembers, allocator),
+        elements: Vec::<U32, A>.withCapacityIn(estMembers / 2 +% 4, allocator),
+        escaped: Vec::<String<A>, A>.emptyIn(allocator),
+        scratchMembers: Vec::<JsonViewMember, A>.withCapacityIn(16, allocator),
+        scratchElements: Vec::<U32, A>.withCapacityIn(16, allocator),
+    }
+    parser.skipWhitespace()
+    let root = parser.parseValue()?
+    parser.skipWhitespace()
+    if parser.pos < parser.length {
+        return Err(JsonError { kind: .TrailingData, position: parser.position() })
+    }
+    let JsonViewParser {
+        input: _,
+        base: _,
+        length: _,
+        pos: _,
+        line: _,
+        column: _,
+        depth: _,
+        maxDepth: _,
+        options: _,
+        allocator: _,
+        nodes,
+        members,
+        elements,
+        escaped,
+        scratchMembers: _,
+        scratchElements: _,
+    } = move parser
+    return Ok(JsonView::<A> {
+        input: text,
+        nodes: move nodes,
+        members: move members,
+        elements: move elements,
+        escaped: move escaped,
+        root: root,
+    })
+}

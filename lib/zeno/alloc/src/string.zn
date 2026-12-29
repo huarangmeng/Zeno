@@ -1,30 +1,65 @@
-//! Growable owning UTF-8 [String].
+//! Compact 32-byte growable owning UTF-8 [String] with Short String Optimization (SSO).
 //!
-//! Accepts an allocator parameter defaulting to [GlobalAllocator] and implements [FormatSink]
-//! so formatted values can be written directly via [String.pushFormat] or [String.fromFormat].
+//! Layout for `String<GlobalAllocator>` is 32 bytes (4 machine words, 8-byte aligned, exactly half a
+//! 64-byte cache line so elements in `Vec<String>` never straddle cache-line boundaries):
+//! - **Inline mode** (`tagByte <= 31`): bytes `0..len` live inline inside the 32-byte buffer
+//!   and byte 31 (`words[3] >> 56`) stores `len`. Zero heap allocation on construction, clone, or drop.
+//! - **Heap mode** (`tagByte >= 240`): `words[0] = data pointer`, `words[1] = length`,
+//!   `words[3] = (tagByte << 56) | capacity`, where `tagByte` encodes the allocation release kind
+//!   (`240` = empty, `241` = Arena, `242` = Global, `243` = Pages).
+//!
+//! Custom stateful allocators (`sizeOf::<A>() > 0`, e.g. [ArenaRef]) always operate in heap mode
+//! through their backing allocator so exact byte budgets and OOM behavior are preserved.
+//!
+//! Implements [FormatSink] so formatted values can be written directly via [String.pushFormat]
+//! or [String.fromFormat].
 
-use core.alloc.{AllocError, Allocator, GlobalAllocator}
+use core.alloc.{AllocError, Allocation, Allocator, GlobalAllocator, Layout}
+use core.ffi.{CConstPointer, CPointer}
 use core.format.{Debug, FormatError, FormatSink}
-use core.raw.{sliceAsPtr, textFromRawParts}
+use core.mem.sizeOf
+use core.panic.{oom, panic}
+use core.raw.{
+    constPtrAdd, constPtrCast, constPtrFromAddr, mutSliceAsPtr, ptrAdd, ptrAddr, ptrAsConst,
+    ptrCast, ptrCompareBytes, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrWrite, sliceAsPtr,
+    sliceFromRawParts, textFromRawParts,
+}
 use core.slice.{Utf8Error, validateUtf8}
 use core.traits.{HashKey, KeyView, Ordering}
 use alloc.vec.Vec
 
-/// Growable owning UTF-8 string.
+const ssoCap: USize = 31
+const tagHeapEmpty: U8 = 240
+const tagHeapArena: U8 = 241
+const tagHeapGlobal: U8 = 242
+const tagHeapPages: U8 = 243
+const capMask: U64 = 0x00FFFFFFFFFFFFFFu64
+const maxHeapCap: USize = 0x00FFFFFFFFFFFFFF
+
+/// Growable owning UTF-8 string (32 bytes with 31-byte inline SSO for [GlobalAllocator]).
 ///
 /// Implements [FormatSink] so formatted values can be written directly via [String.pushFormat]
 /// or [String.fromFormat].
 pub struct String<A: Allocator = GlobalAllocator> {
-    bytes: Vec<U8, A>
+    words: Array<U64, 4>
+    allocator: A
+}
+
+@Inline @Pure @NoAlloc @NoPanic @Total
+fun packHeapWord(tag: U8, capacity: USize) -> U64 {
+    return ((tag as U64) << 56) | ((capacity as U64) & capMask)
 }
 
 impl String {
     /// Creates an empty string without allocating.
-    @NoPanic @Total
+    @Inline @NoPanic @Total
     pub fun empty() -> String
         ensures true ==> result.len() == 0
     {
-        return String { bytes: Vec.empty() }
+        return String {
+            words: [0u64, 0u64, 0u64, 0u64],
+            allocator: GlobalAllocator {},
+        }
     }
 
     /// Creates an empty string with at least `capacity` bytes reserved.
@@ -35,6 +70,7 @@ impl String {
     }
 
     /// Copies UTF-8 slice `text` into a new owning [String].
+    @Inline
     pub fun from(text: Text) -> String
         ensures true ==> result.len() == text.len()
     {
@@ -75,6 +111,44 @@ impl String {
 }
 
 impl<A: Allocator> String<A> {
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun tagByte(self) -> U8 {
+        return U8.truncate(self.words[3] >> 56)
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun heapCap(self) -> USize {
+        return (self.words[3] & capMask) as USize
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun heapPtr(self) -> CPointer<U8> {
+        return ptrFromAddr::<U8>(self.words[0] as USize)
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun inlineConstPtr(self) -> CConstPointer<U8> {
+        return trust { constPtrCast::<U64, U8>(sliceAsPtr(self.words.view())) }
+    }
+
+    @Inline(always) @NoAlloc @NoPanic @Total
+    fun inlineMutPtr(mut self) -> CPointer<U8> {
+        return trust { ptrCast::<U64, U8>(mutSliceAsPtr(self.words.viewMut())) }
+    }
+
+    destroy {
+        let tag = self.tagByte()
+        if tag > tagHeapEmpty {
+            let cap = self.heapCap()
+            if cap != 0 {
+                let kind = tag -% tagHeapArena
+                let layout = Layout { size: cap, align: 1 }
+                let block = Allocation.fromRawParts(self.heapPtr(), kind, layout)
+                self.allocator.deallocate(move block, layout)
+            }
+        }
+    }
+
     /// Validates and takes ownership of a UTF-8 byte vector, retaining its allocator.
     /// No bytes are copied or allocated; malformed input is consumed and released.
     pub fun fromUtf8In(move bytes: Vec<U8, A>) -> Result<String<A>, Utf8Error> {
@@ -88,7 +162,14 @@ impl<A: Allocator> String<A> {
     /// byte vector with its allocator and capacity intact.
     pub fun tryFromUtf8In(move bytes: Vec<U8, A>) -> Result<String<A>, (Utf8Error, Vec<U8, A>)> {
         match validateUtf8(bytes.view()) {
-            Ok(_) => return Ok(String { bytes: move bytes })
+            Ok(_) => {
+                let (data, length, capacity, allocKind, allocator) = (move bytes).intoRawBufferParts()
+                let tag: U8 = tagHeapEmpty +% allocKind
+                return Ok(String::<A> {
+                    words: [ptrAddr::<U8>(data) as U64, length as U64, 0u64, packHeapWord(tag, capacity)],
+                    allocator: move allocator,
+                })
+            }
             Err(error) => return Err((error, move bytes))
         }
     }
@@ -97,16 +178,52 @@ impl<A: Allocator> String<A> {
     pub fun withCapacityIn(capacity: USize, move allocator: A) -> String<A>
         ensures true ==> result.len() == 0
     {
-        return String { bytes: Vec::<U8, A>.withCapacityIn(capacity, move allocator) }
+        if sizeOf::<A>() == 0 && capacity <= ssoCap {
+            return String::<A> {
+                words: [0u64, 0u64, 0u64, 0u64],
+                allocator: move allocator,
+            }
+        }
+        var out = String::<A> {
+            words: [1u64, 0u64, 0u64, packHeapWord(tagHeapEmpty, 0)],
+            allocator: move allocator,
+        }
+        if capacity > 0 {
+            out.reserveHeap(capacity)
+        }
+        return move out
     }
 
     /// Copies UTF-8 slice `text` into a new owning string backed by `allocator`.
+    @Inline
     pub fun fromIn(text: Text, move allocator: A) -> String<A>
         ensures true ==> result.len() == text.len()
     {
-        var bytes = Vec::<U8, A>.withCapacityIn(text.len(), move allocator)
-        bytes.extendFromSlice(text.asBytes())
-        return String { bytes: move bytes }
+        let n = text.len()
+        if sizeOf::<A>() == 0 && n <= ssoCap {
+            var out = String::<A> {
+                words: [0u64, 0u64, 0u64, (n as U64) << 56],
+                allocator: move allocator,
+            }
+            if n > 0 {
+                trust {
+                    ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), out.inlineMutPtr(), n)
+                }
+            }
+            return move out
+        }
+        var out = String::<A> {
+            words: [1u64, 0u64, 0u64, packHeapWord(tagHeapEmpty, 0)],
+            allocator: move allocator,
+        }
+        if n > 0 {
+            out.reserveHeapExact(n)
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), out.heapPtr(), n)
+            }
+            out.words[1] = n as U64
+        }
+        return move out
     }
 
     /// Copies UTF-8 text into a string backed by `allocator`.
@@ -114,54 +231,302 @@ impl<A: Allocator> String<A> {
     pub fun tryFromIn(text: Text, move allocator: A) -> Result<String<A>, AllocError>
         ensures result is Ok(s) ==> s.len() == text.len()
     {
-        var bytes = Vec::<U8, A>.emptyIn(move allocator)
-        bytes.tryExtendFromSlice(text.asBytes())?
-        return Ok(String { bytes: move bytes })
+        let n = text.len()
+        if sizeOf::<A>() == 0 && n <= ssoCap {
+            var out = String::<A> {
+                words: [0u64, 0u64, 0u64, (n as U64) << 56],
+                allocator: move allocator,
+            }
+            if n > 0 {
+                trust {
+                    ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), out.inlineMutPtr(), n)
+                }
+            }
+            return Ok(move out)
+        }
+        var out = String::<A> {
+            words: [1u64, 0u64, 0u64, packHeapWord(tagHeapEmpty, 0)],
+            allocator: move allocator,
+        }
+        if n > 0 {
+            out.tryReserveHeap(n)?
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), out.heapPtr(), n)
+            }
+            out.words[1] = n as U64
+        }
+        return Ok(move out)
     }
 
     /// Returns the length of the string in UTF-8 bytes.
-    @Pure @NoAlloc @NoPanic @Total
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
     pub fun len(self) -> USize {
-        return self.bytes.len()
+        let tag = self.tagByte()
+        let heapLen = self.words[1] as USize
+        return if tag < tagHeapEmpty { tag as USize } else { heapLen }
     }
 
     /// Returns `true` if the string has length `0`.
-    @Pure @NoAlloc @NoPanic @Total
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
     pub fun isEmpty(self) -> Bool
         ensures result ==> self.len() == 0
         ensures !result ==> self.len() > 0
     {
-        return self.bytes.isEmpty()
+        return self.len() == 0
     }
 
     /// Returns a read-only [Text] view of `self`.
-    @Pure @NoAlloc @NoPanic @Total
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
     pub fun view(self) -> Text
         ensures true ==> result.len() == self.len()
     {
-        let bytes = self.bytes.view()
-        return textFromRawParts(sliceAsPtr(bytes), bytes.len())
+        let tag = self.tagByte()
+        let heapPtr = constPtrFromAddr::<U8>(self.words[0] as USize)
+        let heapLen = self.words[1] as USize
+        let isInline = tag < tagHeapEmpty
+        let ptr = if isInline { self.inlineConstPtr() } else { heapPtr }
+        let length = if isInline { tag as USize } else { heapLen }
+        return textFromRawParts(ptr, length)
     }
 
     /// Returns a read-only [Bytes] view of the underlying UTF-8 bytes.
-    @Pure @NoAlloc @NoPanic @Total
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
     pub fun asBytes(self) -> Bytes
         ensures true ==> result.len() == self.len()
     {
-        return self.bytes.view()
+        let tag = self.tagByte()
+        let heapPtr = constPtrFromAddr::<U8>(self.words[0] as USize)
+        let heapLen = self.words[1] as USize
+        let isInline = tag < tagHeapEmpty
+        let ptr = if isInline { self.inlineConstPtr() } else { heapPtr }
+        let length = if isInline { tag as USize } else { heapLen }
+        return trust { sliceFromRawParts(ptr, length) }
     }
 
-    /// Consumes the string and returns its underlying `Vec<U8, A>` byte buffer without copying.
-    @Pure @NoAlloc @NoPanic @Total
+    /// Consumes the string and returns its underlying `Vec<U8, A>` byte buffer.
+    /// Zero-copy for heap-allocated strings; copies inline bytes into a `Vec` when inline.
     pub fun intoBytes(move self) -> Vec<U8, A> {
-        return move self.bytes
+        var owned = move self
+        let tag = owned.tagByte()
+        if tag < tagHeapEmpty {
+            let n = tag as USize
+            if n > 0 {
+                owned.promoteToHeap(n)
+            } else {
+                owned.words[0] = 1u64
+                owned.words[1] = 0u64
+                owned.words[3] = packHeapWord(tagHeapEmpty, 0)
+            }
+        }
+        let String { words, allocator } = move owned
+        let finalTag = U8.truncate(words[3] >> 56)
+        let cap = (words[3] & capMask) as USize
+        let allocKind = finalTag -% tagHeapEmpty
+        return Vec::<U8, A>.fromRawBufferParts(
+            ptrFromAddr::<U8>(words[0] as USize),
+            words[1] as USize,
+            cap,
+            allocKind,
+            move allocator,
+        )
+    }
+
+    @Cold @Inline(never)
+    fun resizeHeap(mut self, newCap: USize) -> Result<Unit, (AllocError, Layout)> {
+        if newCap > maxHeapCap {
+            return Err((AllocError.TooLarge, Layout { size: 0, align: 1 }))
+        }
+        let layout = Layout { size: newCap, align: 1 }
+        let tag = self.tagByte()
+        let oldCap = self.heapCap()
+        let oldLen = self.words[1] as USize
+        let oldPtr = self.heapPtr()
+        if sizeOf::<A>() == 0 && tag == tagHeapGlobal && oldCap != 0 {
+            let oldBlock = Allocation.fromRawParts(oldPtr, 1u8, Layout { size: oldCap, align: 1 })
+            match (move oldBlock).tryReallocateGlobal(layout) {
+                Ok(block) => {
+                    let (newPtr, kind) = (move block).intoRawParts()
+                    self.words[0] = ptrAddr::<U8>(newPtr) as U64
+                    self.words[3] = packHeapWord(tagHeapArena +% kind, newCap)
+                    return Ok(())
+                }
+                Err((error, restored)) => {
+                    let (_, _) = (move restored).intoRawParts()
+                    return Err((error, layout))
+                }
+            }
+        }
+        match self.allocator.allocate(layout) {
+            Err(error) => return Err((error, layout))
+            Ok(block) => {
+                let (newPtr, kind) = (move block).intoRawParts()
+                if oldLen > 0 {
+                    trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), newPtr, oldLen) }
+                }
+                if tag > tagHeapEmpty && oldCap != 0 {
+                    let oldLayout = Layout { size: oldCap, align: 1 }
+                    let oldBlock = Allocation.fromRawParts(oldPtr, tag -% tagHeapArena, oldLayout)
+                    self.allocator.deallocate(move oldBlock, oldLayout)
+                }
+                self.words[0] = ptrAddr::<U8>(newPtr) as U64
+                self.words[3] = packHeapWord(tagHeapArena +% kind, newCap)
+                return Ok(())
+            }
+        }
+    }
+
+    @Cold @Inline(never)
+    fun growHeap(mut self, required: USize) -> Result<Unit, (AllocError, Layout)> {
+        if required > maxHeapCap {
+            return Err((AllocError.TooLarge, Layout { size: 0, align: 1 }))
+        }
+        let curCap = self.heapCap()
+        var target = required
+        if curCap <= maxHeapCap / 2 {
+            let doubled = curCap *% 2
+            if doubled > target {
+                target = doubled
+            }
+        }
+        match self.resizeHeap(target) {
+            Ok(_) => return Ok(())
+            Err((error, layout)) => {
+                if target != required && (error == AllocError.OutOfMemory || error == AllocError.TooLarge) {
+                    return self.resizeHeap(required)
+                }
+                return Err((error, layout))
+            }
+        }
+    }
+
+    @Cold @Inline(never)
+    fun reserveHeap(mut self, additional: USize) {
+        let curLen = self.words[1] as USize
+        let required = curLen +% additional
+        if required < curLen {
+            panic("cannot reserve string storage")
+        }
+        if required <= self.heapCap() {
+            return
+        }
+        match self.growHeap(required) {
+            Ok(_) => {}
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("cannot reserve string storage")
+            }
+        }
+    }
+
+    @Cold @Inline(never)
+    fun reserveHeapExact(mut self, required: USize) {
+        match self.resizeHeap(required) {
+            Ok(_) => {}
+            Err((error, layout)) => {
+                if error == AllocError.OutOfMemory {
+                    oom(layout)
+                }
+                panic("cannot reserve string storage")
+            }
+        }
+    }
+
+    @Cold @Inline(never)
+    fun tryReserveHeap(mut self, additional: USize) -> Result<Unit, AllocError> {
+        let curLen = self.words[1] as USize
+        let required = curLen +% additional
+        if required < curLen {
+            return Err(.TooLarge)
+        }
+        if required <= self.heapCap() {
+            return Ok(())
+        }
+        match self.growHeap(required) {
+            Ok(_) => return Ok(())
+            Err((error, _)) => return Err(error)
+        }
+    }
+
+    @Cold @Inline(never)
+    fun tryPromoteToHeap(mut self, targetCap: USize) -> Result<Unit, AllocError> {
+        let curLen = self.tagByte() as USize
+        var cap = targetCap
+        if cap < curLen {
+            cap = curLen
+        }
+        if cap < 64 {
+            cap = 64
+        }
+        if cap > maxHeapCap {
+            return Err(.TooLarge)
+        }
+        let layout = Layout { size: cap, align: 1 }
+        match self.allocator.allocate(layout) {
+            Err(error) => {
+                if cap != targetCap && targetCap >= curLen && (error == AllocError.OutOfMemory || error == AllocError.TooLarge) {
+                    let exactLayout = Layout { size: targetCap, align: 1 }
+                    match self.allocator.allocate(exactLayout) {
+                        Err(err2) => return Err(err2)
+                        Ok(block2) => {
+                            let (newPtr, kind) = (move block2).intoRawParts()
+                            if curLen > 0 {
+                                trust { ptrCopyNonOverlapping(self.inlineConstPtr(), newPtr, curLen) }
+                            }
+                            self.words[0] = ptrAddr::<U8>(newPtr) as U64
+                            self.words[1] = curLen as U64
+                            self.words[3] = packHeapWord(tagHeapArena +% kind, targetCap)
+                            return Ok(())
+                        }
+                    }
+                }
+                return Err(error)
+            }
+            Ok(block) => {
+                let (newPtr, kind) = (move block).intoRawParts()
+                if curLen > 0 {
+                    trust { ptrCopyNonOverlapping(self.inlineConstPtr(), newPtr, curLen) }
+                }
+                self.words[0] = ptrAddr::<U8>(newPtr) as U64
+                self.words[1] = curLen as U64
+                self.words[3] = packHeapWord(tagHeapArena +% kind, cap)
+                return Ok(())
+            }
+        }
+    }
+
+    @Cold @Inline(never)
+    fun promoteToHeap(mut self, targetCap: USize) {
+        match self.tryPromoteToHeap(targetCap) {
+            Ok(_) => {}
+            Err(error) => {
+                if error == AllocError.OutOfMemory {
+                    oom(Layout { size: targetCap, align: 1 })
+                }
+                panic("cannot reserve string storage")
+            }
+        }
     }
 
     /// Reserves capacity for at least `additionalBytes` more bytes.
     pub fun reserve(mut self, additionalBytes: USize)
         ensures self.len() == old(self.len())
     {
-        self.bytes.reserve(additionalBytes)
+        let tag = self.tagByte()
+        if tag < tagHeapEmpty {
+            let curLen = tag as USize
+            let needed = curLen +% additionalBytes
+            if needed >= curLen && needed <= ssoCap {
+                return
+            }
+            self.promoteToHeap(if needed < curLen { additionalBytes } else { needed })
+            return
+        }
+        if additionalBytes <= self.heapCap() -% (self.words[1] as USize) {
+            return
+        }
+        self.reserveHeap(additionalBytes)
     }
 
     /// Attempts to reserve capacity for `additionalBytes` more bytes, returning [AllocError] on failure
@@ -169,32 +534,136 @@ impl<A: Allocator> String<A> {
     pub fun tryReserve(mut self, additionalBytes: USize) -> Result<Unit, AllocError>
         ensures self.len() == old(self.len())
     {
-        return self.bytes.tryReserve(additionalBytes)
+        let tag = self.tagByte()
+        if tag < tagHeapEmpty {
+            let curLen = tag as USize
+            let needed = curLen +% additionalBytes
+            if needed < curLen {
+                return Err(.TooLarge)
+            }
+            if needed <= ssoCap {
+                return Ok(())
+            }
+            return self.tryPromoteToHeap(needed)
+        }
+        if additionalBytes <= self.heapCap() -% (self.words[1] as USize) {
+            return Ok(())
+        }
+        return self.tryReserveHeap(additionalBytes)
     }
 
     /// Appends UTF-8 slice `text` to the end of `self`.
+    @Inline
     pub fun push(mut self, text: Text)
         ensures text.len() == 0 ==> self.len() == old(self.len())
         ensures text.len() > 0 ==> self.len() == old(self.len()) + text.len()
     {
-        self.bytes.extendFromSlice(text.asBytes())
+        let addLen = text.len()
+        if addLen == 0 {
+            return
+        }
+        let tag = self.tagByte()
+        if tag >= tagHeapEmpty {
+            let curLen = self.words[1] as USize
+            if addLen > self.heapCap() -% curLen {
+                self.reserveHeap(addLen)
+            }
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), ptrAdd(self.heapPtr(), curLen), addLen)
+            }
+            self.words[1] = (curLen +% addLen) as U64
+            return
+        }
+        self.pushInlineOrPromote(text)
+    }
+
+    fun pushInlineOrPromote(mut self, text: Text) {
+        let addLen = text.len()
+        let curLen = self.tagByte() as USize
+        let nextLen = curLen +% addLen
+        if nextLen >= curLen && nextLen <= ssoCap {
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), ptrAdd(self.inlineMutPtr(), curLen), addLen)
+            }
+            self.words[3] = (self.words[3] & capMask) | ((nextLen as U64) << 56)
+            return
+        }
+        self.promoteToHeap(if nextLen < curLen { addLen } else { nextLen })
+        trust {
+            ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), ptrAdd(self.heapPtr(), curLen), addLen)
+        }
+        self.words[1] = (curLen +% addLen) as U64
     }
 
     /// Appends `text`, leaving the string unchanged on allocation failure.
+    @Inline
     pub fun tryPush(mut self, text: Text) -> Result<Unit, AllocError>
         ensures result is Ok(value) ==> self.len() == old(self.len()) + text.len()
         ensures text.len() == 0 ==> self.len() == old(self.len())
         ensures text.len() > 0 ==> self.len() >= old(self.len())
     {
-        return self.bytes.tryExtendFromSlice(text.asBytes())
+        let addLen = text.len()
+        if addLen == 0 {
+            return Ok(())
+        }
+        let tag = self.tagByte()
+        if tag >= tagHeapEmpty {
+            let curLen = self.words[1] as USize
+            if addLen > self.heapCap() -% curLen {
+                self.tryReserveHeap(addLen)?
+            }
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), ptrAdd(self.heapPtr(), curLen), addLen)
+            }
+            self.words[1] = (curLen +% addLen) as U64
+            return Ok(())
+        }
+        return self.tryPushInlineOrPromote(text)
+    }
+
+    fun tryPushInlineOrPromote(mut self, text: Text) -> Result<Unit, AllocError> {
+        let addLen = text.len()
+        let curLen = self.tagByte() as USize
+        let nextLen = curLen +% addLen
+        if nextLen < curLen {
+            return Err(.TooLarge)
+        }
+        if nextLen <= ssoCap {
+            trust {
+                ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), ptrAdd(self.inlineMutPtr(), curLen), addLen)
+            }
+            self.words[3] = (self.words[3] & capMask) | ((nextLen as U64) << 56)
+            return Ok(())
+        }
+        self.tryPromoteToHeap(nextLen)?
+        trust {
+            ptrCopyNonOverlapping(sliceAsPtr(text.asBytes()), ptrAdd(self.heapPtr(), curLen), addLen)
+        }
+        self.words[1] = (curLen +% addLen) as U64
+        return Ok(())
     }
 
     /// Appends `ch` encoded as UTF-8 to the end of `self`.
     pub fun pushChar(mut self, ch: Char)
         ensures ch.lenUtf8() > 0 ==> self.len() == old(self.len()) + ch.lenUtf8()
     {
-        self.bytes.reserve(ch.lenUtf8())
-        self.appendReservedChar(ch)
+        let width = ch.lenUtf8()
+        let tag = self.tagByte()
+        if tag < tagHeapEmpty {
+            let curLen = tag as USize
+            if curLen +% width <= ssoCap {
+                writeUtf8At(self.inlineMutPtr(), curLen, ch)
+                self.words[3] = (self.words[3] & capMask) | (((curLen +% width) as U64) << 56)
+                return
+            }
+            self.promoteToHeap(curLen +% width)
+        }
+        let curLen = self.words[1] as USize
+        if width > self.heapCap() -% curLen {
+            self.reserveHeap(width)
+        }
+        writeUtf8At(self.heapPtr(), curLen, ch)
+        self.words[1] = (curLen +% width) as U64
     }
 
     /// Appends `ch` as UTF-8, leaving the string unchanged on allocation failure.
@@ -202,32 +671,24 @@ impl<A: Allocator> String<A> {
         ensures result is Ok(value) ==> self.len() == old(self.len()) + ch.lenUtf8()
         ensures ch.lenUtf8() > 0 ==> self.len() >= old(self.len())
     {
-        self.bytes.tryReserve(ch.lenUtf8())?
-        self.appendReservedChar(ch)
+        let width = ch.lenUtf8()
+        let tag = self.tagByte()
+        if tag < tagHeapEmpty {
+            let curLen = tag as USize
+            if curLen +% width <= ssoCap {
+                writeUtf8At(self.inlineMutPtr(), curLen, ch)
+                self.words[3] = (self.words[3] & capMask) | (((curLen +% width) as U64) << 56)
+                return Ok(())
+            }
+            self.tryPromoteToHeap(curLen +% width)?
+        }
+        let curLen = self.words[1] as USize
+        if width > self.heapCap() -% curLen {
+            self.tryReserveHeap(width)?
+        }
+        writeUtf8At(self.heapPtr(), curLen, ch)
+        self.words[1] = (curLen +% width) as U64
         return Ok(())
-    }
-
-    fun appendReservedChar(mut self, ch: Char) {
-        let code = ch.toU32()
-        if code < 0x80 {
-            self.bytes.push(U8.truncate(code))
-            return
-        }
-        if code < 0x800 {
-            self.bytes.push(U8.truncate(0xC0 | (code >> 6)))
-            self.bytes.push(U8.truncate(0x80 | (code & 0x3F)))
-            return
-        }
-        if code < 0x10000 {
-            self.bytes.push(U8.truncate(0xE0 | (code >> 12)))
-            self.bytes.push(U8.truncate(0x80 | ((code >> 6) & 0x3F)))
-            self.bytes.push(U8.truncate(0x80 | (code & 0x3F)))
-            return
-        }
-        self.bytes.push(U8.truncate(0xF0 | (code >> 18)))
-        self.bytes.push(U8.truncate(0x80 | ((code >> 12) & 0x3F)))
-        self.bytes.push(U8.truncate(0x80 | ((code >> 6) & 0x3F)))
-        self.bytes.push(U8.truncate(0x80 | (code & 0x3F)))
     }
 
     /// Appends the formatted output of `value` directly onto `self`.
@@ -246,19 +707,27 @@ impl<A: Allocator> String<A> {
         match value.format(mut self) {
             Ok(_) => return Ok(())
             Err(error) => {
-                self.bytes.truncate(originalLength)
+                if self.tagByte() < tagHeapEmpty {
+                    self.words[3] = (self.words[3] & capMask) | ((originalLength as U64) << 56)
+                } else {
+                    self.words[1] = originalLength as U64
+                }
                 return Err(error)
             }
         }
     }
 
     /// Truncates the string to length `0` while keeping allocated capacity.
-    @NoAlloc @NoPanic @Total
+    @Inline @NoAlloc @NoPanic @Total
     pub fun clear(mut self)
         ensures old(self.len()) == 0 ==> self.len() == 0
         ensures old(self.len()) > 0 ==> self.len() == 0
     {
-        self.bytes.clear()
+        if self.tagByte() < tagHeapEmpty {
+            self.words[3] = self.words[3] & capMask
+            return
+        }
+        self.words[1] = 0u64
     }
 
     /// Shortens the string to at most `newByteLen` bytes, keeping only complete UTF-8 characters.
@@ -275,18 +744,124 @@ impl<A: Allocator> String<A> {
         while end != 0 && !self.view().isCharBoundary(end) {
             end -%= 1
         }
-        self.bytes.truncate(end)
+        if self.tagByte() < tagHeapEmpty {
+            self.words[3] = (self.words[3] & capMask) | ((end as U64) << 56)
+            return
+        }
+        self.words[1] = end as U64
+    }
+}
+
+@NoAlloc @NoPanic
+fun writeUtf8At(base: CPointer<U8>, pos: USize, ch: Char) {
+    let code = ch.toU32()
+    trust {
+        if code < 0x80 {
+            ptrWrite::<U8>(ptrAdd(base, pos), U8.truncate(code))
+            return
+        }
+        if code < 0x800 {
+            ptrWrite::<U8>(ptrAdd(base, pos), U8.truncate(0xC0 | (code >> 6)))
+            ptrWrite::<U8>(ptrAdd(base, pos +% 1), U8.truncate(0x80 | (code & 0x3F)))
+            return
+        }
+        if code < 0x10000 {
+            ptrWrite::<U8>(ptrAdd(base, pos), U8.truncate(0xE0 | (code >> 12)))
+            ptrWrite::<U8>(ptrAdd(base, pos +% 1), U8.truncate(0x80 | ((code >> 6) & 0x3F)))
+            ptrWrite::<U8>(ptrAdd(base, pos +% 2), U8.truncate(0x80 | (code & 0x3F)))
+            return
+        }
+        ptrWrite::<U8>(ptrAdd(base, pos), U8.truncate(0xF0 | (code >> 18)))
+        ptrWrite::<U8>(ptrAdd(base, pos +% 1), U8.truncate(0x80 | ((code >> 12) & 0x3F)))
+        ptrWrite::<U8>(ptrAdd(base, pos +% 2), U8.truncate(0x80 | ((code >> 6) & 0x3F)))
+        ptrWrite::<U8>(ptrAdd(base, pos +% 3), U8.truncate(0x80 | (code & 0x3F)))
     }
 }
 
 impl<A: Allocator + Copy> Clone for String<A> {
+    @Inline
     fun clone(self) -> String<A> {
-        return String::<A>.fromIn(self.view(), self.bytes.copyAllocator())
+        if self.tagByte() < tagHeapEmpty {
+            return String::<A> {
+                words: self.words,
+                allocator: self.allocator,
+            }
+        }
+        return String::<A>.fromIn(self.view(), self.allocator)
     }
 }
+@Inline(always) @NoAlloc @NoPanic
+fun readU64Unaligned(ptr: CConstPointer<U8>) -> U64 {
+    var out: Array<U64, 1> = [0u64]
+    trust {
+        ptrCopyNonOverlapping(ptr, ptrCast::<U64, U8>(mutSliceAsPtr(out.viewMut())), 8)
+    }
+    return out[0]
+}
+
+@Inline(always) @NoAlloc @NoPanic
+fun readU32Unaligned(ptr: CConstPointer<U8>) -> U32 {
+    var out: Array<U32, 1> = [0u32]
+    trust {
+        ptrCopyNonOverlapping(ptr, ptrCast::<U32, U8>(mutSliceAsPtr(out.viewMut())), 4)
+    }
+    return out[0]
+}
+
+@Cold @Inline(never) @NoAlloc @NoPanic
+fun bytesEqLong(a: CConstPointer<U8>, b: CConstPointer<U8>, n: USize) -> Bool {
+    return trust { ptrCompareBytes(a, b, n) == 0 }
+}
+
+@Inline(always) @NoAlloc @NoPanic
+fun fastBytesEq(a: CConstPointer<U8>, b: CConstPointer<U8>, n: USize) -> Bool {
+    if n >= 8 {
+        if n <= 16 {
+            let d0 = readU64Unaligned(a) ^ readU64Unaligned(b)
+            let d1 = readU64Unaligned(trust { constPtrAdd(a, n -% 8) }) ^
+                readU64Unaligned(trust { constPtrAdd(b, n -% 8) })
+            return (d0 | d1) == 0u64
+        }
+        if n <= 32 {
+            let d0 = readU64Unaligned(a) ^ readU64Unaligned(b)
+            let d1 = readU64Unaligned(trust { constPtrAdd(a, 8) }) ^
+                readU64Unaligned(trust { constPtrAdd(b, 8) })
+            let d2 = readU64Unaligned(trust { constPtrAdd(a, n -% 16) }) ^
+                readU64Unaligned(trust { constPtrAdd(b, n -% 16) })
+            let d3 = readU64Unaligned(trust { constPtrAdd(a, n -% 8) }) ^
+                readU64Unaligned(trust { constPtrAdd(b, n -% 8) })
+            return ((d0 | d1) | (d2 | d3)) == 0u64
+        }
+        return bytesEqLong(a, b, n)
+    }
+    if n >= 4 {
+        let d0 = readU32Unaligned(a) ^ readU32Unaligned(b)
+        let d1 = readU32Unaligned(trust { constPtrAdd(a, n -% 4) }) ^
+            readU32Unaligned(trust { constPtrAdd(b, n -% 4) })
+        return (d0 | d1) == 0u32
+    }
+    if n == 0 {
+        return true
+    }
+    let mid = n >> 1
+    let last = n -% 1
+    return trust {
+        ptrRead::<U8>(a) == ptrRead::<U8>(b) &&
+        ptrRead::<U8>(constPtrAdd(a, mid)) == ptrRead::<U8>(constPtrAdd(b, mid)) &&
+        ptrRead::<U8>(constPtrAdd(a, last)) == ptrRead::<U8>(constPtrAdd(b, last))
+    }
+}
+
 impl<A: Allocator> Eq for String<A> {
+    @Inline
     fun eq(self, other: String<A>) -> Bool {
-        return self.view() == other.view()
+        let a = self.asBytes()
+        let b = other.asBytes()
+        let n = a.len()
+        if n != b.len() {
+            return false
+        }
+        return fastBytesEq(sliceAsPtr(a), sliceAsPtr(b), n)
     }
 }
 impl<A: Allocator> Ord for String<A> {
@@ -296,6 +871,7 @@ impl<A: Allocator> Ord for String<A> {
     }
 }
 impl<A: Allocator> Hash for String<A> {
+    @Inline
     fun hash(self) -> U64 {
         return self.view().hash()
     }
@@ -312,6 +888,7 @@ impl<A: Allocator> Debug for String<A> {
     }
 }
 impl<A: Allocator> FormatSink for String<A> {
+    @Inline
     fun writeText(mut self, text: Text) -> Result<Unit, FormatError> {
         match self.tryPush(text) {
             Ok(_) => return Ok(())
@@ -320,7 +897,14 @@ impl<A: Allocator> FormatSink for String<A> {
     }
 }
 impl<A: Allocator> KeyView<String<A>> for Text {
+    @Inline(always)
     fun matches(self, key: String<A>) -> Bool {
-        return self == key.view()
+        let a = self.asBytes()
+        let b = key.asBytes()
+        let n = a.len()
+        if n != b.len() {
+            return false
+        }
+        return fastBytesEq(sliceAsPtr(a), sliceAsPtr(b), n)
     }
 }

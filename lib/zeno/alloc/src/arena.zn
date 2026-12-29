@@ -1,0 +1,266 @@
+//! Growable, resettable, request-scoped bump arena allocator.
+//!
+//! [RequestArena] backs allocations with contiguous heap chunks obtained from [GlobalAllocator].
+//! Normal allocations advance a single bump pointer without atomic operations or per-object
+//! deallocation. Calling [RequestArena.reset] resets the bump cursor to zero and releases any
+//! overflow chunks while retaining the warm primary chunk so subsequent requests incur zero
+//! `malloc`/`free` calls.
+
+use core.alloc.{AllocError, Allocation, Allocator, GlobalAllocator, Layout}
+use core.ffi.CPointer
+use core.mem.{alignOf, sizeOf}
+use core.raw.{
+    isNull, nullPtr, ptrAdd, ptrAddr, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+}
+
+// Chunk header layout (4 U64 words = 32 bytes, 8-byte aligned):
+//   [0] used: U64           (bytes consumed in payload)
+//   [1] capacity: U64       (payload byte capacity)
+//   [2] next: U64           (address of next older chunk header, or 0)
+//   [3] totalSize: U64      (total allocation size including chunk header)
+const chunkHeaderBytes: USize = 4 * sizeOf::<U64>()
+const minChunkPayload: USize = 256
+const defaultChunkPayload: USize = 16384
+
+// Control block layout (6 U64 words = 48 bytes, 8-byte aligned):
+//   [0] baseChunk: U64      (address of the primary warm chunk, retained across reset)
+//   [1] activeChunk: U64    (address of current bump chunk)
+//   [2] totalUsed: U64      (sum of allocated bytes across active chunks)
+//   [3] totalCapacity: U64  (sum of payload capacities across live chunks)
+//   [4] chunkCount: U64     (number of live chunks)
+//   [5] nextGrowth: U64     (target payload size for next overflow chunk)
+const controlBlockBytes: USize = 6 * sizeOf::<U64>()
+
+fun alignUp(value: USize, align: USize) -> Option<USize> {
+    let mask = align -% 1
+    let sum = value +% mask
+    if sum < value {
+        return None
+    }
+    return Some(sum & ~mask)
+}
+
+fun allocateChunk(payloadCap: USize) -> Result<CPointer<U64>, AllocError> {
+    let cap = if payloadCap < minChunkPayload { minChunkPayload } else { payloadCap }
+    let totalSize = cap +% chunkHeaderBytes
+    if totalSize < cap {
+        return Err(.TooLarge)
+    }
+    let layout = Layout { size: totalSize, align: alignOf::<U64>() }
+    let block = GlobalAllocator {}.allocate(layout)?
+    let (rawPtr, _) = (move block).intoRawParts()
+    trust {
+        let hdr = ptrCast::<U8, U64>(rawPtr)
+        ptrWrite::<U64>(hdr, 0u64)
+        ptrWrite::<U64>(ptrAdd::<U64>(hdr, 1), cap as U64)
+        ptrWrite::<U64>(ptrAdd::<U64>(hdr, 2), 0u64)
+        ptrWrite::<U64>(ptrAdd::<U64>(hdr, 3), totalSize as U64)
+        return Ok(hdr)
+    }
+}
+
+fun freeChunk(chunk: CPointer<U64>) {
+    trust {
+        if isNull::<U64>(chunk) {
+            return
+        }
+        let totalSize = ptrReadMut::<U64>(ptrAdd::<U64>(chunk, 3)) as USize
+        let layout = Layout { size: totalSize, align: alignOf::<U64>() }
+        let block = Allocation.fromRawParts(ptrCast::<U64, U8>(chunk), 1u8, layout)
+        GlobalAllocator {}.deallocate(move block, layout)
+    }
+}
+
+/// Growable, resettable bump arena designed for request-scoped workloads.
+pub struct RequestArena {
+    control: CPointer<U64>
+}
+
+/// Borrowed [Allocator] handle referencing a [RequestArena].
+///
+/// Containers allocated through `RequestArenaRef` are view types bound to the arena lifetime
+/// and cannot outlive the owning [RequestArena] or survive a [RequestArena.reset] call.
+pub copy view struct RequestArenaRef {
+    control: CPointer<U64>
+}
+
+impl RequestArena {
+    /// Creates a new request arena with the default 16 KiB primary chunk.
+    pub fun new() -> Result<RequestArena, AllocError> {
+        return RequestArena.withChunkSize(defaultChunkPayload)
+    }
+
+    /// Creates a new request arena with a primary chunk of at least `initialChunkBytes`.
+    pub fun withChunkSize(initialChunkBytes: USize) -> Result<RequestArena, AllocError> {
+        let cap = if initialChunkBytes < minChunkPayload { minChunkPayload } else { initialChunkBytes }
+        let ctrlLayout = Layout { size: controlBlockBytes, align: alignOf::<U64>() }
+        let ctrlBlock = GlobalAllocator {}.allocate(ctrlLayout)?
+        let (ctrlRaw, _) = (move ctrlBlock).intoRawParts()
+        let baseChunk = match allocateChunk(cap) {
+            Ok(c) => c,
+            Err(error) => {
+                let restore = Allocation.fromRawParts(ctrlRaw, 1u8, ctrlLayout)
+                GlobalAllocator {}.deallocate(move restore, ctrlLayout)
+                return Err(error)
+            }
+        }
+        trust {
+            let ctrl = ptrCast::<U8, U64>(ctrlRaw)
+            let baseAddr = ptrAddr::<U64>(baseChunk) as U64
+            let nextGrowth = if cap <= (0x7FFFFFFFFFFFFFFFu64 as USize) / 2 { cap *% 2 } else { cap }
+            ptrWrite::<U64>(ctrl, baseAddr)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 1), baseAddr)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 2), 0u64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 3), cap as U64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 4), 1u64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 5), nextGrowth as U64)
+            return Ok(RequestArena { control: ctrl })
+        }
+    }
+
+    /// Returns a borrowed [RequestArenaRef] handle tied to `self`.
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    pub fun handle(self) -> RequestArenaRef from self {
+        return RequestArenaRef { control: self.control }
+    }
+
+    /// Returns the total payload bytes currently allocated from this arena.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun usedBytes(self) -> USize {
+        return trust { ptrReadMut::<U64>(ptrAdd::<U64>(self.control, 2)) as USize }
+    }
+
+    /// Returns the total payload byte capacity across all live chunks.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun capacityBytes(self) -> USize {
+        return trust { ptrReadMut::<U64>(ptrAdd::<U64>(self.control, 3)) as USize }
+    }
+
+    /// Returns the number of currently live backing chunks.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun chunkCount(self) -> USize {
+        return trust { ptrReadMut::<U64>(ptrAdd::<U64>(self.control, 4)) as USize }
+    }
+
+    /// Resets the arena for the next request: frees any overflow chunks and resets the
+    /// primary chunk cursor to zero so subsequent requests avoid heap allocations.
+    @NoPanic
+    pub fun reset(mut self) {
+        trust {
+            let ctrl = self.control
+            let baseAddr = ptrReadMut::<U64>(ctrl)
+            var cursorAddr = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 1))
+            while cursorAddr != 0u64 && cursorAddr != baseAddr {
+                let chunk = ptrFromAddr::<U64>(cursorAddr as USize)
+                let nextAddr = ptrReadMut::<U64>(ptrAdd::<U64>(chunk, 2))
+                freeChunk(chunk)
+                cursorAddr = nextAddr
+            }
+            let baseChunk = ptrFromAddr::<U64>(baseAddr as USize)
+            let baseCap = ptrReadMut::<U64>(ptrAdd::<U64>(baseChunk, 1)) as USize
+            ptrWrite::<U64>(baseChunk, 0u64)
+            ptrWrite::<U64>(ptrAdd::<U64>(baseChunk, 2), 0u64)
+            let nextGrowth = if baseCap <= (0x7FFFFFFFFFFFFFFFu64 as USize) / 2 { baseCap *% 2 } else { baseCap }
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 1), baseAddr)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 2), 0u64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 3), baseCap as U64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 4), 1u64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 5), nextGrowth as U64)
+        }
+    }
+
+    destroy {
+        trust {
+            let ctrl = self.control
+            if isNull::<U64>(ctrl) {
+                return
+            }
+            var cursorAddr = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 1))
+            while cursorAddr != 0u64 {
+                let chunk = ptrFromAddr::<U64>(cursorAddr as USize)
+                let nextAddr = ptrReadMut::<U64>(ptrAdd::<U64>(chunk, 2))
+                freeChunk(chunk)
+                cursorAddr = nextAddr
+            }
+            let ctrlLayout = Layout { size: controlBlockBytes, align: alignOf::<U64>() }
+            let ctrlBlock = Allocation.fromRawParts(ptrCast::<U64, U8>(ctrl), 1u8, ctrlLayout)
+            GlobalAllocator {}.deallocate(move ctrlBlock, ctrlLayout)
+        }
+    }
+}
+
+impl RequestArenaRef {
+    @Cold @Inline(never)
+    fun allocateSlow(self, layout: Layout) -> Result<Allocation, AllocError> {
+        let padding = layout.align -% 1
+        let minNeeded = layout.size +% padding
+        if minNeeded < layout.size {
+            return Err(.TooLarge)
+        }
+        trust {
+            let ctrl = self.control
+            let growth = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 5)) as USize
+            let targetCap = if minNeeded > growth { minNeeded } else { growth }
+            let newChunk = allocateChunk(targetCap)?
+            let oldActiveAddr = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 1))
+            let newChunkAddr = ptrAddr::<U64>(newChunk) as U64
+            let actualCap = ptrReadMut::<U64>(ptrAdd::<U64>(newChunk, 1)) as USize
+            ptrWrite::<U64>(ptrAdd::<U64>(newChunk, 2), oldActiveAddr)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 1), newChunkAddr)
+            let oldTotalCap = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 3)) as USize
+            let oldCount = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 4)) as USize
+            let nextGrowth = if actualCap <= (0x7FFFFFFFFFFFFFFFu64 as USize) / 2 { actualCap *% 2 } else { actualCap }
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 3), (oldTotalCap +% actualCap) as U64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 4), (oldCount +% 1) as U64)
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 5), nextGrowth as U64)
+
+            let payloadBase = ptrAdd::<U8>(ptrCast::<U64, U8>(newChunk), chunkHeaderBytes)
+            let baseAddr = ptrAddr::<U8>(payloadBase)
+            let alignedAddr = match alignUp(baseAddr, layout.align) {
+                Some(a) => a,
+                None => return Err(.TooLarge),
+            }
+            let offset = alignedAddr -% baseAddr
+            let nextUsed = offset +% layout.size
+            ptrWrite::<U64>(newChunk, nextUsed as U64)
+            let prevUsed = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 2)) as USize
+            ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 2), (prevUsed +% nextUsed) as U64)
+            return Ok(Allocation.fromRawParts(ptrFromAddr::<U8>(alignedAddr), 0u8, layout))
+        }
+    }
+}
+
+impl Allocator for RequestArenaRef {
+    @Inline
+    pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError> {
+        if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
+            return Err(.InvalidLayout)
+        }
+        trust {
+            let ctrl = self.control
+            let active = ptrFromAddr::<U64>(ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 1)) as USize)
+            let used = ptrReadMut::<U64>(active) as USize
+            let cap = ptrReadMut::<U64>(ptrAdd::<U64>(active, 1)) as USize
+            let payloadBase = ptrAdd::<U8>(ptrCast::<U64, U8>(active), chunkHeaderBytes)
+            let curAddr = ptrAddr::<U8>(payloadBase) +% used
+            let alignedAddr = match alignUp(curAddr, layout.align) {
+                Some(a) => a,
+                None => return Err(.TooLarge),
+            }
+            let delta = alignedAddr -% curAddr
+            let nextUsed = used +% delta +% layout.size
+            if nextUsed >= used && nextUsed <= cap {
+                ptrWrite::<U64>(active, nextUsed as U64)
+                let prevTotal = ptrReadMut::<U64>(ptrAdd::<U64>(ctrl, 2)) as USize
+                ptrWrite::<U64>(ptrAdd::<U64>(ctrl, 2), (prevTotal +% delta +% layout.size) as U64)
+                return Ok(Allocation.fromRawParts(ptrFromAddr::<U8>(alignedAddr), 0u8, layout))
+            }
+        }
+        return self.allocateSlow(layout)
+    }
+
+    @Inline(always) @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {
+        let (_, _) = (move allocation).intoRawParts()
+    }
+}
