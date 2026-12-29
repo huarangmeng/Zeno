@@ -10,7 +10,7 @@ TYPES = ("ExprKind", "StmtKind", "AccessMode", "ViewKind", "CallKind", "BuiltinO
 
 def render(source):
     text = ("//! Tags for fieldless native HIR enums in the package body format.\n"
-            "use zeno.cache.codec.{BinReader, BinWriter}\nuse zeno.hir.{" +
+            "use compiler.cache.codec.{BinReader, BinWriter}\nuse compiler.hir.{" +
             ", ".join("Hir" + n for n in TYPES) + "}\n")
     for name in TYPES:
         typename = "Hir" + name

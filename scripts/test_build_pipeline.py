@@ -97,7 +97,7 @@ def api_cases(zeno, root):
     pkg = root / "api"
     (pkg / "src").mkdir(parents=True)
     manifest = (ROOT / "compiler/Zeno.toml").read_text().replace(
-        '"zeno"', '"probe"').replace('"application"', '"library"')
+        '"compiler"', '"probe"').replace('"application"', '"library"')
     (pkg / "Zeno.toml").write_text(manifest)
     src = pkg / "src/sample.zn"
     for before, after, fragment in (
@@ -506,7 +506,7 @@ def oom_strategies(zeno, root):
         'fun main() { oom(Layout { size: 513, align: 64 }) }\n'
     )
     manifest = pkg / "Zeno.toml"
-    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"zeno"', '"allocationFailure"')
+    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"compiler"', '"allocationFailure"')
     setup = {
         "abort": "zeno out of memory: size=513 alignment=64\n",
         "panic": "zeno panic: out of memory\n",
@@ -535,7 +535,7 @@ def mutex_payload_oom(zeno, root):
         'fun main() { let _ = Mutex.new(42 as U64) }\n'
     )
     manifest = pkg / "Zeno.toml"
-    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"zeno"', '"mutexPayloadOom"')
+    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"compiler"', '"mutexPayloadOom"')
     for strategy, target in (
         ("abort", "@runtime.panic.oomAbort("),
         ("panic", "@runtime.panic.abort("),
@@ -646,7 +646,7 @@ def failure_handlers(zeno, root):
     (pkg / "src").mkdir(parents=True)
     src = pkg / "src/main.zn"
     manifest = pkg / "Zeno.toml"
-    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"zeno"', '"failureHandlers"')
+    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"compiler"', '"failureHandlers"')
     manifest.write_text(
         template.replace('[panic]\nstrategy = "abort"',
                          '[panic]\nstrategy = "handler"\nhandler = "main.onPanic"')

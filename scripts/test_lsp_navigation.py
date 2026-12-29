@@ -141,7 +141,7 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
         dt_open = (time.monotonic() - t0) * 1000.0
         assert len(diags["diagnostics"]) == 0, f"unexpected diagnostics on clean lspCmd.zn: {diags}"
 
-        # 1a. Jump from `use zeno.daemon.protocol.{jsonTextField, jsonU64Field}`
+        # 1a. Jump from `use compiler.daemon.protocol.{jsonTextField, jsonU64Field}`
         u_line, u_col = find_line_col(lsp_text, "jsonTextField", 0)
         res, dt_use_def = client.request(
             "textDocument/definition",

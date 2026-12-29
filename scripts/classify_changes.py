@@ -316,7 +316,7 @@ def classify_paths(
         )
 
     # Full mode when compiler, core, or CI/bootstrap scripts changed.
-    if full_reason or "zeno" in prod_pkgs or "core" in prod_pkgs:
+    if full_reason or "compiler" in prod_pkgs or "core" in prod_pkgs:
         reason = full_reason or f"core/compiler package changed ({','.join(sorted(prod_pkgs))})"
         return VerificationPlan(
             mode="full",
@@ -357,7 +357,7 @@ def classify_paths(
 
     run_runtime_smokes = "all" if (build_runtime or has_runtime_tests) else "none"
     run_ffi_smoke = build_runtime or has_ffi_tests
-    run_compiler_tests = "zeno" in prod_closure
+    run_compiler_tests = "compiler" in prod_closure
     run_pipeline = "cli" in prod_pkgs
     run_ai_maintenance = "cli" in prod_pkgs
 
