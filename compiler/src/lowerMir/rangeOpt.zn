@@ -1,0 +1,2500 @@
+//! MIR integer range propagation, loop induction variable analysis, redundant
+//! overflow & bounds check elimination, and counted-loop pre-check hoisting.
+//!
+//! Soundness contract:
+//! - Arithmetic overflow checks (`Add`, `Subtract`, `Multiply`) and unsigned
+//!   division/remainder zero checks are marked `verifiedUnchecked` (bit 7 of
+//!   `MirStmt.subOp`) ONLY when mathematically guaranteed never to overflow or
+//!   divide by zero on every reachable path.
+//! - Slice/array `.Index` projections are marked `constOffset = 1` (unchecked
+//!   index) ONLY when `0 <= index < len` is proven by dominating bounds facts
+//!   and the indexed container has not been mutated since its length was read.
+//! - Counted loops with bounded accumulators (e.g. summing `U8`/`U16`/`U32`
+//!   elements into `U64`/`USize`/`I64`) are versioned behind an exact hoisted
+//!   pre-check `trips <= headroom / termMax`. When the pre-check holds, the
+//!   fast loop runs unchecked (enabling LLVM SIMD auto-vectorization); otherwise
+//!   control enters the original checked loop with exact overflow panic semantics.
+
+use zeno.diag.Span
+use zeno.hir.{
+    HirBinaryOp, HirBuiltinTypeRole, HirConstKind, HirFnId, HirModule, HirPrimitiveKind,
+    HirTypeId, HirTypeKind, emptyHirConstValue, makePrimitiveHirType, noHirDecl, noHirFn,
+    noHirType,
+}
+use zeno.index.{SpanId, allocIndexU32}
+use zeno.manifest.zeroSpan
+use zeno.mir.{
+    MirBasicBlock, MirBlockId, MirFunction, MirLocalId, MirLocalKind, MirOperand, MirOperandId,
+    MirOperandKind, MirOwnershipKind, MirPlace, MirProjectionKind, MirRvalueKind, MirStmt,
+    MirStmtKind, MirSwitchTarget, MirTerminator, MirTerminatorKind, copyOperand, decodeBinaryOp,
+    encodeBinaryOp, gotoTerminatorId, localPlaceId, noMirBlock, noMirLocal,
+    returnTerminatorId,
+}
+
+const u64MaxVal: U64 = 18446744073709551615u64
+const i64MaxVal: I64 = 9223372036854775807
+const i64MinVal: I64 = -9223372036854775807 - 1
+
+// ============================================================================
+// Integer type helpers
+// ============================================================================
+
+fun resolveType(hir: HirModule, typeId: HirTypeId) -> HirTypeId {
+    var cur = typeId
+    var steps: USize = 0
+    while cur != noHirType && (cur as USize) < hir.types.len() && steps < 16 {
+        let ty = hir.typeAt(cur)
+        if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+            let decl = hir.decl(ty.declId)
+            if decl.kind == .TypeAlias && decl.targetType != noHirType && decl.targetType != cur {
+                cur = decl.targetType
+                steps += 1
+                continue
+            }
+        }
+        break
+    }
+    return cur
+}
+
+fun isUnsignedPrim(p: HirPrimitiveKind) -> Bool {
+    return p == .U8 || p == .U16 || p == .U32 || p == .U64 || p == .USize
+}
+
+fun isSignedPrim(p: HirPrimitiveKind) -> Bool {
+    return p == .I8 || p == .I16 || p == .I32 || p == .I64 || p == .ISize
+}
+
+fun unsignedMaxOf(p: HirPrimitiveKind) -> U64 {
+    match p {
+        .U8 => return 255u64
+        .U16 => return 65535u64
+        .U32 => return 4294967295u64
+        .U64 | .USize => return u64MaxVal
+        _ => return 0u64
+    }
+}
+
+fun signedMinOf(p: HirPrimitiveKind) -> I64 {
+    match p {
+        .I8 => return -128
+        .I16 => return -32768
+        .I32 => return -2147483648
+        .I64 | .ISize => return i64MinVal
+        _ => return 0
+    }
+}
+
+fun signedMaxOf(p: HirPrimitiveKind) -> I64 {
+    match p {
+        .I8 => return 127
+        .I16 => return 32767
+        .I32 => return 2147483647
+        .I64 | .ISize => return i64MaxVal
+        _ => return 0
+    }
+}
+
+fun primitiveOfType(hir: HirModule, typeId: HirTypeId) -> Option<HirPrimitiveKind> {
+    let resolved = resolveType(hir, typeId)
+    if resolved == noHirType || (resolved as USize) >= hir.types.len() {
+        return None
+    }
+    let ty = hir.typeAt(resolved)
+    if ty.kind == .Primitive {
+        return Some(ty.primitive)
+    }
+    return None
+}
+
+fun isSliceLikeType(hir: HirModule, typeId: HirTypeId) -> Bool {
+    let resolved = resolveType(hir, typeId)
+    if resolved == noHirType || (resolved as USize) >= hir.types.len() {
+        return false
+    }
+    let ty = hir.typeAt(resolved)
+    if ty.kind == .Slice || ty.kind == .MutSlice {
+        return true
+    }
+    if ty.kind == .Primitive && ty.primitive == .Text {
+        return true
+    }
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        let role = hir.decl(ty.declId).builtinRole
+        if role == .Slice || role == .MutSlice || role == .Text || role == .Vec || role == .Buffer {
+            return true
+        }
+    }
+    return false
+}
+
+fun isStrictSliceOrTextType(hir: HirModule, typeId: HirTypeId) -> Bool {
+    let resolved = resolveType(hir, typeId)
+    if resolved == noHirType || (resolved as USize) >= hir.types.len() {
+        return false
+    }
+    let ty = hir.typeAt(resolved)
+    if ty.kind == .Slice || ty.kind == .MutSlice {
+        return true
+    }
+    if ty.kind == .Primitive && ty.primitive == .Text {
+        return true
+    }
+    if ty.kind == .Named && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        let role = hir.decl(ty.declId).builtinRole
+        if role == .Slice || role == .MutSlice || role == .Text {
+            return true
+        }
+    }
+    return false
+}
+
+fun isPureSliceLenFn(hir: HirModule, fnId: HirFnId) -> Bool {
+    if fnId == noHirFn || (fnId as USize) >= hir.functions.len() {
+        return false
+    }
+    let calleeFn = hir.function(fnId)
+    if calleeFn.params.len() != 1 {
+        return false
+    }
+    if !isStrictSliceOrTextType(hir, calleeFn.params.at(0).typeId) {
+        return false
+    }
+    var base = calleeFn.name.view()
+    if base.find("$") is Some(idx) {
+        base = base.slice(0, idx)
+    }
+    return base == "len" || base.endsWith(".len")
+}
+
+fun fixedArrayLen(hir: HirModule, typeId: HirTypeId) -> Option<U64> {
+    let resolved = resolveType(hir, typeId)
+    if resolved == noHirType || (resolved as USize) >= hir.types.len() {
+        return None
+    }
+    let ty = hir.typeAt(resolved)
+    if ty.kind == .Array {
+        return Some(ty.arrayLength)
+    }
+    return None
+}
+
+// ============================================================================
+// CFG predecessors & Cooper-Harvey-Kennedy dominator tree (on RPO blocks)
+// ============================================================================
+
+struct CfgInfo {
+    preds: Vec<Vec<USize>>
+    idom: Vec<USize>
+}
+
+fun pushSuccs(fnItem: MirFunction, blockIdx: USize, mut out: Vec<USize>) {
+    let term = fnItem.blocks.at(blockIdx).terminator
+    let blockCount = fnItem.blocks.len()
+    match term.kind {
+        .Goto => {
+            if term.next != noMirBlock && (term.next as USize) < blockCount {
+                out.push(term.next as USize)
+            }
+        }
+        .SwitchInt => {
+            let sp = fnItem.switchPayload(term.payloadId)
+            for ti in 0..sp.targetCount() {
+                let t = fnItem.switchTargetAt(sp, ti).target
+                if t != noMirBlock && (t as USize) < blockCount {
+                    out.push(t as USize)
+                }
+            }
+            if sp.otherwise != noMirBlock && (sp.otherwise as USize) < blockCount {
+                out.push(sp.otherwise as USize)
+            }
+        }
+        .Call | .IndirectCall | .DynamicCall | .Drop | .AwaitCheck => {
+            if term.next != noMirBlock && (term.next as USize) < blockCount {
+                out.push(term.next as USize)
+            }
+            if term.hasCleanup && term.cleanup != noMirBlock && (term.cleanup as USize) < blockCount {
+                out.push(term.cleanup as USize)
+            }
+        }
+        .Return | .Panic | .Oom | .Unreachable | .AsyncFinish => {}
+    }
+}
+
+fun intersectIdom(idom: Vec<USize>, b1In: USize, b2In: USize, unset: USize) -> USize {
+    var f1 = b1In
+    var f2 = b2In
+    var steps: USize = 0
+    while f1 != f2 && steps < idom.len() * 2 + 4 {
+        while f1 > f2 {
+            let next = idom.at(f1)
+            if next == unset || next == f1 {
+                return 0
+            }
+            f1 = next
+        }
+        while f2 > f1 {
+            let next = idom.at(f2)
+            if next == unset || next == f2 {
+                return 0
+            }
+            f2 = next
+        }
+        steps += 1
+    }
+    return f1
+}
+
+fun buildCfgInfo(fnItem: MirFunction) -> CfgInfo {
+    let n = fnItem.blocks.len()
+    let unset = n
+    var preds = Vec::<Vec<USize>>.withCapacity(n)
+    var idom = Vec::<USize>.withCapacity(n)
+    for _ in 0..n {
+        preds.push(Vec::<USize>.withCapacity(2))
+        idom.push(unset)
+    }
+    var succBuf = Vec::<USize>.withCapacity(4)
+    for b in 0..n {
+        succBuf.clear()
+        pushSuccs(fnItem, b, mut succBuf)
+        for si in 0..succBuf.len() {
+            let s = succBuf.at(si)
+            // Deduplicate predecessor edges from the same block.
+            var dup = false
+            for pi in 0..preds.at(s).len() {
+                if preds.at(s).at(pi) == b {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                preds.atMut(s).push(b)
+            }
+        }
+    }
+    let entry = fnItem.entryBlock as USize
+    if entry < n {
+        let _ = idom.replaceAt(entry, entry)
+        var changed = true
+        var iter: USize = 0
+        while changed && iter < 64 {
+            changed = false
+            iter += 1
+            for b in 0..n {
+                if b == entry {
+                    continue
+                }
+                var newIdom = unset
+                let pCount = preds.at(b).len()
+                for pi in 0..pCount {
+                    let p = preds.at(b).at(pi)
+                    if idom.at(p) != unset {
+                        if newIdom == unset {
+                            newIdom = p
+                        } else {
+                            newIdom = intersectIdom(idom, p, newIdom, unset)
+                        }
+                    }
+                }
+                if newIdom != unset && idom.at(b) != newIdom {
+                    let _ = idom.replaceAt(b, newIdom)
+                    changed = true
+                }
+            }
+        }
+    }
+    return CfgInfo { preds: move preds, idom: move idom }
+}
+
+fun dominates(idom: Vec<USize>, a: USize, bIn: USize) -> Bool {
+    let n = idom.len()
+    if a >= n || bIn >= n {
+        return false
+    }
+    var cur = bIn
+    var steps: USize = 0
+    while steps <= n {
+        if cur == a {
+            return true
+        }
+        let parent = idom.at(cur)
+        if parent >= n || parent == cur {
+            return false
+        }
+        cur = parent
+        steps += 1
+    }
+    return false
+}
+
+// ============================================================================
+// Abstract local facts for range & bounds propagation
+// ============================================================================
+
+copy struct LocalFact {
+    hasURange: Bool
+    uMin: U64
+    uMax: U64
+    hasIRange: Bool
+    iMin: I64
+    iMax: I64
+    lenOf: MirLocalId
+    ltBound: MirLocalId
+    leBound: MirLocalId
+    aliasOf: MirLocalId
+}
+
+fun emptyFact() -> LocalFact {
+    return LocalFact {
+        hasURange: false,
+        uMin: 0u64,
+        uMax: u64MaxVal,
+        hasIRange: false,
+        iMin: i64MinVal,
+        iMax: i64MaxVal,
+        lenOf: noMirLocal,
+        ltBound: noMirLocal,
+        leBound: noMirLocal,
+        aliasOf: noMirLocal,
+    }
+}
+
+fun fullFactForType(hir: HirModule, typeId: HirTypeId) -> LocalFact {
+    var f = emptyFact()
+    if primitiveOfType(hir, typeId) is Some(p) {
+        if isUnsignedPrim(p) {
+            f.hasURange = true
+            f.uMin = 0u64
+            f.uMax = unsignedMaxOf(p)
+        } else if isSignedPrim(p) {
+            f.hasIRange = true
+            f.iMin = signedMinOf(p)
+            f.iMax = signedMaxOf(p)
+        }
+    }
+    return f
+}
+
+fun cloneFacts(src: Vec<LocalFact>) -> Vec<LocalFact> {
+    var out = Vec::<LocalFact>.withCapacity(src.len())
+    for i in 0..src.len() {
+        out.push(src.at(i))
+    }
+    return move out
+}
+
+fun invalidateLocal(hir: HirModule, fnItem: MirFunction, mut facts: Vec<LocalFact>, local: MirLocalId) {
+    let idx = local as USize
+    if idx >= facts.len() {
+        return
+    }
+    let ty = fnItem.local(local).typeId()
+    let _ = facts.replaceAt(idx, fullFactForType(hir, ty))
+    for i in 0..facts.len() {
+        var f = facts.at(i)
+        var dirty = false
+        if f.lenOf == local {
+            f.lenOf = noMirLocal
+            dirty = true
+        }
+        if f.ltBound == local {
+            f.ltBound = noMirLocal
+            dirty = true
+        }
+        if f.leBound == local {
+            f.leBound = noMirLocal
+            dirty = true
+        }
+        if f.aliasOf == local {
+            f.aliasOf = noMirLocal
+            dirty = true
+        }
+        if dirty {
+            let _ = facts.replaceAt(i, f)
+        }
+    }
+}
+
+// Track per-local write counts and mutable-borrow/address-taken status across the function.
+struct LocalMutInfo {
+    writeCount: Vec<U32>
+    mutBorrowed: Vec<Bool>
+}
+
+fun collectLocalMutInfo(fnItem: MirFunction) -> LocalMutInfo {
+    let n = fnItem.locals.len()
+    var writes = Vec::<U32>.withCapacity(n)
+    var borrowed = Vec::<Bool>.withCapacity(n)
+    for i in 0..n {
+        let local = fnItem.locals.at(i)
+        // Parameters have an implicit initial definition on function entry.
+        writes.push(if local.kind == .Parameter { 1u32 } else { 0u32 })
+        borrowed.push(local.passByPtr && local.mutableStorage)
+    }
+    for bi in 0..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(bi)
+        for si in 0..blk.statements.len() {
+            let st = blk.statements.at(si)
+            if st.kind == .Assign {
+                let dst = st.destination.local as USize
+                if dst < n {
+                    let _ = writes.replaceAt(dst, writes.at(dst) +% 1u32)
+                }
+                if st.rvalueKind == .Borrow || st.rvalueKind == .SingletonView {
+                    let place = fnItem.placePayload(st.payloadId)
+                    let acc = st.borrowAccess()
+                    if acc == .BorrowMutable || acc == .Write || acc == .ReadWrite {
+                        let pl = place.local as USize
+                        if pl < n {
+                            let _ = borrowed.replaceAt(pl, true)
+                            let _ = writes.replaceAt(pl, writes.at(pl) +% 1u32)
+                        }
+                    }
+                }
+            } else if st.kind == .Deinit {
+                let dst = st.destination.local as USize
+                if dst < n {
+                    let _ = writes.replaceAt(dst, writes.at(dst) +% 1u32)
+                }
+            }
+        }
+        let term = blk.terminator
+        if term.kind == .Call || term.kind == .IndirectCall || term.kind == .DynamicCall {
+            let cp = fnItem.callPayload(term.payloadId)
+            if cp.hasDestination {
+                let dst = cp.destination.local as USize
+                if dst < n {
+                    let _ = writes.replaceAt(dst, writes.at(dst) +% 1u32)
+                }
+            }
+            for ai in 0..cp.argCount() {
+                let arg = fnItem.callArgAt(cp, ai)
+                if (arg.kind == .Copy || arg.kind == .Move) &&
+                    (arg.place.access == .BorrowMutable || arg.place.access == .Write || arg.place.access == .ReadWrite) {
+                    let al = arg.place.local as USize
+                    if al < n {
+                        let _ = borrowed.replaceAt(al, true)
+                        let _ = writes.replaceAt(al, writes.at(al) +% 1u32)
+                    }
+                }
+            }
+        } else if term.kind == .AwaitCheck {
+            let ap = fnItem.awaitPayload(term.payloadId)
+            let rl = ap.resultPlace.local as USize
+            if rl < n {
+                let _ = writes.replaceAt(rl, writes.at(rl) +% 1u32)
+            }
+        }
+    }
+    return LocalMutInfo { writeCount: move writes, mutBorrowed: move borrowed }
+}
+
+fun isImmutableLocal(info: LocalMutInfo, local: MirLocalId) -> Bool {
+    let idx = local as USize
+    if idx >= info.writeCount.len() {
+        return false
+    }
+    return info.writeCount.at(idx) <= 1u32 && !info.mutBorrowed.at(idx)
+}
+
+fun operandFact(hir: HirModule, fnItem: MirFunction, facts: Vec<LocalFact>, op: MirOperand, fallbackType: HirTypeId) -> LocalFact {
+    if op.kind == .Constant {
+        let cv = fnItem.constPool.at(op.constId() as USize)
+        let ty = if cv.typeId() != noHirType { cv.typeId() } else { fallbackType }
+        var f = fullFactForType(hir, ty)
+        if cv.kind == .UInt {
+            f.hasURange = true
+            f.uMin = cv.uintValue
+            f.uMax = cv.uintValue
+            if cv.uintValue <= (i64MaxVal as U64) {
+                f.hasIRange = true
+                f.iMin = cv.uintValue as I64
+                f.iMax = cv.uintValue as I64
+            }
+            return f
+        }
+        if cv.kind == .Int {
+            f.hasIRange = true
+            f.iMin = cv.intValue
+            f.iMax = cv.intValue
+            if cv.intValue >= 0 {
+                f.hasURange = true
+                f.uMin = cv.intValue as U64
+                f.uMax = cv.intValue as U64
+            }
+            return f
+        }
+        return f
+    }
+    if (op.kind == .Copy || op.kind == .Move) && op.place.projLen == 0 {
+        let idx = op.place.local as USize
+        if idx < facts.len() {
+            return facts.at(idx)
+        }
+    }
+    return fullFactForType(hir, fallbackType)
+}
+
+fun operandLocalIfSimple(op: MirOperand) -> MirLocalId {
+    if (op.kind == .Copy || op.kind == .Move) && op.place.projLen == 0 {
+        return op.place.local
+    }
+    return noMirLocal
+}
+
+// ============================================================================
+// Safe arithmetic & bounds check predicates
+// ============================================================================
+
+fun canProveUnsignedSafe(op: HirBinaryOp, lf: LocalFact, rf: LocalFact, typeMax: U64, lhsLocal: MirLocalId, rhsLocal: MirLocalId) -> Bool {
+    if !lf.hasURange || !rf.hasURange {
+        return false
+    }
+    match op {
+        .Add => {
+            return lf.uMax <= typeMax -% rf.uMax
+        }
+        .Subtract => {
+            if lf.uMin >= rf.uMax {
+                return true
+            }
+            if lhsLocal != noMirLocal && rhsLocal != noMirLocal {
+                if rf.ltBound == lhsLocal || rf.leBound == lhsLocal {
+                    return true
+                }
+            }
+            return false
+        }
+        .Multiply => {
+            if rf.uMax == 0u64 || lf.uMax == 0u64 {
+                return true
+            }
+            return lf.uMax <= typeMax / rf.uMax
+        }
+        .Divide | .Remainder => {
+            return rf.uMin >= 1u64
+        }
+        _ => return false
+    }
+}
+
+fun signedMulFits(a: I64, b: I64, tMin: I64, tMax: I64) -> Bool {
+    if a == 0 || b == 0 {
+        return true
+    }
+    if a == i64MinVal || b == i64MinVal {
+        // Only fits if the other operand is 1 (and tMin == i64MinVal).
+        if a == i64MinVal {
+            return b == 1 && tMin == i64MinVal
+        }
+        return a == 1 && tMin == i64MinVal
+    }
+    let absA: U64 = if a < 0 { (0 -% a) as U64 } else { a as U64 }
+    let absB: U64 = if b < 0 { (0 -% b) as U64 } else { b as U64 }
+    let sameSign = (a > 0 && b > 0) || (a < 0 && b < 0)
+    if sameSign {
+        let maxPos: U64 = tMax as U64
+        return absA <= maxPos / absB
+    }
+    let maxNeg: U64 = if tMin == i64MinVal { (i64MaxVal as U64) +% 1u64 } else { (0 -% tMin) as U64 }
+    return absA <= maxNeg / absB
+}
+
+fun canProveSignedSafe(op: HirBinaryOp, lf: LocalFact, rf: LocalFact, tMin: I64, tMax: I64) -> Bool {
+    if !lf.hasIRange || !rf.hasIRange {
+        return false
+    }
+    match op {
+        .Add => {
+            let maxOk = if rf.iMax > 0 { lf.iMax <= tMax -% rf.iMax } else { true }
+            let minOk = if rf.iMin < 0 { lf.iMin >= tMin -% rf.iMin } else { true }
+            // Also verify result doesn't violate narrower tMin/tMax when signs oppose.
+            let loCheck = if rf.iMin >= 0 { lf.iMin >= tMin } else { minOk }
+            let hiCheck = if rf.iMax <= 0 { lf.iMax <= tMax } else { maxOk }
+            return maxOk && minOk && loCheck && hiCheck
+        }
+        .Subtract => {
+            // a - b in [a.min - b.max, a.max - b.min]
+            let maxOk = if rf.iMin < 0 {
+                if rf.iMin == i64MinVal { false } else { lf.iMax <= tMax +% rf.iMin }
+            } else {
+                true
+            }
+            let minOk = if rf.iMax > 0 {
+                lf.iMin >= tMin +% rf.iMax
+            } else {
+                true
+            }
+            return maxOk && minOk
+        }
+        .Multiply => {
+            return signedMulFits(lf.iMin, rf.iMin, tMin, tMax) &&
+                signedMulFits(lf.iMin, rf.iMax, tMin, tMax) &&
+                signedMulFits(lf.iMax, rf.iMin, tMin, tMax) &&
+                signedMulFits(lf.iMax, rf.iMax, tMin, tMax)
+        }
+        _ => return false
+    }
+}
+
+// ============================================================================
+// Branch condition refinement along single-predecessor SwitchInt edges
+// ============================================================================
+
+fun refineUnsignedLt(mut facts: Vec<LocalFact>, lhs: MirLocalId, rhs: MirLocalId, lhsTypeMax: U64, rf: LocalFact, lf: LocalFact) {
+    if lhs != noMirLocal && (lhs as USize) < facts.len() {
+        var f = facts.at(lhs as USize)
+        f.hasURange = true
+        if lhsTypeMax > 0u64 && f.uMax > lhsTypeMax -% 1u64 {
+            f.uMax = lhsTypeMax -% 1u64
+        }
+        if rf.hasURange && rf.uMax > 0u64 && f.uMax > rf.uMax -% 1u64 {
+            f.uMax = rf.uMax -% 1u64
+        }
+        if rhs != noMirLocal {
+            f.ltBound = rhs
+            f.leBound = rhs
+        }
+        let _ = facts.replaceAt(lhs as USize, f)
+    }
+    if rhs != noMirLocal && (rhs as USize) < facts.len() {
+        var f = facts.at(rhs as USize)
+        f.hasURange = true
+        if lf.hasURange && lf.uMin < u64MaxVal && f.uMin < lf.uMin +% 1u64 {
+            f.uMin = lf.uMin +% 1u64
+        } else if f.uMin < 1u64 {
+            f.uMin = 1u64
+        }
+        let _ = facts.replaceAt(rhs as USize, f)
+    }
+}
+
+fun refineUnsignedLe(mut facts: Vec<LocalFact>, lhs: MirLocalId, rhs: MirLocalId, rf: LocalFact, lf: LocalFact) {
+    if lhs != noMirLocal && (lhs as USize) < facts.len() {
+        var f = facts.at(lhs as USize)
+        f.hasURange = true
+        if rf.hasURange && f.uMax > rf.uMax {
+            f.uMax = rf.uMax
+        }
+        if rhs != noMirLocal {
+            f.leBound = rhs
+        }
+        let _ = facts.replaceAt(lhs as USize, f)
+    }
+    if rhs != noMirLocal && (rhs as USize) < facts.len() {
+        var f = facts.at(rhs as USize)
+        f.hasURange = true
+        if lf.hasURange && f.uMin < lf.uMin {
+            f.uMin = lf.uMin
+        }
+        let _ = facts.replaceAt(rhs as USize, f)
+    }
+}
+
+fun refineSignedLt(mut facts: Vec<LocalFact>, lhs: MirLocalId, rhs: MirLocalId, tMin: I64, tMax: I64, rf: LocalFact, lf: LocalFact) {
+    if lhs != noMirLocal && (lhs as USize) < facts.len() {
+        var f = facts.at(lhs as USize)
+        f.hasIRange = true
+        if tMax > i64MinVal && f.iMax > tMax -% 1 {
+            f.iMax = tMax -% 1
+        }
+        if rf.hasIRange && rf.iMax > i64MinVal && f.iMax > rf.iMax -% 1 {
+            f.iMax = rf.iMax -% 1
+        }
+        if rhs != noMirLocal {
+            f.ltBound = rhs
+            f.leBound = rhs
+        }
+        let _ = facts.replaceAt(lhs as USize, f)
+    }
+    if rhs != noMirLocal && (rhs as USize) < facts.len() {
+        var f = facts.at(rhs as USize)
+        f.hasIRange = true
+        if lf.hasIRange && lf.iMin < i64MaxVal && f.iMin < lf.iMin +% 1 {
+            f.iMin = lf.iMin +% 1
+        } else if tMin < i64MaxVal && f.iMin < tMin +% 1 {
+            f.iMin = tMin +% 1
+        }
+        let _ = facts.replaceAt(rhs as USize, f)
+    }
+}
+
+fun refineSignedLe(mut facts: Vec<LocalFact>, lhs: MirLocalId, rhs: MirLocalId, rf: LocalFact, lf: LocalFact) {
+    if lhs != noMirLocal && (lhs as USize) < facts.len() {
+        var f = facts.at(lhs as USize)
+        f.hasIRange = true
+        if rf.hasIRange && f.iMax > rf.iMax {
+            f.iMax = rf.iMax
+        }
+        if rhs != noMirLocal {
+            f.leBound = rhs
+        }
+        let _ = facts.replaceAt(lhs as USize, f)
+    }
+    if rhs != noMirLocal && (rhs as USize) < facts.len() {
+        var f = facts.at(rhs as USize)
+        f.hasIRange = true
+        if lf.hasIRange && f.iMin < lf.iMin {
+            f.iMin = lf.iMin
+        }
+        let _ = facts.replaceAt(rhs as USize, f)
+    }
+}
+
+fun applyComparisonFact(
+    hir: HirModule,
+    fnItem: MirFunction,
+    mut facts: Vec<LocalFact>,
+    op: HirBinaryOp,
+    lhsOp: MirOperand,
+    rhsOp: MirOperand,
+    isTrueEdge: Bool,
+) {
+    // Flip operator when taking the false edge.
+    var effOp = op
+    if !isTrueEdge {
+        match op {
+            .Less => { effOp = .GreaterEqual }
+            .LessEqual => { effOp = .Greater }
+            .Greater => { effOp = .LessEqual }
+            .GreaterEqual => { effOp = .Less }
+            .Equal => { effOp = .NotEqual }
+            .NotEqual => { effOp = .Equal }
+            _ => return
+        }
+    }
+    let lhsLocal = operandLocalIfSimple(lhsOp)
+    let rhsLocal = operandLocalIfSimple(rhsOp)
+    var cmpType = noHirType
+    if lhsLocal != noMirLocal {
+        cmpType = fnItem.local(lhsLocal).typeId()
+    } else if rhsLocal != noMirLocal {
+        cmpType = fnItem.local(rhsLocal).typeId()
+    }
+    let primOpt = primitiveOfType(hir, cmpType)
+    if primOpt.isNone() {
+        return
+    }
+    let prim = primOpt.unwrapOr(.Unit)
+    let lf = operandFact(hir, fnItem, facts, lhsOp, cmpType)
+    let rf = operandFact(hir, fnItem, facts, rhsOp, cmpType)
+
+    // Also refine aliased source locals (e.g. `_t = Copy(i); cond = _t < len`).
+    let lhsAlias = if lhsLocal != noMirLocal && (lhsLocal as USize) < facts.len() {
+        facts.at(lhsLocal as USize).aliasOf
+    } else {
+        noMirLocal
+    }
+    let rhsAlias = if rhsLocal != noMirLocal && (rhsLocal as USize) < facts.len() {
+        facts.at(rhsLocal as USize).aliasOf
+    } else {
+        noMirLocal
+    }
+    let rhsCanonical = if rhsAlias != noMirLocal { rhsAlias } else { rhsLocal }
+    let lhsCanonical = if lhsAlias != noMirLocal { lhsAlias } else { lhsLocal }
+
+    if isUnsignedPrim(prim) {
+        let uMax = unsignedMaxOf(prim)
+        match effOp {
+            .Less => {
+                refineUnsignedLt(mut facts, lhsLocal, rhsCanonical, uMax, rf, lf)
+                if lhsAlias != noMirLocal {
+                    refineUnsignedLt(mut facts, lhsAlias, rhsCanonical, uMax, rf, lf)
+                }
+                if rhsAlias != noMirLocal && rhsAlias != rhsLocal {
+                    refineUnsignedLt(mut facts, noMirLocal, rhsLocal, uMax, rf, lf)
+                }
+            }
+            .LessEqual => {
+                refineUnsignedLe(mut facts, lhsLocal, rhsCanonical, rf, lf)
+                if lhsAlias != noMirLocal {
+                    refineUnsignedLe(mut facts, lhsAlias, rhsCanonical, rf, lf)
+                }
+            }
+            .Greater => {
+                refineUnsignedLt(mut facts, rhsLocal, lhsCanonical, uMax, lf, rf)
+                if rhsAlias != noMirLocal {
+                    refineUnsignedLt(mut facts, rhsAlias, lhsCanonical, uMax, lf, rf)
+                }
+            }
+            .GreaterEqual => {
+                refineUnsignedLe(mut facts, rhsLocal, lhsCanonical, lf, rf)
+                if rhsAlias != noMirLocal {
+                    refineUnsignedLe(mut facts, rhsAlias, lhsCanonical, lf, rf)
+                }
+            }
+            .NotEqual => {
+                if rf.hasURange && rf.uMin == 0u64 && rf.uMax == 0u64 {
+                    if lhsLocal != noMirLocal && (lhsLocal as USize) < facts.len() {
+                        var f = facts.at(lhsLocal as USize)
+                        if f.uMin < 1u64 { f.uMin = 1u64 }
+                        let _ = facts.replaceAt(lhsLocal as USize, f)
+                    }
+                    if lhsAlias != noMirLocal && (lhsAlias as USize) < facts.len() {
+                        var f = facts.at(lhsAlias as USize)
+                        if f.uMin < 1u64 { f.uMin = 1u64 }
+                        let _ = facts.replaceAt(lhsAlias as USize, f)
+                    }
+                }
+                if lf.hasURange && lf.uMin == 0u64 && lf.uMax == 0u64 {
+                    if rhsLocal != noMirLocal && (rhsLocal as USize) < facts.len() {
+                        var f = facts.at(rhsLocal as USize)
+                        if f.uMin < 1u64 { f.uMin = 1u64 }
+                        let _ = facts.replaceAt(rhsLocal as USize, f)
+                    }
+                    if rhsAlias != noMirLocal && (rhsAlias as USize) < facts.len() {
+                        var f = facts.at(rhsAlias as USize)
+                        if f.uMin < 1u64 { f.uMin = 1u64 }
+                        let _ = facts.replaceAt(rhsAlias as USize, f)
+                    }
+                }
+            }
+            .Equal => {
+                if rf.hasURange && rf.uMin == rf.uMax {
+                    if lhsLocal != noMirLocal && (lhsLocal as USize) < facts.len() {
+                        var f = facts.at(lhsLocal as USize)
+                        f.hasURange = true
+                        f.uMin = rf.uMin
+                        f.uMax = rf.uMax
+                        let _ = facts.replaceAt(lhsLocal as USize, f)
+                    }
+                    if lhsAlias != noMirLocal && (lhsAlias as USize) < facts.len() {
+                        var f = facts.at(lhsAlias as USize)
+                        f.hasURange = true
+                        f.uMin = rf.uMin
+                        f.uMax = rf.uMax
+                        let _ = facts.replaceAt(lhsAlias as USize, f)
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if isSignedPrim(prim) {
+        let tMin = signedMinOf(prim)
+        let tMax = signedMaxOf(prim)
+        match effOp {
+            .Less => {
+                refineSignedLt(mut facts, lhsLocal, rhsCanonical, tMin, tMax, rf, lf)
+                if lhsAlias != noMirLocal {
+                    refineSignedLt(mut facts, lhsAlias, rhsCanonical, tMin, tMax, rf, lf)
+                }
+            }
+            .LessEqual => {
+                refineSignedLe(mut facts, lhsLocal, rhsCanonical, rf, lf)
+                if lhsAlias != noMirLocal {
+                    refineSignedLe(mut facts, lhsAlias, rhsCanonical, rf, lf)
+                }
+            }
+            .Greater => {
+                refineSignedLt(mut facts, rhsLocal, lhsCanonical, tMin, tMax, lf, rf)
+                if rhsAlias != noMirLocal {
+                    refineSignedLt(mut facts, rhsAlias, lhsCanonical, tMin, tMax, lf, rf)
+                }
+            }
+            .GreaterEqual => {
+                refineSignedLe(mut facts, rhsLocal, lhsCanonical, lf, rf)
+                if rhsAlias != noMirLocal {
+                    refineSignedLe(mut facts, rhsAlias, lhsCanonical, lf, rf)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fun refineFromPredSwitch(
+    hir: HirModule,
+    fnItem: MirFunction,
+    predIdx: USize,
+    targetBlock: USize,
+    mut facts: Vec<LocalFact>,
+) {
+    let predBlk = fnItem.blocks.at(predIdx)
+    if predBlk.terminator.kind != .SwitchInt {
+        return
+    }
+    let sp = fnItem.switchPayload(predBlk.terminator.payloadId)
+    if sp.targetCount() != 1 {
+        return
+    }
+    let target0 = fnItem.switchTargetAt(sp, 0)
+    if target0.value != 1u64 {
+        return
+    }
+    let trueTarget = target0.target as USize
+    let falseTarget = sp.otherwise as USize
+    if trueTarget == falseTarget {
+        return
+    }
+    var isTrueEdge = false
+    if targetBlock == trueTarget {
+        isTrueEdge = true
+    } else if targetBlock == falseTarget {
+        isTrueEdge = false
+    } else {
+        return
+    }
+    let discOp = fnItem.operandAt(sp.discriminant)
+    let discLocal = operandLocalIfSimple(discOp)
+    if discLocal == noMirLocal {
+        return
+    }
+    // Walk backwards in predBlk to locate the defining comparison of `discLocal`.
+    var si = predBlk.statements.len()
+    while si > 0 {
+        si -= 1
+        let st = predBlk.statements.at(si)
+        if st.kind == .Assign && st.destination.projLen == 0 && st.destination.local == discLocal {
+            if st.rvalueKind == .Binary {
+                let op = st.binaryOp()
+                if op == .Less || op == .LessEqual || op == .Greater || op == .GreaterEqual || op == .Equal || op == .NotEqual {
+                    let bp = fnItem.binaryPayload(st.payloadId)
+                    let lhsOp = fnItem.operandAt(bp.lhs)
+                    let rhsOp = fnItem.operandAt(bp.rhs)
+                    // Ensure neither operand was overwritten after this comparison in predBlk.
+                    let lhsL = operandLocalIfSimple(lhsOp)
+                    let rhsL = operandLocalIfSimple(rhsOp)
+                    var overwritten = false
+                    for k in (si + 1)..predBlk.statements.len() {
+                        let later = predBlk.statements.at(k)
+                        if later.kind == .Assign {
+                            let dl = later.destination.local
+                            if (lhsL != noMirLocal && dl == lhsL) || (rhsL != noMirLocal && dl == rhsL) {
+                                overwritten = true
+                                break
+                            }
+                        }
+                    }
+                    if !overwritten {
+                        applyComparisonFact(hir, fnItem, mut facts, op, lhsOp, rhsOp, isTrueEdge)
+                    }
+                }
+            }
+            return
+        }
+    }
+}
+
+// ============================================================================
+// Bounds check elimination on MirPlace `.Index` projections
+// ============================================================================
+
+fun tryMarkPlaceIndexSafe(
+    hir: HirModule,
+    mut fnItem: MirFunction,
+    facts: Vec<LocalFact>,
+    place: MirPlace,
+) -> Bool {
+    if place.projLen == 0 {
+        return false
+    }
+    let count = place.projLen as USize
+    var curType = fnItem.local(place.local).typeId()
+    var changed = false
+    for i in 0..count {
+        let proj = fnItem.projectionAt(place, i)
+        if proj.kind == .Index && proj.constOffset == 0u64 {
+            let idxLocal = proj.indexLocal
+            if idxLocal != noMirLocal && (idxLocal as USize) < facts.len() {
+                let idxFact = facts.at(idxLocal as USize)
+                let idxType = fnItem.local(idxLocal).typeId()
+                let idxPrimOpt = primitiveOfType(hir, idxType)
+                if idxPrimOpt is Some(idxPrim) {
+                    var safe = false
+                    // Case 1: Fixed-size Array with compile-time length.
+                    if fixedArrayLen(hir, curType) is Some(arrLen) {
+                        if arrLen > 0u64 {
+                            if isUnsignedPrim(idxPrim) && idxFact.hasURange && idxFact.uMax < arrLen {
+                                safe = true
+                            } else if isSignedPrim(idxPrim) && idxFact.hasIRange &&
+                                idxFact.iMin >= 0 && (idxFact.iMax as U64) < arrLen {
+                                safe = true
+                            }
+                        }
+                    }
+                    // Case 2: Slice/MutSlice/Text/Vec/Buffer indexed by `idx < lenLocal` where `lenLocal == Len(base)`.
+                    if !safe && i == 0 && isSliceLikeType(hir, curType) {
+                        let boundLocal = idxFact.ltBound
+                        if boundLocal != noMirLocal && (boundLocal as USize) < facts.len() {
+                            if facts.at(boundLocal as USize).lenOf == place.local {
+                                if isUnsignedPrim(idxPrim) {
+                                    safe = true
+                                } else if isSignedPrim(idxPrim) && idxFact.hasIRange && idxFact.iMin >= 0 {
+                                    safe = true
+                                }
+                            }
+                        }
+                    }
+                    if safe {
+                        let pIdx = (place.projStart as USize) + i
+                        fnItem.projections.atMut(pIdx).constOffset = 1u64
+                        changed = true
+                    }
+                }
+            }
+        }
+        if proj.typeId() != noHirType {
+            curType = proj.typeId()
+        }
+    }
+    return changed
+}
+
+fun tryMarkOperandIndexSafe(
+    hir: HirModule,
+    mut fnItem: MirFunction,
+    facts: Vec<LocalFact>,
+    opId: MirOperandId,
+) -> Bool {
+    let op = fnItem.operandAt(opId)
+    if op.kind == .Copy || op.kind == .Move {
+        return tryMarkPlaceIndexSafe(hir, mut fnItem, facts, op.place)
+    }
+    return false
+}
+
+// ============================================================================
+// Pass 1: Dominator-guided range propagation + overflow/bounds check elimination
+// ============================================================================
+
+fun runRangeCheckElimination(hir: HirModule, mut fnItem: MirFunction) -> Bool {
+    let nBlocks = fnItem.blocks.len()
+    let nLocals = fnItem.locals.len()
+    if nBlocks == 0 || nLocals == 0 {
+        return false
+    }
+    let cfg = buildCfgInfo(fnItem)
+    let mutInfo = collectLocalMutInfo(fnItem)
+
+    var exitFacts = Vec::<Vec<LocalFact>>.withCapacity(nBlocks)
+    var visited = Vec::<Bool>.withCapacity(nBlocks)
+    var baseFacts = Vec::<LocalFact>.withCapacity(nLocals)
+    for li in 0..nLocals {
+        baseFacts.push(fullFactForType(hir, fnItem.locals.at(li).typeId()))
+    }
+    for _ in 0..nBlocks {
+        exitFacts.push(Vec::<LocalFact>.withCapacity(0))
+        visited.push(false)
+    }
+
+    var changed = false
+    for b in 0..nBlocks {
+        var facts = Vec::<LocalFact>.withCapacity(nLocals)
+        let predCount = cfg.preds.at(b).len()
+        if b == (fnItem.entryBlock as USize) || predCount == 0 {
+            facts = cloneFacts(baseFacts)
+        } else if predCount == 1 {
+            let p = cfg.preds.at(b).at(0)
+            if visited.at(p) {
+                facts = cloneFacts(exitFacts.at(p))
+                refineFromPredSwitch(hir, fnItem, p, b, mut facts)
+            } else {
+                facts = cloneFacts(baseFacts)
+            }
+        } else {
+            // Multiple predecessors (e.g. loop header or merge block):
+            // Inherit facts from immediate dominator ONLY for locals that are
+            // globally immutable (written at most once and never mutably borrowed).
+            let dom = cfg.idom.at(b)
+            facts = cloneFacts(baseFacts)
+            if dom < nBlocks && visited.at(dom) {
+                let domFacts = exitFacts.at(dom)
+                for li in 0..nLocals {
+                    let lid: MirLocalId = U32.truncate(li as U64)
+                    if isImmutableLocal(mutInfo, lid) {
+                        var df = domFacts.at(li)
+                        if df.lenOf != noMirLocal && !isImmutableLocal(mutInfo, df.lenOf) {
+                            df.lenOf = noMirLocal
+                        }
+                        if df.ltBound != noMirLocal && !isImmutableLocal(mutInfo, df.ltBound) {
+                            df.ltBound = noMirLocal
+                        }
+                        if df.leBound != noMirLocal && !isImmutableLocal(mutInfo, df.leBound) {
+                            df.leBound = noMirLocal
+                        }
+                        if df.aliasOf != noMirLocal && !isImmutableLocal(mutInfo, df.aliasOf) {
+                            df.aliasOf = noMirLocal
+                        }
+                        let _ = facts.replaceAt(li, df)
+                    }
+                }
+            }
+        }
+
+        // Process statements in block `b`.
+        let stmtLen = fnItem.blocks.at(b).statements.len()
+        for si in 0..stmtLen {
+            let st = fnItem.blocks.at(b).statements.at(si)
+            if st.kind == .Assign {
+                // First check any `.Index` projections read in the rvalue or written in destination.
+                if tryMarkPlaceIndexSafe(hir, mut fnItem, facts, st.destination) {
+                    changed = true
+                }
+                match st.rvalueKind {
+                    .Use | .Unary | .Cast | .Len | .Discriminant => {
+                        if tryMarkOperandIndexSafe(hir, mut fnItem, facts, st.payloadId) {
+                            changed = true
+                        }
+                    }
+                    .Binary => {
+                        let bp = fnItem.binaryPayload(st.payloadId)
+                        if tryMarkOperandIndexSafe(hir, mut fnItem, facts, bp.lhs) {
+                            changed = true
+                        }
+                        if tryMarkOperandIndexSafe(hir, mut fnItem, facts, bp.rhs) {
+                            changed = true
+                        }
+                    }
+                    .Borrow | .SingletonView => {
+                        let place = fnItem.placePayload(st.payloadId)
+                        if tryMarkPlaceIndexSafe(hir, mut fnItem, facts, place) {
+                            changed = true
+                        }
+                    }
+                    .Aggregate => {
+                        let ap = fnItem.aggregatePayload(st.payloadId)
+                        for fi in 0..ap.fieldCount() {
+                            let fOp = fnItem.aggregateFieldAt(ap, fi)
+                            if (fOp.kind == .Copy || fOp.kind == .Move) && fOp.place.projLen > 0 {
+                                if tryMarkPlaceIndexSafe(hir, mut fnItem, facts, fOp.place) {
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Compute new fact for destination before invalidating destination.
+                let dstLocal = st.destination.local
+                let dstIsWhole = st.destination.projLen == 0 && (dstLocal as USize) < nLocals
+                let dstType = if dstIsWhole { fnItem.local(dstLocal).typeId() } else { noHirType }
+                var newFact = if dstIsWhole { fullFactForType(hir, dstType) } else { emptyFact() }
+                var hasNewFact = false
+
+                match st.rvalueKind {
+                    .Use => {
+                        let op = fnItem.operandAt(st.payloadId)
+                        if dstIsWhole {
+                            newFact = operandFact(hir, fnItem, facts, op, dstType)
+                            let srcL = operandLocalIfSimple(op)
+                            if srcL != noMirLocal && srcL != dstLocal {
+                                // Preserve root alias when chaining copies (`t2 = Copy(t1)`).
+                                let srcAlias = facts.at(srcL as USize).aliasOf
+                                newFact.aliasOf = if srcAlias != noMirLocal { srcAlias } else { srcL }
+                            }
+                            hasNewFact = true
+                        }
+                    }
+                    .Len => {
+                        let op = fnItem.operandAt(st.payloadId)
+                        let srcL = operandLocalIfSimple(op)
+                        if dstIsWhole && srcL != noMirLocal {
+                            newFact = fullFactForType(hir, dstType)
+                            newFact.lenOf = srcL
+                            hasNewFact = true
+                        }
+                    }
+                    .Cast => {
+                        let op = fnItem.operandAt(st.payloadId)
+                        if dstIsWhole {
+                            let srcLocal = operandLocalIfSimple(op)
+                            var srcType = noHirType
+                            if srcLocal != noMirLocal {
+                                srcType = fnItem.local(srcLocal).typeId()
+                            } else if op.kind == .Constant {
+                                srcType = fnItem.constPool.at(op.constId() as USize).typeId()
+                            }
+                            let sf = operandFact(hir, fnItem, facts, op, srcType)
+                            let srcPrimOpt = primitiveOfType(hir, srcType)
+                            let dstPrimOpt = primitiveOfType(hir, dstType)
+                            if srcPrimOpt is Some(sp) && dstPrimOpt is Some(dp) {
+                                newFact = fullFactForType(hir, dstType)
+                                if isUnsignedPrim(sp) && isUnsignedPrim(dp) && sf.hasURange {
+                                    let dMax = unsignedMaxOf(dp)
+                                    if sf.uMax <= dMax {
+                                        newFact.uMin = sf.uMin
+                                        newFact.uMax = sf.uMax
+                                    }
+                                } else if isUnsignedPrim(sp) && isSignedPrim(dp) && sf.hasURange {
+                                    let dMax = signedMaxOf(dp) as U64
+                                    if sf.uMax <= dMax {
+                                        newFact.iMin = sf.uMin as I64
+                                        newFact.iMax = sf.uMax as I64
+                                    }
+                                } else if isSignedPrim(sp) && isSignedPrim(dp) && sf.hasIRange {
+                                    let dMin = signedMinOf(dp)
+                                    let dMax = signedMaxOf(dp)
+                                    if sf.iMin >= dMin && sf.iMax <= dMax {
+                                        newFact.iMin = sf.iMin
+                                        newFact.iMax = sf.iMax
+                                    }
+                                }
+                                hasNewFact = true
+                            }
+                        }
+                    }
+                    .Binary => {
+                        let op = st.binaryOp()
+                        let bp = fnItem.binaryPayload(st.payloadId)
+                        let lhsOp = fnItem.operandAt(bp.lhs)
+                        let rhsOp = fnItem.operandAt(bp.rhs)
+                        let lhsL = operandLocalIfSimple(lhsOp)
+                        let rhsL = operandLocalIfSimple(rhsOp)
+                        var opType = dstType
+                        if lhsL != noMirLocal {
+                            opType = fnItem.local(lhsL).typeId()
+                        }
+                        let lf = operandFact(hir, fnItem, facts, lhsOp, opType)
+                        let rf = operandFact(hir, fnItem, facts, rhsOp, opType)
+                        if primitiveOfType(hir, opType) is Some(prim) {
+                            if isUnsignedPrim(prim) {
+                                let tMax = unsignedMaxOf(prim)
+                                if !st.isVerifiedUnchecked() &&
+                                    (op == .Add || op == .Subtract || op == .Multiply || op == .Divide || op == .Remainder) {
+                                    if canProveUnsignedSafe(op, lf, rf, tMax, lhsL, rhsL) {
+                                        fnItem.blocks.atMut(b).statements.atMut(si).subOp = st.subOp | 128u8
+                                        changed = true
+                                    }
+                                }
+                                // Propagate result range for unsigned ops.
+                                if dstIsWhole && lf.hasURange && rf.hasURange {
+                                    newFact = fullFactForType(hir, dstType)
+                                    if (op == .Add || op == .AddWrapping) && lf.uMax <= tMax -% rf.uMax {
+                                        newFact.uMin = lf.uMin +% rf.uMin
+                                        newFact.uMax = lf.uMax +% rf.uMax
+                                    } else if (op == .Subtract || op == .SubtractWrapping) && lf.uMin >= rf.uMax {
+                                        newFact.uMin = lf.uMin -% rf.uMax
+                                        newFact.uMax = lf.uMax -% rf.uMin
+                                    } else if op == .BitAnd {
+                                        newFact.uMin = 0u64
+                                        newFact.uMax = if lf.uMax < rf.uMax { lf.uMax } else { rf.uMax }
+                                    } else if op == .ShiftRight && rf.uMin == rf.uMax && rf.uMin < 64u64 {
+                                        newFact.uMin = lf.uMin >> rf.uMin
+                                        newFact.uMax = lf.uMax >> rf.uMin
+                                    } else if op == .Remainder && rf.uMax > 0u64 {
+                                        newFact.uMin = 0u64
+                                        let rLim = rf.uMax -% 1u64
+                                        newFact.uMax = if lf.uMax < rLim { lf.uMax } else { rLim }
+                                    } else if op == .Divide && rf.uMin > 0u64 {
+                                        newFact.uMin = lf.uMin / rf.uMax
+                                        newFact.uMax = lf.uMax / rf.uMin
+                                    }
+                                    hasNewFact = true
+                                }
+                            } else if isSignedPrim(prim) {
+                                let tMin = signedMinOf(prim)
+                                let tMax = signedMaxOf(prim)
+                                if !st.isVerifiedUnchecked() && (op == .Add || op == .Subtract || op == .Multiply) {
+                                    if canProveSignedSafe(op, lf, rf, tMin, tMax) {
+                                        fnItem.blocks.atMut(b).statements.atMut(si).subOp = st.subOp | 128u8
+                                        changed = true
+                                    }
+                                }
+                                if dstIsWhole && lf.hasIRange && rf.hasIRange {
+                                    newFact = fullFactForType(hir, dstType)
+                                    if op == .Add && canProveSignedSafe(.Add, lf, rf, tMin, tMax) {
+                                        newFact.iMin = lf.iMin +% rf.iMin
+                                        newFact.iMax = lf.iMax +% rf.iMax
+                                    } else if op == .Subtract && canProveSignedSafe(.Subtract, lf, rf, tMin, tMax) {
+                                        newFact.iMin = lf.iMin -% rf.iMax
+                                        newFact.iMax = lf.iMax -% rf.iMin
+                                    }
+                                    hasNewFact = true
+                                }
+                            }
+                        }
+                    }
+                    .Borrow | .SingletonView => {
+                        let place = fnItem.placePayload(st.payloadId)
+                        let acc = st.borrowAccess()
+                        if acc == .BorrowMutable || acc == .Write || acc == .ReadWrite {
+                            invalidateLocal(hir, fnItem, mut facts, place.local)
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Invalidate destination local and any dependent symbolic bounds, then install `newFact`.
+                invalidateLocal(hir, fnItem, mut facts, dstLocal)
+                if dstIsWhole && hasNewFact {
+                    let _ = facts.replaceAt(dstLocal as USize, newFact)
+                }
+            } else if st.kind == .Deinit {
+                invalidateLocal(hir, fnItem, mut facts, st.destination.local)
+            }
+        }
+
+        // Terminator effects (e.g. Call writing destination or calling Slice.len).
+        let term = fnItem.blocks.at(b).terminator
+        if term.kind == .Call || term.kind == .IndirectCall || term.kind == .DynamicCall {
+            let cp = fnItem.callPayload(term.payloadId)
+            // Recognize pure `Slice.len(s)` / `Text.len(s)` calls so `i < s.len()` gets symbolic length info!
+            var lenSource = noMirLocal
+            if term.kind == .Call && cp.argCount() == 1 && cp.hasDestination && cp.destination.projLen == 0 {
+                let calleeOp = fnItem.operandAt(cp.callee)
+                if calleeOp.kind == .Function && isPureSliceLenFn(hir, calleeOp.fnId()) {
+                    let arg0 = fnItem.callArgAt(cp, 0)
+                    let argLocal = operandLocalIfSimple(arg0)
+                    if argLocal != noMirLocal && isStrictSliceOrTextType(hir, fnItem.local(argLocal).typeId()) {
+                        lenSource = argLocal
+                    }
+                }
+            }
+            for ai in 0..cp.argCount() {
+                let arg = fnItem.callArgAt(cp, ai)
+                if (arg.kind == .Copy || arg.kind == .Move) &&
+                    (arg.place.access == .BorrowMutable || arg.place.access == .Write || arg.place.access == .ReadWrite) {
+                    invalidateLocal(hir, fnItem, mut facts, arg.place.local)
+                }
+            }
+            if cp.hasDestination {
+                invalidateLocal(hir, fnItem, mut facts, cp.destination.local)
+                if lenSource != noMirLocal && (cp.destination.local as USize) < nLocals {
+                    var lf = fullFactForType(hir, fnItem.local(cp.destination.local).typeId())
+                    lf.lenOf = lenSource
+                    let _ = facts.replaceAt(cp.destination.local as USize, lf)
+                }
+            }
+        } else if term.kind == .AwaitCheck {
+            let ap = fnItem.awaitPayload(term.payloadId)
+            invalidateLocal(hir, fnItem, mut facts, ap.resultPlace.local)
+        }
+
+        let _ = exitFacts.replaceAt(b, move facts)
+        let _ = visited.replaceAt(b, true)
+    }
+    return changed
+}
+
+// ============================================================================
+// Pass 2: Counted Loop Pre-Check Hoisting & Vectorizable Fast Path
+// ============================================================================
+
+copy struct AccCandidate {
+    blockIdx: USize
+    stmtIdx: USize
+    accLocal: MirLocalId
+    accPrim: HirPrimitiveKind
+    termMax: U64
+}
+
+fun isCleanLoopBlock(fnItem: MirFunction, blockIdx: USize) -> Bool {
+    let blk = fnItem.blocks.at(blockIdx)
+    if blk.isCleanup {
+        return false
+    }
+    for si in 0..blk.statements.len() {
+        let k = blk.statements.at(si).kind
+        if k == .Suspend || k == .SetDropFlag {
+            return false
+        }
+    }
+    let tk = blk.terminator.kind
+    if tk == .Drop || tk == .AwaitCheck || tk == .AsyncFinish {
+        return false
+    }
+    if (tk == .Call || tk == .IndirectCall || tk == .DynamicCall) && blk.terminator.hasCleanup {
+        return false
+    }
+    return true
+}
+
+/// Computes the exact upper bound (> 0) of a non-negative integer operand inside a loop block
+/// by checking its defining statement in the same block (widening cast, bitmask, constant).
+fun proveOperandNonNegUpperBound(
+    hir: HirModule,
+    fnItem: MirFunction,
+    blockIdx: USize,
+    beforeStmtIdx: USize,
+    op: MirOperand,
+) -> Option<U64> {
+    if op.kind == .Constant {
+        let cv = fnItem.constPool.at(op.constId() as USize)
+        if cv.kind == .UInt && cv.uintValue > 0u64 {
+            return Some(cv.uintValue)
+        }
+        if cv.kind == .Int && cv.intValue > 0 {
+            return Some(cv.intValue as U64)
+        }
+        return None
+    }
+    let local = operandLocalIfSimple(op)
+    if local == noMirLocal {
+        return None
+    }
+    let localTy = fnItem.local(local).typeId()
+    if primitiveOfType(hir, localTy) is Some(p) {
+        if p == .U8 { return Some(255u64) }
+        if p == .U16 { return Some(65535u64) }
+        if p == .U32 { return Some(4294967295u64) }
+    }
+    // Look backwards in the same block for the defining statement of `local`.
+    let blk = fnItem.blocks.at(blockIdx)
+    var si = beforeStmtIdx
+    while si > 0 {
+        si -= 1
+        let st = blk.statements.at(si)
+        if st.kind == .Assign && st.destination.projLen == 0 && st.destination.local == local {
+            if st.rvalueKind == .Cast {
+                let innerOp = fnItem.operandAt(st.payloadId)
+                let innerL = operandLocalIfSimple(innerOp)
+                if innerL != noMirLocal {
+                    if primitiveOfType(hir, fnItem.local(innerL).typeId()) is Some(sp) {
+                        if sp == .U8 { return Some(255u64) }
+                        if sp == .U16 { return Some(65535u64) }
+                        if sp == .U32 { return Some(4294967295u64) }
+                    }
+                }
+                return None
+            }
+            if st.rvalueKind == .Use {
+                let innerOp = fnItem.operandAt(st.payloadId)
+                return proveOperandNonNegUpperBound(hir, fnItem, blockIdx, si, innerOp)
+            }
+            if st.rvalueKind == .Binary && st.binaryOp() == .BitAnd {
+                let bp = fnItem.binaryPayload(st.payloadId)
+                let lo = fnItem.operandAt(bp.lhs)
+                let ro = fnItem.operandAt(bp.rhs)
+                if ro.kind == .Constant {
+                    let cv = fnItem.constPool.at(ro.constId() as USize)
+                    if cv.kind == .UInt && cv.uintValue > 0u64 { return Some(cv.uintValue) }
+                    if cv.kind == .Int && cv.intValue > 0 { return Some(cv.intValue as U64) }
+                }
+                if lo.kind == .Constant {
+                    let cv = fnItem.constPool.at(lo.constId() as USize)
+                    if cv.kind == .UInt && cv.uintValue > 0u64 { return Some(cv.uintValue) }
+                    if cv.kind == .Int && cv.intValue > 0 { return Some(cv.intValue as U64) }
+                }
+            }
+            return None
+        }
+    }
+    return None
+}
+
+/// Checks if `op` in `blockIdx` before `beforeStmtIdx` reads `targetLocal` (either directly or
+/// via a single-block temp copy `_t = Copy(targetLocal)`).
+fun operandReadsLocalInBlock(
+    fnItem: MirFunction,
+    blockIdx: USize,
+    beforeStmtIdx: USize,
+    op: MirOperand,
+    targetLocal: MirLocalId,
+) -> Bool {
+    let l = operandLocalIfSimple(op)
+    if l == noMirLocal {
+        return false
+    }
+    if l == targetLocal {
+        return true
+    }
+    let blk = fnItem.blocks.at(blockIdx)
+    var si = beforeStmtIdx
+    while si > 0 {
+        si -= 1
+        let st = blk.statements.at(si)
+        if st.kind == .Assign && st.destination.projLen == 0 && st.destination.local == l {
+            if st.rvalueKind == .Use {
+                return operandLocalIfSimple(fnItem.operandAt(st.payloadId)) == targetLocal
+            }
+            return false
+        }
+    }
+    return false
+}
+
+/// Checks if `op` is the integer constant 1.
+fun operandIsConstOne(fnItem: MirFunction, op: MirOperand) -> Bool {
+    if op.kind != .Constant {
+        return false
+    }
+    let cv = fnItem.constPool.at(op.constId() as USize)
+    if cv.kind == .UInt && cv.uintValue == 1u64 {
+        return true
+    }
+    if cv.kind == .Int && cv.intValue == 1 {
+        return true
+    }
+    return false
+}
+
+/// Checks whether a local `acc` is written at `stmtIdx` (either directly `acc = Add(...)` or
+/// immediately copied via `temp = Add(...); acc = Use(temp)`), returning the target local.
+fun writtenTargetForBinaryStmt(fnItem: MirFunction, blockIdx: USize, stmtIdx: USize) -> MirLocalId {
+    let blk = fnItem.blocks.at(blockIdx)
+    let st = blk.statements.at(stmtIdx)
+    if st.destination.projLen != 0 {
+        return noMirLocal
+    }
+    let dst = st.destination.local
+    if fnItem.local(dst).kind != .Temporary {
+        return dst
+    }
+    // Check if the immediately following statement is `userLocal = Use(dst)`.
+    if stmtIdx + 1 < blk.statements.len() {
+        let nextSt = blk.statements.at(stmtIdx + 1)
+        if nextSt.kind == .Assign && nextSt.rvalueKind == .Use && nextSt.destination.projLen == 0 {
+            if operandLocalIfSimple(fnItem.operandAt(nextSt.payloadId)) == dst {
+                return nextSt.destination.local
+            }
+        }
+    }
+    return dst
+}
+
+fun findLoopBlocks(cfg: CfgInfo, header: USize, latch: USize) -> Vec<USize> {
+    let n = cfg.preds.len()
+    var inLoop = Vec::<Bool>.withCapacity(n)
+    for _ in 0..n {
+        inLoop.push(false)
+    }
+    let _ = inLoop.replaceAt(header, true)
+    var stack = Vec::<USize>.withCapacity(8)
+    if latch != header {
+        let _ = inLoop.replaceAt(latch, true)
+        stack.push(latch)
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop().unwrapOr(0)
+        for pi in 0..cfg.preds.at(cur).len() {
+            let p = cfg.preds.at(cur).at(pi)
+            if !inLoop.at(p) {
+                let _ = inLoop.replaceAt(p, true)
+                stack.push(p)
+            }
+        }
+    }
+    var blocks = Vec::<USize>.withCapacity(8)
+    for b in 0..n {
+        if inLoop.at(b) {
+            blocks.push(b)
+        }
+    }
+    return move blocks
+}
+
+fun blockInList(list: Vec<USize>, b: USize) -> Bool {
+    for i in 0..list.len() {
+        if list.at(i) == b {
+            return true
+        }
+    }
+    return false
+}
+
+fun localWritesInLoop(fnItem: MirFunction, loopBlocks: Vec<USize>, target: MirLocalId) -> USize {
+    var count: USize = 0
+    for bi in 0..loopBlocks.len() {
+        let blk = fnItem.blocks.at(loopBlocks.at(bi))
+        for si in 0..blk.statements.len() {
+            let st = blk.statements.at(si)
+            if st.kind == .Assign {
+                if st.destination.local == target {
+                    count += 1
+                }
+                if st.rvalueKind == .Borrow || st.rvalueKind == .SingletonView {
+                    let place = fnItem.placePayload(st.payloadId)
+                    let acc = st.borrowAccess()
+                    if place.local == target && (acc == .BorrowMutable || acc == .Write || acc == .ReadWrite) {
+                        count += 10
+                    }
+                }
+            }
+        }
+        let term = blk.terminator
+        if term.kind == .Call || term.kind == .IndirectCall || term.kind == .DynamicCall {
+            let cp = fnItem.callPayload(term.payloadId)
+            if cp.hasDestination && cp.destination.local == target {
+                count += 1
+            }
+            for ai in 0..cp.argCount() {
+                let arg = fnItem.callArgAt(cp, ai)
+                if (arg.kind == .Copy || arg.kind == .Move) && arg.place.local == target &&
+                    (arg.place.access == .BorrowMutable || arg.place.access == .Write || arg.place.access == .ReadWrite) {
+                    count += 10
+                }
+            }
+        }
+    }
+    return count
+}
+
+fun cloneBlockRemapped(
+    mut fnItem: MirFunction,
+    srcBlockIdx: USize,
+    origBlocks: Vec<USize>,
+    clonedIds: Vec<MirBlockId>,
+    newId: MirBlockId,
+) -> MirBasicBlock {
+    let src = fnItem.blocks.at(srcBlockIdx)
+    var stmts = Vec::<MirStmt>.withCapacity(src.statements.len())
+    for si in 0..src.statements.len() {
+        stmts.push(src.statements.at(si))
+    }
+    var term = src.terminator
+    // Remap internal block targets to their clones.
+    if term.next != noMirBlock {
+        for i in 0..origBlocks.len() {
+            if origBlocks.at(i) == (term.next as USize) {
+                term.next = clonedIds.at(i)
+                break
+            }
+        }
+    }
+    if term.hasCleanup && term.cleanup != noMirBlock {
+        for i in 0..origBlocks.len() {
+            if origBlocks.at(i) == (term.cleanup as USize) {
+                term.cleanup = clonedIds.at(i)
+                break
+            }
+        }
+    }
+    if term.kind == .SwitchInt {
+        let oldSp = fnItem.switchPayload(term.payloadId)
+        let discOp = fnItem.operandAt(oldSp.discriminant)
+        var newTargets = Vec::<MirSwitchTarget>.withCapacity(oldSp.targetCount())
+        for ti in 0..oldSp.targetCount() {
+            var t = fnItem.switchTargetAt(oldSp, ti)
+            for i in 0..origBlocks.len() {
+                if origBlocks.at(i) == (t.target as USize) {
+                    t.target = clonedIds.at(i)
+                    break
+                }
+            }
+            newTargets.push(t)
+        }
+        var newOtherwise = oldSp.otherwise
+        for i in 0..origBlocks.len() {
+            if origBlocks.at(i) == (newOtherwise as USize) {
+                newOtherwise = clonedIds.at(i)
+                break
+            }
+        }
+        term.payloadId = fnItem.addSwitchPayload(discOp, newTargets, newOtherwise)
+    }
+    return MirBasicBlock {
+        id: newId,
+        spanId: src.spanId,
+        isCleanup: src.isCleanup,
+        statements: move stmts,
+        terminator: term,
+    }
+}
+
+fun redirectTerminatorTarget(mut fnItem: MirFunction, blockIdx: USize, oldTarget: MirBlockId, newTarget: MirBlockId) {
+    let term = fnItem.blocks.at(blockIdx).terminator
+    if term.kind == .Goto {
+        if term.next == oldTarget {
+            fnItem.blocks.atMut(blockIdx).terminator.next = newTarget
+        }
+        return
+    }
+    if term.kind == .Call || term.kind == .IndirectCall || term.kind == .DynamicCall ||
+        term.kind == .Drop || term.kind == .AwaitCheck {
+        if term.next == oldTarget {
+            fnItem.blocks.atMut(blockIdx).terminator.next = newTarget
+        }
+        if term.hasCleanup && term.cleanup == oldTarget {
+            fnItem.blocks.atMut(blockIdx).terminator.cleanup = newTarget
+        }
+        return
+    }
+    if term.kind == .SwitchInt {
+        let sp = fnItem.switchPayload(term.payloadId)
+        for ti in 0..sp.targetCount() {
+            if fnItem.switchTargetAt(sp, ti).target == oldTarget {
+                fnItem.switchTargetMut(sp, ti).target = newTarget
+            }
+        }
+        if sp.otherwise == oldTarget {
+            fnItem.switchPayloadMut(term.payloadId).otherwise = newTarget
+        }
+    }
+}
+
+fun makeU64ConstOp(mut fnItem: MirFunction, span: Span, typeId: HirTypeId, val: U64) -> MirOperand {
+    var cv = emptyHirConstValue()
+    cv.kind = .UInt
+    cv.uintValue = val
+    cv.typeId = typeId
+    return fnItem.constOperand(span, cv)
+}
+
+fun makeI64ConstOp(mut fnItem: MirFunction, span: Span, typeId: HirTypeId, val: I64) -> MirOperand {
+    var cv = emptyHirConstValue()
+    cv.kind = .Int
+    cv.intValue = val
+    cv.typeId = typeId
+    return fnItem.constOperand(span, cv)
+}
+
+fun findBoolTypeId(hir: HirModule) -> HirTypeId {
+    for i in 0..hir.types.len() {
+        let t = hir.typeAt(U32.truncate(i as U64))
+        if t.kind == .Primitive && t.primitive == .Bool {
+            return U32.truncate(i as U64)
+        }
+    }
+    return noHirType
+}
+
+fun findU64TypeId(hir: HirModule, fallback: HirTypeId) -> HirTypeId {
+    for i in 0..hir.types.len() {
+        let t = hir.typeAt(U32.truncate(i as U64))
+        if t.kind == .Primitive && t.primitive == .U64 {
+            return U32.truncate(i as U64)
+        }
+    }
+    return fallback
+}
+
+fun optimizeBoundedAccumulatorLoops(hir: HirModule, mut fnItem: MirFunction) -> Bool {
+    let nBlocks = fnItem.blocks.len()
+    if nBlocks < 2 || nBlocks > 256 {
+        return false
+    }
+    let boolType = findBoolTypeId(hir)
+    if boolType == noHirType {
+        return false
+    }
+    let cfg = buildCfgInfo(fnItem)
+    let mutInfo = collectLocalMutInfo(fnItem)
+    var changed = false
+
+    // Scan for natural loops via back-edges (latch -> header where header dominates latch).
+    // Limit to at most 4 versioned loops per function to prevent code bloat.
+    var versionedCount: USize = 0
+    for header in 0..nBlocks {
+        if versionedCount >= 4 {
+            break
+        }
+        // Identify back-edge predecessors and external entry predecessors of `header`.
+        var latchBlock: USize = nBlocks
+        var backEdgeCount: USize = 0
+        var extPreds = Vec::<USize>.withCapacity(2)
+        for pi in 0..cfg.preds.at(header).len() {
+            let p = cfg.preds.at(header).at(pi)
+            if dominates(cfg.idom, header, p) {
+                latchBlock = p
+                backEdgeCount += 1
+            } else {
+                extPreds.push(p)
+            }
+        }
+        if backEdgeCount != 1 || extPreds.len() != 1 {
+            continue
+        }
+        let preheader = extPreds.at(0)
+        let loopBlocks = findLoopBlocks(cfg, header, latchBlock)
+        if loopBlocks.len() < 2 || loopBlocks.len() > 16 {
+            continue
+        }
+
+        // Verify all loop blocks are clean (no cleanup/drops/async) and single-entry at header.
+        var allClean = true
+        for li in 0..loopBlocks.len() {
+            let lb = loopBlocks.at(li)
+            if !isCleanLoopBlock(fnItem, lb) {
+                allClean = false
+                break
+            }
+            if lb != header {
+                for pi in 0..cfg.preds.at(lb).len() {
+                    if !blockInList(loopBlocks, cfg.preds.at(lb).at(pi)) {
+                        allClean = false
+                        break
+                    }
+                }
+            }
+            if !allClean {
+                break
+            }
+        }
+        if !allClean {
+            continue
+        }
+
+        // Locate the loop condition block: either `header` itself, or `header.next` when
+        // `header` is a single `Slice.len(sliceArg)` call block (common `while i < s.len()`).
+        var condBlock = header
+        var hoistedLenSlice = noMirLocal
+        var headerLenDest = noMirLocal
+        let hTerm = fnItem.blocks.at(header).terminator
+        if hTerm.kind == .Call && hTerm.next != noMirBlock && blockInList(loopBlocks, hTerm.next as USize) {
+            let cp = fnItem.callPayload(hTerm.payloadId)
+            if cp.argCount() == 1 && cp.hasDestination && cp.destination.projLen == 0 {
+                let calleeOp = fnItem.operandAt(cp.callee)
+                if calleeOp.kind == .Function && isPureSliceLenFn(hir, calleeOp.fnId()) {
+                    let argLocal = operandLocalIfSimple(fnItem.callArgAt(cp, 0))
+                    if argLocal != noMirLocal &&
+                        isStrictSliceOrTextType(hir, fnItem.local(argLocal).typeId()) &&
+                        localWritesInLoop(fnItem, loopBlocks, argLocal) == 0 {
+                        hoistedLenSlice = argLocal
+                        headerLenDest = cp.destination.local
+                        condBlock = hTerm.next as USize
+                    }
+                }
+            }
+        }
+
+        // Parse loop condition in `condBlock`: `SwitchInt(cond, 1 -> body, other -> exit)`
+        // where `cond = Less(idx, limit)` with unsigned 64-bit `idx` and loop-invariant `limit`.
+        let cBlk = fnItem.blocks.at(condBlock)
+        if cBlk.terminator.kind != .SwitchInt {
+            continue
+        }
+        let sp = fnItem.switchPayload(cBlk.terminator.payloadId)
+        if sp.targetCount() != 1 || fnItem.switchTargetAt(sp, 0).value != 1u64 {
+            continue
+        }
+        let bodyEntry = fnItem.switchTargetAt(sp, 0).target as USize
+        let exitBlock = sp.otherwise as USize
+        if !blockInList(loopBlocks, bodyEntry) || blockInList(loopBlocks, exitBlock) {
+            continue
+        }
+        let discLocal = operandLocalIfSimple(fnItem.operandAt(sp.discriminant))
+        if discLocal == noMirLocal {
+            continue
+        }
+        var idxLocal = noMirLocal
+        var limitLocal = noMirLocal
+        var cmpFound = false
+        var csi = cBlk.statements.len()
+        while csi > 0 {
+            csi -= 1
+            let st = cBlk.statements.at(csi)
+            if st.kind == .Assign && st.destination.projLen == 0 && st.destination.local == discLocal {
+                if st.rvalueKind == .Binary && st.binaryOp() == .Less {
+                    let bp = fnItem.binaryPayload(st.payloadId)
+                    let lhsOp = fnItem.operandAt(bp.lhs)
+                    let rhsOp = fnItem.operandAt(bp.rhs)
+                    var lhsL = operandLocalIfSimple(lhsOp)
+                    let rhsL = operandLocalIfSimple(rhsOp)
+                    // Unwrap single-block temp copy `_t = Copy(idx)`.
+                    if lhsL != noMirLocal && fnItem.local(lhsL).kind == .Temporary {
+                        var k = csi
+                        while k > 0 {
+                            k -= 1
+                            let ks = cBlk.statements.at(k)
+                            if ks.kind == .Assign && ks.destination.projLen == 0 && ks.destination.local == lhsL {
+                                if ks.rvalueKind == .Use {
+                                    let inner = operandLocalIfSimple(fnItem.operandAt(ks.payloadId))
+                                    if inner != noMirLocal {
+                                        lhsL = inner
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if lhsL != noMirLocal && rhsL != noMirLocal {
+                        idxLocal = lhsL
+                        limitLocal = rhsL
+                        cmpFound = true
+                    }
+                }
+                break
+            }
+        }
+        if !cmpFound {
+            continue
+        }
+
+        // Verify `idxLocal` is USize/U64 and `limitLocal` is loop-invariant (or the hoisted header len).
+        let idxType = fnItem.local(idxLocal).typeId()
+        let idxPrimOpt = primitiveOfType(hir, idxType)
+        if idxPrimOpt.isNone() {
+            continue
+        }
+        let idxPrim = idxPrimOpt.unwrapOr(.Unit)
+        if idxPrim != .USize && idxPrim != .U64 {
+            continue
+        }
+        if mutInfo.mutBorrowed.at(idxLocal as USize) {
+            continue
+        }
+        let limitIsHoisted = hoistedLenSlice != noMirLocal && limitLocal == headerLenDest
+        if !limitIsHoisted && localWritesInLoop(fnItem, loopBlocks, limitLocal) != 0 {
+            continue
+        }
+
+        // Verify `idxLocal` is modified exactly once in the loop, via `idx + 1` (or `idx +% 1`),
+        // and that increment is in the latch (or a loop block executed at most once per iteration).
+        if localWritesInLoop(fnItem, loopBlocks, idxLocal) != 1 {
+            continue
+        }
+        var idxStepBlock: USize = nBlocks
+        var idxStepStmt: USize = 0
+        var idxStepValid = false
+        for li in 0..loopBlocks.len() {
+            let lb = loopBlocks.at(li)
+            let blk = fnItem.blocks.at(lb)
+            for si in 0..blk.statements.len() {
+                let st = blk.statements.at(si)
+                if st.kind == .Assign && st.rvalueKind == .Binary {
+                    let bop = st.binaryOp()
+                    if bop == .Add || bop == .AddWrapping {
+                        let written = writtenTargetForBinaryStmt(fnItem, lb, si)
+                        if written == idxLocal {
+                            let bp = fnItem.binaryPayload(st.payloadId)
+                            let lo = fnItem.operandAt(bp.lhs)
+                            let ro = fnItem.operandAt(bp.rhs)
+                            if (operandReadsLocalInBlock(fnItem, lb, si, lo, idxLocal) && operandIsConstOne(fnItem, ro)) ||
+                                (operandReadsLocalInBlock(fnItem, lb, si, ro, idxLocal) && operandIsConstOne(fnItem, lo)) {
+                                idxStepBlock = lb
+                                idxStepStmt = si
+                                idxStepValid = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !idxStepValid {
+            continue
+        }
+        // Ensure no inner loop back-edge inside `loopBlocks` could execute a candidate more than once per `idx` step.
+        var hasInnerBackEdge = false
+        for li in 0..loopBlocks.len() {
+            let lb = loopBlocks.at(li)
+            var succs = Vec::<USize>.withCapacity(4)
+            pushSuccs(fnItem, lb, mut succs)
+            for si in 0..succs.len() {
+                let s = succs.at(si)
+                if s != header && blockInList(loopBlocks, s) && dominates(cfg.idom, s, lb) {
+                    hasInnerBackEdge = true
+                    break
+                }
+            }
+            if hasInnerBackEdge {
+                break
+            }
+        }
+        if hasInnerBackEdge {
+            continue
+        }
+
+        // Collect all bounded checked accumulator `Add` statements in `loopBlocks`.
+        var candidates = Vec::<AccCandidate>.withCapacity(4)
+        for li in 0..loopBlocks.len() {
+            let lb = loopBlocks.at(li)
+            let blk = fnItem.blocks.at(lb)
+            for si in 0..blk.statements.len() {
+                let st = blk.statements.at(si)
+                if st.kind == .Assign && st.rvalueKind == .Binary &&
+                    st.binaryOp() == .Add && !st.isVerifiedUnchecked() {
+                    let target = writtenTargetForBinaryStmt(fnItem, lb, si)
+                    if target == noMirLocal || target == idxLocal {
+                        continue
+                    }
+                    if mutInfo.mutBorrowed.at(target as USize) {
+                        continue
+                    }
+                    if localWritesInLoop(fnItem, loopBlocks, target) != 1 {
+                        continue
+                    }
+                    let accTy = fnItem.local(target).typeId()
+                    let accPrimOpt = primitiveOfType(hir, accTy)
+                    if accPrimOpt.isNone() {
+                        continue
+                    }
+                    let accPrim = accPrimOpt.unwrapOr(.Unit)
+                    if accPrim != .U64 && accPrim != .USize && accPrim != .U32 &&
+                        accPrim != .I64 && accPrim != .ISize {
+                        continue
+                    }
+                    let bp = fnItem.binaryPayload(st.payloadId)
+                    let lo = fnItem.operandAt(bp.lhs)
+                    let ro = fnItem.operandAt(bp.rhs)
+                    var termMaxOpt: Option<U64> = None
+                    if operandReadsLocalInBlock(fnItem, lb, si, lo, target) {
+                        termMaxOpt = proveOperandNonNegUpperBound(hir, fnItem, lb, si, ro)
+                    } else if operandReadsLocalInBlock(fnItem, lb, si, ro, target) {
+                        termMaxOpt = proveOperandNonNegUpperBound(hir, fnItem, lb, si, lo)
+                    }
+                    if termMaxOpt is Some(tMax) {
+                        if tMax > 0u64 {
+                            candidates.push(AccCandidate {
+                                blockIdx: lb,
+                                stmtIdx: si,
+                                accLocal: target,
+                                accPrim: accPrim,
+                                termMax: tMax,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.len() == 0 {
+            continue
+        }
+
+        // We have a provable counted loop with bounded checked accumulator(s)!
+        // 1. Allocate cloned fast-path blocks.
+        let span = zeroSpan(0)
+        let sid = fnItem.internSpan(span)
+        var clonedIds = Vec::<MirBlockId>.withCapacity(loopBlocks.len())
+        for _ in 0..loopBlocks.len() {
+            let newBid = fnItem.addBlock(span, false)
+            clonedIds.push(newBid)
+        }
+        let fastHeader = clonedIds.at(0)
+        var fastHeaderIdx: USize = 0
+        for li in 0..loopBlocks.len() {
+            if loopBlocks.at(li) == header {
+                fastHeaderIdx = li
+                break
+            }
+        }
+        let actualFastHeader = clonedIds.at(fastHeaderIdx)
+        let _ = fastHeader
+
+        // Populate each cloned block and mark proven checks unchecked in the fast copy.
+        for li in 0..loopBlocks.len() {
+            let srcB = loopBlocks.at(li)
+            let dstBid = clonedIds.at(li)
+            let cloned = cloneBlockRemapped(mut fnItem, srcB, loopBlocks, clonedIds, dstBid)
+            let _ = fnItem.blocks.replaceAt(dstBid as USize, move cloned)
+
+            // Mark `idx + 1` unchecked in the fast path (since `idx < limit <= U64::MAX`).
+            if srcB == idxStepBlock {
+                let oldSub = fnItem.blocks.at(dstBid as USize).statements.at(idxStepStmt).subOp
+                if decodeBinaryOp(oldSub) == .Add {
+                    fnItem.blocks.atMut(dstBid as USize).statements.atMut(idxStepStmt).subOp = oldSub | 128u8
+                }
+            }
+            // Mark every proven bounded accumulator `Add` unchecked in the fast path.
+            for ci in 0..candidates.len() {
+                let c = candidates.at(ci)
+                if srcB == c.blockIdx {
+                    let oldSub = fnItem.blocks.at(dstBid as USize).statements.at(c.stmtIdx).subOp
+                    fnItem.blocks.atMut(dstBid as USize).statements.atMut(c.stmtIdx).subOp = oldSub | 128u8
+                }
+            }
+        }
+
+        // 2. Build the preheader guard block(s) computing:
+        //    - If `hoistedLenSlice != noMirLocal`: `guardLimit = Len(hoistedLenSlice)`
+        //      and inside fastHeader replace the `Slice.len` call with `limitLocal = Use(guardLimit); Goto(fastCond)`.
+        //    - `hasTrips = idx < guardLimit`
+        //    - `trips = guardLimit -% idx` (if `!hasTrips`, `trips = 0` or just jump to origHeader -> immediate exit!)
+        //    - For each candidate: check `trips <= headroom / termMax` (and `acc >= 0` for signed).
+        let u64Type = findU64TypeId(hir, idxType)
+        let guardStart = fnItem.addBlock(span, false)
+
+        // Determine the effective limit local in `guardStart`.
+        var guardLimitLocal = limitLocal
+        if limitIsHoisted {
+            guardLimitLocal = fnItem.addNamedLocal(span, "_opt_len", idxType, .Temporary, .Copy, false)
+            let lenDst = localPlaceId(sid, guardLimitLocal, .Write)
+            let sliceOp = copyOperand(localPlaceId(sid, hoistedLenSlice, .Read))
+            let lenStmt = fnItem.makeAssignOperandRvalueStmt(span, lenDst, .Len, sliceOp, idxType)
+            fnItem.blockMut(guardStart).statements.push(lenStmt)
+
+            // Replace the redundant `Slice.len` call in `actualFastHeader` with `Use(guardLimitLocal)`.
+            let fastHdrTerm = fnItem.block(actualFastHeader).terminator
+            let fastNext = fastHdrTerm.next
+            let copyDst = localPlaceId(sid, headerLenDest, .Write)
+            let copyOp = copyOperand(localPlaceId(sid, guardLimitLocal, .Read))
+            let copyStmt = fnItem.makeAssignUseStmt(span, copyDst, copyOp)
+            fnItem.blockMut(actualFastHeader).statements.push(copyStmt)
+            fnItem.blockMut(actualFastHeader).terminator = gotoTerminatorId(sid, fastNext)
+        }
+
+        // First check `idx < guardLimit`; if false, jump to original header (0 iterations anyway).
+        let nonEmptyCond = fnItem.addNamedLocal(span, "_opt_ne", boolType, .Temporary, .Copy, false)
+        let cmpStmt = fnItem.makeAssignBinaryStmt(
+            span,
+            localPlaceId(sid, nonEmptyCond, .Write),
+            .Less,
+            copyOperand(localPlaceId(sid, idxLocal, .Read)),
+            copyOperand(localPlaceId(sid, guardLimitLocal, .Read)),
+            boolType,
+        )
+        fnItem.blockMut(guardStart).statements.push(cmpStmt)
+
+        let origHeaderBid: MirBlockId = U32.truncate(header as U64)
+        var curGuardBlock = fnItem.addBlock(span, false)
+        let sw0 = fnItem.addSingleSwitchPayload(
+            copyOperand(localPlaceId(sid, nonEmptyCond, .Read)),
+            1u64,
+            curGuardBlock,
+            origHeaderBid,
+        )
+        fnItem.blockMut(guardStart).terminator = MirTerminator {
+            kind: .SwitchInt,
+            builtin: .None,
+            hasCleanup: false,
+            spanId: sid,
+            next: noMirBlock,
+            cleanup: noMirBlock,
+            payloadId: sw0,
+        }
+
+        // Inside `curGuardBlock`: `trips = guardLimit -% idx` (safe since `idx < guardLimit`).
+        let tripsLocal = fnItem.addNamedLocal(span, "_opt_trips", idxType, .Temporary, .Copy, false)
+        let tripsStmt = fnItem.makeAssignBinaryStmt(
+            span,
+            localPlaceId(sid, tripsLocal, .Write),
+            .SubtractWrapping,
+            copyOperand(localPlaceId(sid, guardLimitLocal, .Read)),
+            copyOperand(localPlaceId(sid, idxLocal, .Read)),
+            idxType,
+        )
+        fnItem.blockMut(curGuardBlock).statements.push(tripsStmt)
+
+        // Emit one guard check per candidate accumulator; all must pass to enter `actualFastHeader`.
+        for ci in 0..candidates.len() {
+            let cand = candidates.at(ci)
+            let isLast = ci + 1 == candidates.len()
+            let passTarget = if isLast { actualFastHeader } else { fnItem.addBlock(span, false) }
+            let accTy = fnItem.local(cand.accLocal).typeId()
+
+            if isUnsignedPrim(cand.accPrim) {
+                let typeMax = unsignedMaxOf(cand.accPrim)
+                let headroomLocal = fnItem.addNamedLocal(span, "_opt_hr", accTy, .Temporary, .Copy, false)
+                let maxConstOp = makeU64ConstOp(mut fnItem, span, accTy, typeMax)
+                let hrStmt = fnItem.makeAssignBinaryStmt(
+                    span,
+                    localPlaceId(sid, headroomLocal, .Write),
+                    .SubtractWrapping,
+                    maxConstOp,
+                    copyOperand(localPlaceId(sid, cand.accLocal, .Read)),
+                    accTy,
+                )
+                fnItem.blockMut(curGuardBlock).statements.push(hrStmt)
+
+                let maxTripsLocal = fnItem.addNamedLocal(span, "_opt_mt", accTy, .Temporary, .Copy, false)
+                let divConstOp = makeU64ConstOp(mut fnItem, span, accTy, cand.termMax)
+                let divStmt = fnItem.makeAssignBinaryStmtWithCheckFlag(
+                    span,
+                    localPlaceId(sid, maxTripsLocal, .Write),
+                    .Divide,
+                    copyOperand(localPlaceId(sid, headroomLocal, .Read)),
+                    divConstOp,
+                    accTy,
+                    true,
+                )
+                fnItem.blockMut(curGuardBlock).statements.push(divStmt)
+
+                var maxTripsU64 = maxTripsLocal
+                if cand.accPrim == .U32 {
+                    maxTripsU64 = fnItem.addNamedLocal(span, "_opt_mt64", idxType, .Temporary, .Copy, false)
+                    let castStmt = fnItem.makeAssignOperandRvalueStmt(
+                        span,
+                        localPlaceId(sid, maxTripsU64, .Write),
+                        .Cast,
+                        copyOperand(localPlaceId(sid, maxTripsLocal, .Read)),
+                        idxType,
+                    )
+                    fnItem.blockMut(curGuardBlock).statements.push(castStmt)
+                }
+
+                let okLocal = fnItem.addNamedLocal(span, "_opt_ok", boolType, .Temporary, .Copy, false)
+                let leStmt = fnItem.makeAssignBinaryStmt(
+                    span,
+                    localPlaceId(sid, okLocal, .Write),
+                    .LessEqual,
+                    copyOperand(localPlaceId(sid, tripsLocal, .Read)),
+                    copyOperand(localPlaceId(sid, maxTripsU64, .Read)),
+                    boolType,
+                )
+                fnItem.blockMut(curGuardBlock).statements.push(leStmt)
+
+                let swPid = fnItem.addSingleSwitchPayload(
+                    copyOperand(localPlaceId(sid, okLocal, .Read)),
+                    1u64,
+                    passTarget,
+                    origHeaderBid,
+                )
+                fnItem.blockMut(curGuardBlock).terminator = MirTerminator {
+                    kind: .SwitchInt,
+                    builtin: .None,
+                    hasCleanup: false,
+                    spanId: sid,
+                    next: noMirBlock,
+                    cleanup: noMirBlock,
+                    payloadId: swPid,
+                }
+            } else {
+                // Signed I64 / ISize accumulator with non-negative `term in [0, termMax]`:
+                // First check `acc >= 0`, then `trips <= ((I64::MAX - acc) as U64) / termMax`.
+                let nonNegLocal = fnItem.addNamedLocal(span, "_opt_nn", boolType, .Temporary, .Copy, false)
+                let zeroI64Op = makeI64ConstOp(mut fnItem, span, accTy, 0)
+                let geStmt = fnItem.makeAssignBinaryStmt(
+                    span,
+                    localPlaceId(sid, nonNegLocal, .Write),
+                    .GreaterEqual,
+                    copyOperand(localPlaceId(sid, cand.accLocal, .Read)),
+                    zeroI64Op,
+                    boolType,
+                )
+                fnItem.blockMut(curGuardBlock).statements.push(geStmt)
+
+                let signedHrBlock = fnItem.addBlock(span, false)
+                let swNn = fnItem.addSingleSwitchPayload(
+                    copyOperand(localPlaceId(sid, nonNegLocal, .Read)),
+                    1u64,
+                    signedHrBlock,
+                    origHeaderBid,
+                )
+                fnItem.blockMut(curGuardBlock).terminator = MirTerminator {
+                    kind: .SwitchInt,
+                    builtin: .None,
+                    hasCleanup: false,
+                    spanId: sid,
+                    next: noMirBlock,
+                    cleanup: noMirBlock,
+                    payloadId: swNn,
+                }
+
+                let hrI64 = fnItem.addNamedLocal(span, "_opt_shr", accTy, .Temporary, .Copy, false)
+                let maxI64Op = makeI64ConstOp(mut fnItem, span, accTy, i64MaxVal)
+                let shrStmt = fnItem.makeAssignBinaryStmt(
+                    span,
+                    localPlaceId(sid, hrI64, .Write),
+                    .SubtractWrapping,
+                    maxI64Op,
+                    copyOperand(localPlaceId(sid, cand.accLocal, .Read)),
+                    accTy,
+                )
+                fnItem.blockMut(signedHrBlock).statements.push(shrStmt)
+
+                let hrU64 = fnItem.addNamedLocal(span, "_opt_shru", u64Type, .Temporary, .Copy, false)
+                let castHr = fnItem.makeAssignOperandRvalueStmt(
+                    span,
+                    localPlaceId(sid, hrU64, .Write),
+                    .Cast,
+                    copyOperand(localPlaceId(sid, hrI64, .Read)),
+                    u64Type,
+                )
+                fnItem.blockMut(signedHrBlock).statements.push(castHr)
+
+                let mtU64 = fnItem.addNamedLocal(span, "_opt_smt", u64Type, .Temporary, .Copy, false)
+                let divOp = makeU64ConstOp(mut fnItem, span, u64Type, cand.termMax)
+                let divStmt = fnItem.makeAssignBinaryStmtWithCheckFlag(
+                    span,
+                    localPlaceId(sid, mtU64, .Write),
+                    .Divide,
+                    copyOperand(localPlaceId(sid, hrU64, .Read)),
+                    divOp,
+                    u64Type,
+                    true,
+                )
+                fnItem.blockMut(signedHrBlock).statements.push(divStmt)
+
+                let okLocal = fnItem.addNamedLocal(span, "_opt_sok", boolType, .Temporary, .Copy, false)
+                let leStmt = fnItem.makeAssignBinaryStmt(
+                    span,
+                    localPlaceId(sid, okLocal, .Write),
+                    .LessEqual,
+                    copyOperand(localPlaceId(sid, tripsLocal, .Read)),
+                    copyOperand(localPlaceId(sid, mtU64, .Read)),
+                    boolType,
+                )
+                fnItem.blockMut(signedHrBlock).statements.push(leStmt)
+
+                let swOk = fnItem.addSingleSwitchPayload(
+                    copyOperand(localPlaceId(sid, okLocal, .Read)),
+                    1u64,
+                    passTarget,
+                    origHeaderBid,
+                )
+                fnItem.blockMut(signedHrBlock).terminator = MirTerminator {
+                    kind: .SwitchInt,
+                    builtin: .None,
+                    hasCleanup: false,
+                    spanId: sid,
+                    next: noMirBlock,
+                    cleanup: noMirBlock,
+                    payloadId: swOk,
+                }
+            }
+            curGuardBlock = passTarget
+        }
+
+        // Redirect `preheader -> origHeader` to `preheader -> guardStart`.
+        redirectTerminatorTarget(mut fnItem, preheader, origHeaderBid, guardStart)
+        changed = true
+        versionedCount += 1
+    }
+    return changed
+}
+
+// ============================================================================
+// Entry point called from `zeno.lowerMir.opt`
+// ============================================================================
+
+pub fun optimizeRangesAndLoops(hir: HirModule, mut fnItem: MirFunction) -> Bool {
+    var changed = false
+    if runRangeCheckElimination(hir, mut fnItem) {
+        changed = true
+    }
+    if optimizeBoundedAccumulatorLoops(hir, mut fnItem) {
+        changed = true
+    }
+    return changed
+}
+
+// ============================================================================
+// Unit examples
+// ============================================================================
+
+example rangeOptEliminatesProvenChecksAndKeepsUnproven {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let u8Ty = hir.addType(makePrimitiveHirType(0, span, .U8, true, .None))
+    let u64Ty = hir.addType(makePrimitiveHirType(1, span, .U64, true, .None))
+    let boolTy = hir.addType(makePrimitiveHirType(2, span, .Bool, true, .None))
+
+    var fnItem = MirFunction.new(noHirFn, span, "rangeTest", "demo.rangeTest")
+    let retL = fnItem.addNamedLocal(span, "_0", u64Ty, .Return, .Copy, true)
+    let pByte = fnItem.addNamedLocal(span, "b", u8Ty, .Parameter, .Copy, false)
+    let pUnknown = fnItem.addNamedLocal(span, "u", u64Ty, .Parameter, .Copy, false)
+    let tCast = fnItem.addNamedLocal(span, "_t1", u64Ty, .Temporary, .Copy, false)
+    let tSafeAdd = fnItem.addNamedLocal(span, "_t2", u64Ty, .Temporary, .Copy, false)
+    let tUnsafeAdd = fnItem.addNamedLocal(span, "_t3", u64Ty, .Temporary, .Copy, false)
+    let _ = boolTy
+
+    let bb0 = fnItem.addBlock(span, false)
+    let sid = fnItem.internSpan(span)
+
+    // tCast = pByte as U64 -> proven [0, 255]
+    let sCast = fnItem.makeAssignOperandRvalueStmt(
+        span,
+        localPlaceId(sid, tCast, .Write),
+        .Cast,
+        copyOperand(localPlaceId(sid, pByte, .Read)),
+        u64Ty,
+    )
+    // tSafeAdd = tCast + 1 -> provably cannot overflow (max 256 <= U64::MAX)
+    let sSafe = fnItem.makeAssignBinaryStmt(
+        span,
+        localPlaceId(sid, tSafeAdd, .Write),
+        .Add,
+        copyOperand(localPlaceId(sid, tCast, .Read)),
+        makeU64ConstOp(mut fnItem, span, u64Ty, 1u64),
+        u64Ty,
+    )
+    // tUnsafeAdd = pUnknown + tSafeAdd -> unproven, MUST stay checked!
+    let sUnsafe = fnItem.makeAssignBinaryStmt(
+        span,
+        localPlaceId(sid, tUnsafeAdd, .Write),
+        .Add,
+        copyOperand(localPlaceId(sid, pUnknown, .Read)),
+        copyOperand(localPlaceId(sid, tSafeAdd, .Read)),
+        u64Ty,
+    )
+    let sRet = fnItem.makeAssignUseStmt(
+        span,
+        localPlaceId(sid, retL, .Write),
+        copyOperand(localPlaceId(sid, tUnsafeAdd, .Read)),
+    )
+    fnItem.blockMut(bb0).statements.push(sCast)
+    fnItem.blockMut(bb0).statements.push(sSafe)
+    fnItem.blockMut(bb0).statements.push(sUnsafe)
+    fnItem.blockMut(bb0).statements.push(sRet)
+    fnItem.blockMut(bb0).terminator = returnTerminatorId(sid)
+
+    let changed = optimizeRangesAndLoops(hir, mut fnItem)
+    expect changed
+    expect fnItem.block(bb0).statements.at(1).isVerifiedUnchecked()
+    expect !fnItem.block(bb0).statements.at(2).isVerifiedUnchecked()
+}
+
+example rangeOptVersionsCountedBoundedAccumulatorLoop {
+    let span = zeroSpan(0)
+    var hir = HirModule.new("demo", "demo.main", span)
+    let u8Ty = hir.addType(makePrimitiveHirType(0, span, .U8, true, .None))
+    let u64Ty = hir.addType(makePrimitiveHirType(1, span, .U64, true, .None))
+    let boolTy = hir.addType(makePrimitiveHirType(2, span, .Bool, true, .None))
+
+    var fnItem = MirFunction.new(noHirFn, span, "loopAcc", "demo.loopAcc")
+    let retL = fnItem.addNamedLocal(span, "_0", u64Ty, .Return, .Copy, true)
+    let limitL = fnItem.addNamedLocal(span, "n", u64Ty, .Parameter, .Copy, false)
+    let byteL = fnItem.addNamedLocal(span, "b", u8Ty, .Parameter, .Copy, false)
+    let idxL = fnItem.addNamedLocal(span, "i", u64Ty, .User, .Copy, true)
+    let accL = fnItem.addNamedLocal(span, "acc", u64Ty, .User, .Copy, true)
+    let condL = fnItem.addNamedLocal(span, "_c", boolTy, .Temporary, .Copy, false)
+    let castL = fnItem.addNamedLocal(span, "_w", u64Ty, .Temporary, .Copy, false)
+
+    let bb0 = fnItem.addBlock(span, false)
+    let bb1 = fnItem.addBlock(span, false)
+    let bb2 = fnItem.addBlock(span, false)
+    let bb3 = fnItem.addBlock(span, false)
+    let sid = fnItem.internSpan(span)
+
+    fnItem.blockMut(bb0).statements.push(fnItem.makeAssignUseStmt(
+        span, localPlaceId(sid, idxL, .Write), makeU64ConstOp(mut fnItem, span, u64Ty, 0u64),
+    ))
+    fnItem.blockMut(bb0).statements.push(fnItem.makeAssignUseStmt(
+        span, localPlaceId(sid, accL, .Write), makeU64ConstOp(mut fnItem, span, u64Ty, 0u64),
+    ))
+    fnItem.blockMut(bb0).terminator = gotoTerminatorId(sid, bb1)
+
+    fnItem.blockMut(bb1).statements.push(fnItem.makeAssignBinaryStmt(
+        span,
+        localPlaceId(sid, condL, .Write),
+        .Less,
+        copyOperand(localPlaceId(sid, idxL, .Read)),
+        copyOperand(localPlaceId(sid, limitL, .Read)),
+        boolTy,
+    ))
+    let swPid = fnItem.addSingleSwitchPayload(copyOperand(localPlaceId(sid, condL, .Read)), 1u64, bb2, bb3)
+    fnItem.blockMut(bb1).terminator = MirTerminator {
+        kind: .SwitchInt,
+        builtin: .None,
+        hasCleanup: false,
+        spanId: sid,
+        next: noMirBlock,
+        cleanup: noMirBlock,
+        payloadId: swPid,
+    }
+
+    fnItem.blockMut(bb2).statements.push(fnItem.makeAssignOperandRvalueStmt(
+        span, localPlaceId(sid, castL, .Write), .Cast, copyOperand(localPlaceId(sid, byteL, .Read)), u64Ty,
+    ))
+    fnItem.blockMut(bb2).statements.push(fnItem.makeAssignBinaryStmt(
+        span,
+        localPlaceId(sid, accL, .Write),
+        .Add,
+        copyOperand(localPlaceId(sid, accL, .Read)),
+        copyOperand(localPlaceId(sid, castL, .Read)),
+        u64Ty,
+    ))
+    fnItem.blockMut(bb2).statements.push(fnItem.makeAssignBinaryStmt(
+        span,
+        localPlaceId(sid, idxL, .Write),
+        .Add,
+        copyOperand(localPlaceId(sid, idxL, .Read)),
+        makeU64ConstOp(mut fnItem, span, u64Ty, 1u64),
+        u64Ty,
+    ))
+    fnItem.blockMut(bb2).terminator = gotoTerminatorId(sid, bb1)
+
+    fnItem.blockMut(bb3).statements.push(fnItem.makeAssignUseStmt(
+        span, localPlaceId(sid, retL, .Write), copyOperand(localPlaceId(sid, accL, .Read)),
+    ))
+    fnItem.blockMut(bb3).terminator = returnTerminatorId(sid)
+
+    let changed = optimizeRangesAndLoops(hir, mut fnItem)
+    expect changed
+    // Original checked body block keeps checked `acc + castL`; cloned fast-path has unchecked `acc + castL`.
+    expect !fnItem.block(bb2).statements.at(1).isVerifiedUnchecked()
+    expect fnItem.blocks.len() > 4
+    var foundFastUnchecked = false
+    for bi in 4..fnItem.blocks.len() {
+        let blk = fnItem.blocks.at(bi)
+        for si in 0..blk.statements.len() {
+            let st = blk.statements.at(si)
+            if st.kind == .Assign && st.rvalueKind == .Binary && st.binaryOp() == .Add &&
+                st.destination.local == accL && st.isVerifiedUnchecked() {
+                foundFastUnchecked = true
+            }
+        }
+    }
+    expect foundFastUnchecked
+}
