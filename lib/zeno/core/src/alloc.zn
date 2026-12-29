@@ -6,10 +6,10 @@
 
 use core.ffi.CPointer
 use core.format.{Debug, FormatError, FormatSink}
-use core.mem.{alignOf, replace, sizeOf}
+use core.mem.{alignOf, sizeOf}
 use core.raw.{
     atomicCompareExchangeU64, atomicLoadU64, isNull, ptrAdd, ptrAddr, ptrAsConst, ptrCast,
-    ptrCopyNonOverlapping, ptrFromAddr, ptrReadMut, ptrWrite,
+    ptrCopyNonOverlapping, ptrReadMut, ptrWrite,
 }
 
 /// Size and alignment requirements for a memory allocation.
@@ -168,6 +168,61 @@ pub interface Allocator {
     /// Deallocates a block previously returned by [Allocator.allocate] with the same `layout`.
     @May(State) @NoPanic
     fun deallocate(self, move allocation: Allocation, layout: Layout)
+
+    /// Allocates raw storage, returning `(pointer, allocKind)` where `allocKind` is
+    /// `1` (Arena), `2` (Global), or `3` (Pages).
+    @May(Alloc, State)
+    fun allocateRaw(self, layout: Layout) -> Result<(CPointer<U8>, U8), AllocError> {
+        match self.allocate(layout) {
+            Ok(block) => {
+                let (ptr, kind) = (move block).intoRawParts()
+                return Ok((ptr, kind +% 1u8))
+            }
+            Err(error) => return Err(error)
+        }
+    }
+
+    /// Grows or shrinks an existing raw block (or allocates fresh when `oldKind == 0` or `oldLayout.size == 0`).
+    @May(Alloc, State)
+    fun reallocateRaw(
+        self,
+        oldPtr: CPointer<U8>,
+        oldKind: U8,
+        oldLayout: Layout,
+        newLayout: Layout,
+        copyBytes: USize,
+    ) -> Result<(CPointer<U8>, U8), AllocError> {
+        if oldKind == 2u8 && oldLayout.size != 0 && newLayout.size != 0 && sizeOf::<Self>() == 0 {
+            let oldBlock = Allocation.fromRawParts(oldPtr, 1u8, oldLayout)
+            match (move oldBlock).tryReallocateGlobal(newLayout) {
+                Ok(block) => {
+                    let (ptr, kind) = (move block).intoRawParts()
+                    return Ok((ptr, kind +% 1u8))
+                }
+                Err((error, restored)) => {
+                    let (_, _) = (move restored).intoRawParts()
+                    return Err(error)
+                }
+            }
+        }
+        let (replacement, newKind) = self.allocateRaw(newLayout)?
+        if copyBytes > 0 {
+            trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), replacement, copyBytes) }
+        }
+        if oldKind != 0u8 && oldLayout.size > 0 {
+            self.deallocateRaw(oldPtr, oldKind, oldLayout)
+        }
+        return Ok((replacement, newKind))
+    }
+
+    /// Releases a raw block previously returned by [Allocator.allocateRaw] or [Allocator.reallocateRaw].
+    @May(State) @NoPanic
+    fun deallocateRaw(self, ptr: CPointer<U8>, kind: U8, layout: Layout) {
+        if kind != 0u8 {
+            let block = Allocation.fromRawParts(ptr, kind -% 1u8, layout)
+            self.deallocate(move block, layout)
+        }
+    }
 }
 
 /// Process-wide global allocator handle. Satisfies `Copy`, `Send`, `Sync`, and `Escapable`.
@@ -292,6 +347,15 @@ impl Allocator for GlobalAllocator {
     pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError>
         ensures layout.align == 0 ==> result is Err(_)
     {
+        let (pointer, _) = self.allocateRaw(layout)?
+        return Ok(Allocation { pointer: pointer, release: .Global(layout) })
+    }
+
+    @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+
+    @NoPanic
+    pub fun allocateRaw(self, layout: Layout) -> Result<(CPointer<U8>, U8), AllocError> {
         if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
             return Err(.InvalidLayout)
         }
@@ -303,17 +367,64 @@ impl Allocator for GlobalAllocator {
             if isNull::<U8>(pointer) {
                 return Err(.OutOfMemory)
             }
-            return Ok(Allocation { pointer: pointer, release: .Global(layout) })
+            return Ok((pointer, 2u8))
         }
     }
 
     @NoPanic
-    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+    pub fun reallocateRaw(
+        self,
+        oldPtr: CPointer<U8>,
+        oldKind: U8,
+        oldLayout: Layout,
+        newLayout: Layout,
+        copyBytes: USize,
+    ) -> Result<(CPointer<U8>, U8), AllocError> {
+        let _ = copyBytes
+        if oldKind == 0u8 || oldLayout.size == 0 {
+            return self.allocateRaw(newLayout)
+        }
+        if newLayout.align == 0 || (newLayout.align & (newLayout.align -% 1)) != 0 {
+            return Err(.InvalidLayout)
+        }
+        if hostAllocationOverflows(newLayout) {
+            return Err(.TooLarge)
+        }
+        if newLayout.size == 0 {
+            return Err(.InvalidLayout)
+        }
+        trust {
+            let grown: CPointer<U8> = reallocateGlobal(
+                oldPtr, oldLayout.size, oldLayout.align, newLayout.size, newLayout.align,
+            )
+            if isNull::<U8>(grown) {
+                return Err(.OutOfMemory)
+            }
+            return Ok((grown, 2u8))
+        }
+    }
+
+    @NoAlloc @NoPanic
+    pub fun deallocateRaw(self, ptr: CPointer<U8>, kind: U8, layout: Layout) {
+        if kind != 0u8 {
+            trust { deallocateGlobal(ptr, layout.size, layout.align) }
+        }
+    }
 }
+
 impl Allocator for PageAllocator {
     pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError>
         ensures layout.align == 0 ==> result is Err(_)
     {
+        let (pointer, _) = self.allocateRaw(layout)?
+        return Ok(Allocation { pointer: pointer, release: .Pages })
+    }
+
+    @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+
+    @NoPanic
+    pub fun allocateRaw(self, layout: Layout) -> Result<(CPointer<U8>, U8), AllocError> {
         if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
             return Err(.InvalidLayout)
         }
@@ -325,17 +436,51 @@ impl Allocator for PageAllocator {
             if isNull::<U8>(pointer) {
                 return Err(.OutOfMemory)
             }
-            return Ok(Allocation { pointer: pointer, release: .Pages })
+            return Ok((pointer, 3u8))
         }
     }
 
     @NoPanic
-    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+    pub fun reallocateRaw(
+        self,
+        oldPtr: CPointer<U8>,
+        oldKind: U8,
+        oldLayout: Layout,
+        newLayout: Layout,
+        copyBytes: USize,
+    ) -> Result<(CPointer<U8>, U8), AllocError> {
+        let (replacement, newKind) = self.allocateRaw(newLayout)?
+        if copyBytes > 0 {
+            trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), replacement, copyBytes) }
+        }
+        if oldKind != 0u8 && oldLayout.size > 0 {
+            trust { deallocatePages(oldPtr) }
+        }
+        return Ok((replacement, newKind))
+    }
+
+    @NoAlloc @NoPanic
+    pub fun deallocateRaw(self, ptr: CPointer<U8>, kind: U8, layout: Layout) {
+        let _ = layout
+        if kind != 0u8 {
+            trust { deallocatePages(ptr) }
+        }
+    }
 }
+
 impl Allocator for ArenaHandle {
     pub fun allocate(self, layout: Layout) -> Result<Allocation, AllocError>
         ensures layout.align == 0 ==> result is Err(_)
     {
+        let (pointer, _) = self.allocateRaw(layout)?
+        return Ok(Allocation { pointer: pointer, release: .Arena })
+    }
+
+    @NoPanic
+    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
+
+    @NoPanic
+    pub fun allocateRaw(self, layout: Layout) -> Result<(CPointer<U8>, U8), AllocError> {
         if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
             return Err(.InvalidLayout)
         }
@@ -362,7 +507,7 @@ impl Allocator for ArenaHandle {
                 }
                 let (exchanged, observed) = atomicCompareExchangeU64(self.state, cursor, end as U64)
                 if exchanged {
-                    return Ok(Allocation { pointer: ptrAdd::<U8>(data, start), release: .Arena })
+                    return Ok((ptrAdd::<U8>(data, start), 1u8))
                 }
                 cursor = observed
             }
@@ -370,279 +515,27 @@ impl Allocator for ArenaHandle {
     }
 
     @NoPanic
-    pub fun deallocate(self, move allocation: Allocation, layout: Layout) {}
-}
-
-/// Allocates a raw block from [GlobalAllocator] without wrapping an [Allocation] handle.
-@NoPanic
-pub fun globalAllocateRaw(layout: Layout) -> Result<CPointer<U8>, AllocError> {
-    if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
-        return Err(.InvalidLayout)
-    }
-    if hostAllocationOverflows(layout) {
-        return Err(.TooLarge)
-    }
-    trust {
-        let pointer: CPointer<U8> = allocateGlobal(layout.size, layout.align)
-        if isNull::<U8>(pointer) {
-            return Err(.OutOfMemory)
-        }
-        return Ok(pointer)
-    }
-}
-
-/// Resizes or allocates a raw [GlobalAllocator] block. When `oldLayout.size == 0`, allocates fresh.
-@NoPanic
-pub fun globalReallocateRaw(
-    oldPtr: CPointer<U8>,
-    oldLayout: Layout,
-    newLayout: Layout,
-    copyBytes: USize,
-) -> Result<CPointer<U8>, AllocError> {
-    let _ = copyBytes
-    if oldLayout.size == 0 {
-        return globalAllocateRaw(newLayout)
-    }
-    if newLayout.align == 0 || (newLayout.align & (newLayout.align -% 1)) != 0 {
-        return Err(.InvalidLayout)
-    }
-    if hostAllocationOverflows(newLayout) {
-        return Err(.TooLarge)
-    }
-    if newLayout.size == 0 {
-        return Err(.InvalidLayout)
-    }
-    trust {
-        let grown: CPointer<U8> = reallocateGlobal(
-            oldPtr, oldLayout.size, oldLayout.align, newLayout.size, newLayout.align,
-        )
-        if isNull::<U8>(grown) {
-            return Err(.OutOfMemory)
-        }
-        return Ok(grown)
-    }
-}
-
-/// Releases a raw block previously returned by [globalAllocateRaw] or [globalReallocateRaw].
-@NoAlloc @NoPanic
-pub fun globalDeallocateRaw(ptr: CPointer<U8>, layout: Layout) {
-    trust { deallocateGlobal(ptr, layout.size, layout.align) }
-}
-
-/// Allocates a raw block from [PageAllocator] without wrapping an [Allocation] handle.
-@NoPanic
-pub fun pageAllocateRaw(layout: Layout) -> Result<CPointer<U8>, AllocError> {
-    if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
-        return Err(.InvalidLayout)
-    }
-    if hostAllocationOverflows(layout) {
-        return Err(.TooLarge)
-    }
-    trust {
-        let pointer: CPointer<U8> = allocatePages(layout.size, layout.align)
-        if isNull::<U8>(pointer) {
-            return Err(.OutOfMemory)
-        }
-        return Ok(pointer)
-    }
-}
-
-/// Allocates a replacement [PageAllocator] block, copies `copyBytes`, and unmaps `oldPtr` if non-empty.
-@NoPanic
-pub fun pageReallocateRaw(
-    oldPtr: CPointer<U8>,
-    oldLayout: Layout,
-    newLayout: Layout,
-    copyBytes: USize,
-) -> Result<CPointer<U8>, AllocError> {
-    let replacement = pageAllocateRaw(newLayout)?
-    if copyBytes > 0 {
-        trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), replacement, copyBytes) }
-    }
-    if oldLayout.size > 0 {
-        trust { deallocatePages(oldPtr) }
-    }
-    return Ok(replacement)
-}
-
-/// Releases a raw block previously returned by [pageAllocateRaw] or [pageReallocateRaw].
-@NoAlloc @NoPanic
-pub fun pageDeallocateRaw(ptr: CPointer<U8>, layout: Layout) {
-    let _ = layout
-    trust { deallocatePages(ptr) }
-}
-
-/// Allocates a raw block from [ArenaHandle] without wrapping an [Allocation] handle.
-@NoPanic
-pub fun arenaAllocateRaw(arena: ArenaHandle, layout: Layout) -> Result<CPointer<U8>, AllocError> {
-    if layout.align == 0 || (layout.align & (layout.align -% 1)) != 0 {
-        return Err(.InvalidLayout)
-    }
-    let mask = layout.align -% 1
-    if layout.size +% mask < layout.size {
-        return Err(.TooLarge)
-    }
-    var size = layout.size
-    if size == 0 {
-        size = 1
-    }
-    trust {
-        let data = ptrAdd::<U8>(ptrCast::<U64, U8>(arena.state), arenaHeaderSize)
-        let capacity = ptrReadMut::<U64>(ptrAdd::<U64>(arena.state, 1)) as USize
-        var cursor = atomicLoadU64(ptrAsConst::<U64>(arena.state))
-        loop {
-            let offset = cursor as USize
-            let padding = (0 -% (ptrAddr::<U8>(data) +% offset)) & mask
-            let start = offset +% padding
-            let end = start +% size
-            if start < offset || end < start || end > capacity {
-                return Err(.OutOfMemory)
-            }
-            let (exchanged, observed) = atomicCompareExchangeU64(arena.state, cursor, end as U64)
-            if exchanged {
-                return Ok(ptrAdd::<U8>(data, start))
-            }
-            cursor = observed
-        }
-    }
-}
-
-/// Allocates a replacement [ArenaHandle] block and copies `copyBytes`.
-@NoPanic
-pub fun arenaReallocateRaw(
-    arena: ArenaHandle,
-    oldPtr: CPointer<U8>,
-    oldLayout: Layout,
-    newLayout: Layout,
-    copyBytes: USize,
-) -> Result<CPointer<U8>, AllocError> {
-    let _ = oldLayout
-    let replacement = arenaAllocateRaw(arena, newLayout)?
-    if copyBytes > 0 {
-        trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), replacement, copyBytes) }
-    }
-    return Ok(replacement)
-}
-
-/// Allocator-aware storage token for owning containers (`Vec`, `Box`, `VecDeque`).
-///
-/// For built-in allocators ([GlobalAllocator], [PageAllocator], [ArenaHandle]), the compiler
-/// elides the internal token to zero bytes and lowers allocation/reallocation/release directly
-/// via the raw helpers above. Custom allocators retain full `Option<Allocation>` ownership.
-pub struct AllocSlot<A: Allocator> {
-    token: Option<Allocation>
-}
-
-impl<A: Allocator> AllocSlot<A> {
-    /// Creates an empty storage slot without allocating.
-    @NoPanic @Total
-    pub fun empty() -> AllocSlot<A> {
-        let none: Option<Allocation> = None
-        return AllocSlot { token: move none }
-    }
-
-    /// Allocates a raw block matching `layout` and records its release token in `self`.
-    pub fun allocate(mut self, allocator: A, layout: Layout) -> Result<CPointer<U8>, AllocError> {
-        match allocator.allocate(layout) {
-            Err(error) => return Err(error)
-            Ok(block) => {
-                let raw = ptrFromAddr::<U8>(block.address())
-                let next: Option<Allocation> = Some(move block)
-                let _ = replace(mut self.token, move next)
-                return Ok(raw)
-            }
-        }
-    }
-
-    /// Grows or shrinks an existing raw block (or allocates fresh when `oldLayout.size == 0`).
-    pub fun reallocate(
-        mut self,
-        allocator: A,
+    pub fun reallocateRaw(
+        self,
         oldPtr: CPointer<U8>,
+        oldKind: U8,
         oldLayout: Layout,
         newLayout: Layout,
         copyBytes: USize,
-    ) -> Result<CPointer<U8>, AllocError> {
-        if sizeOf::<A>() == 0 && newLayout.size != 0 {
-            let empty: Option<Allocation> = None
-            let previous = replace(mut self.token, move empty)
-            match move previous {
-                Some(oldBlock) => {
-                    if oldBlock.isGlobal() {
-                        match (move oldBlock).tryReallocateGlobal(newLayout) {
-                            Ok(block) => {
-                                let replacement = ptrFromAddr::<U8>(block.address())
-                                let next: Option<Allocation> = Some(move block)
-                                let _ = replace(mut self.token, move next)
-                                return Ok(replacement)
-                            }
-                            Err((error, restored)) => {
-                                let restoredSlot: Option<Allocation> = Some(move restored)
-                                let _ = replace(mut self.token, move restoredSlot)
-                                return Err(error)
-                            }
-                        }
-                    } else {
-                        let restoredSlot: Option<Allocation> = Some(move oldBlock)
-                        let _ = replace(mut self.token, move restoredSlot)
-                    }
-                }
-                None => {}
-            }
+    ) -> Result<(CPointer<U8>, U8), AllocError> {
+        let _ = oldKind
+        let _ = oldLayout
+        let (replacement, newKind) = self.allocateRaw(newLayout)?
+        if copyBytes > 0 {
+            trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), replacement, copyBytes) }
         }
-        match allocator.allocate(newLayout) {
-            Err(error) => return Err(error)
-            Ok(block) => {
-                let replacement = ptrFromAddr::<U8>(block.address())
-                if copyBytes > 0 {
-                    trust { ptrCopyNonOverlapping(ptrAsConst(oldPtr), replacement, copyBytes) }
-                }
-                let next: Option<Allocation> = Some(move block)
-                let old = replace(mut self.token, move next)
-                match move old {
-                    Some(oldBlock) => allocator.deallocate(move oldBlock, oldLayout)
-                    None => {}
-                }
-                return Ok(replacement)
-            }
-        }
+        return Ok((replacement, newKind))
     }
 
-    /// Releases the currently held block via `allocator.deallocate`.
     @NoAlloc @NoPanic
-    pub fun deallocate(mut self, allocator: A, ptr: CPointer<U8>, layout: Layout) {
+    pub fun deallocateRaw(self, ptr: CPointer<U8>, kind: U8, layout: Layout) {
         let _ = ptr
-        let empty: Option<Allocation> = None
-        let old = replace(mut self.token, move empty)
-        match move old {
-            Some(block) => allocator.deallocate(move block, layout)
-            None => {}
-        }
-    }
-
-    /// Transfers raw release-kind ownership out of `self` without freeing storage.
-    /// Returns `0` = no allocation, `1` = Arena, `2` = Global, `3` = Pages.
-    @NoAlloc @NoPanic @Total
-    pub fun intoRawKind(move self, hasAllocation: Bool) -> U8 {
-        let _ = hasAllocation
-        let AllocSlot { token } = move self
-        match move token {
-            Some(block) => {
-                let (_, kind) = (move block).intoRawParts()
-                return kind +% 1u8
-            }
-            None => return 0u8
-        }
-    }
-
-    /// Reconstructs an [AllocSlot] from raw buffer parts without copying or allocating.
-    @Pure @NoAlloc @NoPanic @Total
-    pub fun fromRawKind(ptr: CPointer<U8>, capacity: USize, allocKind: U8) -> AllocSlot<A> {
-        let token: Option<Allocation> = if allocKind == 0u8 {
-            None
-        } else {
-            Some(Allocation.fromRawParts(ptr, allocKind -% 1u8, Layout { size: capacity, align: 1 }))
-        }
-        return AllocSlot { token: move token }
+        let _ = kind
+        let _ = layout
     }
 }

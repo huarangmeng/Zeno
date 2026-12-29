@@ -1,6 +1,6 @@
 //! Growable double-ended queue [VecDeque] with O(1) amortized pushes and pops at both ends.
 
-use core.alloc.{AllocError, AllocSlot, Allocator, GlobalAllocator, Layout}
+use core.alloc.{AllocError, Allocator, GlobalAllocator, Layout}
 use core.ffi.{CConstPointer, CPointer}
 use core.mem.{alignOf, sizeOf}
 use core.panic.oom
@@ -10,14 +10,17 @@ use core.raw.{
 }
 use core.slice.{MutSlice, Slice}
 
+const dequeCapMask: USize = 0x00FFFFFFFFFFFFFF
+
 /// Growable ring-buffer deque.
+/// High 8 bits of `capacityAndKind` store the allocation release kind
+/// (`0` = empty, `1` = Arena, `2` = Global, `3` = Pages); low 56 bits store capacity.
 pub struct VecDeque<T, A: Allocator = GlobalAllocator> {
     data: CPointer<T>,
     head: USize,
     length: USize,
-    capacity: USize,
+    capacityAndKind: USize,
     allocator: A,
-    slot: AllocSlot<A>,
 }
 
 impl<T> VecDeque<T> {
@@ -48,9 +51,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
             data: ptrFromAddr::<T>(alignOf::<T>()),
             head: 0,
             length: 0,
-            capacity: 0,
+            capacityAndKind: 0,
             allocator: move allocator,
-            slot: AllocSlot::<A>.empty(),
         }
     }
 
@@ -76,12 +78,28 @@ impl<T, A: Allocator> VecDeque<T, A> {
         self.releaseStorage()
     }
 
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun cap(self) -> USize {
+        return self.capacityAndKind & dequeCapMask
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun allocKind(self) -> U8 {
+        return U8.truncate((self.capacityAndKind >> 56) as U64)
+    }
+
+    @Inline(always) @NoAlloc @NoPanic @Total
+    fun setCapAndKind(mut self, capacity: USize, kind: U8) {
+        self.capacityAndKind = ((kind as USize) << 56) | (capacity & dequeCapMask)
+    }
+
     @Pure @NoAlloc @NoPanic @Total
     fun physical(self, index: USize) -> USize {
-        if self.capacity == 0 {
+        let cap = self.capacity()
+        if cap == 0 {
             return 0
         }
-        let tail = self.capacity -% self.head
+        let tail = cap -% self.head
         if index < tail {
             return self.head +% index
         }
@@ -91,29 +109,32 @@ impl<T, A: Allocator> VecDeque<T, A> {
     fun releaseStorage(mut self)
         requires self.length == 0
     {
-        if self.capacity > 0 && sizeOf::<T>() > 0 {
-            self.slot.deallocate(self.allocator, ptrCast::<T, U8>(self.data), Layout {
-                size: self.capacity *% sizeOf::<T>(),
+        let cap = self.cap()
+        let kind = self.allocKind()
+        if cap > 0 && sizeOf::<T>() > 0 && kind != 0u8 {
+            self.allocator.deallocateRaw(ptrCast::<T, U8>(self.data), kind, Layout {
+                size: cap *% sizeOf::<T>(),
                 align: alignOf::<T>(),
             })
         }
-        self.capacity = 0
+        self.capacityAndKind = 0
         self.data = ptrFromAddr::<T>(alignOf::<T>())
     }
 
     fun ensureCapacity(mut self, required: USize) {
-        if required <= self.capacity || sizeOf::<T>() == 0 {
-            if sizeOf::<T>() == 0 && self.capacity == 0 && required > 0 {
-                self.capacity = 18446744073709551615
+        let curCap = self.capacity()
+        if required <= curCap || sizeOf::<T>() == 0 {
+            if sizeOf::<T>() == 0 && self.capacityAndKind == 0 && required > 0 {
+                self.capacityAndKind = dequeCapMask
             }
             return
         }
-        var newCapacity = self.capacity
+        var newCapacity = curCap
         if newCapacity == 0 {
             newCapacity = 4
         }
         while newCapacity < required {
-            if newCapacity > (18446744073709551615 / 2) {
+            if newCapacity > (dequeCapMask / 2) {
                 newCapacity = required
                 break
             }
@@ -124,18 +145,18 @@ impl<T, A: Allocator> VecDeque<T, A> {
 
     fun growCapacity(mut self, newCapacity: USize) {
         if sizeOf::<T>() == 0 {
-            self.capacity = 18446744073709551615
+            self.capacityAndKind = dequeCapMask
             return
         }
-        if newCapacity <= self.capacity {
+        let curCap = self.cap()
+        if newCapacity <= curCap {
             return
         }
-        if newCapacity > 18446744073709551615 / sizeOf::<T>() {
+        if newCapacity > dequeCapMask || newCapacity > 18446744073709551615 / sizeOf::<T>() {
             panic("deque storage size overflow")
         }
         let layout = Layout { size: newCapacity *% sizeOf::<T>(), align: alignOf::<T>() }
-        var nextSlot = AllocSlot::<A>.empty()
-        let raw = match nextSlot.allocate(self.allocator, layout) {
+        let (raw, newKind) = match self.allocator.allocateRaw(layout) {
             Ok(allocated) => allocated,
             Err(_) => oom(layout),
         }
@@ -143,7 +164,7 @@ impl<T, A: Allocator> VecDeque<T, A> {
         // Move the two initialized ranges into fresh storage; deallocate the old
         // block without dropping its now-relocated elements.
         if self.length != 0 {
-            let tail = self.capacity - self.head
+            let tail = curCap - self.head
             let first = if self.length < tail { self.length } else { tail }
             trust {
                 ptrCopyNonOverlapping(ptrAsConst(ptrAdd(self.data, self.head)), replacement, first)
@@ -152,15 +173,15 @@ impl<T, A: Allocator> VecDeque<T, A> {
                 }
             }
         }
-        if self.capacity > 0 && sizeOf::<T>() > 0 {
-            self.slot.deallocate(self.allocator, ptrCast::<T, U8>(self.data), Layout {
-                size: self.capacity *% sizeOf::<T>(),
+        let oldKind = self.allocKind()
+        if curCap > 0 && sizeOf::<T>() > 0 && oldKind != 0u8 {
+            self.allocator.deallocateRaw(ptrCast::<T, U8>(self.data), oldKind, Layout {
+                size: curCap *% sizeOf::<T>(),
                 align: alignOf::<T>(),
             })
         }
-        self.slot = move nextSlot
         self.data = replacement
-        self.capacity = newCapacity
+        self.setCapAndKind(newCapacity, newKind)
         self.head = 0
     }
 
@@ -173,7 +194,10 @@ impl<T, A: Allocator> VecDeque<T, A> {
     /// Returns the number of elements the deque can hold without reallocating.
     @Pure @NoAlloc @NoPanic @Total
     pub fun capacity(self) -> USize {
-        return self.capacity
+        if sizeOf::<T>() == 0 && self.capacityAndKind != 0 {
+            return 18446744073709551615
+        }
+        return self.cap()
     }
 
     /// Returns `true` when the deque is empty.
@@ -221,7 +245,7 @@ impl<T, A: Allocator> VecDeque<T, A> {
         var nextHead: USize = 0
         if sizeOf::<T>() != 0 {
             if self.head == 0 {
-                nextHead = self.capacity - 1
+                nextHead = self.cap() - 1
             } else {
                 nextHead = self.head - 1
             }

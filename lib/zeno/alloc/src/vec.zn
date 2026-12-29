@@ -2,7 +2,7 @@
 //!
 //! Accepts an allocator parameter defaulting to [GlobalAllocator].
 
-use core.alloc.{AllocError, AllocSlot, Allocator, GlobalAllocator, Layout}
+use core.alloc.{AllocError, Allocator, GlobalAllocator, Layout}
 use core.ffi.{CConstPointer, CPointer}
 use core.mem.{alignOf, replace, sizeOf}
 use core.panic.oom
@@ -22,34 +22,88 @@ pub struct Vec<T, A: Allocator = GlobalAllocator> {
     storage: VecStorage<A>
 }
 
+const vecCapMask: USize = 0x00FFFFFFFFFFFFFF
+
+// High 8 bits of `capacityAndKind` store a compact release tag:
+//   0 = Global (when cap > 0) or empty (when cap == 0), so default-allocated vectors
+//       keep an untagged capacity word
+//   1 = Arena
+//   2 = Pages
+@Inline(always) @Pure @NoAlloc @NoPanic @Total
+fun packVecCapAndKind(capacity: USize, allocKind: U8) -> USize {
+    let cap = capacity & vecCapMask
+    let tag: USize = if cap == 0 || allocKind == 0u8 || allocKind == 2u8 {
+        0
+    } else if allocKind == 1u8 {
+        1
+    } else {
+        2
+    }
+    return (tag << 56) | cap
+}
+
+@Inline(always) @Pure @NoAlloc @NoPanic @Total
+fun unpackVecAllocKind(capacityAndKind: USize) -> U8 {
+    if (capacityAndKind & vecCapMask) == 0 {
+        return 0u8
+    }
+    let tag = U8.truncate((capacityAndKind >> 56) as U64)
+    if tag == 0u8 {
+        return 2u8
+    }
+    if tag == 1u8 {
+        return 1u8
+    }
+    return 3u8
+}
+
 // Only the byte layout varies by element type. Share the allocation path across all
 // element types that use the same allocator.
 struct VecStorage<A: Allocator> {
-    capacity: USize
+    capacityAndKind: USize
     allocator: A
-    slot: AllocSlot<A>
 }
 
 impl<A: Allocator> VecStorage<A> {
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun cap(self) -> USize {
+        return self.capacityAndKind & vecCapMask
+    }
+
+    @Inline(always) @Pure @NoAlloc @NoPanic @Total
+    fun kind(self) -> U8 {
+        return unpackVecAllocKind(self.capacityAndKind)
+    }
+
+    @Inline(always) @NoAlloc @NoPanic @Total
+    fun setCapAndKind(mut self, capacity: USize, kind: U8) {
+        self.capacityAndKind = packVecCapAndKind(capacity, kind)
+    }
+
     @NoAlloc @NoPanic
     fun dispose(mut self, data: CPointer<U8>, stride: USize, align: USize) {
-        if self.capacity > 0 && stride > 0 {
-            self.slot.deallocate(self.allocator, data, Layout {
-                size: self.capacity *% stride, align: align,
+        let cap = self.cap()
+        let kind = self.kind()
+        if cap > 0 && stride > 0 && kind != 0u8 {
+            self.allocator.deallocateRaw(data, kind, Layout {
+                size: cap *% stride, align: align,
             })
         }
+        self.capacityAndKind = 0
     }
 
     fun resize(
         mut self, data: CPointer<U8>, length: USize, capacity: USize,
         stride: USize, align: USize,
     ) -> Result<CPointer<U8>, (AllocError, Layout)> {
-        let oldLayout = Layout { size: self.capacity *% stride, align: align }
+        let oldCap = self.cap()
+        let oldKind = self.kind()
+        let oldLayout = Layout { size: oldCap *% stride, align: align }
         let newLayout = Layout { size: stride *% capacity, align: align }
-        match self.slot.reallocate(self.allocator, data, oldLayout, newLayout, length *% stride) {
+        match self.allocator.reallocateRaw(data, oldKind, oldLayout, newLayout, length *% stride) {
             Err(error) => return Err((error, newLayout))
-            Ok(replacement) => {
-                self.capacity = capacity
+            Ok((replacement, newKind)) => {
+                self.setCapAndKind(capacity, newKind)
                 return Ok(replacement)
             }
         }
@@ -61,22 +115,26 @@ impl<A: Allocator> VecStorage<A> {
         stride: USize, align: USize,
     ) -> Result<CPointer<U8>, (AllocError, Layout)> {
         if stride == 0 {
-            self.capacity = 0 -% 1
+            self.capacityAndKind = vecCapMask
             return Ok(data)
         }
-        let maximum = (0 -% 1 as USize) / stride
+        var maximum = (0 -% 1 as USize) / stride
+        if maximum > vecCapMask {
+            maximum = vecCapMask
+        }
         if required > maximum {
             return Err((AllocError.TooLarge, Layout { size: 0, align: align }))
         }
+        let curCap = self.cap()
         var capacity = required
-        if self.capacity == 0 && required == 1 {
+        if curCap == 0 && required == 1 {
             if stride <= 8 {
                 capacity = 8
             } else if stride <= 64 {
                 capacity = 4
             }
-        } else if self.capacity <= maximum / 2 {
-            let doubled = self.capacity *% 2
+        } else if curCap <= maximum / 2 {
+            let doubled = curCap *% 2
             if doubled > capacity {
                 capacity = doubled
             }
@@ -168,7 +226,7 @@ impl<T, A: Allocator> Vec<T, A> {
     {
         return Vec {
             data: ptrFromAddr::<T>(alignOf::<T>()), length: 0,
-            storage: VecStorage { capacity: 0, allocator: move allocator, slot: AllocSlot::<A>.empty() },
+            storage: VecStorage { capacityAndKind: 0, allocator: move allocator },
         }
     }
 
@@ -196,7 +254,10 @@ impl<T, A: Allocator> Vec<T, A> {
     /// Returns the number of elements the vector can hold without reallocating.
     @Pure @NoAlloc @NoPanic @Total
     pub fun capacity(self) -> USize {
-        return self.storage.capacity
+        if sizeOf::<T>() == 0 && self.storage.capacityAndKind != 0 {
+            return 0 -% 1
+        }
+        return self.storage.cap()
     }
 
     /// Returns `true` if the vector contains no elements.
@@ -303,7 +364,8 @@ impl<T, A: Allocator> Vec<T, A> {
         ensures true ==> self.len() == old(self.len())
         ensures true ==> self.capacity() >= old(self.len()) + additional
     {
-        if self.storage.capacity >= self.length && additional <= self.storage.capacity - self.length {
+        let cap = self.storage.cap()
+        if cap >= self.length && additional <= cap - self.length {
             return
         }
         self.reserveCold(additional)
@@ -326,7 +388,7 @@ impl<T, A: Allocator> Vec<T, A> {
         if required < self.length {
             return Err((AllocError.TooLarge, Layout { size: 0, align: alignOf::<T>() }))
         }
-        if required <= self.storage.capacity {
+        if required <= self.storage.cap() {
             return Ok(())
         }
         let data = ptrCast::<T, U8>(self.data)
@@ -355,12 +417,11 @@ impl<T, A: Allocator> Vec<T, A> {
 
     pkg fun shrinkToLength(mut self) -> Result<Unit, (AllocError, Layout)> {
         let length = self.length
-        if length == self.storage.capacity || sizeOf::<T>() == 0 {
+        if length == self.storage.cap() || sizeOf::<T>() == 0 {
             return Ok(())
         }
         if length == 0 {
             self.storage.dispose(ptrCast::<T, U8>(self.data), sizeOf::<T>(), alignOf::<T>())
-            self.storage.capacity = 0
             self.data = ptrFromAddr::<T>(alignOf::<T>())
             return Ok(())
         }
@@ -378,7 +439,7 @@ impl<T, A: Allocator> Vec<T, A> {
     pub fun push(mut self, move value: T)
         ensures self.length == old(self.length) + 1
     {
-        if self.length == self.storage.capacity {
+        if self.length == self.storage.cap() {
             self.reserveCold(1)
         }
         trust { ptrWrite(ptrAdd(self.data, self.length), move value) }
@@ -391,7 +452,7 @@ impl<T, A: Allocator> Vec<T, A> {
         ensures result is Ok(value) ==> self.length == old(self.length) + 1
         ensures true ==> self.length >= old(self.length)
     {
-        if self.length == self.storage.capacity {
+        if self.length == self.storage.cap() {
             match self.tryReserve(1) {
                 Err(error) => return Err((error, move value))
                 Ok(_) => {}
@@ -609,8 +670,9 @@ impl<A: Allocator> Vec<U8, A> {
     @NoAlloc @NoPanic
     pkg fun intoRawBufferParts(move self) -> (CPointer<U8>, USize, USize, U8, A) {
         let Vec { data, length, storage } = move self
-        let VecStorage { capacity, allocator, slot } = move storage
-        let allocKind = (move slot).intoRawKind(capacity > 0)
+        let VecStorage { capacityAndKind, allocator } = move storage
+        let capacity = capacityAndKind & vecCapMask
+        let allocKind = unpackVecAllocKind(capacityAndKind)
         return (data, length, capacity, allocKind, move allocator)
     }
 
@@ -623,14 +685,13 @@ impl<A: Allocator> Vec<U8, A> {
         allocKind: U8,
         move allocator: A,
     ) -> Vec<U8, A> {
-        let slot = AllocSlot::<A>.fromRawKind(data, capacity, allocKind)
+        let packed = packVecCapAndKind(capacity, allocKind)
         return Vec {
             data: data,
             length: length,
             storage: VecStorage {
-                capacity: capacity,
+                capacityAndKind: packed,
                 allocator: move allocator,
-                slot: move slot,
             },
         }
     }
