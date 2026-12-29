@@ -14,8 +14,8 @@ use core.raw.{
 
 use runtime.reactor.{
     reactorPoolCreate, reactorPoolCreateInline, reactorPoolDestroy, reactorPoolPollOnceInline,
-    reactorPoolWakeAll, reactorPoolWakeShard, reactorTimerCancel, reactorTimerCreate,
-    reactorTimerPoll, reactorTimerRelease,
+    reactorPoolWakeAll, reactorPoolWakeShard, reactorSetWakeBatchHooks, reactorTimerCancel,
+    reactorTimerCreate, reactorTimerPoll, reactorTimerRelease,
 }
 use runtime.sys.callback.invokeIntCallback
 use runtime.sys.mem.{allocBytes, freeBytes}
@@ -25,6 +25,7 @@ use runtime.sys.sync.{
 }
 use runtime.sys.thread.{
     currentTaskPointer, currentThreadIdentity, detachSelf, setCurrentTaskPointer, spawnUnit,
+    threadOk, tlsCreate, tlsGet, tlsSet,
 }
 
 // Scheduler layout (byte offsets from the scheduler base).
@@ -68,6 +69,7 @@ const nodeContext: ISize = 72
 const nodePoolIndex: ISize = 80
 const nodeSlotToken: ISize = 88
 const nodeWaitHead: ISize = 96
+const nodeHomeWorker: ISize = 104
 const nodeSize: USize = 128
 
 // Wait records are pooled per scheduler. Each blocking waiter owns one record
@@ -116,9 +118,24 @@ const workerParked: ISize = 24
 const workerKind: ISize = 32
 const workerIndex: ISize = 40
 const workerIngress: ISize = 48
+const workerRunning: ISize = 56
 const workerMutex: ISize = 64
 const workerCond: ISize = 128
+// Private worker-local cache line (written/read exclusively by this worker thread).
+const workerThreadId: ISize = 192
+const workerLifo: ISize = 200
+const workerLifoPolls: ISize = 208
 const workerSize: USize = 256
+
+const maxConsecutiveLifo: U64 = 31
+
+// Thread-local wake batching state used by reactor threads during multi-event dispatch.
+// Batch buffer layout (3 U64 words on the reactor thread's stack):
+//   [0] sched pointer (0 until first async enqueue in batch)
+//   [1] bitmask of async worker indices to wake if parked
+//   [2] bitmask of async worker indices that observed a queue backlog
+static wakeBatchKeyState: U64 = 0
+static wakeBatchKeyValue: U64 = 0
 
 // Node slab: chunks of 64 nodes are indexed with an 18-bit slot and guarded
 // by a 46-bit monotonic tag packed into the same atomic word (ABA-safe).
@@ -412,11 +429,12 @@ fun chooseWorker(sched: CPointer<U8>, kind: U64, count: USize) -> CPointer<U8> {
 }
 
 /// Pushes `node` onto the worker's current ingress lane.
+/// Returns `true` when the lane already contained at least one queued node (backlog).
 @NoAlloc @NoPanic
-fun pushWorkerStack(worker: CPointer<U8>, node: CPointer<U8>) {
+fun pushWorkerStack(worker: CPointer<U8>, node: CPointer<U8>) -> Bool {
     let poolIndex = readU64(node, nodePoolIndex)
     if poolIndex == poolIndexNone {
-        return
+        return false
     }
     let indexPlus = poolIndex +% 1
     let headSlot = laneSlot(worker, readAtomicU64(worker, workerIngress))
@@ -428,9 +446,10 @@ fun pushWorkerStack(worker: CPointer<U8>, node: CPointer<U8>) {
         let newWord = (newTag << tokenIndexBits) | indexPlus
         let update = atomicCompareExchangeU64(headSlot, word, newWord)
         if update.0 {
-            return
+            return (word & freeIndexMask) != 0
         }
     }
+    return false
 }
 
 /// Returns the queue head word for `lane` (`0` or `1`).
@@ -507,7 +526,7 @@ fun stealFromPeers(worker: CPointer<U8>) -> CPointer<U8> {
                 if isNull::<U8>(extra) {
                     break
                 }
-                pushWorkerStack(worker, extra)
+                let _ = pushWorkerStack(worker, extra)
                 stolen += 1
             }
             return node
@@ -566,11 +585,104 @@ fun wakeOneIdlePeer(sched: CPointer<U8>, kind: U64) {
     }
 }
 
-/// Enqueues `node` on `worker` and wakes that worker or an idle peer.
+@Cold @Inline(never) @NoPanic
+fun initWakeBatchKey() -> Bool {
+    let statePtr = addressOfMut::<U64>(mut wakeBatchKeyState)
+    while true {
+        let st = atomicLoadU64(ptrAsConst(statePtr))
+        if st == 2u64 {
+            return true
+        }
+        if st == 3u64 {
+            return false
+        }
+        if st == 0u64 {
+            let cas = atomicCompareExchangeU64(statePtr, 0u64, 1u64)
+            if cas.0 {
+                var key: U64 = 0u64
+                if tlsCreate(addressOfMut::<U64>(mut key)) == threadOk {
+                    ptrWrite::<U64>(addressOfMut::<U64>(mut wakeBatchKeyValue), key)
+                    atomicStoreU64(statePtr, 2u64)
+                    return true
+                }
+                atomicStoreU64(statePtr, 3u64)
+                return false
+            }
+        }
+    }
+    return false
+}
+
+@Inline @NoPanic
+fun activeWakeBatchBuffer() -> CPointer<U64> {
+    if atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut wakeBatchKeyState))) != 2u64 {
+        return nullPtr::<U64>()
+    }
+    let key = ptrReadMut::<U64>(addressOfMut::<U64>(mut wakeBatchKeyValue))
+    let raw = tlsGet(key)
+    if isNull::<U8>(raw) {
+        return nullPtr::<U64>()
+    }
+    return ptrCast::<U8, U64>(raw)
+}
+
+/// Begins coalescing cross-thread async worker wakeups on the calling reactor thread.
+/// `batchBuf` must point to 3 zero-initialized `U64` words that live until `taskWakeBatchEnd`.
+fun taskWakeBatchBeginRaw(raw: CPointer<U8>) {
+    if isNull::<U8>(raw) {
+        return
+    }
+    if atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut wakeBatchKeyState))) != 2u64 {
+        if !initWakeBatchKey() {
+            return
+        }
+    }
+    let key = ptrReadMut::<U64>(addressOfMut::<U64>(mut wakeBatchKeyValue))
+    let _ = tlsSet(key, raw)
+}
+
+/// Flushes coalesced async worker wakeups accumulated since `taskWakeBatchBeginRaw`.
+fun taskWakeBatchEndRaw(raw: CPointer<U8>) {
+    if isNull::<U8>(raw) {
+        return
+    }
+    let batchBuf = ptrCast::<U8, U64>(raw)
+    if atomicLoadU64(ptrAsConst(addressOfMut::<U64>(mut wakeBatchKeyState))) == 2u64 {
+        let key = ptrReadMut::<U64>(addressOfMut::<U64>(mut wakeBatchKeyValue))
+        let _ = tlsSet(key, nullPtr::<U8>())
+    }
+    let schedWord = ptrReadMut::<U64>(batchBuf)
+    if schedWord == 0u64 {
+        return
+    }
+    let sched = pointerFromU64(schedWord)
+    let wakeMask = ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrByteAdd(ptrCast::<U64, U8>(batchBuf), 8)))
+    let backlogMask = ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrByteAdd(ptrCast::<U64, U8>(batchBuf), 16)))
+    let count = poolCount(sched, kindAsync)
+    let workers = poolArray(sched, kindAsync)
+    var bits = wakeMask
+    var idx: USize = 0
+    while bits != 0u64 && idx < count {
+        if (bits & 1u64) != 0u64 {
+            let worker = workerAt(workers, idx)
+            if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0u64 {
+                wakeWorkerIfParked(worker)
+            }
+        }
+        bits = bits >> 1u64
+        idx += 1
+    }
+    if backlogMask != 0u64 {
+        wakeOneIdlePeer(sched, kindAsync)
+    }
+}
+
+/// Enqueues `node` on `worker` and wakes that worker or an idle peer when a backlog exists.
 fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
-    pushWorkerStack(worker, node)
+    let hadBacklog = pushWorkerStack(worker, node)
     let sched = workerSched(worker)
-    if readU64(worker, workerKind) == kindAsync && readU64(sched, schedInlineMode) != 0 {
+    let kind = readU64(worker, workerKind)
+    if kind == kindAsync && readU64(sched, schedInlineMode) != 0 {
         if readAtomicU64(sched, schedInlineThreadId) != currentThreadIdentity() {
             let poolWord = readAtomicU64(sched, schedReactorPool)
             if poolWord != 0u64 {
@@ -579,14 +691,36 @@ fun enqueueNodeToWorker(worker: CPointer<U8>, node: CPointer<U8>) {
         }
         return
     }
+    if kind == kindAsync {
+        let batchBuf = activeWakeBatchBuffer()
+        if !isNull::<U64>(batchBuf) {
+            let wIdx = readU64(worker, workerIndex)
+            if wIdx < 64u64 {
+                let batchSched = ptrReadMut::<U64>(batchBuf)
+                let thisSched = pointerToU64(sched)
+                if batchSched == 0u64 || batchSched == thisSched {
+                    ptrWrite::<U64>(batchBuf, thisSched)
+                    let bit = 1u64 << wIdx
+                    let wakeSlot = ptrCast::<U8, U64>(ptrByteAdd(ptrCast::<U64, U8>(batchBuf), 8))
+                    ptrWrite::<U64>(wakeSlot, ptrReadMut::<U64>(wakeSlot) | bit)
+                    if hadBacklog {
+                        let backSlot = ptrCast::<U8, U64>(ptrByteAdd(ptrCast::<U64, U8>(batchBuf), 16))
+                        ptrWrite::<U64>(backSlot, ptrReadMut::<U64>(backSlot) | bit)
+                    }
+                    return
+                }
+            }
+        }
+    }
     if atomicLoadU64(ptrAsConst(slotU64(worker, workerParked))) != 0 {
         wakeWorkerIfParked(worker)
     } else {
-        wakeOneIdlePeer(sched, readU64(worker, workerKind))
+        wakeOneIdlePeer(sched, kind)
     }
 }
 
-/// Chooses a worker for `node` and enqueues it; null schedulers or empty pools are ignored.
+/// Chooses a worker for `node` and enqueues it, preferring worker-local LIFO for same-worker
+/// async wakes and home-worker affinity whenever `home` is idle or all peers are busy.
 fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
     if isNull::<U8>(sched) {
         return
@@ -595,6 +729,65 @@ fun enqueueNode(sched: CPointer<U8>, node: CPointer<U8>) {
     let count = poolCount(sched, kind)
     if count == 0 {
         return
+    }
+    let homeWord = readU64(node, nodeHomeWorker)
+    if kind == kindAsync && readU64(sched, schedInlineMode) == 0 {
+        let curTask = currentTaskPointer()
+        if !isNull::<U8>(curTask) && nodeSched(curTask) == sched {
+            let curWorkerWord = readU64(curTask, nodeHomeWorker)
+            if curWorkerWord != 0u64 {
+                let curWorker = pointerFromU64(curWorkerWord)
+                if readU64(curWorker, workerThreadId) == currentThreadIdentity() &&
+                    (homeWord == 0u64 || homeWord == curWorkerWord) {
+                    let prevLifo = readU64(curWorker, workerLifo)
+                    writeU64(curWorker, workerLifo, pointerToU64(node))
+                    if prevLifo != 0u64 {
+                        // Spill displaced LIFO node to the shared stack and wake an idle peer
+                        // so parallel task fan-outs immediately utilize other workers.
+                        let spilled = pointerFromU64(prevLifo)
+                        let _ = pushWorkerStack(curWorker, spilled)
+                        wakeOneIdlePeer(sched, kindAsync)
+                    }
+                    return
+                }
+            }
+        }
+    }
+    if homeWord != 0u64 {
+        let home = pointerFromU64(homeWord)
+        if workerSched(home) == sched && readU64(home, workerKind) == kind {
+            // Fast path 1: `home` is awake and spinning (not running a task and not parked).
+            // Pushing directly to `home` delivers the task in ~20 ns with zero mutex/condvar
+            // overhead and preserves warm L1/L2 cache state.
+            if atomicLoadU64(ptrAsConst(slotU64(home, workerRunning))) == 0u64 &&
+                atomicLoadU64(ptrAsConst(slotU64(home, workerParked))) == 0u64 {
+                let hadBacklog = pushWorkerStack(home, node)
+                if atomicLoadU64(ptrAsConst(slotU64(home, workerParked))) != 0u64 {
+                    wakeWorkerIfParked(home)
+                } else if hadBacklog {
+                    wakeOneIdlePeer(sched, kind)
+                }
+                return
+            }
+            let homeIdx = readU64(home, workerIndex)
+            let idleSlot = poolIdleSlot(sched, kind)
+            let idleWord = atomicLoadU64(ptrAsConst(idleSlot))
+            // Fast path 2: all workers are busy (no idle peer) or `home` itself is parked/idle.
+            if idleWord == 0u64 {
+                enqueueNodeToWorker(home, node)
+                return
+            }
+            if homeIdx < 64u64 {
+                let homeBit = 1u64 << homeIdx
+                if (idleWord & homeBit) != 0u64 {
+                    let claimed = atomicCompareExchangeU64(idleSlot, idleWord, idleWord & ~homeBit)
+                    if claimed.0 {
+                        enqueueNodeToWorker(home, node)
+                        return
+                    }
+                }
+            }
+        }
     }
     let worker = chooseWorker(sched, kind, count)
     enqueueNodeToWorker(worker, node)
@@ -1220,8 +1413,12 @@ fun finishPending(node: CPointer<U8>) {
     }
 }
 
-/// Runs one invocation of `node`'s callback and updates its state on return.
-fun runNode(node: CPointer<U8>) {
+/// Runs one invocation of `node`'s callback on `worker` (or null for inline/local polls)
+/// and updates its state on return.
+fun runNodeOnWorker(worker: CPointer<U8>, node: CPointer<U8>) {
+    if !isNull::<U8>(worker) && readU64(worker, workerKind) == kindAsync {
+        writeU64(node, nodeHomeWorker, pointerToU64(worker))
+    }
     let stateSlot = slotU64(node, nodeState)
     while true {
         let state = atomicLoadU64(ptrAsConst(stateSlot))
@@ -1246,11 +1443,35 @@ fun runNode(node: CPointer<U8>) {
     }
 }
 
+/// Runs one invocation of `node`'s callback and updates its state on return.
+fun runNode(node: CPointer<U8>) {
+    runNodeOnWorker(nullPtr::<U8>(), node)
+}
+
+/// Pops the worker-private LIFO slot if populated (respecting fairness budget).
+@Inline @NoAlloc @NoPanic
+fun popWorkerLifo(worker: CPointer<U8>, ignoreBudget: Bool) -> CPointer<U8> {
+    let lifoWord = readU64(worker, workerLifo)
+    if lifoWord == 0u64 {
+        return nullPtr::<U8>()
+    }
+    let polls = readU64(worker, workerLifoPolls)
+    if !ignoreBudget && polls >= maxConsecutiveLifo {
+        return nullPtr::<U8>()
+    }
+    writeU64(worker, workerLifo, 0u64)
+    writeU64(worker, workerLifoPolls, polls +% 1u64)
+    return pointerFromU64(lifoWord)
+}
+
 /// Worker thread entry point: pops, steals, spins, parks, and runs tasks until shutdown.
 @Abi(C)
 fun workerMain(workerArg: CPointer<U8>) -> Unit {
     let worker = workerArg
     let _ = detachSelf()
+    writeU64(worker, workerThreadId, currentThreadIdentity())
+    writeU64(worker, workerLifo, 0u64)
+    writeU64(worker, workerLifoPolls, 0u64)
     let sched = workerSched(worker)
     let mutex = condOf(worker, workerMutex)
     let cond = condOf(worker, workerCond)
@@ -1258,9 +1479,23 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
         if atomicLoadU64(ptrAsConst(slotU64(sched, schedShutdown))) != 0 {
             break
         }
-        var node = popOwnWorker(worker)
+        var node = popWorkerLifo(worker, false)
+        if isNull::<U8>(node) {
+            node = popOwnWorker(worker)
+            if !isNull::<U8>(node) {
+                writeU64(worker, workerLifoPolls, 0u64)
+            } else {
+                node = popWorkerLifo(worker, true)
+                if !isNull::<U8>(node) {
+                    writeU64(worker, workerLifoPolls, 0u64)
+                }
+            }
+        }
         if isNull::<U8>(node) {
             node = stealFromPeers(worker)
+            if !isNull::<U8>(node) {
+                writeU64(worker, workerLifoPolls, 0u64)
+            }
         }
         if isNull::<U8>(node) {
             let maxSpins = if readU64(worker, workerKind) == kindAsync {
@@ -1319,7 +1554,9 @@ fun workerMain(workerArg: CPointer<U8>) -> Unit {
             atomicStoreU64(slotU64(worker, workerParked), 0)
             let _ = unlockMutex(mutex)
         }
-        runNode(node)
+        atomicStoreU64(slotU64(worker, workerRunning), 1u64)
+        runNodeOnWorker(worker, node)
+        atomicStoreU64(slotU64(worker, workerRunning), 0u64)
     }
     releaseWorkerRef(sched)
 }
@@ -1586,6 +1823,10 @@ pkg fun ensureSchedulerReactorPool(sched: CPointer<U8>) -> CPointer<U8> {
             (reactorWakeCallback as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
         )
     } else {
+        reactorSetWakeBatchHooks(
+            (taskWakeBatchBeginRaw as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
+            (taskWakeBatchEndRaw as CFunction<fun(CPointer<U8>) -> Unit>) as CPointer<U8>,
+        )
         var cfg = readU64(sched, schedReactorConfig) as USize
         if cfg == 0 {
             cfg = 1
@@ -1719,6 +1960,7 @@ fun createNode(
     writeU64(node, nodeKind, kind)
     writeU64(node, nodeSlotToken, token)
     writeU64(node, nodeWaitHead, 0)
+    writeU64(node, nodeHomeWorker, 0)
     let _ = atomicFetchAddU64(slotU64(sched, schedRefs), 1)
     return node
 }
