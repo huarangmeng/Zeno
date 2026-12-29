@@ -63,6 +63,10 @@ pub struct BufReader<R: Reader> {
     readSize: USize
     pos: USize
     filled: USize
+
+    invariant self.pos <= self.filled
+    invariant self.filled >= 0
+    invariant self.readSize > 0
 }
 
 impl<R: Reader> BufReader<R> {
@@ -70,7 +74,13 @@ impl<R: Reader> BufReader<R> {
     pub fun new(move reader: R) -> BufReader<R>
         ensures true ==> result.buffered() == 0
     {
-        return BufReader.withCapacity(move reader, defaultBufferCapacity)
+        return BufReader {
+            inner: move reader,
+            buf: zeroedReadBuffer(defaultBufferCapacity),
+            readSize: 8192,
+            pos: 0,
+            filled: 0,
+        }
     }
 
     /// Wraps `reader` with a buffer of at least `capacity` bytes.
@@ -97,7 +107,10 @@ impl<R: Reader> BufReader<R> {
     pub fun tryWithCapacity(move reader: R, capacity: USize) -> Result<BufReader<R>, (IoError, R)>
         ensures result is Ok(value) ==> value.buffered() == 0
     {
-        let readSize: USize = if capacity == 0 { 1 } else { capacity }
+        var readSize = capacity
+        if readSize == 0 {
+            readSize = 1
+        }
         var buffer = Buffer.empty()
         match buffer.tryReserve(readSize) {
             Err(error) => return Err((bufferAllocationError(error), move reader))
@@ -172,7 +185,10 @@ impl<R: Reader> BufReader<R> {
         ensures amount >= old(self.buffered()) ==> self.buffered() == 0
         ensures amount < old(self.buffered()) ==> self.buffered() == old(self.buffered()) - amount
     {
-        let available = self.buffered()
+        if self.pos >= self.filled {
+            return
+        }
+        let available = self.filled - self.pos
         if amount >= available {
             self.pos = self.filled
             return
@@ -247,7 +263,11 @@ impl<R: Reader> BufReader<R> {
         // reads too, so bytes beyond the reported progress stay unchanged.
         let batch: USize = 65536
         var tryBatch = refill < batch && total >= batch
-        while written < total {
+        while written < total
+            invariant self.pos <= self.filled
+            invariant self.filled >= 0
+            invariant self.readSize > 0
+        {
             if self.pos >= self.filled {
                 if tryBatch {
                     tryBatch = false
@@ -275,15 +295,22 @@ impl<R: Reader> BufReader<R> {
                 }
             }
             let available = self.filled - self.pos
-            var count = total - written
-            if count > available {
-                count = available
+            let remaining = total - written
+            if remaining <= available {
+                let nextPos = self.pos + remaining
+                if nextPos <= self.filled {
+                    let sourcePtr = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+                    let targetPtr = ptrAdd(mutSliceAsPtr(out), written)
+                    ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, remaining)
+                    self.pos = nextPos
+                    return Ok(())
+                }
             }
             let sourcePtr = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
             let targetPtr = ptrAdd(mutSliceAsPtr(out), written)
-            ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, count)
-            self.pos += count
-            written += count
+            ptrCopyNonOverlapping::<U8>(sourcePtr, targetPtr, available)
+            self.pos = self.filled
+            written += available
         }
         return Ok(())
     }
@@ -300,10 +327,18 @@ impl<R: Reader> BufReader<R> {
     /// On any error, `out` is unchanged. Returns `Ok(false)` at EOF.
     pub fun readLine<A: Allocator>(mut self, mut out: String<A>, maxBytes: USize) -> Result<Bool, IoError> {
         var scanned: USize = 0
-        loop {
-            let available = self.filled - self.pos
+        while true
+            invariant self.pos <= self.filled
+            invariant self.filled >= 0
+            invariant self.readSize > 0
+        {
+            let available = self.buffered()
             let start = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
-            while scanned < available && scanned < maxBytes {
+            while scanned < available && scanned < maxBytes
+                invariant self.pos <= self.filled
+                invariant self.filled >= 0
+                invariant self.readSize > 0
+            {
                 let byte = ptrRead::<U8>(constPtrAdd(start, scanned))
                 scanned += 1
                 if byte == b'\n' {
@@ -320,13 +355,7 @@ impl<R: Reader> BufReader<R> {
             if maxBytes - available < count {
                 count = (maxBytes - available) + 1
             }
-            if self.pos != 0 {
-                if available != 0 {
-                    ptrCopyOverlapping::<U8>(start, mutSliceAsPtr(self.buf.viewMut()), available)
-                }
-                self.pos = 0
-                self.filled = available
-            }
+            self.compactToFront(available)
             // A short read can leave spare storage. Fill it before allocating.
             let room = self.buf.capacity() - available
             if room != 0 && room < count {
@@ -369,30 +398,49 @@ impl<R: Reader> BufReader<R> {
             }
             let target = ptrAdd(mutSliceAsPtr(self.buf.viewMut()), available)
             var slot = mutSliceFromRawParts(target, count)
-            match self.inner.read(slot) {
-                Ok(received) => {
-                    if received > count {
-                        return Err(.Other)
-                    }
-                    if received == 0 {
-                        if available == 0 {
-                            return Ok(false)
-                        }
-                        return self.finishLine(mut out, available)
-                    }
-                    self.filled += received
+            let readRes = self.inner.read(slot)
+            if readRes is Err(.Interrupted) {
+                continue
+            }
+            if readRes is Err(error) {
+                return Err(error)
+            }
+            if readRes is Ok(received) {
+                if received > count {
+                    return Err(.Other)
                 }
-                Err(.Interrupted) => continue
-                Err(error) => return Err(error)
+                if received > 0 {
+                    self.filled += received
+                    continue
+                }
+                if available == 0 {
+                    return Ok(false)
+                }
+                return self.finishLine(mut out, available)
             }
         }
+        return Err(.Other)
+    }
+
+    fun compactToFront(mut self, count: USize) {
+        if self.pos != 0 && count != 0 {
+            let start = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
+            ptrCopyOverlapping::<U8>(start, mutSliceAsPtr(self.buf.viewMut()), count)
+        }
+        self.pos = 0
+        self.filled = count
     }
 
     fun finishLine<A: Allocator>(mut self, mut out: String<A>, count: USize) -> Result<Bool, IoError> {
         let start = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
         let result = appendUtf8(mut out, sliceFromRawParts(start, count))
         if result.isOk() || result is Err(IoError.InvalidUtf8) {
-            self.pos += count
+            let nextPos = self.pos + count
+            if nextPos <= self.filled {
+                self.pos = nextPos
+            } else {
+                self.pos = self.filled
+            }
         }
         return result
     }
@@ -415,7 +463,9 @@ impl<R: Reader> BufReader<R> {
 }
 
 impl<R: Reader> Reader for BufReader<R> {
-    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError>
+        ensures result is Ok(n) ==> n <= buf.len()
+    {
         let outputLength = buf.len()
         if outputLength == 0 {
             return Ok(0)
@@ -558,7 +608,9 @@ impl<W: Writer> BufWriter<W> {
         return Ok(())
     }
 
-    fun writeDirectOnce(mut self, data: Bytes) -> Result<USize, IoError> {
+    fun writeDirectOnce(mut self, data: Bytes) -> Result<USize, IoError>
+        ensures result is Ok(n) ==> n <= data.len()
+    {
         while true {
             match self.inner.write(data) {
                 Ok(count) => {
@@ -645,7 +697,9 @@ impl<W: Writer> BufWriter<W> {
 impl<W: Writer> Writer for BufWriter<W> {
     /// Accepts bytes into the buffer, or reports the progress of one direct write.
     /// If draining the buffer fails, none of this call's input is accepted.
-    fun write(mut self, data: Bytes) -> Result<USize, IoError> {
+    fun write(mut self, data: Bytes) -> Result<USize, IoError>
+        ensures result is Ok(n) ==> n <= data.len()
+    {
         let length = data.len()
         if length == 0 {
             return Ok(0)
@@ -678,6 +732,9 @@ pub struct ByteCursor {
     data: Buffer
     len: USize
     pos: USize
+
+    invariant self.pos <= self.len
+    invariant self.len >= 0
 }
 
 impl ByteCursor {
@@ -701,7 +758,7 @@ impl ByteCursor {
     {
         let length = data.len()
         if length == 0 {
-            return ByteCursor.empty()
+            return ByteCursor { data: Buffer.empty(), len: 0, pos: 0 }
         }
         var buffer = Buffer.withCapacity(length)
         let targetPtr = mutSliceAsPtr(buffer.viewMut())
@@ -825,7 +882,9 @@ impl ByteCursor {
         return Ok(())
     }
 
-    fun writeAtCursor(mut self, data: Bytes) -> Result<USize, IoError> {
+    fun writeAtCursor(mut self, data: Bytes) -> Result<USize, IoError>
+        ensures result is Ok(n) ==> n <= data.len()
+    {
         let length = data.len()
         if length == 0 {
             return Ok(0)
@@ -834,21 +893,30 @@ impl ByteCursor {
             return Err(.InvalidInput)
         }
         let end = self.pos + length
-        var targetLength = self.len
-        if end > targetLength {
-            targetLength = end
+        if end > self.len {
+            let savedPos = self.pos
+            self.ensureCapacity(end)?
+            let targetPtr = ptrAdd(mutSliceAsPtr(self.data.viewMut()), savedPos)
+            ptrCopyOverlapping::<U8>(sliceAsPtr(data), targetPtr, length)
+            self.len = end
+            self.pos = end
+            return Ok(length)
         }
-        self.ensureCapacity(targetLength)?
-        let targetPtr = ptrAdd(mutSliceAsPtr(self.data.viewMut()), self.pos)
+        let savedLen = self.len
+        let savedPos = self.pos
+        self.ensureCapacity(savedLen)?
+        let targetPtr = ptrAdd(mutSliceAsPtr(self.data.viewMut()), savedPos)
         ptrCopyOverlapping::<U8>(sliceAsPtr(data), targetPtr, length)
-        self.len = targetLength
+        self.len = savedLen
         self.pos = end
         return Ok(length)
     }
 }
 
 impl Reader for ByteCursor {
-    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError> {
+    fun read(mut self, mut buf: MutBytes) -> Result<USize, IoError>
+        ensures result is Ok(n) ==> n <= buf.len()
+    {
         let outputLength = buf.len()
         if outputLength == 0 {
             return Ok(0)
@@ -869,7 +937,9 @@ impl Reader for ByteCursor {
 }
 
 impl Writer for ByteCursor {
-    fun write(mut self, data: Bytes) -> Result<USize, IoError> {
+    fun write(mut self, data: Bytes) -> Result<USize, IoError>
+        ensures result is Ok(n) ==> n <= data.len()
+    {
         return self.writeAtCursor(data)
     }
 
@@ -1052,6 +1122,10 @@ pub struct AsyncBufReader<R: AsyncReader> {
     readSize: USize
     pos: USize
     filled: USize
+
+    invariant self.pos <= self.filled
+    invariant self.filled >= 0
+    invariant self.readSize > 0
 }
 
 impl<R: AsyncReader> AsyncBufReader<R> {
@@ -1059,14 +1133,23 @@ impl<R: AsyncReader> AsyncBufReader<R> {
     pub fun new(move reader: R) -> AsyncBufReader<R>
         ensures true ==> result.buffered() == 0
     {
-        return AsyncBufReader.withCapacity(move reader, defaultBufferCapacity)
+        return AsyncBufReader {
+            inner: Some(move reader),
+            buf: zeroedReadBuffer(defaultBufferCapacity),
+            readSize: 8192,
+            pos: 0,
+            filled: 0,
+        }
     }
 
     /// Wraps `reader` with a read-ahead buffer of at least `capacity` bytes.
     pub fun withCapacity(move reader: R, capacity: USize) -> AsyncBufReader<R>
         ensures true ==> result.buffered() == 0
     {
-        let cap: USize = if capacity == 0 { 1 } else { capacity }
+        var cap = capacity
+        if cap == 0 {
+            cap = 1
+        }
         return AsyncBufReader {
             inner: Some(move reader),
             buf: zeroedReadBuffer(cap),
@@ -1099,7 +1182,10 @@ impl<R: AsyncReader> AsyncBufReader<R> {
         ensures amount >= old(self.buffered()) ==> self.buffered() == 0
         ensures amount < old(self.buffered()) ==> self.buffered() == old(self.buffered()) - amount
     {
-        let available = self.buffered()
+        if self.pos >= self.filled {
+            return
+        }
+        let available = self.filled - self.pos
         if amount >= available {
             self.pos = self.filled
             return
@@ -1152,7 +1238,10 @@ impl<R: AsyncReader> AsyncBufReader<R> {
             }
         }
         let avail = self.filled - self.pos
-        let take = if avail < maxBytes { avail } else { maxBytes }
+        var take = avail
+        if maxBytes < take {
+            take = maxBytes
+        }
         var out = Buffer.empty()
         if out.tryReserve(take) is Err(e) {
             return Err(bufferAllocationError(e))
@@ -1172,7 +1261,11 @@ impl<R: AsyncReader> AsyncBufReader<R> {
         if out.tryReserve(count) is Err(e) {
             return Err(bufferAllocationError(e))
         }
-        while out.len() < count {
+        while out.len() < count
+            invariant self.pos <= self.filled
+            invariant self.filled >= 0
+            invariant self.readSize > 0
+        {
             if self.pos >= self.filled {
                 let n = await self.refillOnce()?
                 if n == 0 {
@@ -1181,7 +1274,10 @@ impl<R: AsyncReader> AsyncBufReader<R> {
             }
             let avail = self.filled - self.pos
             let need = count - out.len()
-            let take = if avail < need { avail } else { need }
+            var take = avail
+            if need < take {
+                take = need
+            }
             let src = sliceFromRawParts(constPtrAdd(sliceAsPtr(self.buf.view()), self.pos), take)
             out.extendFromSlice(src)
             self.pos += take
@@ -1194,7 +1290,11 @@ impl<R: AsyncReader> AsyncBufReader<R> {
     /// Returns `IoError.LineTooLong` if `maxBytes` is exceeded before `delimiter` is found.
     pub async fun readUntil(mut self, delimiter: U8, maxBytes: USize) -> Result<Buffer, IoError> {
         var out = Buffer.empty()
-        while true {
+        while true
+            invariant self.pos <= self.filled
+            invariant self.filled >= 0
+            invariant self.readSize > 0
+        {
             if self.pos >= self.filled {
                 let n = await self.refillOnce()?
                 if n == 0 {
@@ -1205,7 +1305,13 @@ impl<R: AsyncReader> AsyncBufReader<R> {
             let start = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
             var foundIdx: USize = avail
             var i: USize = 0
-            while i < avail {
+            while i < avail
+                invariant foundIdx <= avail
+                invariant self.pos <= self.filled
+                invariant self.filled >= 0
+                invariant self.readSize > 0
+                invariant avail == self.filled - self.pos
+            {
                 if ptrRead::<U8>(constPtrAdd(start, i)) == delimiter {
                     foundIdx = i + 1
                     break
@@ -1251,7 +1357,10 @@ impl<R: AsyncReader> AsyncReader for AsyncBufReader<R> {
         }
         if self.pos < self.filled {
             let avail = self.filled - self.pos
-            let take = if avail < buf.len() { avail } else { buf.len() }
+            var take = avail
+            if buf.len() < take {
+                take = buf.len()
+            }
             let src = constPtrAdd(sliceAsPtr(self.buf.view()), self.pos)
             ptrCopyNonOverlapping::<U8>(src, mutSliceAsPtr(buf), take)
             self.pos += take
@@ -1272,18 +1381,30 @@ impl<R: AsyncReader> AsyncReader for AsyncBufReader<R> {
         }
         let cap = self.buf.capacity()
         var slot = mutSliceFromRawParts(mutSliceAsPtr(self.buf.spareCapacityMutBytes()), cap)
-        match r.pollRead(mut cx, mut slot) {
-            .Pending => {
-                self.inner = Some(move r)
-                return .Pending
+        let polled = r.pollRead(mut cx, mut slot)
+        self.inner = Some(move r)
+        if polled is .Pending {
+            return .Pending
+        }
+        if polled is .Ready(Err(err)) {
+            return .Ready(Err(err))
+        }
+        if polled is .Ready(Ok(n)) {
+            if n > cap {
+                return .Ready(Err(.Other))
             }
-            .Ready(Ok(n)) => {
-                self.inner = Some(move r)
-                if n == 0 {
-                    return .Ready(Ok(0))
-                }
+            if n > 0 {
                 self.filled = n
-                let take = if n < buf.len() { n } else { buf.len() }
+                if n < buf.len() {
+                    ptrCopyNonOverlapping::<U8>(
+                        sliceAsPtr(self.buf.view()),
+                        mutSliceAsPtr(buf),
+                        n,
+                    )
+                    self.pos = n
+                    return .Ready(Ok(n))
+                }
+                let take = buf.len()
                 ptrCopyNonOverlapping::<U8>(
                     sliceAsPtr(self.buf.view()),
                     mutSliceAsPtr(buf),
@@ -1292,11 +1413,9 @@ impl<R: AsyncReader> AsyncReader for AsyncBufReader<R> {
                 self.pos = take
                 return .Ready(Ok(take))
             }
-            .Ready(Err(err)) => {
-                self.inner = Some(move r)
-                return .Ready(Err(err))
-            }
+            return .Ready(Ok(0))
         }
+        return .Ready(Err(.Other))
     }
 }
 
@@ -1387,6 +1506,8 @@ pub struct AsyncBufWriter<W: AsyncWriter> {
     inner: Option<W>
     buf: Buffer
     cap: USize
+
+    invariant self.cap > 0
 }
 
 impl<W: AsyncWriter> AsyncBufWriter<W> {
@@ -1394,14 +1515,21 @@ impl<W: AsyncWriter> AsyncBufWriter<W> {
     pub fun new(move writer: W) -> AsyncBufWriter<W>
         ensures true ==> result.buffered() == 0
     {
-        return AsyncBufWriter.withCapacity(move writer, defaultBufferCapacity)
+        return AsyncBufWriter {
+            inner: Some(move writer),
+            buf: Buffer.withCapacity(defaultBufferCapacity),
+            cap: 8192,
+        }
     }
 
     /// Wraps `writer` with a write buffer of `capacity` bytes (minimum 1).
     pub fun withCapacity(move writer: W, capacity: USize) -> AsyncBufWriter<W>
         ensures true ==> result.buffered() == 0
     {
-        let cap: USize = if capacity == 0 { 1 } else { capacity }
+        var cap = capacity
+        if cap == 0 {
+            cap = 1
+        }
         return AsyncBufWriter {
             inner: Some(move writer),
             buf: Buffer.withCapacity(cap),
@@ -1639,6 +1767,10 @@ impl<R: AsyncReader, W: AsyncWriter> Future<(Result<U64, IoError>, R, W)> for As
                             let err: Result<U64, IoError> = Err(.Closed)
                             return .Ready((move err, move src, move dst))
                         }
+                        if n > pending.len() {
+                            let err: Result<U64, IoError> = Err(.Other)
+                            return .Ready((move err, move src, move dst))
+                        }
                         self.pos += n
                         self.total +%= n as U64
                     }
@@ -1668,6 +1800,10 @@ impl<R: AsyncReader, W: AsyncWriter> Future<(Result<U64, IoError>, R, W)> for As
                     return .Ready((move ok, move src, move dst))
                 }
                 .Ready(Ok(n)) => {
+                    if n > cap {
+                        let err: Result<U64, IoError> = Err(.Other)
+                        return .Ready((move err, move src, move dst))
+                    }
                     self.filled = n
                 }
                 .Ready(Err(.Interrupted)) => continue
