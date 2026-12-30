@@ -94,11 +94,21 @@ def package_unit_dependencies(zeno, root):
     assert json.loads(stats.read_text())["cache_hit_kind"] == "build-hit", stats.read_text()
 
 
+def compiler_manifest_template(name, kind=None):
+    lines = [
+        ln for ln in (ROOT / "compiler/Zeno.toml").read_text().splitlines(keepends=True)
+        if "path =" not in ln
+    ]
+    text = "".join(lines).replace('"compiler"', f'"{name}"')
+    if kind is not None:
+        text = text.replace('"application"', f'"{kind}"')
+    return text
+
+
 def api_cases(zeno, root):
     pkg = root / "api"
     (pkg / "src").mkdir(parents=True)
-    manifest = (ROOT / "compiler/Zeno.toml").read_text().replace(
-        '"compiler"', '"probe"').replace('"application"', '"library"')
+    manifest = compiler_manifest_template("probe", kind="library")
     (pkg / "Zeno.toml").write_text(manifest)
     src = pkg / "src/sample.zn"
     for before, after, fragment in (
@@ -507,7 +517,7 @@ def oom_strategies(zeno, root):
         'fun main() { oom(Layout { size: 513, align: 64 }) }\n'
     )
     manifest = pkg / "Zeno.toml"
-    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"compiler"', '"allocationFailure"')
+    template = compiler_manifest_template("allocationFailure")
     setup = {
         "abort": "zeno out of memory: size=513 alignment=64\n",
         "panic": "zeno panic: out of memory\n",
@@ -536,7 +546,7 @@ def mutex_payload_oom(zeno, root):
         'fun main() { let _ = Mutex.new(42 as U64) }\n'
     )
     manifest = pkg / "Zeno.toml"
-    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"compiler"', '"mutexPayloadOom"')
+    template = compiler_manifest_template("mutexPayloadOom")
     for strategy, target in (
         ("abort", "@runtime.panic.oomAbort("),
         ("panic", "@runtime.panic.abort("),
@@ -647,7 +657,7 @@ def failure_handlers(zeno, root):
     (pkg / "src").mkdir(parents=True)
     src = pkg / "src/main.zn"
     manifest = pkg / "Zeno.toml"
-    template = (ROOT / "compiler/Zeno.toml").read_text().replace('"compiler"', '"failureHandlers"')
+    template = compiler_manifest_template("failureHandlers")
     manifest.write_text(
         template.replace('[panic]\nstrategy = "abort"',
                          '[panic]\nstrategy = "handler"\nhandler = "main.onPanic"')
