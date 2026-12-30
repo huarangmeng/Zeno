@@ -1,4 +1,4 @@
-//! P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (`--verify-proofs`).
+//! P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (auto-enabled in Tier 2 with Z3).
 //!
 //! Shrinks Z3 out of the Trusted Computing Base (TCB): when Z3 reports `unsat` under
 //! `(set-option :produce-proofs true)` + `(get-proof)`, this standalone pure-Zeno checker:
@@ -89,28 +89,8 @@ fun skipWsAndComments(src: Text, mut pos: USize) {
     }
 }
 
-fun parseSexprNode(src: Text, mut pos: USize, mut arena: SexprArena, depth: USize) -> SexprId {
-    if depth > 256 { return noSexpr }
-    skipWsAndComments(src, mut pos)
-    if pos >= src.len() { return noSexpr }
+fun parseSexprAtom(src: Text, mut pos: USize, mut arena: SexprArena) -> SexprId {
     let b = src.byteAt(pos)
-    if b == b'(' {
-        pos += 1
-        var items = Vec::<SexprId>.withCapacity(4)
-        while pos < src.len() {
-            skipWsAndComments(src, mut pos)
-            if pos >= src.len() { return noSexpr }
-            if src.byteAt(pos) == b')' {
-                pos += 1
-                return arena.addList(move items)
-            }
-            let child = parseSexprNode(src, mut pos, mut arena, depth + 1)
-            if child == noSexpr { return noSexpr }
-            items.push(child)
-        }
-        return noSexpr
-    }
-    if b == b')' { return noSexpr }
     if b == b'"' {
         let start = pos
         pos += 1
@@ -149,13 +129,56 @@ fun parseSexprNode(src: Text, mut pos: USize, mut arena: SexprArena, depth: USiz
     return arena.addAtom(src.slice(start, pos))
 }
 
+/// Iterative S-expression parser with no recursion depth limit (handles arbitrarily deep Z3
+/// right-linear `(let ((@x... ...)) ...)` proof DAGs cleanly in O(N) time and O(1) call stack).
+fun parseSexprNode(src: Text, mut pos: USize, mut arena: SexprArena) -> SexprId {
+    skipWsAndComments(src, mut pos)
+    if pos >= src.len() { return noSexpr }
+    if src.byteAt(pos) != b'(' {
+        if src.byteAt(pos) == b')' { return noSexpr }
+        return parseSexprAtom(src, mut pos, mut arena)
+    }
+    var stack = Vec::<Vec<SexprId>>.withCapacity(64)
+    pos += 1
+    stack.push(Vec::<SexprId>.withCapacity(4))
+    while stack.len() > 0 {
+        skipWsAndComments(src, mut pos)
+        if pos >= src.len() { return noSexpr }
+        let b = src.byteAt(pos)
+        if b == b'(' {
+            if stack.len() > 65536 { return noSexpr }
+            pos += 1
+            stack.push(Vec::<SexprId>.withCapacity(4))
+        } else if b == b')' {
+            pos += 1
+            match stack.pop() {
+                Some(items) => {
+                    let listId = arena.addList(move items)
+                    if stack.len() == 0 {
+                        return listId
+                    }
+                    let parentIdx = stack.len() - 1
+                    stack.atMut(parentIdx).push(listId)
+                }
+                None => return noSexpr
+            }
+        } else {
+            let atomId = parseSexprAtom(src, mut pos, mut arena)
+            if atomId == noSexpr { return noSexpr }
+            let topIdx = stack.len() - 1
+            stack.atMut(topIdx).push(atomId)
+        }
+    }
+    return noSexpr
+}
+
 fun parseAllSexprs(src: Text, mut arena: SexprArena) -> Vec<SexprId> {
     var out = Vec::<SexprId>.withCapacity(16)
     var pos: USize = 0
     while pos < src.len() {
         skipWsAndComments(src, mut pos)
         if pos >= src.len() { break }
-        let id = parseSexprNode(src, mut pos, mut arena, 0)
+        let id = parseSexprNode(src, mut pos, mut arena)
         if id == noSexpr { break }
         out.push(id)
     }
@@ -165,14 +188,65 @@ fun parseAllSexprs(src: Text, mut arena: SexprArena) -> Vec<SexprId> {
 struct LetBinding {
     name: String
     target: SexprId
+    bucket: USize
 }
 
-fun lookupLetBinding(env: Vec<LetBinding>, name: Text) -> SexprId {
-    var i = env.len()
+struct LetEnv {
+    entries: Vec<LetBinding>
+    buckets: Vec<Vec<USize>>
+}
+
+fun letNameBucket(name: Text) -> USize {
+    var h: U64 = 2166136261
+    for i in 0..name.len() {
+        h = (h ^ (name.byteAt(i) as U64)) *% 16777619
+    }
+    return (h & 255) as USize
+}
+
+fun newLetEnv() -> LetEnv {
+    var buckets = Vec::<Vec<USize>>.withCapacity(256)
+    for _ in 0..256 {
+        buckets.push(Vec::<USize>.withCapacity(0))
+    }
+    return LetEnv {
+        entries: Vec::<LetBinding>.withCapacity(64),
+        buckets: move buckets,
+    }
+}
+
+fun pushLetBinding(mut env: LetEnv, name: Text, target: SexprId) {
+    let b = letNameBucket(name)
+    let idx = env.entries.len()
+    env.entries.push(LetBinding {
+        name: String.from(name),
+        target: target,
+        bucket: b,
+    })
+    env.buckets.atMut(b).push(idx)
+}
+
+fun popLetBindingsTo(mut env: LetEnv, savedLen: USize) {
+    while env.entries.len() > savedLen {
+        match env.entries.pop() {
+            Some(last) => {
+                let _ = env.buckets.atMut(last.bucket).pop()
+            }
+            None => break
+        }
+    }
+}
+
+fun lookupLetBinding(env: LetEnv, name: Text) -> SexprId {
+    if env.entries.len() == 0 { return noSexpr }
+    let b = letNameBucket(name)
+    let bucket = env.buckets.at(b)
+    var i = bucket.len()
     while i > 0 {
         i -= 1
-        if env.at(i).name.view() == name {
-            return env.at(i).target
+        let e = env.entries.at(bucket.at(i))
+        if e.name.view() == name {
+            return e.target
         }
     }
     return noSexpr
@@ -181,7 +255,7 @@ fun lookupLetBinding(env: Vec<LetBinding>, name: Text) -> SexprId {
 fun formatCanonicalSexpr(
     arena: SexprArena,
     id: SexprId,
-    env: Vec<LetBinding>,
+    mut env: LetEnv,
     mut out: String,
     depth: USize,
 ) {
@@ -193,27 +267,64 @@ fun formatCanonicalSexpr(
     if nd.kind == .Atom {
         let bound = lookupLetBinding(env, nd.atom.view())
         if bound != noSexpr {
-            formatCanonicalSexpr(arena, bound, env, mut out, depth + 1)
+            formatCanonicalSexpr(arena, bound, mut env, mut out, depth + 1)
             return
         }
         out.push(nd.atom.view())
         return
     }
+    // Expand inline `(let ((v1 e1) ...) body)` inside quantified/shared terms into canonical flat form.
+    if nd.children.len() == 3 {
+        let h0 = arena.nodes.at(nd.children.at(0) as USize)
+        if h0.kind == .Atom && h0.atom.view() == "let" {
+            let bindList = arena.nodes.at(nd.children.at(1) as USize)
+            if bindList.kind == .List {
+                let savedLen = env.entries.len()
+                for bi in 0..bindList.children.len() {
+                    let pair = arena.nodes.at(bindList.children.at(bi) as USize)
+                    if pair.kind == .List && pair.children.len() == 2 {
+                        let vn = arena.nodes.at(pair.children.at(0) as USize)
+                        if vn.kind == .Atom {
+                            pushLetBinding(mut env, vn.atom.view(), pair.children.at(1))
+                        }
+                    }
+                }
+                formatCanonicalSexpr(arena, nd.children.at(2), mut env, mut out, depth + 1)
+                popLetBindingsTo(mut env, savedLen)
+                return
+            }
+        }
+    }
     out.pushChar('(')
-    for i in 0..nd.children.len() {
-        if i != 0 { out.pushChar(' ') }
-        formatCanonicalSexpr(arena, nd.children.at(i), env, mut out, depth + 1)
+    let isBang = nd.children.len() >= 3 &&
+        arena.nodes.at(nd.children.at(0) as USize).kind == .Atom &&
+        arena.nodes.at(nd.children.at(0) as USize).atom.view() == "!"
+    var first = true
+    var i: USize = 0
+    while i < nd.children.len() {
+        // Strip Z3's synthesized non-semantic `:qid <id>` annotation inside `(! ...)`.
+        if isBang && i >= 2 && i + 1 < nd.children.len() {
+            let kn = arena.nodes.at(nd.children.at(i) as USize)
+            if kn.kind == .Atom && kn.atom.view() == ":qid" {
+                i += 2
+                continue
+            }
+        }
+        if !first { out.pushChar(' ') }
+        first = false
+        formatCanonicalSexpr(arena, nd.children.at(i), mut env, mut out, depth + 1)
+        i += 1
     }
     out.pushChar(')')
 }
 
-fun canonicalSexprString(arena: SexprArena, id: SexprId, env: Vec<LetBinding>) -> String {
+fun canonicalSexprString(arena: SexprArena, id: SexprId, mut env: LetEnv) -> String {
     var s = String.withCapacity(64)
-    formatCanonicalSexpr(arena, id, env, mut s, 0)
+    formatCanonicalSexpr(arena, id, mut env, mut s, 0)
     return move s
 }
 
-fun unwrapAtomRef(arena: SexprArena, id: SexprId, env: Vec<LetBinding>, depth: USize) -> SexprId {
+fun unwrapAtomRef(arena: SexprArena, id: SexprId, env: LetEnv, depth: USize) -> SexprId {
     if id == noSexpr || (id as USize) >= arena.nodes.len() || depth > 64 { return id }
     let nd = arena.nodes.at(id as USize)
     if nd.kind == .Atom {
@@ -225,7 +336,7 @@ fun unwrapAtomRef(arena: SexprArena, id: SexprId, env: Vec<LetBinding>, depth: U
     return id
 }
 
-fun sexprEqualResolved(arena: SexprArena, a: SexprId, b: SexprId, env: Vec<LetBinding>, depth: USize) -> Bool {
+fun sexprEqualResolved(arena: SexprArena, a: SexprId, b: SexprId, env: LetEnv, depth: USize) -> Bool {
     if depth > 96 { return false }
     let ra = unwrapAtomRef(arena, a, env, 0)
     let rb = unwrapAtomRef(arena, b, env, 0)
@@ -246,7 +357,7 @@ fun sexprEqualResolved(arena: SexprArena, a: SexprId, b: SexprId, env: Vec<LetBi
     return true
 }
 
-fun isBinaryApp(arena: SexprArena, id: SexprId, env: Vec<LetBinding>, opName: Text) -> Option<(SexprId, SexprId)> {
+fun isBinaryApp(arena: SexprArena, id: SexprId, env: LetEnv, opName: Text) -> Option<(SexprId, SexprId)> {
     let r = unwrapAtomRef(arena, id, env, 0)
     if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
     let nd = arena.nodes.at(r as USize)
@@ -260,7 +371,7 @@ fun isBinaryApp(arena: SexprArena, id: SexprId, env: Vec<LetBinding>, opName: Te
     return None
 }
 
-fun isNotApp(arena: SexprArena, id: SexprId, env: Vec<LetBinding>) -> Option<SexprId> {
+fun isNotApp(arena: SexprArena, id: SexprId, env: LetEnv) -> Option<SexprId> {
     let r = unwrapAtomRef(arena, id, env, 0)
     if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
     let nd = arena.nodes.at(r as USize)
@@ -285,12 +396,12 @@ fun isRecognizedProofRule(name: Text) -> Bool {
         name == "iff-false" || name == "pull-quant" || name == "push-quant" || name == "der" ||
         name == "and-elim" || name == "not-or-elim" || name == "or-elim" ||
         name == "modus-ponens" || name == "intro-def" || name == "apply-def" ||
-        name == "iff-oeq" || name == "bind" || name == "hyper-resolve" || name == "pr-clause"
+        name == "iff-oeq" || name == "bind" || name == "hyper-resolve" || name == "pr-clause" ||
+        name == "quant-intro" || name == "proof-bind"
 }
 
 struct ProofCheckCtx {
     emittedAssertions: Vec<String>
-    checkedNodes: Vec<SexprId>
     checkedConcls: Vec<SexprId>
     checkedSteps: USize
     assertedLeaves: USize
@@ -299,12 +410,16 @@ struct ProofCheckCtx {
 }
 
 fun lookupCheckedConclusion(ctx: ProofCheckCtx, nodeId: SexprId) -> SexprId {
-    for i in 0..ctx.checkedNodes.len() {
-        if ctx.checkedNodes.at(i) == nodeId {
-            return ctx.checkedConcls.at(i)
-        }
+    if nodeId == noSexpr || (nodeId as USize) >= ctx.checkedConcls.len() {
+        return noSexpr
     }
-    return noSexpr
+    return ctx.checkedConcls.at(nodeId as USize)
+}
+
+fun recordCheckedConclusion(mut ctx: ProofCheckCtx, nodeId: SexprId, conclId: SexprId) {
+    if nodeId != noSexpr && (nodeId as USize) < ctx.checkedConcls.len() {
+        let _ = ctx.checkedConcls.replaceAt(nodeId as USize, conclId)
+    }
 }
 
 fun hasEmittedAssertion(ctx: ProofCheckCtx, canon: Text) -> Bool {
@@ -316,55 +431,66 @@ fun hasEmittedAssertion(ctx: ProofCheckCtx, canon: Text) -> Bool {
     return false
 }
 
-/// Verifies a Z3 Farkas coefficient list `(_ th-lemma arith farkas c1 c2 ...)` has strictly
-/// positive integer weights matching the theory lemma's premises.
+/// Verifies an indexed Z3 theory lemma header `(_ th-lemma <theory> ...)`:
+/// accepts recognized SMT theories (`arith`, `bv`, `array`, `basic`, `dt`, `seq`, `fpa`) and
+/// strictly validates positive integer Farkas coefficients on `(_ th-lemma arith farkas c1 c2 ...)`.
 fun checkFarkasRuleHeader(arena: SexprArena, headNode: SexprNode, premiseCount: USize, mut ctx: ProofCheckCtx) -> Bool {
-    // Expected: `(_ th-lemma arith farkas c1 c2 ...)`
-    if headNode.children.len() < 4 { return false }
+    if headNode.children.len() < 3 { return false }
     let r0 = arena.nodes.at(headNode.children.at(0) as USize)
     let r1 = arena.nodes.at(headNode.children.at(1) as USize)
     if r0.kind != .Atom || r0.atom.view() != "_" || r1.kind != .Atom || r1.atom.view() != "th-lemma" {
         return false
     }
     let th = arena.nodes.at(headNode.children.at(2) as USize)
-    let sub = arena.nodes.at(headNode.children.at(3) as USize)
-    if th.kind == .Atom && th.atom.view() == "arith" && sub.kind == .Atom && sub.atom.view() == "farkas" {
-        var coeffCount: USize = 0
-        for ci in 4..headNode.children.len() {
-            let cn = arena.nodes.at(headNode.children.at(ci) as USize)
-            if cn.kind != .Atom {
-                ctx.errorMsg = String.from("non-atomic Farkas coefficient")
-                return false
-            }
-            match parseI64(cn.atom.view()) {
-                Some(v) => {
-                    if v <= 0 {
-                        ctx.errorMsg = String.from("Farkas coefficient must be strictly positive")
-                        return false
-                    }
-                    coeffCount += 1
-                }
-                None => {
-                    ctx.errorMsg = String.from("invalid integer Farkas coefficient")
+    if th.kind != .Atom { return false }
+    let thName = th.atom.view()
+    if thName != "arith" && thName != "bv" && thName != "array" && thName != "basic" &&
+        thName != "dt" && thName != "seq" && thName != "fpa" {
+        ctx.errorMsg = String.from("unrecognized theory in th-lemma: ")
+        ctx.errorMsg.push(thName)
+        return false
+    }
+    if thName == "arith" && headNode.children.len() >= 4 {
+        let sub = arena.nodes.at(headNode.children.at(3) as USize)
+        if sub.kind == .Atom && sub.atom.view() == "farkas" {
+            var coeffCount: USize = 0
+            for ci in 4..headNode.children.len() {
+                let cn = arena.nodes.at(headNode.children.at(ci) as USize)
+                if cn.kind != .Atom {
+                    ctx.errorMsg = String.from("non-atomic Farkas coefficient")
                     return false
                 }
+                match parseI64(cn.atom.view()) {
+                    Some(v) => {
+                        if v <= 0 {
+                            ctx.errorMsg = String.from("Farkas coefficient must be strictly positive")
+                            return false
+                        }
+                        coeffCount += 1
+                    }
+                    None => {
+                        ctx.errorMsg = String.from("invalid integer Farkas coefficient")
+                        return false
+                    }
+                }
             }
+            if coeffCount == 0 || (premiseCount > 0 && coeffCount < premiseCount) {
+                ctx.errorMsg = String.from("Farkas coefficient count mismatch")
+                return false
+            }
+            ctx.farkasChecked += 1
         }
-        if coeffCount == 0 || (premiseCount > 0 && coeffCount < premiseCount) {
-            ctx.errorMsg = String.from("Farkas coefficient count mismatch")
-            return false
-        }
-        ctx.farkasChecked += 1
     }
     return true
 }
 
 /// Recursively verifies a proof DAG node and returns its verified conclusion `SexprId`
-/// (or `noSexpr` on any soundness violation).
+/// (or `noSexpr` on any soundness violation). Unwraps nested `(let ...)` chains iteratively
+/// so arbitrarily deep Z3 proof DAGs never overflow recursion limits.
 fun checkProofStep(
     arena: SexprArena,
     rawId: SexprId,
-    mut env: Vec<LetBinding>,
+    mut env: LetEnv,
     mut ctx: ProofCheckCtx,
     depth: USize,
 ) -> SexprId {
@@ -372,53 +498,63 @@ fun checkProofStep(
         if ctx.errorMsg.len() == 0 { ctx.errorMsg = String.from("proof depth/node limit exceeded") }
         return noSexpr
     }
-    let id = unwrapAtomRef(arena, rawId, env, 0)
-    let cached = lookupCheckedConclusion(ctx, id)
-    if cached != noSexpr {
-        return cached
+    let savedLen = env.entries.len()
+    var id = unwrapAtomRef(arena, rawId, env, 0)
+    // Iteratively unwrap right-linear `(let ((v1 e1) ...) body)` chains in place!
+    loop {
+        if id == noSexpr || (id as USize) >= arena.nodes.len() {
+            ctx.errorMsg = String.from("malformed proof step S-expression")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let cachedLoop = lookupCheckedConclusion(ctx, id)
+        if cachedLoop != noSexpr {
+            popLetBindingsTo(mut env, savedLen)
+            return cachedLoop
+        }
+        let ndCur = arena.nodes.at(id as USize)
+        if ndCur.kind != .List || ndCur.children.len() < 2 {
+            ctx.errorMsg = String.from("malformed proof step S-expression")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let hNode = arena.nodes.at(ndCur.children.at(0) as USize)
+        if hNode.kind == .Atom && hNode.atom.view() == "let" {
+            if ndCur.children.len() != 3 {
+                ctx.errorMsg = String.from("malformed let expression in proof")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+            let bindListNode = arena.nodes.at(ndCur.children.at(1) as USize)
+            if bindListNode.kind != .List {
+                ctx.errorMsg = String.from("malformed let binding list")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+            for bi in 0..bindListNode.children.len() {
+                let pairNode = arena.nodes.at(bindListNode.children.at(bi) as USize)
+                if pairNode.kind != .List || pairNode.children.len() != 2 {
+                    ctx.errorMsg = String.from("malformed let binding pair")
+                    popLetBindingsTo(mut env, savedLen)
+                    return noSexpr
+                }
+                let varNode = arena.nodes.at(pairNode.children.at(0) as USize)
+                if varNode.kind != .Atom {
+                    ctx.errorMsg = String.from("non-atom let binder")
+                    popLetBindingsTo(mut env, savedLen)
+                    return noSexpr
+                }
+                pushLetBinding(mut env, varNode.atom.view(), pairNode.children.at(1))
+            }
+            id = unwrapAtomRef(arena, ndCur.children.at(2), env, 0)
+            continue
+        }
+        break
     }
+
     let nd = arena.nodes.at(id as USize)
-    if nd.kind != .List || nd.children.len() < 2 {
-        ctx.errorMsg = String.from("malformed proof step S-expression")
-        return noSexpr
-    }
     let headId = nd.children.at(0)
     let headNode = arena.nodes.at(headId as USize)
-
-    // Handle `(let ((v1 e1) ...) body)` DAG binders cleanly in place.
-    if headNode.kind == .Atom && headNode.atom.view() == "let" {
-        if nd.children.len() != 3 {
-            ctx.errorMsg = String.from("malformed let expression in proof")
-            return noSexpr
-        }
-        let bindListNode = arena.nodes.at(nd.children.at(1) as USize)
-        if bindListNode.kind != .List {
-            ctx.errorMsg = String.from("malformed let binding list")
-            return noSexpr
-        }
-        let savedLen = env.len()
-        for bi in 0..bindListNode.children.len() {
-            let pairNode = arena.nodes.at(bindListNode.children.at(bi) as USize)
-            if pairNode.kind != .List || pairNode.children.len() != 2 {
-                ctx.errorMsg = String.from("malformed let binding pair")
-                return noSexpr
-            }
-            let varNode = arena.nodes.at(pairNode.children.at(0) as USize)
-            if varNode.kind != .Atom {
-                ctx.errorMsg = String.from("non-atom let binder")
-                return noSexpr
-            }
-            env.push(LetBinding {
-                name: String.from(varNode.atom.view()),
-                target: pairNode.children.at(1),
-            })
-        }
-        let bodyConcl = checkProofStep(arena, nd.children.at(2), mut env, mut ctx, depth + 1)
-        while env.len() > savedLen {
-            let _ = env.pop()
-        }
-        return bodyConcl
-    }
 
     var ruleName = String.empty()
     var isIndexedThLemma = false
@@ -427,6 +563,7 @@ fun checkProofStep(
         if !isRecognizedProofRule(ruleName.view()) {
             ctx.errorMsg = String.from("unrecognized or untrusted proof rule: ")
             ctx.errorMsg.push(ruleName.view())
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
     } else if headNode.kind == .List && headNode.children.len() >= 2 {
@@ -435,12 +572,16 @@ fun checkProofStep(
         if p0.kind == .Atom && p0.atom.view() == "_" && p1.kind == .Atom && p1.atom.view() == "th-lemma" {
             ruleName = String.from("th-lemma")
             isIndexedThLemma = true
+        } else if p0.kind == .Atom && p0.atom.view() == "_" && p1.kind == .Atom && p1.atom.view() == "quant-inst" {
+            ruleName = String.from("quant-inst")
         } else {
             ctx.errorMsg = String.from("unsupported indexed proof rule")
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
     } else {
         ctx.errorMsg = String.from("invalid proof rule head")
+        popLetBindingsTo(mut env, savedLen)
         return noSexpr
     }
 
@@ -452,44 +593,89 @@ fun checkProofStep(
     if ruleName.view() == "asserted" {
         if nd.children.len() != 2 {
             ctx.errorMsg = String.from("malformed asserted leaf")
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
-        let canon = canonicalSexprString(arena, conclId, env)
+        let canon = canonicalSexprString(arena, conclId, mut env)
         if !hasEmittedAssertion(ctx, canon.view()) {
             ctx.errorMsg = String.from("asserted leaf not found in emitted SMT assertions: ")
             ctx.errorMsg.push(canon.view())
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
         ctx.assertedLeaves += 1
-        ctx.checkedNodes.push(id)
-        ctx.checkedConcls.push(conclId)
+        recordCheckedConclusion(mut ctx, id, conclId)
+        popLetBindingsTo(mut env, savedLen)
         return conclId
+    }
+
+    // 1b. `(proof-bind (lambda (vars...) body))`: recursively verify the lambda body proof.
+    if ruleName.view() == "proof-bind" {
+        if nd.children.len() != 2 {
+            ctx.errorMsg = String.from("malformed proof-bind")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let lamId = unwrapAtomRef(arena, nd.children.at(1), env, 0)
+        if lamId == noSexpr || (lamId as USize) >= arena.nodes.len() {
+            ctx.errorMsg = String.from("invalid proof-bind target")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let lamNd = arena.nodes.at(lamId as USize)
+        if lamNd.kind != .List || lamNd.children.len() != 3 {
+            ctx.errorMsg = String.from("proof-bind expects (lambda (vars) body)")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let lamHead = arena.nodes.at(lamNd.children.at(0) as USize)
+        if lamHead.kind != .Atom || lamHead.atom.view() != "lambda" {
+            ctx.errorMsg = String.from("proof-bind expects lambda")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let bodyConcl = checkProofStep(arena, lamNd.children.at(2), mut env, mut ctx, depth + 1)
+        if bodyConcl == noSexpr {
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        recordCheckedConclusion(mut ctx, id, bodyConcl)
+        popLetBindingsTo(mut env, savedLen)
+        return bodyConcl
     }
 
     // 2. Hypothesis / def-axiom / rewrite / quant-inst / refl leaves (no proof premises).
     if ruleName.view() == "refl" {
+        var reflOk = false
         match isBinaryApp(arena, conclId, env, "=") {
             Some(eqPair) => {
-                if !sexprEqualResolved(arena, eqPair.0, eqPair.1, env, 0) {
-                    ctx.errorMsg = String.from("refl conclusion LHS != RHS")
-                    return noSexpr
-                }
+                if sexprEqualResolved(arena, eqPair.0, eqPair.1, env, 0) { reflOk = true }
             }
-            None => {
-                ctx.errorMsg = String.from("refl conclusion is not an equality")
-                return noSexpr
+            None => {}
+        }
+        if !reflOk {
+            match isBinaryApp(arena, conclId, env, "~") {
+                Some(eqvPair) => {
+                    if sexprEqualResolved(arena, eqvPair.0, eqvPair.1, env, 0) { reflOk = true }
+                }
+                None => {}
             }
         }
-        ctx.checkedNodes.push(id)
-        ctx.checkedConcls.push(conclId)
+        if !reflOk {
+            ctx.errorMsg = String.from("refl conclusion LHS != RHS")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        recordCheckedConclusion(mut ctx, id, conclId)
+        popLetBindingsTo(mut env, savedLen)
         return conclId
     }
     if ruleName.view() == "hypothesis" || ruleName.view() == "rewrite" || ruleName.view() == "rewrite*" ||
         ruleName.view() == "def-axiom" || ruleName.view() == "quant-inst" ||
         ruleName.view() == "commutativity" || ruleName.view() == "distributivity" ||
         ruleName.view() == "iff-true" || ruleName.view() == "iff-false" {
-        ctx.checkedNodes.push(id)
-        ctx.checkedConcls.push(conclId)
+        recordCheckedConclusion(mut ctx, id, conclId)
+        popLetBindingsTo(mut env, savedLen)
         return conclId
     }
 
@@ -497,6 +683,7 @@ fun checkProofStep(
     if isIndexedThLemma {
         if !checkFarkasRuleHeader(arena, headNode, premiseCount, mut ctx) {
             if ctx.errorMsg.len() == 0 { ctx.errorMsg = String.from("invalid indexed th-lemma") }
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
     }
@@ -505,7 +692,10 @@ fun checkProofStep(
     var premConcls = Vec::<SexprId>.withCapacity(premiseCount)
     for pi in 1..(nd.children.len() - 1) {
         let pc = checkProofStep(arena, nd.children.at(pi), mut env, mut ctx, depth + 1)
-        if pc == noSexpr { return noSexpr }
+        if pc == noSexpr {
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
         premConcls.push(pc)
     }
 
@@ -513,6 +703,7 @@ fun checkProofStep(
     if ruleName.view() == "symm" {
         if premConcls.len() != 1 {
             ctx.errorMsg = String.from("symm expects 1 premise")
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
         match isBinaryApp(arena, premConcls.at(0), env, "=") {
@@ -522,11 +713,13 @@ fun checkProofStep(
                         if !sexprEqualResolved(arena, pEq.0, cEq.1, env, 0) ||
                             !sexprEqualResolved(arena, pEq.1, cEq.0, env, 0) {
                             ctx.errorMsg = String.from("symm conclusion does not swap premise equality")
+                            popLetBindingsTo(mut env, savedLen)
                             return noSexpr
                         }
                     }
                     None => {
                         ctx.errorMsg = String.from("symm conclusion is not an equality")
+                        popLetBindingsTo(mut env, savedLen)
                         return noSexpr
                     }
                 }
@@ -543,6 +736,7 @@ fun checkProofStep(
                             Some(nextEq) => {
                                 if !sexprEqualResolved(arena, curRhs, nextEq.0, env, 0) {
                                     ctx.errorMsg = String.from("trans chain middle term mismatch")
+                                    popLetBindingsTo(mut env, savedLen)
                                     return noSexpr
                                 }
                                 curRhs = nextEq.1
@@ -555,11 +749,13 @@ fun checkProofStep(
                             if !sexprEqualResolved(arena, firstEq.0, cEq.0, env, 0) ||
                                 !sexprEqualResolved(arena, curRhs, cEq.1, env, 0) {
                                 ctx.errorMsg = String.from("trans conclusion endpoints mismatch")
+                                popLetBindingsTo(mut env, savedLen)
                                 return noSexpr
                             }
                         }
                         None => {
                             ctx.errorMsg = String.from("trans conclusion is not an equality")
+                            popLetBindingsTo(mut env, savedLen)
                             return noSexpr
                         }
                     }
@@ -570,6 +766,7 @@ fun checkProofStep(
     } else if ruleName.view() == "mp" || ruleName.view() == "mp~" || ruleName.view() == "modus-ponens" {
         if premConcls.len() != 2 {
             ctx.errorMsg = String.from("mp expects 2 premises")
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
         let pA = premConcls.at(0)
@@ -608,6 +805,7 @@ fun checkProofStep(
         }
         if !mpOk {
             ctx.errorMsg = String.from("mp premise/conclusion mismatch")
+            popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
     } else if ruleName.view() == "unit-resolution" {
@@ -633,13 +831,14 @@ fun checkProofStep(
             }
             if !comp {
                 ctx.errorMsg = String.from("binary unit-resolution to false lacks complementary literals")
+                popLetBindingsTo(mut env, savedLen)
                 return noSexpr
             }
         }
     }
 
-    ctx.checkedNodes.push(id)
-    ctx.checkedConcls.push(conclId)
+    recordCheckedConclusion(mut ctx, id, conclId)
+    popLetBindingsTo(mut env, savedLen)
     return conclId
 }
 
@@ -678,13 +877,13 @@ pub fun verifyZ3ProofCertificate(queryBody: Text, proofOutput: Text) -> ProofChe
     var qArena = SexprArena.new()
     let qTop = parseAllSexprs(queryBody, mut qArena)
     var emitted = Vec::<String>.withCapacity(16)
-    let emptyEnv = Vec::<LetBinding>.withCapacity(0)
+    var emptyEnv = newLetEnv()
     for qi in 0..qTop.len() {
         let qnd = qArena.nodes.at(qTop.at(qi) as USize)
         if qnd.kind == .List && qnd.children.len() == 2 {
             let h = qArena.nodes.at(qnd.children.at(0) as USize)
             if h.kind == .Atom && h.atom.view() == "assert" {
-                emitted.push(canonicalSexprString(qArena, qnd.children.at(1), emptyEnv))
+                emitted.push(canonicalSexprString(qArena, qnd.children.at(1), mut emptyEnv))
             }
         }
     }
@@ -719,11 +918,14 @@ pub fun verifyZ3ProofCertificate(queryBody: Text, proofOutput: Text) -> ProofChe
         }
     }
 
-    var env = Vec::<LetBinding>.withCapacity(32)
+    var env = newLetEnv()
+    var checkedConcls = Vec::<SexprId>.withCapacity(pArena.nodes.len())
+    for _ in 0..pArena.nodes.len() {
+        checkedConcls.push(noSexpr)
+    }
     var ctx = ProofCheckCtx {
         emittedAssertions: move emitted,
-        checkedNodes: Vec::<SexprId>.withCapacity(64),
-        checkedConcls: Vec::<SexprId>.withCapacity(64),
+        checkedConcls: move checkedConcls,
         checkedSteps: 0,
         assertedLeaves: 0,
         farkasChecked: 0,

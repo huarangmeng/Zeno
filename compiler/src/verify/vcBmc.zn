@@ -1,4 +1,4 @@
-//! P2-2: Lightweight Bounded Model Checking (BMC) Counterexample Engine (`--bmc-depth=K`).
+//! P2-2: Lightweight Bounded Model Checking (BMC) Counterexample Engine.
 //!
 //! Unrolls `while` loops up to `bmcDepth` concrete iterations for functions that retain
 //! `Unknown` obligations after inductive verification, distinguishing real bugs from missing
@@ -17,8 +17,8 @@ use compiler.verify.solver.{areAssumptionsContradictory, solveObligationDetermin
 use compiler.verify.smt.{ResolvedSolver, checkSinglePropCounterexampleWithSmt}
 use compiler.verify.vcIr.{
     CompileAction, ObligationKind, ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcTermId,
-    VerificationReport, formatVcProp, isIntegerWidth, isUnsignedWidth, noVcProp, noVcTerm,
-    tallyVerificationReport,
+    VerificationReport, formatVcProp, intWidthBounds, isIntegerWidth, isUnsignedWidth, noVcProp,
+    noVcTerm, tallyVerificationReport,
 }
 use compiler.verify.vcLower.{lowerExprToVcProp, lowerExprToVcTerm}
 use compiler.verify.vcState.{
@@ -442,6 +442,93 @@ fun hasUnknownObligationForFn(report: VerificationReport, fnName: Text) -> Bool 
     return false
 }
 
+fun exprIsExactForBmc(ast: AstArena, nodeId: NodeId, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 24 { return false }
+    match ast.exprs.at(nodeId).kind {
+        .Literal(_) | .Name(_) => return true
+        .Binary(b) => return exprIsExactForBmc(ast, b.left, depth + 1) && exprIsExactForBmc(ast, b.right, depth + 1)
+        .Unary(u) => return exprIsExactForBmc(ast, u.operand, depth + 1)
+        .Paren(p) => return exprIsExactForBmc(ast, p.operand, depth + 1)
+        .Cast(c) => return exprIsExactForBmc(ast, c.operand, depth + 1)
+        .Index(idx) => return exprIsExactForBmc(ast, idx.object, depth + 1) && exprIsExactForBmc(ast, idx.index, depth + 1)
+        .Field(f) => return exprIsExactForBmc(ast, f.object, depth + 1)
+        .Call(c) => {
+            if c.callee == noNode || c.callee >= ast.exprs.len() { return false }
+            match ast.exprs.at(c.callee).kind {
+                .Field(f) => {
+                    let mn = f.name.name.view()
+                    if mn == "len" && c.arguments.len() == 0 {
+                        return exprIsExactForBmc(ast, f.object, depth + 1)
+                    }
+                    if (mn == "at" || mn == "atMut") && c.arguments.len() == 1 {
+                        return exprIsExactForBmc(ast, f.object, depth + 1) &&
+                            exprIsExactForBmc(ast, c.arguments.at(0), depth + 1)
+                    }
+                    return false
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fun blockIsExactForBmc(ast: AstArena, blockId: BlockId, depth: USize) -> Bool {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 12 { return false }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .Binding(b) => {
+                if !b.isSpec && b.hasInitializer && b.initializer != noNode {
+                    match ast.patterns.at(b.pattern as USize).kind {
+                        .Binding(_) => {
+                            if !exprIsExactForBmc(ast, b.initializer, 0) { return false }
+                        }
+                        _ => return false
+                    }
+                }
+            }
+            .Assignment(a) => {
+                if !exprIsExactForBmc(ast, a.target, 0) || !exprIsExactForBmc(ast, a.value, 0) {
+                    return false
+                }
+            }
+            .SpecAssert(sa) => {
+                if !exprIsExactForBmc(ast, sa.expr, 0) { return false }
+            }
+            .Return(ret) => {
+                if ret.hasValue && ret.value != noNode && !exprIsExactForBmc(ast, ret.value, 0) {
+                    return false
+                }
+            }
+            .While(w) => {
+                if !exprIsExactForBmc(ast, w.condition, 0) { return false }
+                if !blockIsExactForBmc(ast, w.body, depth + 1) { return false }
+            }
+            .Expression(op) => {
+                if op.operand == noNode || op.operand >= ast.exprs.len() { return false }
+                match ast.exprs.at(op.operand).kind {
+                    .If(ie) => {
+                        if ie.hasElseIf { return false }
+                        if !exprIsExactForBmc(ast, ie.condition, 0) { return false }
+                        if !blockIsExactForBmc(ast, ie.thenBlock, depth + 1) { return false }
+                        if ie.hasElseBlock && ie.elseBlock != noBlock &&
+                            !blockIsExactForBmc(ast, ie.elseBlock, depth + 1) {
+                            return false
+                        }
+                    }
+                    _ => {
+                        if !exprIsExactForBmc(ast, op.operand, 0) { return false }
+                    }
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
 fun runBmcOnFunction(
     ast: AstArena,
     fnDecl: FunctionDecl,
@@ -455,6 +542,13 @@ fun runBmcOnFunction(
     if !fnDecl.hasBody || fnDecl.body == noBlock { return }
     if !blockHasWhileLoop(ast, fnDecl.body, 0) { return }
     if !hasUnknownObligationForFn(report, fnName) { return }
+    // Soundness guard: only run default BMC on free functions whose loop control flow & expressions
+    // are modeled exactly (prevents false refutations from unassumed struct invariants, calls,
+    // matches, mut-borrows, or early breaks).
+    for pi in 0..fnDecl.signature.parameters.len() {
+        if fnDecl.signature.parameters.at(pi).isSelf { return }
+    }
+    if !blockIsExactForBmc(ast, fnDecl.body, 0) { return }
 
     var paramNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
     var entryBindings = Vec::<VarBinding>.withCapacity(fnDecl.signature.parameters.len())
@@ -526,11 +620,23 @@ fun runBmcOnFunction(
 
     var st0 = PathState {
         bindings: cloneBindings(entryBindings),
-        assumptions: Vec::<VcPropId>.withCapacity(reqExprs.len()),
+        assumptions: Vec::<VcPropId>.withCapacity(reqExprs.len() + entryBindings.len() * 2),
         pathTag: String.from("bmc"),
         prophecies: Vec::<ProphecyBorrow>.withCapacity(0),
         closures: Vec::<ClosureSummary>.withCapacity(0),
         activeGuards: Vec::<MutexGuardInfo>.withCapacity(0),
+    }
+    for bi in 0..entryBindings.len() {
+        let bnd = entryBindings.at(bi)
+        let wb = intWidthBounds(bnd.width, env.ptrBits)
+        if wb.hasMin {
+            let minT = report.arena.addConstInt(wb.minVal, .MathInt)
+            st0.assumptions.push(report.arena.addCmp(.Ge, bnd.termId, minT))
+        }
+        if wb.hasMax {
+            let maxT = report.arena.addConstInt(wb.maxVal, .MathInt)
+            st0.assumptions.push(report.arena.addCmp(.Le, bnd.termId, maxT))
+        }
     }
     for ri in 0..reqExprs.len() {
         let p = lowerExprToVcProp(ast, reqExprs.at(ri), env, hirTable, st0.bindings, entryBindings, noVcTerm, mut report.arena, 0)

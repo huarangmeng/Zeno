@@ -258,23 +258,19 @@ zeno impls <path> <type-or-interface> [--deps] [--json]
 运行统一形式化验证引擎（内置确定性纯 Zeno 线性/等价类/位掩码/中点/量词内核 + 可选外部 SMT-LIB2 求解器 + 内容寻址验证账本 + Trust Ledger）：
 
 ```sh
-zeno verify <file.zn | dir> [--tier 0|1|2] [--strict] [--audit-trust] [--mir-wp] \
-  [--bmc-depth <N>] [--verify-proofs] \
-  [--solver auto|z3|cvc5|none] [--timeout-ms <N>] \
-  [--jobs <1..32>] [--cache-dir <dir>] [--no-cache] \
-  [--emit-ledger <file>] [--check-ledger <file>] \
-  [--emit-counterexample | --no-counterexample] \
-  [--filter <pattern>] [--manifest <Zeno.toml>] [--json]
+zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit-trust] \
+  [--emit-ledger <file>] [--check-ledger <file>] [--filter <pattern>] \
+  [--jobs <1..32>] [--cache-dir <dir>] [--manifest <Zeno.toml>] [--json]
 ```
 
-- 默认 `--solver=none` 仅使用内置 100% 确定性纯 Zeno 求解内核（零外部依赖，含溢出检查线性算术内核、全机器位宽与精确回绕语义、带类型守卫的幽灵集合公理、`spec fun` 有界展开、泛型 Trait 契约派发、纯闭包摘要、`&mut` Prophecy 与切片区间 `writes a[lo..hi]`、接口里氏替换、自动证明的循环不变式推断、默认启用的 MIR CFG Loop-Cut 单公式 WP 与 `Mutex<T>`/`await` 并发不变式检查）；`--solver=auto|z3|cvc5` 仅在 `zeno verify` 中对内置内核返回 `unknown` 的义务通过常驻增量 SMT 会话（`push`/`pop`，支持 Array `select`/`store`、精确 BitVec 回绕与量词 `:pattern` 触发器）调用外部 SMT-LIB2 求解器（支持 `--jobs N` 并行分片并按原序确定性归并），绝不影响 `zeno check`/`build` 接受判定。
-- `--tier 0|1|2`（可由 `Zeno.toml [verify] tier` 默认指定）：Tier 0 仅在 `refuted` 或账本失败时报错；Tier 1 额外阻断契约/接口里氏替换/帧写入/`@NoPanic` 硬义务上的 `unknown`；Tier 2 阻断任意 `unknown` 并禁止 `trust assume`。
-- MIR CFG 单公式 WP 默认开启（仍兼容 `--mir-wp` 显式参数）：在降低后的 MIR CFG 上利用 Loop-Cut 环路切割、`MirPlace` 投影、精确 `old(...)` 快照与 `&mut` Prophecy 消除菱形路径爆炸，并支持直接在 MIR 语句上标记已证检查消除。
-- `--bmc-depth <N>`：对剩余 `unknown` 的含循环函数执行至多 `N` 轮有界循环展开（BMC），仅在发现具体可达执行路径违反目标时将 `unknown` 升级为 `refuted` 并给出迭代深度与可重放反例（绝不将任何义务误标为 `proved`）。
-- `--verify-proofs`：配合 `--solver=z3` 启用独立纯 Zeno Z3 证明证书检查器（`smtProofCheck`），开启 `(set-option :produce-proofs true)` 与 `(get-proof)`，独立校验 `(asserted P)` 叶子完全匹配发出断言、推理规则合法性、Farkas 线性组合系数与根节点结论 `false`；校验失败时 fail-closed 降级为 `unknown`（将 Z3 移出可信计算基 TCB）。
-- 默认在查询缓存目录下启用**函数级内容寻址增量证明缓存**、**跨包 `.zcs` 契约摘要**与**义务级 SMT 缓存**（仅依赖函数自身源码与被调函数的公开契约/不变式/getter 摘要，修改函数实现体不失效其余函数）；传入 `--no-cache` 强制执行冷验。
-- 每条未证出（`unknown`）或证伪（`refuted`）义务附带面向人类与 AI 的 `hint`、`suggestedClause` 与 `activeAssumptions`（文本与 `--json` 及 `zeno context --function --json` 均输出），摘要包含 `trustBudget`；求解超时永远保持 `unknown`，绝不误报为 `refuted`；求解器返回 `sat` 时提取具体参数反例并默认合成可重放 `example counterexample_...` 片段。
-- `--strict` 将任意剩余 `unknown` 义务视为失败（返回退出码 `1`）；默认仅当存在 `refuted` 义务或 `--check-ledger` 不匹配时返回 `1`。
+- 默认 `--solver=none` 仅使用内置 100% 确定性纯 Zeno 求解内核（零外部依赖，含溢出检查线性算术内核、全机器位宽与精确回绕语义、带类型守卫的幽灵集合公理、`spec fun` 有界展开、泛型 Trait 契约派发、纯闭包摘要、`mut` 可变借用 Prophecy 与切片区间 `writes a[lo..hi]`、接口里氏替换、自动证明的循环不变式推断、默认内置的 MIR CFG Loop-Cut 单公式 WP、精确轻量有界循环展开反例检测与 `Mutex<T>`/`await` 并发不变式检查）；`--solver=auto|z3|cvc5` 仅在 `zeno verify` 中对内置内核返回 `unknown` 的义务通过常驻增量 SMT 会话（`push`/`pop`，支持 Array `select`/`store`、精确 BitVec 回绕与量词 `:pattern` 触发器，默认单条超时 `3000ms`，可通过 `Zeno.toml [verify] timeoutMs` 或 `ZENO_VERIFY_TIMEOUT_MS` 调整）调用外部 SMT-LIB2 求解器（支持 `--jobs N` 并行分片并按原序确定性归并），绝不影响 `zeno check`/`build` 接受判定。
+- `--tier 0|1|2`（可由 `Zeno.toml [verify] tier` 默认指定）：
+  - **Tier 0**（默认）：仅在存在 `refuted` 义务或 `--check-ledger` 不匹配时返回退出码 `1`；
+  - **Tier 1**：额外阻断契约、接口里氏替换、帧写入与 `@NoPanic` 硬义务上的 `unknown`；
+  - **Tier 2**：阻断任意 `unknown` 并禁止 `trust assume`；启用 `--solver=z3` 时自动激活独立纯 Zeno Z3 证明证书检查器（`smtProofCheck`），开启 `(set-option :produce-proofs true)` 与 `(get-proof)` 校验 `(asserted P)` 断言匹配、推理规则与 Farkas 系数，校验失败 fail-closed 降级为 `unknown`（将 Z3 移出 TCB）。
+- MIR CFG Loop-Cut 单公式 WP、精确轻量有界模型检测（BMC 默认深度 6，仅将具体可达循环缺陷从 `unknown` 升级为 `refuted` 并给出迭代反例，绝不误标 `proved`）与反例 `example` 合成均作为默认内置能力自动运行，不对外暴露引擎内部调参开关。
+- 默认在查询缓存目录下启用**函数级内容寻址增量证明缓存**、**跨包 `.zcs` 契约摘要**与**义务级 SMT 缓存**（仅依赖函数自身源码与被调函数的公开契约/不变式/getter 摘要，修改函数实现体不失效其余函数；如需冷验，与 `check`/`build`/`test` 一致使用 `zeno clean` 或独立 `--cache-dir`）。
+- 每条未证出（`unknown`）或证伪（`refuted`）义务附带面向人类与 AI 的 `hint`、`suggestedClause` 与 `activeAssumptions`（文本与 `--json` 及 `zeno context --function --json` 均输出），摘要包含 `trustBudget`；求解超时永远保持 `unknown`，绝不误报为 `refuted`；求解器返回 `sat` 时提取具体参数反例并自动合成可重放 `example counterexample_...` 片段。
 - `--emit-ledger <file>` 写出绑定目标 triple、指针位宽、验证器版本、义务内容哈希与 `trustDeps` 的验证账本 JSON；`--check-ledger <file>` 可在无外部求解器环境下离线校验账本一致性，源码/契约/目标变更导致哈希漂移时立即失败。
 - `--audit-trust` 输出该包全部 `trust-block`、`trust-extern` 与 `trust-assume` 清单；`--json` 输出 `tool: "zeno-verify"` 结构化报告。
 

@@ -35,7 +35,7 @@ def run_cmd(cmd, cwd=ROOT, check=False, timeout=180):
 
 def test_deterministic_and_json_verify(compiler: str):
     target = ROOT / "tests/spec/compile-pass/formalVerificationCore.zn"
-    res = run_cmd([compiler, "verify", str(target), "--strict", "--audit-trust", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(target), "--tier=1", "--audit-trust", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["tool"] == "zeno-verify"
     assert data["summary"]["refuted"] == 0
@@ -43,12 +43,25 @@ def test_deterministic_and_json_verify(compiler: str):
     assert data["summary"]["proved"] >= 8, f"expected >= 8 proved obligations, got {data['counts']}"
     assert data["summary"]["trustEntries"] == 1
     assert data["trustLedger"][0]["kind"] == "trust-assume"
-    print("  [ok] deterministic verify + --strict + --audit-trust + --json")
+    # Verify removed internal/redundant flags are rejected with exit code 2 (no legacy compat shims).
+    for removed in (
+        "--mir-wp",
+        "--strict",
+        "--bmc-depth=6",
+        "--verify-proofs",
+        "--emit-counterexample",
+        "--no-counterexample",
+        "--no-cache",
+        "--timeout-ms=1500",
+    ):
+        bad = run_cmd([compiler, "verify", str(target), removed], check=False)
+        assert bad.returncode == 2, f"expected removed flag {removed} to fail with rc=2, got rc={bad.returncode}"
+    print("  [ok] deterministic verify + minimal CLI surface + --tier=1 + --audit-trust + --json")
 
 
 def test_binary_search_and_bitset_pilots(compiler: str):
     target = ROOT / "tests/spec/compile-pass/formalVerificationPilots.zn"
-    res = run_cmd([compiler, "verify", str(target), "--strict", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(target), "--tier=2", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["summary"]["refuted"] == 0
     assert data["summary"]["unknown"] == 0
@@ -78,13 +91,13 @@ def test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler: str, tmp
 
     ledger_path = tmpdir / "nl_ledger.json"
     z3_res = run_cmd(
-        [compiler, "verify", str(nl_file), "--solver=z3", "--strict", f"--emit-ledger={ledger_path}", "--json"],
+        [compiler, "verify", str(nl_file), "--solver=z3", "--tier=2", f"--emit-ledger={ledger_path}", "--json"],
         check=True,
     )
     z3_data = json.loads(z3_res.stdout)
     assert z3_data["summary"]["refuted"] == 0
     assert z3_data["summary"]["unknown"] == 0
-    assert any(ob["rule"] == "smt-z3" for ob in z3_data["obligations"])
+    assert any(ob["rule"].startswith("smt-z3") for ob in z3_data["obligations"])
 
     # 2) Offline ledger check passes without Z3!
     off_res = run_cmd(
@@ -129,7 +142,7 @@ def test_contract_clauses_and_fmt(compiler: str, tmpdir: Path):
         "    return x\n"
         "}\n"
     )
-    run_cmd([compiler, "verify", str(clause_file), "--strict"], check=True)
+    run_cmd([compiler, "verify", str(clause_file), "--tier=2"], check=True)
     # Ensure `zeno fmt` is idempotent on post-signature clauses.
     fmt1 = run_cmd([compiler, "fmt", str(clause_file)], check=True).stdout
     fmt_file = tmpdir / "formatted_contract.zn"
@@ -241,7 +254,7 @@ def test_inline_if_match_and_phi_join(compiler: str, tmpdir: Path):
         "    }\n"
         "}\n"
     )
-    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--tier=2", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
     assert data["summary"]["unknown"] == 0, f"expected all inline-if/match/phi-join checks proved: {data}"
@@ -288,7 +301,7 @@ def test_struct_invariant_return_inheritance(compiler: str, tmpdir: Path):
         "    return (1000 / w.inner.cap) +% (w.inner.cap - w.pos)\n"
         "}\n"
     )
-    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--tier=2", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
     assert data["summary"]["unknown"] == 0, f"expected all return-invariant checks proved: {data}"
@@ -327,7 +340,7 @@ def test_bitmask_bounds_and_bitwise_runtime_requires(compiler: str, tmpdir: Path
         "    }\n"
         "}\n"
     )
-    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--tier=2", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
     assert data["summary"]["unknown"] == 0, f"expected all bitmask checks proved: {data}"
@@ -397,7 +410,7 @@ def test_interprocedural_ensures_instantiation(compiler: str, tmpdir: Path):
         "    return false\n"
         "}\n"
     )
-    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--tier=2", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
     assert data["summary"]["unknown"] == 0, f"expected all interprocedural checks proved: {data}"
@@ -539,7 +552,7 @@ def count_unique_proved_spans(data: dict) -> int:
 
 
 def test_verifier_completeness_systemic(compiler: str, tmpdir: Path):
-    # 1) Synthetic unit regression covering every systemic verifier fix under `--solver=none --strict`:
+    # 1) Synthetic unit regression covering every systemic verifier fix under `--solver=none --tier=2`:
     #    - `false ==> P`, `true <==> x is Some`, `false <==> x is Some`
     #    - Boolean return expression (`isEmpty`) + hex literal (`0x80`)
     #    - Struct-literal `result` getter bridging (`Field`, `FieldDiff`) + `Ok(StructLiteral)`
@@ -674,7 +687,7 @@ def test_verifier_completeness_systemic(compiler: str, tmpdir: Path):
         "    }\n"
         "}\n"
     )
-    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--tier=2", "--json"], check=True)
     data = json.loads(res.stdout)
     assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
     assert data["summary"]["unknown"] == 0, f"expected all completeness checks proved: {data}"
@@ -690,7 +703,7 @@ def test_verifier_completeness_systemic(compiler: str, tmpdir: Path):
         ("lib/zeno/std", "std.buffered.ByteCursor.asBytes", 2),
     ):
         r = run_cmd(
-            [compiler, "verify", str(ROOT / pkg_rel), "--filter", flt, "--strict", "--json"],
+            [compiler, "verify", str(ROOT / pkg_rel), "--filter", flt, "--tier=2", "--json"],
             check=True,
         )
         d = json.loads(r.stdout)
@@ -731,7 +744,7 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     pilots_ledger = tmpdir / "pilots_ledger.json"
     pilots_target = ROOT / "tests/spec/compile-pass/formalVerificationPilots.zn"
     run_cmd(
-        [compiler, "verify", str(pilots_target), "--solver=none", "--strict", f"--emit-ledger={pilots_ledger}"],
+        [compiler, "verify", str(pilots_target), "--solver=none", "--tier=2", f"--emit-ledger={pilots_ledger}"],
         check=True,
     )
     chk = run_cmd(
@@ -829,8 +842,9 @@ def test_v5a_incremental_cache_persistent_smt_and_hints(compiler: str, tmpdir: P
     d4 = json.loads(r4.stdout)
     assert d4["cache"]["cachedFunctions"] == 0 and d4["cache"]["verifiedFunctions"] == 4, d4["cache"]
 
-    # 5. `--no-cache` forces 0 cache hits even on warm cache.
-    r5 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={cache_dir}", "--no-cache", "--json"], check=True)
+    # 5. A fresh `--cache-dir` executes a cold run with 0 cache hits.
+    fresh_cache = tmpdir / "v5a_cache_fresh"
+    r5 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={fresh_cache}", "--json"], check=True)
     d5 = json.loads(r5.stdout)
     assert d5["cache"]["cachedFunctions"] == 0 and d5["cache"]["verifiedFunctions"] == 4, d5["cache"]
 
@@ -847,7 +861,7 @@ def test_v5a_incremental_cache_persistent_smt_and_hints(compiler: str, tmpdir: P
         )
         smt_cache = tmpdir / "v5a_smt_cache"
         rs1 = run_cmd(
-            [compiler, "verify", str(smt_src), "--solver=z3", "--jobs", "2", f"--cache-dir={smt_cache}", "--strict", "--json"],
+            [compiler, "verify", str(smt_src), "--solver=z3", "--jobs", "2", f"--cache-dir={smt_cache}", "--tier=2", "--json"],
             check=True,
         )
         ds1 = json.loads(rs1.stdout)
@@ -855,7 +869,7 @@ def test_v5a_incremental_cache_persistent_smt_and_hints(compiler: str, tmpdir: P
         assert ds1["cache"]["smtSolverCalls"] >= 4 and ds1["cache"]["smtCacheHits"] == 0, ds1["cache"]
         # Second run hits BOTH function cache AND SMT cache (0 solver calls!).
         rs2 = run_cmd(
-            [compiler, "verify", str(smt_src), "--solver=z3", "--jobs", "2", f"--cache-dir={smt_cache}", "--strict", "--json"],
+            [compiler, "verify", str(smt_src), "--solver=z3", "--jobs", "2", f"--cache-dir={smt_cache}", "--tier=2", "--json"],
             check=True,
         )
         ds2 = json.loads(rs2.stdout)
@@ -932,7 +946,7 @@ def test_adversarial_soundness_suite(compiler: str, tmpdir: Path):
         "}\n",
         encoding="utf-8",
     )
-    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--no-cache", "--json"], check=False)
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--json"], check=False)
     data = json.loads(res.stdout)
     obs = data["obligations"]
 
@@ -975,12 +989,12 @@ def test_v5b_mir_wp_and_cross_package_summary(compiler: str, tmpdir: Path):
         "}\n",
         encoding="utf-8",
     )
-    r_wp = run_cmd([compiler, "verify", str(wp_src), "--mir-wp", "--no-cache", "--strict", "--json"], check=True)
+    r_wp = run_cmd([compiler, "verify", str(wp_src), "--tier=2", "--json"], check=True)
     d_wp = json.loads(r_wp.stdout)
     assert d_wp["summary"]["refuted"] == 0 and d_wp["summary"]["unknown"] == 0, d_wp
     assert d_wp["summary"]["mirWpFunctions"] >= 1, d_wp["summary"]
 
-    # Negative soundness check: buggy diamond branch does NOT get falsely proved by --mir-wp!
+    # Negative soundness check: buggy diamond branch does NOT get falsely proved by MIR WP!
     wp_bad = tmpdir / "v5b_mir_wp_bad.zn"
     wp_bad.write_text(
         "pub fun badDiamond(a: Bool, b: Bool, c: Bool) -> I64\n"
@@ -994,7 +1008,7 @@ def test_v5b_mir_wp_and_cross_package_summary(compiler: str, tmpdir: Path):
         "}\n",
         encoding="utf-8",
     )
-    r_bad = run_cmd([compiler, "verify", str(wp_bad), "--mir-wp", "--no-cache", "--json"], check=False)
+    r_bad = run_cmd([compiler, "verify", str(wp_bad), "--json"], check=False)
     d_bad = json.loads(r_bad.stdout)
     assert d_bad["summary"]["mirWpFunctions"] == 0, d_bad
     assert d_bad["summary"]["unknown"] > 0 or d_bad["summary"]["refuted"] > 0, d_bad
@@ -1017,7 +1031,7 @@ def test_v5b_mir_wp_and_cross_package_summary(compiler: str, tmpdir: Path):
         "}\n",
         encoding="utf-8",
     )
-    run_cmd([compiler, "verify", str(up_pkg), f"--cache-dir={shared_cache}", "--strict", "--json"], check=True)
+    run_cmd([compiler, "verify", str(up_pkg), f"--cache-dir={shared_cache}", "--tier=2", "--json"], check=True)
     zcs_path = shared_cache / "query" / "verify" / "pkg-summary" / "upLib.zcs"
     assert zcs_path.exists(), f"expected cross-package contract summary at {zcs_path}"
 
@@ -1039,7 +1053,7 @@ def test_v5b_mir_wp_and_cross_package_summary(compiler: str, tmpdir: Path):
         "}\n",
         encoding="utf-8",
     )
-    r_down = run_cmd([compiler, "verify", str(down_pkg), f"--cache-dir={shared_cache}", "--strict", "--json"], check=True)
+    r_down = run_cmd([compiler, "verify", str(down_pkg), f"--cache-dir={shared_cache}", "--tier=2", "--json"], check=True)
     d_down = json.loads(r_down.stdout)
     assert d_down["summary"]["refuted"] == 0 and d_down["summary"]["unknown"] == 0, d_down
     assert d_down["cache"]["pkgSummaryHits"] >= 1, d_down["cache"]
@@ -1079,7 +1093,7 @@ def test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler: str, tmpdir: Pat
         "}\n",
         encoding="utf-8",
     )
-    r_th = run_cmd([compiler, "verify", str(v5c_src), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    r_th = run_cmd([compiler, "verify", str(v5c_src), "--solver=none", "--tier=2", "--json"], check=True)
     d_th = json.loads(r_th.stdout)
     assert d_th["summary"]["refuted"] == 0 and d_th["summary"]["unknown"] == 0, d_th
     assert d_th["summary"]["proved"] >= 10, d_th["summary"]
@@ -1105,7 +1119,7 @@ def test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler: str, tmpdir: Pat
             "}\n",
             encoding="utf-8",
         )
-        r_bv = run_cmd([compiler, "verify", str(bv_src), "--solver=z3", "--no-cache", "--strict", "--json"], check=True)
+        r_bv = run_cmd([compiler, "verify", str(bv_src), "--solver=z3", "--tier=2", "--json"], check=True)
         d_bv = json.loads(r_bv.stdout)
         assert d_bv["summary"]["refuted"] == 0 and d_bv["summary"]["unknown"] == 0, d_bv
 
@@ -1128,7 +1142,7 @@ def test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler: str, tmpdir: Pat
         "}\n",
         encoding="utf-8",
     )
-    r_lok = run_cmd([compiler, "verify", str(liskov_ok), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    r_lok = run_cmd([compiler, "verify", str(liskov_ok), "--solver=none", "--tier=2", "--json"], check=True)
     d_lok = json.loads(r_lok.stdout)
     assert d_lok["summary"]["refuted"] == 0 and d_lok["summary"]["unknown"] == 0, d_lok
 
@@ -1172,7 +1186,7 @@ def test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler: str, tmpdir: Pat
         "}\n",
         encoding="utf-8",
     )
-    r_lbad = run_cmd([compiler, "verify", str(liskov_bad), "--solver=none", "--no-cache", "--json"], check=False)
+    r_lbad = run_cmd([compiler, "verify", str(liskov_bad), "--solver=none", "--json"], check=False)
     d_lbad = json.loads(r_lbad.stdout)
     obs = d_lbad["obligations"]
     bad_pre_st = [o["status"] for o in obs if o["function"].endswith("BadPre.score") and o["path"] == "liskov-requires-contravariance"]
@@ -1209,7 +1223,7 @@ def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdi
         "}\n",
         encoding="utf-8",
     )
-    r_inf = run_cmd([compiler, "verify", str(infer_src), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    r_inf = run_cmd([compiler, "verify", str(infer_src), "--solver=none", "--tier=2", "--json"], check=True)
     d_inf = json.loads(r_inf.stdout)
     assert d_inf["summary"]["refuted"] == 0 and d_inf["summary"]["unknown"] == 0, d_inf
     assert d_inf["summary"]["inferredInvariants"] >= 2, d_inf["summary"]
@@ -1229,7 +1243,7 @@ def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdi
         "}\n",
         encoding="utf-8",
     )
-    r_bl = run_cmd([compiler, "verify", str(bad_loop), "--solver=none", "--no-cache", "--json"], check=False)
+    r_bl = run_cmd([compiler, "verify", str(bad_loop), "--solver=none", "--json"], check=False)
     d_bl = json.loads(r_bl.stdout)
     post_st = [o["status"] for o in d_bl["obligations"] if o["kind"] == "postcondition"]
     assert "proved" not in post_st, d_bl
@@ -1259,7 +1273,7 @@ def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdi
         encoding="utf-8",
     )
     # Manifest default `[verify] tier = 2` MUST fail (unknown + trust assume)!
-    r_t2 = run_cmd([compiler, "verify", str(tier_pkg), "--no-cache", "--json"], check=False)
+    r_t2 = run_cmd([compiler, "verify", str(tier_pkg), "--json"], check=False)
     assert r_t2.returncode != 0, f"expected tier=2 manifest gate to reject unknown/trust-assume: {r_t2.stdout}"
     d_t2 = json.loads(r_t2.stdout)
     assert d_t2["summary"]["tier"] == 2, d_t2["summary"]
@@ -1269,15 +1283,15 @@ def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdi
     assert len(unk_obs[0].get("activeAssumptions", [])) >= 1, unk_obs
 
     # Explicit `--tier=0` overrides manifest and succeeds (0 refuted).
-    r_t0 = run_cmd([compiler, "verify", str(tier_pkg), "--tier=0", "--no-cache", "--json"], check=True)
+    r_t0 = run_cmd([compiler, "verify", str(tier_pkg), "--tier=0", "--json"], check=True)
     d_t0 = json.loads(r_t0.stdout)
     assert d_t0["summary"]["tier"] == 0, d_t0["summary"]
 
     # Explicit `--tier=1` passes when only `trustedShortcut` (proved via trust assume, no unknown) is checked,
     # while `--tier=2` rejects it due to `trust assume`!
-    r_t1_ok = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=1", "--no-cache", "--json"], check=True)
+    r_t1_ok = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=1", "--json"], check=True)
     assert json.loads(r_t1_ok.stdout)["summary"]["tier"] == 1
-    r_t2_fail = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=2", "--no-cache", "--json"], check=False)
+    r_t2_fail = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=2", "--json"], check=False)
     assert r_t2_fail.returncode != 0, "expected --tier=2 to reject trust assume even when proved"
 
     # AI-Verify loop: `zeno context --function --json` exposes `hint` & `suggestedClause`!
@@ -1327,7 +1341,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_ng = run_cmd([compiler, "verify", str(fake_ghost), "--solver=none", "--no-cache", "--json"], check=False)
+    r_ng = run_cmd([compiler, "verify", str(fake_ghost), "--solver=none", "--json"], check=False)
     d_ng = json.loads(r_ng.stdout)
     assert all(o["status"] != "proved" for o in d_ng["obligations"]), d_ng
 
@@ -1342,7 +1356,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_ir = run_cmd([compiler, "verify", str(inf_rec), "--solver=none", "--no-cache", "--json"], check=False)
+    r_ir = run_cmd([compiler, "verify", str(inf_rec), "--solver=none", "--json"], check=False)
     d_ir = json.loads(r_ir.stdout)
     rec_obs = [o for o in d_ir["obligations"] if o["kind"] == "recursion-decreases"]
     assert len(rec_obs) == 1 and rec_obs[0]["status"] == "refuted", d_ir
@@ -1365,7 +1379,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_nl = run_cmd([compiler, "verify", str(nested_inc), "--solver=none", "--no-cache", "--json"], check=False)
+    r_nl = run_cmd([compiler, "verify", str(nested_inc), "--solver=none", "--json"], check=False)
     d_nl = json.loads(r_nl.stdout)
     assert any(o["kind"] == "postcondition" and o["status"] != "proved" for o in d_nl["obligations"]), d_nl
 
@@ -1388,7 +1402,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_wr = run_cmd([compiler, "verify", str(writes_src), "--solver=none", "--no-cache", "--json"], check=False)
+    r_wr = run_cmd([compiler, "verify", str(writes_src), "--solver=none", "--json"], check=False)
     d_wr = json.loads(r_wr.stdout)
     bad_pref = [o for o in d_wr["obligations"] if o["function"].endswith("badPrefix") and o["kind"] == "frame-write"]
     bad_call = [o for o in d_wr["obligations"] if o["function"].endswith("badCrossCall") and o["kind"] == "frame-write"]
@@ -1409,7 +1423,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_fi = run_cmd([compiler, "verify", str(for_inv_src), "--solver=none", "--no-cache", "--json"], check=False)
+    r_fi = run_cmd([compiler, "verify", str(for_inv_src), "--solver=none", "--json"], check=False)
     d_fi = json.loads(r_fi.stdout)
     pres_obs = [o for o in d_fi["obligations"] if o["kind"] == "loop-invariant-preservation"]
     assert len(pres_obs) >= 1 and pres_obs[0]["status"] != "proved", d_fi
@@ -1427,11 +1441,11 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_pw = run_cmd([compiler, "verify", str(priv_wrap), "--solver=none", "--no-cache", "--json"], check=False)
+    r_pw = run_cmd([compiler, "verify", str(priv_wrap), "--solver=none", "--json"], check=False)
     d_pw = json.loads(r_pw.stdout)
     assert any(o["kind"] == "postcondition" and o["status"] != "proved" for o in d_pw["obligations"]), d_pw
 
-    # 8. `--mir-wp` MUST havoc `mut` arguments passed to `.Call` AND NOT equate `+%` with `+`!
+    # 8. Default MIR WP MUST havoc `mut` arguments passed to `.Call` AND NOT equate `+%` with `+`!
     mir_wp_mut = tmpdir / "p0_mir_wp_mut.zn"
     mir_wp_mut.write_text(
         "pub fun clobber(mut x: I64) { x = -100 }\n"
@@ -1449,7 +1463,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_mw = run_cmd([compiler, "verify", str(mir_wp_mut), "--mir-wp", "--no-cache", "--json"], check=False)
+    r_mw = run_cmd([compiler, "verify", str(mir_wp_mut), "--json"], check=False)
     d_mw = json.loads(r_mw.stdout)
     assert d_mw["summary"]["mirWpFunctions"] == 0, d_mw
     assert any(o["function"].endswith("badMirWpCall") and o["status"] != "proved" for o in d_mw["obligations"]), d_mw
@@ -1520,7 +1534,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_ib = run_cmd([compiler, "verify", str(int_bad), "--solver=none", "--no-cache", "--json"], check=False)
+    r_ib = run_cmd([compiler, "verify", str(int_bad), "--solver=none", "--json"], check=False)
     d_ib = json.loads(r_ib.stdout)
     shift_obs = [o for o in d_ib["obligations"] if o["function"].endswith("badShift")]
     neg_obs = [o for o in d_ib["obligations"] if o["function"].endswith("badSignedNeg")]
@@ -1548,7 +1562,7 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_iok = run_cmd([compiler, "verify", str(int_ok), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    r_iok = run_cmd([compiler, "verify", str(int_ok), "--solver=none", "--tier=2", "--json"], check=True)
     d_iok = json.loads(r_iok.stdout)
     assert d_iok["summary"]["refuted"] == 0 and d_iok["summary"]["unknown"] == 0, d_iok
     assert d_iok["summary"]["proved"] >= 2, d_iok["summary"]
@@ -1563,14 +1577,14 @@ def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path
             "}\n",
             encoding="utf-8",
         )
-        r_wz = run_cmd([compiler, "verify", str(wrap_z3), "--solver=z3", "--no-cache", "--strict", "--json"], check=True)
+        r_wz = run_cmd([compiler, "verify", str(wrap_z3), "--solver=z3", "--tier=2", "--json"], check=True)
         d_wz = json.loads(r_wz.stdout)
         assert d_wz["summary"]["refuted"] == 0 and d_wz["summary"]["unknown"] == 0, d_wz
     print("  [ok] P0-1/P0-2 soundness hardening (10 adversarial regressions + machine-width integer & BitVec64 wrapping)")
 
 
 def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path):
-    # 1. P1-1: 6-stage diamond (64 paths > 16) proved BY DEFAULT without `--mir-wp` flag!
+    # 1. P1-1: 6-stage diamond (64 paths > 16) proved BY DEFAULT!
     diamond_p1 = tmpdir / "p1_default_mir_wp.zn"
     diamond_p1.write_text(
         "pub fun diamondDefaultWp(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, x: I64) -> I64\n"
@@ -1588,7 +1602,7 @@ def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_dm = run_cmd([compiler, "verify", str(diamond_p1), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    r_dm = run_cmd([compiler, "verify", str(diamond_p1), "--solver=none", "--tier=2", "--json"], check=True)
     d_dm = json.loads(r_dm.stdout)
     assert d_dm["summary"]["refuted"] == 0 and d_dm["summary"]["unknown"] == 0, d_dm
     assert d_dm["summary"].get("mirWpFunctions", 0) >= 1, d_dm["summary"]
@@ -1610,7 +1624,7 @@ def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path
     ir_text = ir_out.read_text(encoding="utf-8")
     assert "safeDivMirWp" in ir_text, "expected safeDivMirWp in LLVM IR"
 
-    # 3. P1-2: `&mut` Prophecy write-back + forbidden alias frame check + slice range `writes arr[0..n]`!
+    # 3. P1-2: `mut` Prophecy write-back + forbidden alias frame check + slice range `writes arr[0..n]`!
     prophecy_p1 = tmpdir / "p1_prophecy_frame.zn"
     prophecy_p1.write_text(
         "pub struct Counter { pub a: I64, pub b: I64 }\n\n"
@@ -1644,7 +1658,7 @@ def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_pr = run_cmd([compiler, "verify", str(prophecy_p1), "--solver=none", "--no-cache", "--json"], check=False)
+    r_pr = run_cmd([compiler, "verify", str(prophecy_p1), "--solver=none", "--json"], check=False)
     d_pr = json.loads(r_pr.stdout)
     ok_bump = [o for o in d_pr["obligations"] if o["function"].endswith("bumpViaProphecy")]
     bad_alias = [o for o in d_pr["obligations"] if o["function"].endswith("badAliasFrame")]
@@ -1691,7 +1705,7 @@ def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path
         "}\n",
         encoding="utf-8",
     )
-    r_tr = run_cmd([compiler, "verify", str(traits_p1), "--solver=none", "--no-cache", "--json"], check=False)
+    r_tr = run_cmd([compiler, "verify", str(traits_p1), "--solver=none", "--json"], check=False)
     d_tr = json.loads(r_tr.stdout)
     good_tr = [o for o in d_tr["obligations"] if o["function"].endswith("applyScorerGood")]
     bad_tr = [o for o in d_tr["obligations"] if o["function"].endswith("applyScorerBad")]
@@ -1713,10 +1727,10 @@ def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path
             "}\n",
             encoding="utf-8",
         )
-        r_qt = run_cmd([compiler, "verify", str(trig_p1), "--solver=z3", "--no-cache", "--strict", "--json"], check=True)
+        r_qt = run_cmd([compiler, "verify", str(trig_p1), "--solver=z3", "--tier=2", "--json"], check=True)
         d_qt = json.loads(r_qt.stdout)
         assert d_qt["summary"]["refuted"] == 0 and d_qt["summary"]["unknown"] == 0, d_qt
-    print("  [ok] P1-1/P1-2/P1-3 (default MIR CFG WP, direct MIR check elim, &mut prophecy & slice range frame, generic trait contracts, pure closures & Z3 :pattern triggers)")
+    print("  [ok] P1-1/P1-2/P1-3 (default MIR CFG WP, direct MIR check elim, mut prophecy & slice range frame, generic trait contracts, pure closures & Z3 :pattern triggers)")
 
 
 def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: Path):
@@ -1736,7 +1750,7 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
             ("lib/zeno/alloc", "alloc.string.String.isEmpty"),
         ]:
             r_t2 = run_cmd(
-                [compiler, "verify", str(ROOT / pkg_rel), "--tier=2", "--solver=z3", "--no-cache", "--filter", filt, "--json"],
+                [compiler, "verify", str(ROOT / pkg_rel), "--tier=2", "--solver=z3", "--filter", filt, "--json"],
                 check=True,
             )
             d_t2 = json.loads(r_t2.stdout)
@@ -1744,7 +1758,7 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
             assert d_t2["summary"]["refuted"] == 0 and d_t2["summary"]["unknown"] == 0, (filt, d_t2)
             assert d_t2["summary"]["trustBudget"]["trustAssumes"] == 0, (filt, d_t2["summary"])
 
-    # 2. P2-2: Lightweight Bounded Model Checking (`--bmc-depth=6`) catches real loop bug!
+    # 2. P2-2: Automatic exact Bounded Model Checking (default depth=6) catches real loop bug with zero extra flags!
     bmc_bug = tmpdir / "p2_bmc_loop_bug.zn"
     bmc_bug.write_text(
         "pub fun loopDivBug(n: I64) -> I64\n"
@@ -1761,21 +1775,17 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
         "}\n",
         encoding="utf-8",
     )
-    r_nobmc = run_cmd([compiler, "verify", str(bmc_bug), "--solver=none", "--no-cache", "--json"], check=False)
-    d_nobmc = json.loads(r_nobmc.stdout)
-    assert d_nobmc["summary"]["unknown"] >= 1 and d_nobmc["summary"]["refuted"] == 0, d_nobmc
-
-    r_bmc = run_cmd([compiler, "verify", str(bmc_bug), "--bmc-depth=6", "--solver=none", "--no-cache", "--json"], check=False)
+    r_bmc = run_cmd([compiler, "verify", str(bmc_bug), "--solver=none", "--json"], check=False)
     d_bmc = json.loads(r_bmc.stdout)
     assert d_bmc["summary"]["bmcRefuted"] >= 1, d_bmc
     assert d_bmc["summary"]["refuted"] >= 1, d_bmc
     assert any(o["rule"] == "bmc-depth-counterexample" and o["status"] == "refuted" for o in d_bmc["obligations"]), d_bmc["obligations"]
     if has_z3:
-        r_bmc_z3 = run_cmd([compiler, "verify", str(bmc_bug), "--bmc-depth=6", "--solver=z3", "--no-cache", "--json"], check=False)
+        r_bmc_z3 = run_cmd([compiler, "verify", str(bmc_bug), "--solver=z3", "--json"], check=False)
         d_bmc_z3 = json.loads(r_bmc_z3.stdout)
         assert d_bmc_z3["summary"]["bmcRefuted"] >= 1 and d_bmc_z3["summary"]["refuted"] >= 1, d_bmc_z3
 
-    # 3. P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (`--verify-proofs`)
+    # 3. P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (auto-enabled in `--tier=2 --solver=z3`)
     if has_z3:
         proof_z3 = tmpdir / "p2_verify_proofs.zn"
         proof_z3.write_text(
@@ -1786,8 +1796,9 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
             "}\n",
             encoding="utf-8",
         )
+        vp_cache = tmpdir / "p2_vp_cache"
         r_vp = run_cmd(
-            [compiler, "verify", str(proof_z3), "--solver=z3", "--verify-proofs", "--no-cache", "--strict", "--json"],
+            [compiler, "verify", str(proof_z3), "--tier=2", "--solver=z3", f"--cache-dir={vp_cache}", "--json"],
             check=True,
         )
         d_vp = json.loads(r_vp.stdout)
@@ -1835,7 +1846,7 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
         "}\n",
         encoding="utf-8",
     )
-    r_cc = run_cmd([compiler, "verify", str(conc_p2), "--solver=none", "--no-cache", "--json"], check=False)
+    r_cc = run_cmd([compiler, "verify", str(conc_p2), "--solver=none", "--json"], check=False)
     d_cc = json.loads(r_cc.stdout)
     good_mx = [o for o in d_cc["obligations"] if o["function"].endswith("goodMutexUpdate")]
     bad_ul = [o for o in d_cc["obligations"] if o["function"].endswith("badMutexUnlock")]
@@ -1847,7 +1858,7 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
     assert any(o["kind"] == "type-invariant-exit" and o["status"] != "proved" for o in bad_dr), bad_dr
     assert any(o["kind"] == "type-invariant-exit" and o["status"] != "proved" for o in bad_nw), bad_nw
     assert any(o["kind"] == "postcondition" and o["status"] != "proved" for o in bad_aw), bad_aw
-    print("  [ok] P2-1/P2-2/P2-3 (stdlib Tier-2 Z3 BitSet/Slice.binarySearch/Vec/String, BMC loop counterexamples, independent Z3 --verify-proofs checker & Mutex/await verification)")
+    print("  [ok] P2-1/P2-2/P2-3 (stdlib Tier-2 Z3 BitSet/Slice.binarySearch/Vec/String, default exact BMC loop counterexamples, Tier-2 independent Z3 proof certificate checker & Mutex/await verification)")
 
 
 def main():
