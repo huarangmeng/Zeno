@@ -26,12 +26,24 @@ SPEC_CATEGORIES="${CHG_SPEC_CATEGORIES:-}"
 PACKAGE_TARGETS="${CHG_PACKAGE_TARGETS:-}"
 SPEC_EXAMPLES="${CHG_SPEC_EXAMPLES:-true}"
 
+SEED_BIN="$SEED_DIR/bin/zeno"
+if [[ ! -x "$SEED_BIN" ]]; then
+    SEED_BIN="$SEED_DIR/zeno"
+fi
+SEED_RT_DIR="$SEED_DIR"
+for cand_rt in "$SEED_DIR"/targets/*/runtime; do
+    if [[ -f "$cand_rt/libzeno-runtime.a" ]]; then
+        SEED_RT_DIR="$cand_rt"
+        break
+    fi
+done
+
 if [[ "$BUILD_TOOLCHAIN" == "true" ]]; then
     BOOT_ARGS=(
         --release
         --single-generation
-        --seed "$SEED_DIR/zeno"
-        --seed-runtime-dir "$SEED_DIR"
+        --seed "$SEED_BIN"
+        --seed-runtime-dir "$SEED_RT_DIR"
         --runtime-smokes "$RUNTIME_SMOKES"
         --runtime-benches none
         --zeno-benches none
@@ -60,23 +72,23 @@ if [[ "$BUILD_TOOLCHAIN" == "true" ]]; then
 fi
 
 echo "==> Production sources unchanged: reusing verified seed ($SEED_DIR) for scoped checks"
-export ZENO_RUNTIME_DIR="$(cd "$SEED_DIR" && pwd)"
+export ZENO_RUNTIME_DIR="$(cd "$SEED_RT_DIR" && pwd)"
 if [[ "$RUNTIME_SMOKES" != "none" ]]; then
-    bash tests/runtime/run_smoke.sh --smoke-only --smokes "$RUNTIME_SMOKES" "$SEED_DIR/libzeno-runtime.a"
+    bash tests/runtime/run_smoke.sh --smoke-only --smokes "$RUNTIME_SMOKES" "$SEED_RT_DIR/libzeno-runtime.a"
 fi
 if [[ "$FFI_SMOKE" == "true" ]]; then
-    bash tests/ffi/run_smoke.sh "$SEED_DIR/zeno" "$SEED_DIR/libzeno-runtime.a"
+    bash tests/ffi/run_smoke.sh "$SEED_BIN" "$SEED_RT_DIR/libzeno-runtime.a"
 fi
 if [[ "$CHECK_BENCHMARKS" != "none" && -n "$CHECK_BENCHMARKS" ]]; then
     IFS=',' read -r -a BENCH_PKGS <<<"$CHECK_BENCHMARKS"
     for bpkg in "${BENCH_PKGS[@]}"; do
         [[ -n "$bpkg" ]] || continue
         echo "  -> zeno check $bpkg --benchmark"
-        "$SEED_DIR/zeno" check "$bpkg" --benchmark
+        "$SEED_BIN" check "$bpkg" --benchmark
     done
 fi
 if [[ "$SPEC_MODE" != "none" ]]; then
-    SPEC_ARGS=(--compiler "$SEED_DIR/zeno")
+    SPEC_ARGS=(--compiler "$SEED_BIN")
     if [[ "$SPEC_MODE" == "filtered" ]]; then
         if [[ -n "$SPEC_CATEGORIES" ]]; then SPEC_ARGS+=(--category "$SPEC_CATEGORIES"); fi
         if [[ -n "$PACKAGE_TARGETS" ]]; then SPEC_ARGS+=(--packages "$PACKAGE_TARGETS"); fi

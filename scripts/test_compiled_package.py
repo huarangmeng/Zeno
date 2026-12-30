@@ -1,9 +1,11 @@
-"""Integration test for publishing and consuming third-party compiled packages."""
+"""Integration test for single-file ZPKC v1 `.zpkg` publishing, decoupled ABI, and layout-3 SDKs."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -28,20 +30,81 @@ def expected_triple(env):
     return HOSTS[(platform.system(), platform.machine())]
 
 
-def assert_clean_zpkg(pkg_dir: Path, expected_variants: int):
-    assert len(list((pkg_dir / "artifact/blk").rglob("*.zpa"))) == 1, pkg_dir
-    assert len(list((pkg_dir / "artifact/var").glob("*.zpv"))) == expected_variants, pkg_dir
-    assert not list(pkg_dir.rglob("*.irh")), pkg_dir
-    assert not (pkg_dir / "artifact/tmp").exists(), pkg_dir
-    assert not list(pkg_dir.rglob("*.zti")), pkg_dir
-    assert not list(pkg_dir.rglob("*.zn")), pkg_dir
-    assert list((pkg_dir / "objects").glob("*.zobj")), pkg_dir
-    assert (pkg_dir / "package.id").is_file(), pkg_dir
+def read_zpkg_container(pkg_file: Path) -> dict:
+    assert pkg_file.is_file(), f"expected single-file ZPKC v1 container, got {pkg_file}"
+    raw = pkg_file.read_bytes()
+    assert len(raw) >= 64, pkg_file
+    assert raw[0:4] == b"ZPKC", f"bad magic in {pkg_file}: {raw[0:4]!r}"
+    ver, _flags, count, tbl_off, tbl_len = struct.unpack_from("<HHIQQ", raw, 4)
+    assert ver == 1, f"unexpected ZPKC version {ver}"
+    assert tbl_off + tbl_len == len(raw), pkg_file
+    entries = {}
+    pos = tbl_off
+    end = tbl_off + tbl_len
+    for _ in range(count):
+        (plen,) = struct.unpack_from("<I", raw, pos)
+        pos += 4
+        rel = raw[pos : pos + plen].decode("utf-8")
+        pos += plen
+        off, length = struct.unpack_from("<QQ", raw, pos)
+        pos += 48  # off(8) + len(8) + hash256(32)
+        entries[rel] = raw[off : off + length]
+    assert pos == end, pkg_file
+    return entries
+
+
+def _assert_clean_zpkg_scope(entries: dict, prefix: str, expected_variants: int, compiler_sha: str):
+    pfx = (prefix + "/") if prefix else ""
+    scoped = {}
+    for rel, data in entries.items():
+        if pfx:
+            if not rel.startswith(pfx):
+                continue
+            sub = rel[len(pfx) :]
+        else:
+            sub = rel
+        if sub.startswith("deps/"):
+            continue
+        scoped[sub] = data
+    assert "Zeno.toml" in scoped, (prefix, sorted(scoped))
+    assert "source.id" in scoped, (prefix, sorted(scoped))
+    assert "package.id" in scoped, (prefix, sorted(scoped))
+    zpas = [k for k in scoped if k.startswith("artifact/sem/") and k.endswith(".zpa")]
+    zpis = [k for k in scoped if k.startswith("artifact/idx/") and k.endswith(".zpi")]
+    zpvs = [k for k in scoped if k.startswith("artifact/var/") and k.endswith(".zpv")]
+    zobjs = [k for k in scoped if k.startswith("objects/") and k.endswith(".zobj")]
+    assert len(zpas) == 1, (prefix, zpas)
+    assert len(zpis) >= 1, (prefix, zpis)
+    assert len(zpvs) == expected_variants, (prefix, zpvs)
+    assert len(zobjs) >= 1, (prefix, zobjs)
+    # Decoupled published package ABI: ZPKA blob carries stable ABI tag, never producer exe digest.
+    zpa_blob = scoped[zpas[0]]
+    assert b"zeno-pkg-abi-1" in zpa_blob, f"{prefix}: expected publishedPackageAbiVersion in ZPKA"
+    assert compiler_sha.encode("ascii") not in zpa_blob, f"{prefix}: producer digest leaked into ZPKA"
+    for k in scoped:
+        assert not k.startswith("artifact/blk/"), f"unexpected sharded blk path: {k}"
+        assert not k.startswith("artifact/tmp/"), f"unexpected tmp path: {k}"
+        assert not k.endswith(".irh"), f"unexpected .irh path: {k}"
+        assert not k.endswith(".zti"), f"unexpected .zti path: {k}"
+        assert not k.endswith(".zn"), f"unexpected source .zn path: {k}"
+    return scoped
+
+
+def assert_clean_zpkg(pkg_file: Path, expected_variants: int, compiler_sha: str, expected_deps=()):
+    entries = read_zpkg_container(pkg_file)
+    root_scoped = _assert_clean_zpkg_scope(entries, "", expected_variants, compiler_sha)
+    for dep in expected_deps:
+        _assert_clean_zpkg_scope(entries, f"deps/{dep}.zpkg", expected_variants, compiler_sha)
+    return root_scoped
 
 
 def verify(exe):
     env = dict(os.environ, ZENO_DAEMON_NESTED="1")
     triple = expected_triple(env)
+    compiler_sha = hashlib.sha256(exe.read_bytes()).hexdigest()
+    sdk_root = exe.resolve().parent.parent
+    is_sdk = (sdk_root / "toolchain.toml").is_file()
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         src = root / "producer"
@@ -92,7 +155,7 @@ def verify(exe):
         assert [o["profile"] for o in dry["outputs"]] == ["debug", "release"], dry
         assert not (kit_dir / "build/out").exists(), "dry-run must not create build/out"
 
-        # 3. Zero-arg `zeno package` from package root emits stratified debug & release under build/out/<triple>/<profile>/!
+        # 3. Zero-arg `zeno package` emits single-file ZPKC v1 stratified debug & release under build/out/<triple>/<profile>/.
         strat = json.loads(subprocess.check_output([exe, "package", "--json"], cwd=kit_dir, env=env))
         assert strat["status"] == "ok" and strat["target"] == triple, strat
         assert len(strat["outputs"]) == 2, strat
@@ -102,9 +165,10 @@ def verify(exe):
         assert Path(strat["outputs"][1]["path"]).resolve() == release_pkg.resolve(), strat
         assert all(o["verified"] and o["reused_packages"] >= 2 for o in strat["outputs"]), strat
         for stratified_pkg in (debug_pkg, release_pkg):
-            assert_clean_zpkg(stratified_pkg, expected_variants=1)
-            assert_clean_zpkg(stratified_pkg / "deps/leaf.zpkg", expected_variants=1)
-            manifest_txt = (stratified_pkg / "Zeno.toml").read_text()
+            root_scoped = assert_clean_zpkg(
+                stratified_pkg, expected_variants=1, compiler_sha=compiler_sha, expected_deps=("leaf",)
+            )
+            manifest_txt = root_scoped["Zeno.toml"].decode("utf-8")
             assert "testOnly" not in manifest_txt and "benchmarkOnly" not in manifest_txt
 
         # 4. Existing destination refused without --force; allowed with --force (and --no-verify works).
@@ -120,7 +184,7 @@ def verify(exe):
         assert len(forced["outputs"]) == 1 and forced["outputs"][0]["overwrote"] is True, forced
         assert forced["outputs"][0]["verified"] is False, forced
 
-        # 5. Library WITHOUT `version` in Zeno.toml defaults cleanly to 0.0.0 (zero-arg + --release / -o <dir>).
+        # 5. Library WITHOUT `version` in Zeno.toml defaults cleanly to 0.0.0.
         nover = root / "noVerLib"
         write(nover, "noVerLib", "library", "", "pub fun seven() -> I32 { return 7 }\n", version=None)
         nv_rel = json.loads(
@@ -129,8 +193,8 @@ def verify(exe):
         assert nv_rel["version"] == "0.0.0", nv_rel
         nv_rel_path = nover / "build/out" / triple / "release/noVerLib-0.0.0.zpkg"
         assert Path(nv_rel["outputs"][0]["path"]).resolve() == nv_rel_path.resolve(), nv_rel
-        assert 'version = "0.0.0"' in (nv_rel_path / "Zeno.toml").read_text()
-        assert_clean_zpkg(nv_rel_path, expected_variants=1)
+        nv_scoped = assert_clean_zpkg(nv_rel_path, expected_variants=1, compiler_sha=compiler_sha)
+        assert 'version = "0.0.0"' in nv_scoped["Zeno.toml"].decode("utf-8")
 
         custom_out_dir = root / "dist"
         nv_dbg = json.loads(
@@ -141,19 +205,19 @@ def verify(exe):
         )
         nv_dbg_path = custom_out_dir / triple / "debug/noVerLib-0.0.0.zpkg"
         assert Path(nv_dbg["outputs"][0]["path"]).resolve() == nv_dbg_path.resolve(), nv_dbg
-        assert_clean_zpkg(nv_dbg_path, expected_variants=1)
+        assert_clean_zpkg(nv_dbg_path, expected_variants=1, compiler_sha=compiler_sha)
 
-        # 6. Explicit `-o <dest.zpkg>` builds a single combined multi-variant bundle (debug + release).
+        # 6. Explicit `-o <dest.zpkg>` builds a single combined multi-variant ZPKC v1 file (debug + release).
         published = root / "staged" / "kit.zpkg"
         combined = json.loads(
             subprocess.check_output([exe, "package", kit_dir, "-o", published, "--json"], env=env)
         )
         assert len(combined["outputs"]) == 1 and combined["outputs"][0]["profile"] == "debug+release", combined
-        assert_clean_zpkg(published, expected_variants=2)
-        assert_clean_zpkg(published / "deps/leaf.zpkg", expected_variants=2)
+        assert_clean_zpkg(
+            published, expected_variants=2, compiler_sha=compiler_sha, expected_deps=("leaf",)
+        )
 
-        # Relocate stratified debug & release packages and combined bundle, then delete ALL producer sources!
-        is_sdk = (exe.resolve().parent.parent / "toolchain.toml").is_file()
+        # Relocate stratified & combined single-file `.zpkg` packages and delete ALL producer sources!
         app = root / "user"
         write(
             app,
@@ -186,7 +250,7 @@ def verify(exe):
         shutil.rmtree(src)
         published.rename(package)
 
-        # 7. Consume stratified single-profile .zpkg packages in their matching profile.
+        # 7. Consume stratified single-profile `.zpkg` files in their matching profile.
         for release, vpath in ((False, "vendor/kit-debug.zpkg"), (True, "vendor/kit-release.zpkg")):
             manifest.write_text(installed_manifest.replace("vendor/kit.zpkg", vpath))
             _, stats, binary = build(
@@ -201,7 +265,7 @@ def verify(exe):
                 ) == (6, 0, 0), stats
             assert subprocess.check_output([binary], cwd=root).replace(b"\r\n", b"\n") == expected
 
-        # 8. Consume combined vendor/kit.zpkg across search, check, debug, release, and missing-object failure.
+        # 8. Consume combined vendor/kit.zpkg across search, check, debug, release, and tamper rejection.
         manifest.write_text(installed_manifest)
         search_cache = root / "discovery-cache"
         query = json.loads(
@@ -231,21 +295,77 @@ def verify(exe):
                     stats["package_objects_compiled"],
                 ) == (6, 0, 0), stats
             assert subprocess.check_output([binary], cwd=root).replace(b"\r\n", b"\n") == expected
-        objects = list((package / "objects").rglob("*.zobj"))
-        assert objects
-        for obj in objects:
-            obj.unlink()
+
+        # 9. Tampering with a single byte inside single-file ZPKC v1 `.zpkg` MUST be rejected!
+        tampered_bytes = bytearray(package.read_bytes())
+        tampered_bytes[80] ^= 0xFF
+        package.write_bytes(bytes(tampered_bytes))
         bad = subprocess.run(
             [exe, "build", app, "--cache-dir", root / "bad-cache", "-o", root / "bad"],
             cwd=root,
             env=env,
             capture_output=True,
         )
-        assert bad.returncode and b"kit" in bad.stderr and not (root / "bad").exists(), bad.stderr
+        assert bad.returncode and not (root / "bad").exists(), bad.stderr
         assert not list(vendor.rglob("build"))
+
+        # 10. When running against an installed layout-3 SDK, test toolchain CLI + debug -g + freestanding!
+        if is_sdk:
+            tc_info = json.loads(
+                subprocess.check_output([exe, "toolchain", "info", "--json"], env=env)
+            )
+            assert tc_info["status"] == "ok" and tc_info["layout"] == 3, tc_info
+            assert tc_info["pkg_abi"] == "zeno-pkg-abi-1", tc_info
+            tc_ver = json.loads(
+                subprocess.check_output([exe, "toolchain", "verify", "--json"], env=env)
+            )
+            assert tc_ver["ok"] is True and tc_ver["zpkgs_verified"] >= 4, tc_ver
+            tc_tgts = json.loads(
+                subprocess.check_output([exe, "toolchain", "target", "list", "--json"], env=env)
+            )
+            assert any(t["triple"] == triple for t in tc_tgts["targets"]), tc_tgts
+
+            # Verify hosted `debug -g` SDK cache hit with 0 stdlib recompilation!
+            dbg_app = root / "dbg_app.zn"
+            dbg_app.write_text('use std.io\npub fun main() { io.println("dbg-ok") }\n')
+            _, dbg_stats, dbg_bin = build(
+                exe, dbg_app, root / "sdk-debug-g", False, False, debug_info=True
+            )
+            assert (
+                dbg_stats["packages_reused"],
+                dbg_stats["packages_compiled"],
+                dbg_stats["package_objects_compiled"],
+            ) == (4, 0, 0), dbg_stats
+            assert subprocess.check_output([dbg_bin], cwd=root).replace(b"\r\n", b"\n") == b"dbg-ok\n"
+
+            # Verify freestanding SDK cache hit with 0 core/alloc recompilation!
+            free_app = root / "free_app"
+            (free_app / "src").mkdir(parents=True)
+            (free_app / "Zeno.toml").write_text(
+                f'[package]\nname = "freeConsumer"\nversion = "0.0.0"\n\n'
+                f'[target]\ntriple = "{triple}"\nprofile = "freestanding"\n\n'
+                f'[allocator]\ndefault = false\n\n'
+                f'[panic]\nstrategy = "trap"\nstack = "none"\n\n'
+                f'[oom]\nstrategy = "trap"\n\n'
+                f'[dependencies]\ncore = "builtin"\nalloc = "builtin"\n'
+            )
+            (free_app / "src/main.zn").write_text(
+                "use core.option.Option\npub fun main() -> I32 {\n"
+                "let x: Option<I32> = Some(0)\nmatch x { Some(v) => return v\nNone => return 1 }\n}\n"
+            )
+            for rel in (False, True):
+                _, fstats, _ = build(
+                    exe, free_app, root / ("sdk-free-rel" if rel else "sdk-free-dbg"), rel, False
+                )
+                assert (
+                    fstats["packages_reused"],
+                    fstats["packages_compiled"],
+                    fstats["package_objects_compiled"],
+                ) == (3, 0, 0), fstats
+
         print(
-            "PASS: canonical zeno package (zero-arg stratified target/profile, optional version, "
-            "--dry-run, --force, --no-verify, combined -o .zpkg, relocated source-free consumers)"
+            "PASS: single-file ZPKC v1 .zpkg, decoupled ABI (zeno-pkg-abi-1), tamper detection, "
+            "and layout-3 SDK (toolchain info/verify/target, debug -g, freestanding)"
         )
 
 

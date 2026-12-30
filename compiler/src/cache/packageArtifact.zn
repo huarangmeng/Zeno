@@ -26,6 +26,7 @@ use compiler.cache.store.{
     packageArtifactDir, putImmutableChunk, readImmutableChunkBytes, verifyObjectBlob,
     writeBytesAtomicSafe,
 }
+use compiler.cache.zpkgContainer.{readStoreFileBytes, splitVirtualStoreSpec}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.packageArtifactTypes.{
     PackageArtifact, PackageDepFp, PackageExportEntry, PackageFnEffectEntry, PackageImplEntry,
@@ -48,6 +49,13 @@ const pkgArtifactVersion: U16 = 3
 const pkgTemplateVersion: U16 = 1
 const pkgIndexVersion: U16 = 3
 const pkgVariantVersion: U16 = 1
+
+/// Stable binary ABI tag for published SDK and third-party `.zpkg` packages.
+/// Decoupled from exact compiler executable content digests so patch releases
+/// (CLI, LSP, formatting, diagnostics) never invalidate precompiled libraries.
+/// Bump this string whenever semantic serialization, MIR/HIR templates, calling
+/// convention, or layout ABI changes incompatibly.
+pub const publishedPackageAbiVersion: Text = "zeno-pkg-abi-1"
 
 pub struct LoadedPackageArtifact {
     pub artifact: PackageArtifact
@@ -1076,6 +1084,47 @@ pub fun decodeVariantManifest(move data: Buffer) -> Option<VariantManifestRefs> 
     })
 }
 
+/// Transparently reads a semantic (`.zpa`) or template (`.zpt`) blob from either
+/// a single-file `ZPKC` v1 archive (flat `artifact/sem/` / `artifact/tmpl/` with
+/// fallback to `artifact/blk/<h2>/`) or a directory store (`artifact/blk/<h2>/` with
+/// fallback to flat `artifact/sem/` / `artifact/tmpl/`).
+pub fun readArtifactBlob(
+    pkgStoreDir: Text,
+    flatSubdir: Text,
+    hexHash: Text,
+    ext: Text,
+) -> Option<Buffer> {
+    if pkgStoreDir.len() == 0 || hexHash.len() < 4 {
+        return None
+    }
+    var flatRel = String.from("artifact/")
+    flatRel.push(flatSubdir)
+    flatRel.pushChar('/')
+    flatRel.push(hexHash)
+    flatRel.pushChar('.')
+    flatRel.push(ext)
+    let spec = splitVirtualStoreSpec(pkgStoreDir)
+    if spec.isVirtualArchive {
+        match readStoreFileBytes(pkgStoreDir, flatRel.view()) {
+            Some(b) => return Some(move b)
+            None => {}
+        }
+        var shardRel = String.from("artifact/blk/")
+        shardRel.push(hexHash.slice(0, 2))
+        shardRel.pushChar('/')
+        shardRel.push(hexHash)
+        shardRel.pushChar('.')
+        shardRel.push(ext)
+        return readStoreFileBytes(pkgStoreDir, shardRel.view())
+    }
+    let baseDir = packageArtifactDir(pkgStoreDir)
+    match readImmutableChunkBytes(baseDir.view(), "blk", hexHash, ext) {
+        Some(b) => return Some(move b)
+        None => {}
+    }
+    return readStoreFileBytes(pkgStoreDir, flatRel.view())
+}
+
 fun loadSemanticBlobs(
     pkgStoreDir: Text,
     semHash: Text,
@@ -1085,15 +1134,14 @@ fun loadSemanticBlobs(
     loadTemplates: Bool,
     mut totalRead: USize,
 ) -> Option<PackageArtifact> {
-    let baseDir = packageArtifactDir(pkgStoreDir)
-    let semBytes = match readImmutableChunkBytes(baseDir.view(), "blk", semHash, "zpa") {
+    let semBytes = match readArtifactBlob(pkgStoreDir, "sem", semHash, "zpa") {
         Some(b) => move b
         None => return None
     }
     totalRead += semBytes.len()
     var tmplBytesOpt: Option<Buffer> = None
     if loadTemplates && tmplHash.len() >= 8 {
-        match readImmutableChunkBytes(baseDir.view(), "blk", tmplHash, "zpt") {
+        match readArtifactBlob(pkgStoreDir, "tmpl", tmplHash, "zpt") {
             Some(tb) => {
                 totalRead += tb.len()
                 tmplBytesOpt = Some(move tb)
@@ -1120,10 +1168,12 @@ fun loadSemanticByCheckKey(
     if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
         return None
     }
-    let idxPath = artifactIndexPath(pkgStoreDir, checkKey)
-    let idxBytes = match readBytes(idxPath.view()) {
-        Ok(b) => move b
-        Err(_) => return None
+    var idxRel = String.from("artifact/idx/")
+    idxRel.push(checkKey)
+    idxRel.push(".zpi")
+    let idxBytes = match readStoreFileBytes(pkgStoreDir, idxRel.view()) {
+        Some(b) => move b
+        None => return None
     }
     var totalRead = idxBytes.len()
     let idx = match decodeArtifactIndex(move idxBytes) {
@@ -1159,10 +1209,12 @@ fun loadVariantByKey(
     if pkgStoreDir.len() == 0 || variantKey.len() < 8 {
         return None
     }
-    let varPath = artifactVariantPath(pkgStoreDir, variantKey)
-    let varBytes = match readBytes(varPath.view()) {
-        Ok(b) => move b
-        Err(_) => return None
+    var varRel = String.from("artifact/var/")
+    varRel.push(variantKey)
+    varRel.push(".zpv")
+    let varBytes = match readStoreFileBytes(pkgStoreDir, varRel.view()) {
+        Some(b) => move b
+        None => return None
     }
     var totalRead = varBytes.len()
     let v = match decodeVariantManifest(move varBytes) {
@@ -1270,16 +1322,22 @@ pub fun tryLoadPackageArtifact(
 
 /// Atomically persists split semantic (`ZPKA` v3) + template (`ZPKT` v1) blobs,
 /// semantic index (`ZPKI` v3), and optional local + portable variant manifests (`ZPKV` v1).
+/// When `portableCheckKey` is non-empty (publishing a `.zpkg` or SDK), writes the
+/// decoupled `publishedPackageAbiVersion` portable index & variant manifest so published
+/// libraries remain reusable across patch compiler releases.
 pub fun savePackageArtifactWithVariant(
     pkgStoreDir: Text,
     checkKey: Text,
+    portableCheckKey: Text,
     objKey: Text,
     portableObjKey: Text,
     portableCompileTag: Text,
     llvmMajor: Text,
     art: PackageArtifact,
 ) -> SavedPackageArtifact {
-    if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
+    let publishPortable = portableCheckKey.len() >= 8
+    let activeCheckKey: Text = if publishPortable { portableCheckKey } else { checkKey }
+    if pkgStoreDir.len() == 0 || activeCheckKey.len() < 8 {
         return SavedPackageArtifact { bytesWritten: 0, reusedBlob: false }
     }
     let encoded = encodeSemanticPackageArtifact(art)
@@ -1306,9 +1364,9 @@ pub fun savePackageArtifactWithVariant(
         tmplHash.view(),
         art.interfaceFingerprint.view(),
     )
-    totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, checkKey).view(), idxBuf.view())
+    totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, activeCheckKey).view(), idxBuf.view())
     if art.hasCompiledObjects {
-        if objKey.len() >= 8 {
+        if !publishPortable && objKey.len() >= 8 {
             let localVar = encodeVariantManifest(
                 art,
                 semStored.chunkHex.view(),
@@ -1319,7 +1377,7 @@ pub fun savePackageArtifactWithVariant(
             )
             totalWritten += writeBytesAtomicSafe(artifactVariantPath(pkgStoreDir, objKey).view(), localVar.view())
         }
-        if portableObjKey.len() >= 8 {
+        if publishPortable && portableObjKey.len() >= 8 {
             let portVar = encodeVariantManifest(
                 art,
                 semStored.chunkHex.view(),
@@ -1343,7 +1401,7 @@ pub fun savePackageArtifact(
     objKey: Text,
     art: PackageArtifact,
 ) -> SavedPackageArtifact {
-    return savePackageArtifactWithVariant(pkgStoreDir, checkKey, objKey, "", "", "", art)
+    return savePackageArtifactWithVariant(pkgStoreDir, checkKey, "", objKey, "", "", "", art)
 }
 
 example packageArtifactBinaryRoundTripAndCorruption {

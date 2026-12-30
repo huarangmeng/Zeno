@@ -1,9 +1,127 @@
-//! An installed compiler owns one target-indexed sysroot; repository seeds have none.
+//! Installed toolchain / SDK discovery, `layout = 1|2|3` manifest parsing,
+//! cryptographic integrity verification (`CHECKSUMS.sha256` + `target.toml` + `ZPKC` v1),
+//! bundled `lld`/`zeno-daemon` lookup, and `~/.zeno/toolchains/` management.
+use core.hash.Sha256
+use core.traits.Ordering
 use std.env
-use std.fs.{canonicalize, exists, readToString}
+use std.fs.{
+    FileKind, canonicalize, createDirAll, exists, metadata, readBytes, readDir, readToString,
+    walkDir, writeAtomic,
+}
 use std.path.PathBuf
+use compiler.cache.zpkgContainer.{isZpkgFilePath, verifyZpkgContainer}
 use compiler.manifest.supportedTargetTriple
+use compiler.stableId.{Digest256, fastDigestBytes, hash256ToHex}
 use compiler.toml.{TomlKind, findEntryIndex, parseToml}
+
+pub const currentToolchainLayout: I64 = 3
+
+pub struct ToolchainManifestInfo {
+    pub valid: Bool
+    pub rootDir: String
+    pub layout: I64
+    pub host: String
+    pub pkgAbi: String
+    pub llvmMajor: String
+    pub stdlibSources: String
+    pub docDir: String
+    pub components: Vec<String>
+}
+
+pub struct TargetSysrootInfo {
+    pub valid: Bool
+    pub triple: String
+    pub dir: String
+    pub pkgAbi: String
+    pub contentDigest: String
+    pub profiles: Vec<String>
+    pub variants: Vec<String>
+    pub packages: Vec<String>
+}
+
+pub struct ToolchainVerifyReport {
+    pub ok: Bool
+    pub rootDir: String
+    pub layout: I64
+    pub checksumsPresent: Bool
+    pub checksumsChecked: USize
+    pub targetsChecked: USize
+    pub zpkgsVerified: USize
+    pub errors: Vec<String>
+}
+
+fun tcPathJoin(base: Text, child: Text) -> String {
+    if base.len() == 0 {
+        return String.from(child)
+    }
+    if child.len() == 0 {
+        return String.from(base)
+    }
+    let last = base.byteAt(base.len() - 1)
+    if last == b'/' || last == b'\\' {
+        var out = String.withCapacity(base.len() + child.len())
+        out.push(base)
+        out.push(child)
+        return move out
+    }
+    var out = String.withCapacity(base.len() + child.len() + 1)
+    out.push(base)
+    out.pushChar('/')
+    out.push(child)
+    return move out
+}
+
+fun sortStringsTc(mut items: Vec<String>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).view().cmp(items.at(j - 1).view()) == Ordering.Less {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun normalizePosixPathTc(raw: Text) -> String {
+    var out = String.withCapacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == b'\\' {
+            out.pushChar('/')
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('/'))
+        }
+    }
+    return move out
+}
+
+fun emptyToolchainInfo(root: Text) -> ToolchainManifestInfo {
+    return ToolchainManifestInfo {
+        valid: false,
+        rootDir: String.from(root),
+        layout: 0,
+        host: String.empty(),
+        pkgAbi: String.empty(),
+        llvmMajor: String.empty(),
+        stdlibSources: String.from("sources/stdlib"),
+        docDir: String.from("share/doc"),
+        components: Vec::<String>.withCapacity(0),
+    }
+}
+
+fun emptyTargetInfo(dir: Text) -> TargetSysrootInfo {
+    return TargetSysrootInfo {
+        valid: false,
+        triple: String.empty(),
+        dir: String.from(dir),
+        pkgAbi: String.empty(),
+        contentDigest: String.empty(),
+        profiles: Vec::<String>.withCapacity(0),
+        variants: Vec::<String>.withCapacity(0),
+        packages: Vec::<String>.withCapacity(0),
+    }
+}
 
 /// Resolves the running compiler through symlinks for installed-SDK lookup,
 /// while callers keep the invocation path for workspace-relative stdlib discovery.
@@ -13,6 +131,11 @@ pub fun executablePathOf(programPath: Text) -> PathBuf {
             Ok(real) => return move real
             Err(_) => {}
         }
+        match env.executablePath() {
+            Ok(real) => return move real
+            Err(_) => {}
+        }
+    } else {
         match env.executablePath() {
             Ok(real) => return move real
             Err(_) => {}
@@ -39,66 +162,659 @@ pub fun installedRoot(programPath: Text) -> String {
     return String.empty()
 }
 
+pub fun readToolchainManifestInfo(root: Text) -> ToolchainManifestInfo {
+    var info = emptyToolchainInfo(root)
+    if root.len() == 0 {
+        return move info
+    }
+    let marker = match readToString(PathBuf.from(root).join("toolchain.toml").asText()) {
+        Ok(t) => move t
+        Err(_) => return move info
+    }
+    let manifest = parseToml(0, marker.view(), "toolchain")
+    if !manifest.accepted() || manifest.document.tables.len() == 0 {
+        return move info
+    }
+    let fields = manifest.document.tables.at(0)
+    let layoutIdx = match findEntryIndex(fields, "layout") {
+        Some(i) => i
+        None => return move info
+    }
+    let layoutVal = fields.entries.at(layoutIdx).value
+    if layoutVal.kind != TomlKind.Integer ||
+        (layoutVal.integerValue != 1 && layoutVal.integerValue != 2 && layoutVal.integerValue != 3) {
+        return move info
+    }
+    info.layout = layoutVal.integerValue
+    info.valid = true
+    match findEntryIndex(fields, "host") {
+        Some(i) => {
+            let v = fields.entries.at(i).value
+            if v.kind == TomlKind.String {
+                info.host = String.from(v.stringValue.view())
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(fields, "pkg_abi") {
+        Some(i) => {
+            let v = fields.entries.at(i).value
+            if v.kind == TomlKind.String {
+                info.pkgAbi = String.from(v.stringValue.view())
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(fields, "llvm_major") {
+        Some(i) => {
+            let v = fields.entries.at(i).value
+            if v.kind == TomlKind.String {
+                info.llvmMajor = String.from(v.stringValue.view())
+            } else if v.kind == TomlKind.Integer {
+                info.llvmMajor = String.fromFormat(v.integerValue)
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(fields, "stdlib_sources") {
+        Some(i) => {
+            let v = fields.entries.at(i).value
+            if v.kind == TomlKind.String && v.stringValue.len() > 0 {
+                info.stdlibSources = String.from(v.stringValue.view())
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(fields, "doc_dir") {
+        Some(i) => {
+            let v = fields.entries.at(i).value
+            if v.kind == TomlKind.String && v.stringValue.len() > 0 {
+                info.docDir = String.from(v.stringValue.view())
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(fields, "components") {
+        Some(i) => {
+            let v = fields.entries.at(i).value
+            if v.kind == TomlKind.Array {
+                for ci in 0..v.array.len() {
+                    if v.array.at(ci).kind == TomlKind.String {
+                        info.components.push(String.from(v.array.at(ci).stringValue.view()))
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    return move info
+}
+
+pub fun readTargetSysrootInfo(targetDir: Text) -> TargetSysrootInfo {
+    var info = emptyTargetInfo(targetDir)
+    if targetDir.len() == 0 {
+        return move info
+    }
+    let text = match readToString(PathBuf.from(targetDir).join("target.toml").asText()) {
+        Ok(t) => move t
+        Err(_) => return move info
+    }
+    let doc = parseToml(0, text.view(), "target")
+    if !doc.accepted() || doc.document.tables.len() == 0 {
+        return move info
+    }
+    let table = doc.document.tables.at(0)
+    match findEntryIndex(table, "triple") {
+        Some(i) => {
+            let v = table.entries.at(i).value
+            if v.kind == TomlKind.String && supportedTargetTriple(v.stringValue.view()) {
+                info.triple = String.from(v.stringValue.view())
+                info.valid = true
+            }
+        }
+        None => {}
+    }
+    if !info.valid {
+        return move info
+    }
+    match findEntryIndex(table, "pkg_abi") {
+        Some(i) => {
+            let v = table.entries.at(i).value
+            if v.kind == TomlKind.String {
+                info.pkgAbi = String.from(v.stringValue.view())
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(table, "content") {
+        Some(i) => {
+            let v = table.entries.at(i).value
+            if v.kind == TomlKind.String {
+                info.contentDigest = String.from(v.stringValue.view())
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(table, "profiles") {
+        Some(i) => {
+            let v = table.entries.at(i).value
+            if v.kind == TomlKind.Array {
+                for pi in 0..v.array.len() {
+                    if v.array.at(pi).kind == TomlKind.String {
+                        info.profiles.push(String.from(v.array.at(pi).stringValue.view()))
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(table, "variants") {
+        Some(i) => {
+            let v = table.entries.at(i).value
+            if v.kind == TomlKind.Array {
+                for vi in 0..v.array.len() {
+                    if v.array.at(vi).kind == TomlKind.String {
+                        info.variants.push(String.from(v.array.at(vi).stringValue.view()))
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    match findEntryIndex(table, "packages") {
+        Some(i) => {
+            let v = table.entries.at(i).value
+            if v.kind == TomlKind.Array {
+                for pi in 0..v.array.len() {
+                    if v.array.at(pi).kind == TomlKind.String {
+                        info.packages.push(String.from(v.array.at(pi).stringValue.view()))
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    return move info
+}
+
 pub fun installedTarget(root: Text, triple: Text) -> String {
     if root.len() == 0 || !supportedTargetTriple(triple) {
         return String.empty()
     }
-    let target = PathBuf.from(root).join("targets").join(triple)
-    let marker = match readToString(PathBuf.from(root).join("toolchain.toml").asText()) {
-        Ok(t) => move t
-        Err(_) => return String.empty()
-    }
-    let manifest = parseToml(0, marker.view(), "toolchain")
-    if !manifest.accepted() || manifest.document.tables.len() == 0 { return String.empty() }
-    let fields = manifest.document.tables.at(0)
-    let index = match findEntryIndex(fields, "layout") { Some(i) => i, None => return String.empty() }
-    let layout = fields.entries.at(index).value
-    if layout.kind != TomlKind.Integer || (layout.integerValue != 1 && layout.integerValue != 2) {
+    let tc = readToolchainManifestInfo(root)
+    if !tc.valid {
         return String.empty()
     }
-    let text = match readToString(target.join("target.toml").asText()) {
-        Ok(t) => move t
-        Err(_) => return String.empty()
-    }
-    let doc = parseToml(0, text.view(), "target")
-    if doc.accepted() && doc.document.tables.len() > 0 {
-        let table = doc.document.tables.at(0)
-        match findEntryIndex(table, "triple") {
-            Some(i) => {
-                let v = table.entries.at(i).value
-                if v.kind == TomlKind.String && v.stringValue.view() == triple {
-                    return String.from(target.asText())
-                }
-            }
-            None => {}
-        }
+    let target = PathBuf.from(root).join("targets").join(triple)
+    let tInfo = readTargetSysrootInfo(target.asText())
+    if tInfo.valid && tInfo.triple.view() == triple {
+        return String.from(target.asText())
     }
     return String.empty()
 }
 
 pub fun installedHostTriple(root: Text) -> String {
+    let tc = readToolchainManifestInfo(root)
+    if tc.valid && supportedTargetTriple(tc.host.view()) {
+        return move tc.host
+    }
+    return String.empty()
+}
+
+pub fun installedStdlibSourceRoot(root: Text) -> String {
     if root.len() == 0 {
         return String.empty()
     }
-    let marker = match readToString(PathBuf.from(root).join("toolchain.toml").asText()) {
-        Ok(t) => move t
-        Err(_) => return String.empty()
+    let tc = readToolchainManifestInfo(root)
+    let rel: Text = if tc.valid && tc.stdlibSources.len() > 0 {
+        tc.stdlibSources.view()
+    } else {
+        "sources/stdlib"
     }
-    let manifest = parseToml(0, marker.view(), "toolchain")
-    if !manifest.accepted() || manifest.document.tables.len() == 0 {
+    return tcPathJoin(root, rel)
+}
+
+pub fun installedLlvmMajor(root: Text) -> String {
+    let tc = readToolchainManifestInfo(root)
+    if tc.valid {
+        return move tc.llvmMajor
+    }
+    return String.empty()
+}
+
+fun isFileOrSymlinkTc(path: Text) -> Bool {
+    if path.len() == 0 {
+        return false
+    }
+    match metadata(path) {
+        Ok(info) => return info.kind == FileKind.File || info.kind == FileKind.Symlink
+        Err(_) => return false
+    }
+}
+
+/// Returns the SDK-bundled `lld` driver under `<root>/libexec/` for `triple` if present.
+pub fun installedBundledLld(root: Text, triple: Text) -> String {
+    if root.len() == 0 {
         return String.empty()
     }
-    let fields = manifest.document.tables.at(0)
-    match findEntryIndex(fields, "host") {
-        Some(i) => {
-            let v = fields.entries.at(i).value
-            if v.kind == TomlKind.String && supportedTargetTriple(v.stringValue.view()) {
-                return String.from(v.stringValue.view())
+    let libexec = tcPathJoin(root, "libexec")
+    if triple.contains("darwin") || triple.contains("apple") {
+        let p = tcPathJoin(libexec.view(), "ld64.lld")
+        if isFileOrSymlinkTc(p.view()) {
+            return move p
+        }
+        return String.empty()
+    }
+    if triple.contains("windows") {
+        if triple.contains("msvc") {
+            let p1 = tcPathJoin(libexec.view(), "lld-link.exe")
+            if isFileOrSymlinkTc(p1.view()) {
+                return move p1
+            }
+        }
+        let p2 = tcPathJoin(libexec.view(), "ld.lld.exe")
+        if isFileOrSymlinkTc(p2.view()) {
+            return move p2
+        }
+        let p3 = tcPathJoin(libexec.view(), "lld-link.exe")
+        if isFileOrSymlinkTc(p3.view()) {
+            return move p3
+        }
+        return String.empty()
+    }
+    let pLinux = tcPathJoin(libexec.view(), "ld.lld")
+    if isFileOrSymlinkTc(pLinux.view()) {
+        return move pLinux
+    }
+    return String.empty()
+}
+
+/// Returns the SDK-bundled `zeno-daemon` under `<root>/libexec/` (or `<root>/bin/`) if present.
+pub fun installedBundledDaemon(root: Text) -> String {
+    if root.len() == 0 {
+        return String.empty()
+    }
+    let candidates: Array<Text, 4> = [
+        "libexec/zeno-daemon",
+        "libexec/zeno-daemon.exe",
+        "bin/zeno-daemon",
+        "bin/zeno-daemon.exe",
+    ]
+    for i in 0..candidates.len() {
+        let p = tcPathJoin(root, candidates[i])
+        if isFileOrSymlinkTc(p.view()) {
+            return move p
+        }
+    }
+    return String.empty()
+}
+
+pub fun listInstalledTargets(root: Text) -> Vec<TargetSysrootInfo> {
+    var out = Vec::<TargetSysrootInfo>.withCapacity(4)
+    if root.len() == 0 {
+        return move out
+    }
+    let targetsDir = tcPathJoin(root, "targets")
+    if !exists(targetsDir.view()) {
+        return move out
+    }
+    var names = Vec::<String>.withCapacity(4)
+    match readDir(targetsDir.view()) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                if entries.at(i).kind == FileKind.Directory {
+                    names.push(String.from(entries.at(i).name.view()))
+                }
+            }
+        }
+        Err(_) => return move out
+    }
+    sortStringsTc(mut names)
+    for i in 0..names.len() {
+        let dir = tcPathJoin(targetsDir.view(), names.at(i).view())
+        let info = readTargetSysrootInfo(dir.view())
+        if info.valid {
+            out.push(move info)
+        }
+    }
+    return move out
+}
+
+pub fun computeFileSha256Hex(path: Text) -> Option<String> {
+    match readBytes(path) {
+        Ok(buf) => return Some(String.fromFormat(Sha256.digest(buf.view())))
+        Err(_) => return None
+    }
+}
+
+/// Computes the deterministic SHA-256 content digest over all files under `targetDir`
+/// excluding `target.toml`, matching `target.toml`'s `content` field.
+pub fun computeTargetContentDigest(targetDir: Text) -> Option<String> {
+    if !exists(targetDir) {
+        return None
+    }
+    let canonBase = match canonicalize(targetDir) {
+        Ok(p) => normalizePosixPathTc(p.asText())
+        Err(_) => normalizePosixPathTc(targetDir)
+    }
+    var rels = Vec::<String>.withCapacity(16)
+    match walkDir(targetDir) {
+        Ok(w) => {
+            var walk = move w
+            loop {
+                match walk.next() {
+                    Ok(Some(entry)) => {
+                        if entry.kind != FileKind.File {
+                            continue
+                        }
+                        let full = match canonicalize(entry.path.asText()) {
+                            Ok(p) => normalizePosixPathTc(p.asText())
+                            Err(_) => normalizePosixPathTc(entry.path.asText())
+                        }
+                        if !full.view().startsWith(canonBase.view()) || full.len() <= canonBase.len() + 1 {
+                            continue
+                        }
+                        let rel = full.view().dropFirst(canonBase.len() + 1)
+                        if rel == "target.toml" {
+                            continue
+                        }
+                        rels.push(String.from(rel))
+                    }
+                    Ok(None) => break
+                    Err(_) => break
+                }
+            }
+        }
+        Err(_) => return None
+    }
+    sortStringsTc(mut rels)
+    var d = Digest256.new()
+    d.updateField("ZENO_TARGET_SYSROOT_V1")
+    for i in 0..rels.len() {
+        let rel = rels.at(i).view()
+        let fullPath = tcPathJoin(targetDir, rel)
+        let fh = match computeFileSha256Hex(fullPath.view()) {
+            Some(h) => move h
+            None => return None
+        }
+        d.updateField(rel)
+        d.updateField(fh.view())
+    }
+    return Some(d.finishHex())
+}
+
+/// Cryptographically verifies an installed toolchain or SDK directory:
+/// 1. Validates `toolchain.toml` (`layout = 1 | 2 | 3`).
+/// 2. If `CHECKSUMS.sha256` exists, verifies EVERY listed file's SHA-256 digest.
+/// 3. Validates every `targets/<triple>/target.toml` (including `content` digest if set).
+/// 4. Cryptographically verifies every single-file `ZPKC` v1 `.zpkg` under `targets/*/packages/`.
+pub fun verifyToolchainIntegrity(root: Text) -> ToolchainVerifyReport {
+    var report = ToolchainVerifyReport {
+        ok: true,
+        rootDir: String.from(root),
+        layout: 0,
+        checksumsPresent: false,
+        checksumsChecked: 0,
+        targetsChecked: 0,
+        zpkgsVerified: 0,
+        errors: Vec::<String>.withCapacity(4),
+    }
+    let tc = readToolchainManifestInfo(root)
+    if !tc.valid {
+        report.ok = false
+        report.errors.push(String.from("missing or invalid toolchain.toml"))
+        return move report
+    }
+    report.layout = tc.layout
+
+    let checksumsPath = tcPathJoin(root, "CHECKSUMS.sha256")
+    if exists(checksumsPath.view()) {
+        report.checksumsPresent = true
+        match readToString(checksumsPath.view()) {
+            Ok(text) => {
+                for line in text.view().lines() {
+                    let trimmed = line.trim()
+                    if trimmed.len() == 0 || trimmed.startsWith("#") {
+                        continue
+                    }
+                    if trimmed.len() < 67 || trimmed.byteAt(64) != b' ' {
+                        report.ok = false
+                        var err = String.from("malformed CHECKSUMS.sha256 line: ")
+                        err.push(trimmed)
+                        report.errors.push(move err)
+                        continue
+                    }
+                    let expectedHex = trimmed.slice(0, 64)
+                    var relStart: USize = 65
+                    while relStart < trimmed.len() &&
+                        (trimmed.byteAt(relStart) == b' ' || trimmed.byteAt(relStart) == b'*') {
+                        relStart += 1
+                    }
+                    let relPath = trimmed.dropFirst(relStart)
+                    let fullPath = tcPathJoin(root, relPath)
+                    match computeFileSha256Hex(fullPath.view()) {
+                        Some(actualHex) => {
+                            report.checksumsChecked += 1
+                            if actualHex.view() != expectedHex {
+                                report.ok = false
+                                var err = String.from("checksum mismatch for ")
+                                err.push(relPath)
+                                report.errors.push(move err)
+                            }
+                        }
+                        None => {
+                            report.ok = false
+                            var err = String.from("missing file listed in CHECKSUMS.sha256: ")
+                            err.push(relPath)
+                            report.errors.push(move err)
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                report.ok = false
+                report.errors.push(String.from("cannot read CHECKSUMS.sha256"))
+            }
+        }
+    }
+
+    let targets = listInstalledTargets(root)
+    if targets.len() == 0 {
+        report.ok = false
+        report.errors.push(String.from("no valid targets found under targets/"))
+        return move report
+    }
+    for ti in 0..targets.len() {
+        let t = targets.at(ti)
+        report.targetsChecked += 1
+        if t.contentDigest.len() == 64 {
+            match computeTargetContentDigest(t.dir.view()) {
+                Some(actual) => {
+                    if actual.view() != t.contentDigest.view() {
+                        report.ok = false
+                        var err = String.from("target content digest mismatch for ")
+                        err.push(t.triple.view())
+                        report.errors.push(move err)
+                    }
+                }
+                None => {
+                    report.ok = false
+                    var err = String.from("cannot hash target directory for ")
+                    err.push(t.triple.view())
+                    report.errors.push(move err)
+                }
+            }
+        }
+        let pkgDir = tcPathJoin(t.dir.view(), "packages")
+        if exists(pkgDir.view()) {
+            match readDir(pkgDir.view()) {
+                Ok(entries) => {
+                    for ei in 0..entries.len() {
+                        let nm = entries.at(ei).name.view()
+                        if !nm.endsWith(".zpkg") {
+                            continue
+                        }
+                        let full = tcPathJoin(pkgDir.view(), nm)
+                        if isZpkgFilePath(full.view()) {
+                            match verifyZpkgContainer(full.view()) {
+                                Some(_) => { report.zpkgsVerified += 1 }
+                                None => {
+                                    report.ok = false
+                                    var err = String.from("corrupt ZPKC container: ")
+                                    err.push(full.view())
+                                    report.errors.push(move err)
+                                }
+                            }
+                        } else if entries.at(ei).kind == FileKind.Directory {
+                            // Legacy layout 1/2 directory `.zpkg`
+                            if exists(tcPathJoin(full.view(), "Zeno.toml").view()) {
+                                report.zpkgsVerified += 1
+                            } else {
+                                report.ok = false
+                                var err = String.from("incomplete legacy .zpkg directory: ")
+                                err.push(full.view())
+                                report.errors.push(move err)
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    return move report
+}
+
+// ============================================================================
+// User Toolchain Registry (`~/.zeno/toolchains/` & active toolchain selection)
+// ============================================================================
+
+pub fun zenoHomeDir() -> String {
+    match env.var("ZENO_HOME") {
+        Some(v) => {
+            if v.len() > 0 {
+                return move v
+            }
+        }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(h) => {
+            if h.len() > 0 {
+                return tcPathJoin(h.view(), ".zeno")
+            }
+        }
+        None => {}
+    }
+    match env.var("USERPROFILE") {
+        Some(h) => {
+            if h.len() > 0 {
+                return tcPathJoin(h.view(), ".zeno")
             }
         }
         None => {}
     }
     return String.empty()
+}
+
+pub fun toolchainsBaseDir() -> String {
+    let home = zenoHomeDir()
+    if home.len() == 0 {
+        return String.empty()
+    }
+    return tcPathJoin(home.view(), "toolchains")
+}
+
+pub fun activeToolchainFile() -> String {
+    let home = zenoHomeDir()
+    if home.len() == 0 {
+        return String.empty()
+    }
+    return tcPathJoin(home.view(), "active-toolchain")
+}
+
+pub fun activeToolchainDir() -> String {
+    let f = activeToolchainFile()
+    if f.len() == 0 {
+        return String.empty()
+    }
+    match readToString(f.view()) {
+        Ok(text) => {
+            let trimmed = text.view().trim()
+            if trimmed.len() > 0 && exists(tcPathJoin(trimmed, "toolchain.toml").view()) {
+                return String.from(trimmed)
+            }
+        }
+        Err(_) => {}
+    }
+    return String.empty()
+}
+
+pub fun listInstalledToolchains() -> Vec<ToolchainManifestInfo> {
+    var out = Vec::<ToolchainManifestInfo>.withCapacity(4)
+    let base = toolchainsBaseDir()
+    if base.len() == 0 || !exists(base.view()) {
+        return move out
+    }
+    var names = Vec::<String>.withCapacity(4)
+    match readDir(base.view()) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                if entries.at(i).kind == FileKind.Directory || entries.at(i).kind == FileKind.Symlink {
+                    names.push(String.from(entries.at(i).name.view()))
+                }
+            }
+        }
+        Err(_) => return move out
+    }
+    sortStringsTc(mut names)
+    for i in 0..names.len() {
+        let dir = tcPathJoin(base.view(), names.at(i).view())
+        let info = readToolchainManifestInfo(dir.view())
+        if info.valid {
+            out.push(move info)
+        }
+    }
+    return move out
+}
+
+pub fun setActiveToolchain(nameOrPath: Text) -> Option<String> {
+    if nameOrPath.len() == 0 {
+        return None
+    }
+    var candidate = String.empty()
+    if exists(tcPathJoin(nameOrPath, "toolchain.toml").view()) {
+        candidate = match canonicalize(nameOrPath) {
+            Ok(p) => String.from(p.asText())
+            Err(_) => String.from(nameOrPath)
+        }
+    } else {
+        let base = toolchainsBaseDir()
+        if base.len() > 0 {
+            let named = tcPathJoin(base.view(), nameOrPath)
+            if exists(tcPathJoin(named.view(), "toolchain.toml").view()) {
+                candidate = match canonicalize(named.view()) {
+                    Ok(p) => String.from(p.asText())
+                    Err(_) => move named
+                }
+            }
+        }
+    }
+    if candidate.len() == 0 {
+        return None
+    }
+    let home = zenoHomeDir()
+    if home.len() == 0 {
+        return None
+    }
+    let _ = createDirAll(home.view())
+    let activeFile = activeToolchainFile()
+    var content = String.from(candidate.view())
+    content.pushChar('\n')
+    match writeAtomic(activeFile.view(), content.asBytes()) {
+        Ok(_) => return Some(move candidate)
+        Err(_) => return None
+    }
 }
 
 pub fun preferInstalledPackages() -> Bool {

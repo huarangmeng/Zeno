@@ -28,7 +28,9 @@ use compiler.driver.compileConfig.{
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.manifest.{TargetProfile, zeroSpan}
 use compiler.stableId.Digest256
-use compiler.toolchain.{executablePathOf, installedRoot, installedTarget}
+use compiler.toolchain.{
+    executablePathOf, installedBundledLld, installedLlvmMajor, installedRoot, installedTarget,
+}
 
 pub copy struct ToolchainResult {
     pub ok: Bool
@@ -400,31 +402,183 @@ fun findExecutableInPath(name: Text) -> Option<String> {
     return None
 }
 
-fun findDarwinLldFlag() -> String {
-    if findExecutableInPath("ld64.lld").isSome() {
+fun parseLldMajorFromVersionOutput(text: Text) -> String {
+    let needle: Text = "LLD "
+    var i: USize = 0
+    while i + needle.len() < text.len() {
+        if text.slice(i, i + needle.len()) == needle {
+            var pos = i + needle.len()
+            var digits = String.withCapacity(4)
+            while pos < text.len() {
+                let b = text.byteAt(pos)
+                if b >= b'0' && b <= b'9' {
+                    digits.pushChar(Char.fromU32(b as U32).unwrapOr('0'))
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if digits.len() > 0 {
+                return move digits
+            }
+        }
+        i += 1
+    }
+    return String.empty()
+}
+
+pub fun detectLldMajorVersion(lldPath: Text) -> String {
+    if lldPath.len() == 0 {
+        return String.empty()
+    }
+    var cmd = Command.new(lldPath)
+    cmd.arg("--version")
+    match cmd.output() {
+        Ok(res) => {
+            if res.stdout.len() > 0 {
+                match String.fromUtf8(res.stdout) {
+                    Ok(s) => {
+                        let m = parseLldMajorFromVersionOutput(s.view())
+                        if m.len() > 0 {
+                            return move m
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if res.stderr.len() > 0 {
+                match String.fromUtf8(res.stderr) {
+                    Ok(s) => return parseLldMajorFromVersionOutput(s.view())
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.empty()
+}
+
+struct SystemLldCandidate {
+    path: String
+    isStandardPathName: Bool
+}
+
+fun findSystemLldCandidates(triple: Text, expectedMajor: Text) -> Vec<SystemLldCandidate> {
+    var out = Vec::<SystemLldCandidate>.withCapacity(4)
+    if triple.contains("darwin") || triple.contains("apple") {
+        match findExecutableInPath("ld64.lld") {
+            Some(p) => out.push(SystemLldCandidate { path: move p, isStandardPathName: true })
+            None => {}
+        }
+        let hb = "/opt/homebrew/opt/lld/bin/ld64.lld"
+        match metadata(hb) {
+            Ok(info) => {
+                if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                    out.push(SystemLldCandidate { path: String.from(hb), isStandardPathName: false })
+                }
+            }
+            Err(_) => {}
+        }
+        let ul = "/usr/local/opt/lld/bin/ld64.lld"
+        match metadata(ul) {
+            Ok(info) => {
+                if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                    out.push(SystemLldCandidate { path: String.from(ul), isStandardPathName: false })
+                }
+            }
+            Err(_) => {}
+        }
+        return move out
+    }
+    if triple.contains("windows") {
+        let primary: Text = if triple.contains("msvc") { "lld-link.exe" } else { "ld.lld.exe" }
+        match findExecutableInPath(primary) {
+            Some(p) => out.push(SystemLldCandidate { path: move p, isStandardPathName: true })
+            None => {}
+        }
+        let secondary: Text = if triple.contains("msvc") { "lld-link" } else { "ld.lld" }
+        match findExecutableInPath(secondary) {
+            Some(p) => out.push(SystemLldCandidate { path: move p, isStandardPathName: true })
+            None => {}
+        }
+        return move out
+    }
+    if expectedMajor.len() > 0 {
+        var verName = String.from("ld.lld-")
+        verName.push(expectedMajor)
+        match findExecutableInPath(verName.view()) {
+            Some(p) => out.push(SystemLldCandidate { path: move p, isStandardPathName: false })
+            None => {}
+        }
+    }
+    match findExecutableInPath("ld.lld") {
+        Some(p) => out.push(SystemLldCandidate { path: move p, isStandardPathName: true })
+        None => {}
+    }
+    return move out
+}
+
+fun fuseLdFlagForPath(lldPath: Text) -> String {
+    var arg = String.from("-fuse-ld=")
+    arg.push(lldPath)
+    return move arg
+}
+
+fun fuseLdFlagForCandidate(cand: SystemLldCandidate) -> String {
+    if cand.isStandardPathName {
         return String.from("-fuse-ld=lld")
     }
-    let hb = "/opt/homebrew/opt/lld/bin/ld64.lld"
-    match metadata(hb) {
-        Ok(info) => {
-            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
-                var arg = String.from("-fuse-ld=")
-                arg.push(hb)
-                return move arg
+    return fuseLdFlagForPath(cand.path.view())
+}
+
+/// Environment-first smart `lld` discovery:
+/// 1. Explicit `ZENO_LLD` env var (if set & exists)
+/// 2. System/PATH `lld` matching the SDK's expected `llvm_major` (if any)
+/// 3. SDK-bundled `<sdk>/libexec/<lld>` (if bundled)
+/// 4. Any found system/PATH `lld`
+/// 5. Platform fallback (`-fuse-ld=lld` on Linux/Windows when `requireFallback` is true; empty on macOS).
+fun resolvePreferredLldFlag(sdkRoot: Text, triple: Text, requireFallback: Bool) -> String {
+    match env.var("ZENO_LLD") {
+        Some(custom) => {
+            let trimmed = custom.view().trim()
+            if trimmed.len() > 0 {
+                match metadata(trimmed) {
+                    Ok(info) => {
+                        if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                            return fuseLdFlagForPath(trimmed)
+                        }
+                    }
+                    Err(_) => {}
+                }
             }
         }
-        Err(_) => {}
+        None => {}
     }
-    let ul = "/usr/local/opt/lld/bin/ld64.lld"
-    match metadata(ul) {
-        Ok(info) => {
-            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
-                var arg = String.from("-fuse-ld=")
-                arg.push(ul)
-                return move arg
+    let bundled = installedBundledLld(sdkRoot, triple)
+    let expectedMajor = installedLlvmMajor(sdkRoot)
+    let sysCandidates = findSystemLldCandidates(triple, expectedMajor.view())
+
+    // If an SDK bundles lld AND declares expected llvm_major, prefer a version-matched
+    // environment/PATH lld first, falling back to SDK-bundled lld if absent or mismatched.
+    if bundled.len() > 0 && expectedMajor.len() > 0 {
+        for i in 0..sysCandidates.len() {
+            let cand = sysCandidates.at(i)
+            let major = detectLldMajorVersion(cand.path.view())
+            if major.view() == expectedMajor.view() {
+                return fuseLdFlagForCandidate(cand)
             }
         }
-        Err(_) => {}
+        return fuseLdFlagForPath(bundled.view())
+    }
+    // Otherwise prefer any discovered environment/PATH lld first, then bundled lld.
+    if sysCandidates.len() > 0 {
+        return fuseLdFlagForCandidate(sysCandidates.at(0))
+    }
+    if bundled.len() > 0 {
+        return fuseLdFlagForPath(bundled.view())
+    }
+    if requireFallback {
+        return String.from("-fuse-ld=lld")
     }
     return String.empty()
 }
@@ -433,13 +587,18 @@ pub fun isLldLinkerFlag(linkerFlag: Text) -> Bool {
     if linkerFlag == "-fuse-ld=lld" {
         return true
     }
-    return linkerFlag.startsWith("-fuse-ld=") && (
-        linkerFlag.endsWith("/ld64.lld") ||
-        linkerFlag.endsWith("/ld.lld") ||
-        linkerFlag.endsWith("/lld-link") ||
-        linkerFlag.endsWith("\\ld.lld.exe") ||
-        linkerFlag.endsWith("\\lld-link.exe")
-    )
+    if !linkerFlag.startsWith("-fuse-ld=") {
+        return false
+    }
+    let target = linkerFlag.dropFirst(9)
+    return target.endsWith("/ld64.lld") ||
+        target.endsWith("/ld.lld") ||
+        target.endsWith("/lld-link") ||
+        target.contains("/ld.lld-") ||
+        target.endsWith("\\ld.lld.exe") ||
+        target.endsWith("\\lld-link.exe") ||
+        target.endsWith("/ld.lld.exe") ||
+        target.endsWith("/lld-link.exe")
 }
 
 fun thinLtoJobsValue(jobs: USize) -> String {
@@ -452,11 +611,17 @@ fun thinLtoJobsValue(jobs: USize) -> String {
 }
 
 /// Resolves the fast linker `-fuse-ld=...` flag for `triple`.
-/// Precedence: explicit `--linker` > `ZENO_LINKER` env > platform auto-detection
-/// (Linux: `ld.lld` for ThinLTO, `mold` -> `wild` -> `ld.lld` for Dev;
-///  Windows: `lld` for ThinLTO; macOS: `ld64.lld` when available for ThinLTO,
-///  falling back seamlessly to Apple `ld`).
-pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool) -> String {
+/// Precedence: explicit `--linker` > `ZENO_LINKER` env (`bundled` selects SDK `libexec/<lld>`) >
+/// `ZENO_LLD` env > platform auto-detection (environment/PATH version-matched `lld` > SDK-bundled
+/// `libexec/<lld>` > any system `lld`; Linux non-ThinLTO prefers `mold` -> `wild` -> `lld`;
+/// macOS falls back cleanly to Apple `ld` when no `ld64.lld` is present).
+pub fun resolveFastLinkerArgWithProgram(
+    explicitLinker: Text,
+    programPath: Text,
+    triple: Text,
+    isThinLto: Bool,
+) -> String {
+    let sdkRoot = installedRoot(programPath)
     var pref = String.from(explicitLinker.trim())
     if pref.len() == 0 {
         match env.var("ZENO_LINKER") {
@@ -473,9 +638,16 @@ pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool
         }
         return String.empty()
     }
+    if p == "bundled" {
+        let bundled = installedBundledLld(sdkRoot.view(), triple)
+        if bundled.len() > 0 {
+            return fuseLdFlagForPath(bundled.view())
+        }
+        return resolvePreferredLldFlag(sdkRoot.view(), triple, triple.contains("linux") || triple.contains("windows"))
+    }
     if p.len() > 0 && p != "auto" {
-        if p == "lld" && (triple.contains("darwin") || triple.contains("apple")) {
-            let detected = findDarwinLldFlag()
+        if p == "lld" {
+            let detected = resolvePreferredLldFlag(sdkRoot.view(), triple, true)
             if detected.len() > 0 {
                 return move detected
             }
@@ -484,15 +656,32 @@ pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool
         arg.push(p)
         return move arg
     }
+    // Check explicit ZENO_LLD override for auto mode.
+    match env.var("ZENO_LLD") {
+        Some(custom) => {
+            let trimmed = custom.view().trim()
+            if trimmed.len() > 0 {
+                match metadata(trimmed) {
+                    Ok(info) => {
+                        if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                            return fuseLdFlagForPath(trimmed)
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        None => {}
+    }
     if triple.contains("windows") {
         if isThinLto {
-            return String.from("-fuse-ld=lld")
+            return resolvePreferredLldFlag(sdkRoot.view(), triple, true)
         }
         return String.empty()
     }
     if triple.contains("linux") {
         if isThinLto {
-            return String.from("-fuse-ld=lld")
+            return resolvePreferredLldFlag(sdkRoot.view(), triple, true)
         }
         if findExecutableInPath("mold").isSome() {
             return String.from("-fuse-ld=mold")
@@ -500,14 +689,16 @@ pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool
         if findExecutableInPath("wild").isSome() {
             return String.from("-fuse-ld=wild")
         }
-        if findExecutableInPath("ld.lld").isSome() {
-            return String.from("-fuse-ld=lld")
-        }
+        return resolvePreferredLldFlag(sdkRoot.view(), triple, false)
     }
     if isThinLto && (triple.contains("darwin") || triple.contains("apple")) {
-        return findDarwinLldFlag()
+        return resolvePreferredLldFlag(sdkRoot.view(), triple, false)
     }
     return String.empty()
+}
+
+pub fun resolveFastLinkerArg(explicitLinker: Text, triple: Text, isThinLto: Bool) -> String {
+    return resolveFastLinkerArgWithProgram(explicitLinker, "", triple, isThinLto)
 }
 
 pub fun buildUnitCompileFlags(compile: CompileConfig, triple: Text) -> Vec<String> {

@@ -1,0 +1,772 @@
+//! Single-file random-access `.zpkg` container (`ZPKC` v1) and unified
+//! package-store read abstraction (transparently supporting single-file `ZPKC`
+//! archives, nested virtual subpackages `<archive>.zpkg!/deps/<name>.zpkg`, and
+//! directory-backed package stores).
+//!
+//! Wire format (`ZPKC` v1):
+//!   Header (64 bytes):
+//!     [0..4)   magic        = "ZPKC"
+//!     [4..6)   version      = 1 (u16 LE)
+//!     [6..8)   flags        = 0 (u16 LE)
+//!     [8..12)  entryCount   = N (u32 LE)
+//!     [12..20) tableOffset  = byte offset of directory table (u64 LE)
+//!     [20..28) tableLen     = byte length of directory table (u64 LE)
+//!     [28..60) payloadHash  = Hash256 (4 x u64 LE) over [64 .. tableOffset + tableLen)
+//!     [60..64) reserved     = 0 (u32 LE)
+//!   Payload [64 .. tableOffset):
+//!     Entries in deterministic lexicographic POSIX path order, each starting on an
+//!     8-byte boundary (zero-padded).
+//!   Directory table [tableOffset .. tableOffset + tableLen):
+//!     For each entry i in 0..N:
+//!       pathLen (u32 LE) + pathUtf8 (pathLen bytes) + offset (u64 LE) +
+//!       length (u64 LE) + contentHash (Hash256, 32 bytes LE).
+//!
+//! Reading an entry opens the file and performs two targeted `seek` + `read`
+//! calls (header + table, then entry range) without extracting or scanning the
+//! full archive.
+
+use core.traits.Ordering
+use std.fs.{FileKind, createDirAll, exists, metadata, readBytes, walkDir, writeAtomic}
+use std.io.{File, SeekWhence}
+use compiler.stableId.{Hash256, fastDigestBytes, hash256ToHex}
+
+pub const zpkgMagic: Text = "ZPKC"
+pub const zpkgVersion: U16 = 1
+pub const zpkgHeaderSize: USize = 64
+
+fun localPathJoin(base: Text, child: Text) -> String {
+    if base.len() == 0 {
+        return String.from(child)
+    }
+    if child.len() == 0 {
+        return String.from(base)
+    }
+    let last = base.byteAt(base.len() - 1)
+    if last == b'/' || last == b'\\' {
+        var out = String.withCapacity(base.len() + child.len())
+        out.push(base)
+        out.push(child)
+        return move out
+    }
+    var out = String.withCapacity(base.len() + child.len() + 1)
+    out.push(base)
+    out.pushChar('/')
+    out.push(child)
+    return move out
+}
+
+fun localWriteBytesAtomic(path: Text, data: Bytes) -> USize {
+    if path.len() == 0 || data.len() == 0 {
+        return 0
+    }
+    var lastSlash = path.len()
+    for i in 0..path.len() {
+        let b = path.byteAt(i)
+        if b == b'/' || b == b'\\' {
+            lastSlash = i
+        }
+    }
+    if lastSlash < path.len() && lastSlash > 0 {
+        let _ = createDirAll(path.slice(0, lastSlash))
+    }
+    match writeAtomic(path, data) {
+        Ok(_) => return data.len()
+        Err(_) => return 0
+    }
+}
+
+pub struct ZpkgInputEntry {
+    pub relPath: String
+    pub data: Buffer
+}
+
+pub struct ZpkgTableEntry {
+    pub relPath: String
+    pub offset: U64
+    pub length: U64
+    pub hash: Hash256
+}
+
+pub struct ZpkgIndex {
+    pub archivePath: String
+    pub tableOffset: U64
+    pub tableLen: U64
+    pub payloadHash: Hash256
+    pub entries: Vec<ZpkgTableEntry>
+}
+
+pub struct VirtualStoreSpec {
+    pub isVirtualArchive: Bool
+    pub archivePath: String
+    pub innerPrefix: String
+}
+
+fun pushLeU16(mut out: Buffer, v: U16) {
+    out.push(U8.truncate(v as U64))
+    out.push(U8.truncate((v >> 8) as U64))
+}
+
+fun pushLeU32(mut out: Buffer, v: U32) {
+    out.push(U8.truncate(v as U64))
+    out.push(U8.truncate((v >> 8) as U64))
+    out.push(U8.truncate((v >> 16) as U64))
+    out.push(U8.truncate((v >> 24) as U64))
+}
+
+fun pushLeU64(mut out: Buffer, v: U64) {
+    out.push(U8.truncate(v))
+    out.push(U8.truncate(v >> 8))
+    out.push(U8.truncate(v >> 16))
+    out.push(U8.truncate(v >> 24))
+    out.push(U8.truncate(v >> 32))
+    out.push(U8.truncate(v >> 40))
+    out.push(U8.truncate(v >> 48))
+    out.push(U8.truncate(v >> 56))
+}
+
+fun pushHash256(mut out: Buffer, h: Hash256) {
+    pushLeU64(mut out, h.w0)
+    pushLeU64(mut out, h.w1)
+    pushLeU64(mut out, h.w2)
+    pushLeU64(mut out, h.w3)
+}
+
+fun readLeU16(b: Bytes, off: USize) -> U16 {
+    return (b.at(off) as U16) | ((b.at(off + 1) as U16) << 8)
+}
+
+fun readLeU32(b: Bytes, off: USize) -> U32 {
+    return (b.at(off) as U32)
+        | ((b.at(off + 1) as U32) << 8)
+        | ((b.at(off + 2) as U32) << 16)
+        | ((b.at(off + 3) as U32) << 24)
+}
+
+fun readLeU64(b: Bytes, off: USize) -> U64 {
+    return (b.at(off) as U64)
+        | ((b.at(off + 1) as U64) << 8)
+        | ((b.at(off + 2) as U64) << 16)
+        | ((b.at(off + 3) as U64) << 24)
+        | ((b.at(off + 4) as U64) << 32)
+        | ((b.at(off + 5) as U64) << 40)
+        | ((b.at(off + 6) as U64) << 48)
+        | ((b.at(off + 7) as U64) << 56)
+}
+
+fun readHash256(b: Bytes, off: USize) -> Hash256 {
+    return Hash256 {
+        w0: readLeU64(b, off),
+        w1: readLeU64(b, off + 8),
+        w2: readLeU64(b, off + 16),
+        w3: readLeU64(b, off + 24),
+    }
+}
+
+fun hashesEqual(a: Hash256, b: Hash256) -> Bool {
+    return a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3
+}
+
+pub fun normalizeArchiveRelPath(raw: Text) -> String {
+    var segs = Vec::<String>.withCapacity(8)
+    var start: USize = 0
+    var i: USize = 0
+    while i <= raw.len() {
+        let isSep = i == raw.len() || raw.byteAt(i) == b'/' || raw.byteAt(i) == b'\\'
+        if isSep {
+            if i > start {
+                let seg = raw.slice(start, i)
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if segs.len() > 0 {
+                        let _ = segs.pop()
+                    }
+                } else {
+                    segs.push(String.from(seg))
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    var out = String.withCapacity(raw.len())
+    for k in 0..segs.len() {
+        if k > 0 {
+            out.pushChar('/')
+        }
+        out.push(segs.at(k).view())
+    }
+    return move out
+}
+
+fun findBangSep(spec: Text) -> Option<USize> {
+    if spec.len() < 2 {
+        return None
+    }
+    var i: USize = 0
+    while i + 1 < spec.len() {
+        if spec.byteAt(i) == b'!' && (spec.byteAt(i + 1) == b'/' || spec.byteAt(i + 1) == b'\\') {
+            return Some(i)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fun isRegularFileOnDisk(path: Text) -> Bool {
+    if path.len() == 0 {
+        return false
+    }
+    match metadata(path) {
+        Ok(info) => return info.kind == FileKind.File
+        Err(_) => return false
+    }
+}
+
+pub fun isZpkgFilePath(path: Text) -> Bool {
+    return path.endsWith(".zpkg") && isRegularFileOnDisk(path)
+}
+
+pub fun isZpkgStoreSpec(spec: Text) -> Bool {
+    if spec.len() == 0 {
+        return false
+    }
+    if findBangSep(spec).isSome() {
+        return true
+    }
+    return spec.endsWith(".zpkg")
+}
+
+/// Returns the outer archive file path when `spec` refers to a single-file `.zpkg`
+/// (or a virtual `<archive>.zpkg!/deps/...` member inside one); empty for directories.
+pub fun outerZpkgArchiveFile(spec: Text) -> String {
+    match findBangSep(spec) {
+        Some(idx) => {
+            let outer = spec.slice(0, idx)
+            if isRegularFileOnDisk(outer) {
+                return String.from(outer)
+            }
+            return String.empty()
+        }
+        None => {
+            if isZpkgFilePath(spec) {
+                return String.from(spec)
+            }
+            return String.empty()
+        }
+    }
+}
+
+pub fun splitVirtualStoreSpec(spec: Text) -> VirtualStoreSpec {
+    match findBangSep(spec) {
+        Some(idx) => {
+            let archive = spec.slice(0, idx)
+            let inner = normalizeArchiveRelPath(spec.dropFirst(idx + 2))
+            if isRegularFileOnDisk(archive) {
+                return VirtualStoreSpec {
+                    isVirtualArchive: true,
+                    archivePath: String.from(archive),
+                    innerPrefix: move inner,
+                }
+            }
+            return VirtualStoreSpec {
+                isVirtualArchive: false,
+                archivePath: String.from(spec),
+                innerPrefix: String.empty(),
+            }
+        }
+        None => {
+            if isZpkgFilePath(spec) {
+                return VirtualStoreSpec {
+                    isVirtualArchive: true,
+                    archivePath: String.from(spec),
+                    innerPrefix: String.empty(),
+                }
+            }
+            return VirtualStoreSpec {
+                isVirtualArchive: false,
+                archivePath: String.from(spec),
+                innerPrefix: String.empty(),
+            }
+        }
+    }
+}
+
+/// Joins a relative dependency path onto `baseStore`, preserving virtual
+/// `<archive>.zpkg!/...` paths when `baseStore` is a single-file `.zpkg` archive.
+pub fun joinPackageStorePath(baseStore: Text, relPath: Text) -> String {
+    let parsed = splitVirtualStoreSpec(baseStore)
+    if parsed.isVirtualArchive {
+        var combined = String.withCapacity(parsed.innerPrefix.len() + relPath.len() + 2)
+        if parsed.innerPrefix.len() > 0 {
+            combined.push(parsed.innerPrefix.view())
+            combined.pushChar('/')
+        }
+        combined.push(relPath)
+        let normInner = normalizeArchiveRelPath(combined.view())
+        var out = String.withCapacity(parsed.archivePath.len() + normInner.len() + 3)
+        out.push(parsed.archivePath.view())
+        if normInner.len() > 0 {
+            out.push("!/")
+            out.push(normInner.view())
+        }
+        return move out
+    }
+    return localPathJoin(baseStore, relPath)
+}
+
+fun readExactFromFile(mut f: File, length: USize) -> Option<Buffer> {
+    var out = Buffer.withCapacity(length)
+    var remaining = length
+    while remaining > 0 {
+        let want: USize = if remaining < 65536 { remaining } else { 65536 }
+        var chunk = Buffer.withCapacity(want)
+        for _ in 0..want {
+            chunk.push(0)
+        }
+        var mutView = chunk.viewMut()
+        match f.read(mut mutView) {
+            Ok(n) => {
+                if n == 0 {
+                    return None
+                }
+                let src = chunk.view()
+                for i in 0..n {
+                    out.push(src.at(i))
+                }
+                remaining -= n
+            }
+            Err(_) => return None
+        }
+    }
+    return Some(move out)
+}
+
+fun readFileRange(path: Text, offset: U64, length: USize) -> Option<Buffer> {
+    var f = match File.open(path) {
+        Ok(file) => move file
+        Err(_) => return None
+    }
+    if f.seek(offset as I64, SeekWhence.Start) is Err(_) {
+        return None
+    }
+    return readExactFromFile(mut f, length)
+}
+
+fun sortInputEntries(mut entries: Vec<ZpkgInputEntry>) {
+    var i: USize = 1
+    while i < entries.len() {
+        var j = i
+        while j > 0 && entries.at(j).relPath.view().cmp(entries.at(j - 1).relPath.view()) == Ordering.Less {
+            entries.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+/// Encodes `entries` into a deterministic, 8-byte aligned, authenticated `ZPKC` v1
+/// container image.
+pub fun encodeZpkgContainer(mut entries: Vec<ZpkgInputEntry>) -> Buffer {
+    for i in 0..entries.len() {
+        entries.atMut(i).relPath = normalizeArchiveRelPath(entries.at(i).relPath.view())
+    }
+    sortInputEntries(mut entries)
+
+    var payloadSize: USize = 0
+    var tableEstimate: USize = 0
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        let aligned = (e.data.len() + 7) & ~7
+        payloadSize += aligned
+        tableEstimate += 4 + e.relPath.len() + 8 + 8 + 32
+    }
+
+    var body = Buffer.withCapacity(payloadSize + tableEstimate + 64)
+    var metas = Vec::<ZpkgTableEntry>.withCapacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        let off = (zpkgHeaderSize + body.len()) as U64
+        let dataView = e.data.view()
+        let h = fastDigestBytes(dataView)
+        for bi in 0..dataView.len() {
+            body.push(dataView.at(bi))
+        }
+        while (body.len() & 7) != 0 {
+            body.push(0)
+        }
+        metas.push(ZpkgTableEntry {
+            relPath: String.from(e.relPath.view()),
+            offset: off,
+            length: dataView.len() as U64,
+            hash: h,
+        })
+    }
+
+    let tableOffset = (zpkgHeaderSize + body.len()) as U64
+    let tableStart = body.len()
+    for i in 0..metas.len() {
+        let m = metas.at(i)
+        let pBytes = m.relPath.asBytes()
+        pushLeU32(mut body, U32.truncate(pBytes.len() as U64))
+        for pi in 0..pBytes.len() {
+            body.push(pBytes.at(pi))
+        }
+        pushLeU64(mut body, m.offset)
+        pushLeU64(mut body, m.length)
+        pushHash256(mut body, m.hash)
+    }
+    let tableLen = (body.len() - tableStart) as U64
+    let payloadHash = fastDigestBytes(body.view())
+
+    var out = Buffer.withCapacity(zpkgHeaderSize + body.len())
+    out.push(b'Z')
+    out.push(b'P')
+    out.push(b'K')
+    out.push(b'C')
+    pushLeU16(mut out, zpkgVersion)
+    pushLeU16(mut out, 0)
+    pushLeU32(mut out, U32.truncate(metas.len() as U64))
+    pushLeU64(mut out, tableOffset)
+    pushLeU64(mut out, tableLen)
+    pushHash256(mut out, payloadHash)
+    pushLeU32(mut out, 0)
+    let bodyView = body.view()
+    for i in 0..bodyView.len() {
+        out.push(bodyView.at(i))
+    }
+    return move out
+}
+
+pub fun writeZpkgContainer(destPath: Text, mut entries: Vec<ZpkgInputEntry>) -> USize {
+    let image = encodeZpkgContainer(mut entries)
+    return localWriteBytesAtomic(destPath, image.view())
+}
+
+/// Parses ONLY the 64-byte header and directory table of a `ZPKC` v1 container
+/// via two targeted reads (O(table size), never loads object payloads).
+pub fun openZpkgIndex(archivePath: Text) -> Option<ZpkgIndex> {
+    var fileSize: U64 = 0
+    match metadata(archivePath) {
+        Ok(info) => {
+            if info.kind != FileKind.File || info.size < (zpkgHeaderSize as U64) {
+                return None
+            }
+            fileSize = info.size
+        }
+        Err(_) => return None
+    }
+    var f = match File.open(archivePath) {
+        Ok(file) => move file
+        Err(_) => return None
+    }
+    let hdr = match readExactFromFile(mut f, zpkgHeaderSize) {
+        Some(b) => move b
+        None => return None
+    }
+    let hb = hdr.view()
+    if hb.at(0) != b'Z' || hb.at(1) != b'P' || hb.at(2) != b'K' || hb.at(3) != b'C' {
+        return None
+    }
+    let ver = readLeU16(hb, 4)
+    if ver != zpkgVersion {
+        return None
+    }
+    let count = readLeU32(hb, 8) as USize
+    let tableOffset = readLeU64(hb, 12)
+    let tableLen = readLeU64(hb, 20)
+    let payloadHash = readHash256(hb, 28)
+    if count > 65536 || tableOffset < (zpkgHeaderSize as U64) ||
+        tableOffset > fileSize || tableLen > fileSize - tableOffset ||
+        tableOffset + tableLen != fileSize {
+        return None
+    }
+    if f.seek(tableOffset as I64, SeekWhence.Start) is Err(_) {
+        return None
+    }
+    let tbl = match readExactFromFile(mut f, tableLen as USize) {
+        Some(b) => move b
+        None => return None
+    }
+    let tb = tbl.view()
+    var pos: USize = 0
+    var entries = Vec::<ZpkgTableEntry>.withCapacity(count)
+    for _ in 0..count {
+        if pos + 4 > tb.len() {
+            return None
+        }
+        let plen = readLeU32(tb, pos) as USize
+        pos += 4
+        if plen == 0 || plen > 4096 || pos + plen + 48 > tb.len() {
+            return None
+        }
+        var pBuf = Buffer.withCapacity(plen)
+        for pi in 0..plen {
+            pBuf.push(tb.at(pos + pi))
+        }
+        let rel = match String.fromUtf8(move pBuf) {
+            Ok(s) => move s
+            Err(_) => return None
+        }
+        pos += plen
+        let off = readLeU64(tb, pos)
+        let len = readLeU64(tb, pos + 8)
+        let eh = readHash256(tb, pos + 16)
+        pos += 48
+        if off < (zpkgHeaderSize as U64) || off > tableOffset || len > tableOffset - off {
+            return None
+        }
+        entries.push(ZpkgTableEntry {
+            relPath: move rel,
+            offset: off,
+            length: len,
+            hash: eh,
+        })
+    }
+    if pos != tb.len() {
+        return None
+    }
+    return Some(ZpkgIndex {
+        archivePath: String.from(archivePath),
+        tableOffset: tableOffset,
+        tableLen: tableLen,
+        payloadHash: payloadHash,
+        entries: move entries,
+    })
+}
+
+/// Performs full cryptographic verification of a `ZPKC` v1 container:
+/// checks header, directory table structure, and full-payload SHA-256 hash.
+pub fun verifyZpkgContainer(archivePath: Text) -> Option<String> {
+    let idx = match openZpkgIndex(archivePath) {
+        Some(i) => move i
+        None => return None
+    }
+    let allBytes = match readBytes(archivePath) {
+        Ok(b) => move b
+        Err(_) => return None
+    }
+    if allBytes.len() < zpkgHeaderSize {
+        return None
+    }
+    let actualHash = fastDigestBytes(allBytes.view().slice(zpkgHeaderSize, allBytes.len()))
+    if !hashesEqual(actualHash, idx.payloadHash) {
+        return None
+    }
+    return Some(hash256ToHex(actualHash))
+}
+
+fun findEntryInIndex(idx: ZpkgIndex, fullRel: Text) -> Option<USize> {
+    var lo: USize = 0
+    var hi = idx.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cmp = idx.entries.at(mid).relPath.view().cmp(fullRel)
+        if cmp == Ordering.Equal {
+            return Some(mid)
+        }
+        if cmp == Ordering.Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return None
+}
+
+fun composeInnerRel(prefix: Text, relPath: Text) -> String {
+    let normRel = normalizeArchiveRelPath(relPath)
+    if prefix.len() == 0 {
+        return move normRel
+    }
+    var out = String.withCapacity(prefix.len() + normRel.len() + 2)
+    out.push(prefix)
+    if normRel.len() > 0 {
+        out.pushChar('/')
+        out.push(normRel.view())
+    }
+    return move out
+}
+
+/// Transparently reads a relative file from either a single-file `ZPKC` v1
+/// container (including virtual `<archive>.zpkg!/deps/<name>.zpkg` subpackages)
+/// or a regular directory store. Verifies per-entry SHA-256 on `ZPKC` reads.
+pub fun readStoreFileBytes(storeSpec: Text, relPath: Text) -> Option<Buffer> {
+    if storeSpec.len() == 0 || relPath.len() == 0 {
+        return None
+    }
+    let spec = splitVirtualStoreSpec(storeSpec)
+    if !spec.isVirtualArchive {
+        let full = localPathJoin(storeSpec, relPath)
+        match readBytes(full.view()) {
+            Ok(b) => return Some(move b)
+            Err(_) => return None
+        }
+    }
+    let idx = match openZpkgIndex(spec.archivePath.view()) {
+        Some(i) => move i
+        None => return None
+    }
+    let targetRel = composeInnerRel(spec.innerPrefix.view(), relPath)
+    let entryIdx = match findEntryInIndex(idx, targetRel.view()) {
+        Some(ei) => ei
+        None => return None
+    }
+    let entry = idx.entries.at(entryIdx)
+    let buf = match readFileRange(spec.archivePath.view(), entry.offset, entry.length as USize) {
+        Some(b) => move b
+        None => return None
+    }
+    let actualHash = fastDigestBytes(buf.view())
+    if !hashesEqual(actualHash, entry.hash) {
+        return None
+    }
+    return Some(move buf)
+}
+
+pub fun readStoreFileText(storeSpec: Text, relPath: Text) -> Option<String> {
+    let bytes = match readStoreFileBytes(storeSpec, relPath) {
+        Some(b) => move b
+        None => return None
+    }
+    match String.fromUtf8(move bytes) {
+        Ok(s) => return Some(move s)
+        Err(_) => return None
+    }
+}
+
+pub fun storeFileExists(storeSpec: Text, relPath: Text) -> Bool {
+    if storeSpec.len() == 0 || relPath.len() == 0 {
+        return false
+    }
+    let spec = splitVirtualStoreSpec(storeSpec)
+    if !spec.isVirtualArchive {
+        let full = localPathJoin(storeSpec, relPath)
+        return isRegularFileOnDisk(full.view())
+    }
+    let idx = match openZpkgIndex(spec.archivePath.view()) {
+        Some(i) => move i
+        None => return false
+    }
+    let targetRel = composeInnerRel(spec.innerPrefix.view(), relPath)
+    return findEntryInIndex(idx, targetRel.view()).isSome()
+}
+
+/// Lists relative paths of files under `subdir` (e.g. `"artifact/var"`) in either
+/// a `ZPKC` v1 archive (respecting virtual `!/deps/...` prefix) or a directory store.
+pub fun listStoreFilesUnder(storeSpec: Text, subdir: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(8)
+    if storeSpec.len() == 0 {
+        return move out
+    }
+    let spec = splitVirtualStoreSpec(storeSpec)
+    if !spec.isVirtualArchive {
+        let dir = if subdir.len() > 0 { localPathJoin(storeSpec, subdir) } else { String.from(storeSpec) }
+        if !exists(dir.view()) {
+            return move out
+        }
+        var normBase = String.withCapacity(storeSpec.len())
+        for bi in 0..storeSpec.len() {
+            let ch = storeSpec.byteAt(bi)
+            normBase.pushChar(if ch == b'\\' { '/' } else { Char.fromU32(ch as U32).unwrapOr('/') })
+        }
+        while normBase.len() > 1 && normBase.view().byteAt(normBase.len() - 1) == b'/' {
+            normBase = String.from(normBase.view().slice(0, normBase.len() - 1))
+        }
+        match walkDir(dir.view()) {
+            Ok(w) => {
+                var walk = move w
+                loop {
+                    match walk.next() {
+                        Ok(Some(entry)) => {
+                            if entry.kind != FileKind.File {
+                                continue
+                            }
+                            let rawPath = entry.path.asText()
+                            var normPath = String.withCapacity(rawPath.len())
+                            for pi in 0..rawPath.len() {
+                                let ch = rawPath.byteAt(pi)
+                                normPath.pushChar(if ch == b'\\' { '/' } else { Char.fromU32(ch as U32).unwrapOr('/') })
+                            }
+                            if normPath.view().startsWith(normBase.view()) &&
+                                normPath.len() > normBase.len() + 1 &&
+                                normPath.view().byteAt(normBase.len()) == b'/' {
+                                let rel = normPath.view().dropFirst(normBase.len() + 1)
+                                if !rel.startsWith("deps/") {
+                                    out.push(String.from(rel))
+                                }
+                            } else {
+                                match entry.path.fileName() {
+                                    Some(fname) => {
+                                        if subdir.len() > 0 {
+                                            var rel = String.from(subdir)
+                                            rel.pushChar('/')
+                                            rel.push(fname)
+                                            out.push(move rel)
+                                        } else {
+                                            out.push(String.from(fname))
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        Ok(None) => break
+                        Err(_) => break
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        return move out
+    }
+    let idx = match openZpkgIndex(spec.archivePath.view()) {
+        Some(i) => move i
+        None => return move out
+    }
+    let basePrefix = composeInnerRel(spec.innerPrefix.view(), subdir)
+    var prefixSlash = String.withCapacity(basePrefix.len() + 1)
+    if basePrefix.len() > 0 {
+        prefixSlash.push(basePrefix.view())
+        prefixSlash.pushChar('/')
+    }
+    let rootStripLen: USize = if spec.innerPrefix.len() > 0 { spec.innerPrefix.len() + 1 } else { 0 }
+    for i in 0..idx.entries.len() {
+        let r = idx.entries.at(i).relPath.view()
+        if prefixSlash.len() == 0 || r.startsWith(prefixSlash.view()) {
+            if r.len() > rootStripLen {
+                let relFromStore = r.dropFirst(rootStripLen)
+                if !relFromStore.startsWith("deps/") {
+                    out.push(String.from(relFromStore))
+                }
+            }
+        }
+    }
+    return move out
+}
+
+example zpkgContainerRoundTripAndVirtualPaths {
+    // 1. Virtual path joining & normalization
+    let joined = joinPackageStorePath("/tmp/nonexistent-dir", "deps/leaf.zpkg")
+    expect joined.view() == "/tmp/nonexistent-dir/deps/leaf.zpkg"
+    expect normalizeArchiveRelPath("deps/a.zpkg/../leaf.zpkg/Zeno.toml").view() == "deps/leaf.zpkg/Zeno.toml"
+    expect normalizeArchiveRelPath("artifact\\sem\\abc.zpa").view() == "artifact/sem/abc.zpa"
+
+    // 2. Encode & verify in-memory structure
+    var entries = Vec::<ZpkgInputEntry>.withCapacity(2)
+    var b1 = Buffer.withCapacity(4)
+    b1.push(b'a')
+    b1.push(b'b')
+    var b2 = Buffer.withCapacity(4)
+    b2.push(b'x')
+    b2.push(b'y')
+    b2.push(b'z')
+    entries.push(ZpkgInputEntry { relPath: String.from("source.id"), data: move b2 })
+    entries.push(ZpkgInputEntry { relPath: String.from("Zeno.toml"), data: move b1 })
+    let img = encodeZpkgContainer(mut entries)
+    expect img.len() > zpkgHeaderSize
+    expect img.view().at(0) == b'Z' && img.view().at(1) == b'P' && img.view().at(2) == b'K' && img.view().at(3) == b'C'
+    let hdrHash = readHash256(img.view(), 28)
+    let actualHash = fastDigestBytes(img.view().slice(zpkgHeaderSize, img.len()))
+    expect hashesEqual(hdrHash, actualHash)
+}

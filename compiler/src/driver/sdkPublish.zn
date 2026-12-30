@@ -1,0 +1,1747 @@
+//! Pure-Zeno native SDK (`layout = 3`) & split target sysroot packer,
+//! offline target installer (`zeno toolchain target add`), and relocated
+//! source-detached self-verifier.
+//!
+//! Eliminates all duplicated Python binary decoders (`ZPKI`/`ZPKV`) by using
+//! the compiler's own `packageArtifact`, `zpkgContainer` (`ZPKC` v1), and
+//! `toolchain` integrity APIs directly.
+
+use alloc.json.parseJson
+use core.traits.Ordering
+use std.env
+use std.fs.{
+    FileKind, canonicalize, chmod, copyFile, createDirAll, exists, metadata, readDir,
+    readToString, removeDirAll, removeFile, rename, symlink, walkDir, writeAtomic,
+}
+use std.path.PathBuf
+use std.process.Command
+use std.temp.TempDir
+use compiler.backend.linkConfig.{detectClangMajorVersion, isWindowsTriple, resolveClangPath}
+use compiler.cache.packageArtifact.publishedPackageAbiVersion
+use compiler.cache.store.{canonicalPathOrRaw, ensureParentDir}
+use compiler.cache.zpkgContainer.{
+    ZpkgInputEntry, isZpkgFilePath, openZpkgIndex, verifyZpkgContainer, writeZpkgContainer,
+}
+use compiler.cli.options.defaultCliOptions
+use compiler.daemon.protocol.jsonU64Field
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.driver.packagePublish.{
+    collectCleanPackageZpkgEntries, computePackageIdForEntries, replaceFileOrDirAtomic,
+    stringToBuffer,
+}
+use compiler.manifest.{defaultHostTriple, supportedTargetTriple}
+use compiler.toolchain.{
+    TargetSysrootInfo, computeFileSha256Hex, computeTargetContentDigest, currentToolchainLayout,
+    readTargetSysrootInfo, readToolchainManifestInfo, verifyToolchainIntegrity,
+}
+
+const unixModeExec: U32 = 493
+const unixModeFile: U32 = 420
+
+pub struct SdkPackRequest {
+    pub compilerPath: String
+    pub stdlibDir: String
+    pub destDir: String
+    pub targetTriple: String
+    pub daemonPath: String
+    pub bundleLlvm: Bool
+    pub bundleLld: Bool
+    pub lldPath: String
+    pub splitTargetDir: String
+    pub includeDebugInfo: Bool
+    pub includeFreestanding: Bool
+    pub verify: Bool
+    pub force: Bool
+    pub jobs: USize
+}
+
+pub struct SdkPackResult {
+    pub ok: Bool
+    pub exitCode: I32
+    pub error: String
+    pub destDir: String
+    pub splitTargetDir: String
+    pub targetTriple: String
+    pub layout: I64
+    pub llvmMajor: String
+    pub pkgAbi: String
+    pub targetContentDigest: String
+    pub checksumsCount: USize
+    pub variants: Vec<String>
+    pub components: Vec<String>
+    pub verified: Bool
+}
+
+pub struct TargetInstallResult {
+    pub ok: Bool
+    pub exitCode: I32
+    pub error: String
+    pub triple: String
+    pub toolchainDir: String
+    pub destDir: String
+    pub contentDigest: String
+    pub zpkgsVerified: USize
+}
+
+fun failedSdkResult(code: I32, msg: Text) -> SdkPackResult {
+    return SdkPackResult {
+        ok: false,
+        exitCode: code,
+        error: String.from(msg),
+        destDir: String.empty(),
+        splitTargetDir: String.empty(),
+        targetTriple: String.empty(),
+        layout: currentToolchainLayout,
+        llvmMajor: String.empty(),
+        pkgAbi: String.from(publishedPackageAbiVersion),
+        targetContentDigest: String.empty(),
+        checksumsCount: 0,
+        variants: Vec::<String>.withCapacity(0),
+        components: Vec::<String>.withCapacity(0),
+        verified: false,
+    }
+}
+
+fun sortStringsSdk(mut items: Vec<String>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).view().cmp(items.at(j - 1).view()) == Ordering.Less {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun normalizePosixSdk(raw: Text) -> String {
+    var out = String.withCapacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == b'\\' {
+            out.pushChar('/')
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('/'))
+        }
+    }
+    return move out
+}
+
+fun copyFileChecked(src: Text, dst: Text) -> Bool {
+    if !exists(src) {
+        return false
+    }
+    ensureParentDir(dst)
+    return copyFile(src, dst, true) is Ok(_)
+}
+
+fun copyDirRecursive(srcDir: Text, dstDir: Text) -> Bool {
+    if createDirAll(dstDir) is Err(_) {
+        return false
+    }
+    let entries = match readDir(srcDir) {
+        Ok(e) => move e
+        Err(_) => return false
+    }
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        let nm = e.name.view()
+        if nm == ".DS_Store" || nm.startsWith("._") {
+            continue
+        }
+        let sPath = pathJoin(srcDir, nm)
+        let dPath = pathJoin(dstDir, nm)
+        if e.kind == FileKind.Directory {
+            if !copyDirRecursive(sPath.view(), dPath.view()) {
+                return false
+            }
+        } else if e.kind == FileKind.File {
+            if !copyFileChecked(sPath.view(), dPath.view()) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fun isFileOrSymlinkSdk(path: Text) -> Bool {
+    if path.len() == 0 {
+        return false
+    }
+    match metadata(path) {
+        Ok(info) => return info.kind == FileKind.File || info.kind == FileKind.Symlink
+        Err(_) => return false
+    }
+}
+
+fun findInPathSdk(name: Text) -> String {
+    match env.var("PATH") {
+        Some(pathVar) => {
+            let text = pathVar.view()
+            let sep: U8 = if text.contains(";") && !text.contains(":") { 59 } else { 58 }
+            var start: USize = 0
+            var pos: USize = 0
+            while pos <= text.len() {
+                if pos == text.len() || text.byteAt(pos) == sep {
+                    if pos > start {
+                        let cand = pathJoin(text.slice(start, pos), name)
+                        if isFileOrSymlinkSdk(cand.view()) {
+                            return move cand
+                        }
+                    }
+                    start = pos + 1
+                }
+                pos += 1
+            }
+        }
+        None => {}
+    }
+    return String.empty()
+}
+
+fun detectGitCommitSdk(stdlibDir: Text) -> String {
+    var cmd = Command.new("git")
+    cmd.arg("rev-parse")
+    cmd.arg("HEAD")
+    if stdlibDir.len() > 0 && exists(stdlibDir) {
+        cmd.currentDir(stdlibDir)
+    }
+    match cmd.output() {
+        Ok(res) => {
+            if res.status.success() {
+                match String.fromUtf8(res.stdout) {
+                    Ok(s) => {
+                        let trimmed = s.view().trim()
+                        if trimmed.len() == 40 {
+                            return String.from(trimmed)
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from("unknown")
+}
+
+/// Generates a deterministic `CHECKSUMS.sha256` file in `rootDir` covering every
+/// regular file (excluding `CHECKSUMS.sha256`, `.DS_Store`, `._*`).
+pub fun writeChecksumsFile(rootDir: Text) -> Option<USize> {
+    let canonBase = match canonicalize(rootDir) {
+        Ok(p) => normalizePosixSdk(p.asText())
+        Err(_) => normalizePosixSdk(rootDir)
+    }
+    var rels = Vec::<String>.withCapacity(64)
+    match walkDir(rootDir) {
+        Ok(w) => {
+            var walk = move w
+            loop {
+                match walk.next() {
+                    Ok(Some(entry)) => {
+                        if entry.kind != FileKind.File {
+                            continue
+                        }
+                        match entry.path.fileName() {
+                            Some(fname) => {
+                                if fname == ".DS_Store" || fname.startsWith("._") {
+                                    continue
+                                }
+                            }
+                            None => {}
+                        }
+                        let full = match canonicalize(entry.path.asText()) {
+                            Ok(p) => normalizePosixSdk(p.asText())
+                            Err(_) => normalizePosixSdk(entry.path.asText())
+                        }
+                        if !full.view().startsWith(canonBase.view()) || full.len() <= canonBase.len() + 1 {
+                            continue
+                        }
+                        let rel = full.view().dropFirst(canonBase.len() + 1)
+                        if rel == "CHECKSUMS.sha256" {
+                            continue
+                        }
+                        rels.push(String.from(rel))
+                    }
+                    Ok(None) => break
+                    Err(_) => break
+                }
+            }
+        }
+        Err(_) => return None
+    }
+    sortStringsSdk(mut rels)
+    var out = String.withCapacity(rels.len() * 96)
+    for i in 0..rels.len() {
+        let rel = rels.at(i).view()
+        let full = pathJoin(rootDir, rel)
+        let digest = match computeFileSha256Hex(full.view()) {
+            Some(h) => move h
+            None => return None
+        }
+        out.push(digest.view())
+        out.push("  ")
+        out.push(rel)
+        out.pushChar('\n')
+    }
+    let dest = pathJoin(rootDir, "CHECKSUMS.sha256")
+    match writeAtomic(dest.view(), out.asBytes()) {
+        Ok(_) => return Some(rels.len())
+        Err(_) => return None
+    }
+}
+
+fun containsStrSdk(items: Vec<String>, needle: Text) -> Bool {
+    for i in 0..items.len() {
+        if items.at(i).view() == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fun runSimpleCommand(exe: Text, args: Vec<String>, cwd: Text) -> Bool {
+    var cmd = Command.new(exe)
+    for i in 0..args.len() {
+        cmd.arg(args.at(i).view())
+    }
+    if cwd.len() > 0 {
+        cmd.currentDir(cwd)
+    }
+    match cmd.output() {
+        Ok(res) => return res.status.success()
+        Err(_) => return false
+    }
+}
+
+fun codesignDarwinAdHoc(path: Text) {
+    var args = Vec::<String>.withCapacity(4)
+    args.push(String.from("--force"))
+    args.push(String.from("--sign"))
+    args.push(String.from("-"))
+    args.push(String.from(path))
+    let _ = runSimpleCommand("codesign", args, "")
+}
+
+fun resolveDarwinDylibOnHost(depRef: Text, origSearchDirs: Vec<String>) -> String {
+    if !depRef.startsWith("@") && exists(depRef) {
+        return String.from(depRef)
+    }
+    let leaf = match PathBuf.from(depRef).fileName() {
+        Some(n) => String.from(n)
+        None => return String.empty()
+    }
+    for i in 0..origSearchDirs.len() {
+        let cand = pathJoin(origSearchDirs.at(i).view(), leaf.view())
+        if exists(cand.view()) {
+            return move cand
+        }
+    }
+    let defaults: Array<Text, 4> = [
+        "/opt/homebrew/opt/lld/lib",
+        "/opt/homebrew/opt/llvm/lib",
+        "/usr/local/opt/lld/lib",
+        "/usr/local/opt/llvm/lib",
+    ]
+    for i in 0..defaults.len() {
+        let cand = pathJoin(defaults[i], leaf.view())
+        if exists(cand.view()) {
+            return move cand
+        }
+    }
+    return String.empty()
+}
+
+fun isBundledSharedLibName(name: Text) -> Bool {
+    return name.contains("libLLVM") || name.contains("liblld")
+}
+
+fun otoolListDeps(machoPath: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(8)
+    var cmd = Command.new("otool")
+    cmd.arg("-L")
+    cmd.arg(machoPath)
+    match cmd.output() {
+        Ok(res) => {
+            if !res.status.success() {
+                return move out
+            }
+            match String.fromUtf8(res.stdout) {
+                Ok(text) => {
+                    var lineNo: USize = 0
+                    for line in text.view().lines() {
+                        lineNo += 1
+                        if lineNo == 1 {
+                            continue
+                        }
+                        let trimmed = line.trim()
+                        if trimmed.len() == 0 {
+                            continue
+                        }
+                        let dep = match trimmed.find(" ") {
+                            Some(sp) => trimmed.slice(0, sp)
+                            None => trimmed
+                        }
+                        if dep.len() > 0 {
+                            out.push(String.from(dep))
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {}
+    }
+    return move out
+}
+
+fun patchDarwinBinariesAndLibs(
+    sdkDir: Text,
+    bundledExecs: Vec<String>,
+    origSearchDirs: Vec<String>,
+    mut errOut: String,
+) -> Bool {
+    let libDir = pathJoin(sdkDir, "lib")
+    if createDirAll(libDir.view()) is Err(_) {
+        errOut = String.from("cannot create sdk lib directory")
+        return false
+    }
+    var copiedLibNames = Vec::<String>.withCapacity(12)
+    var scanQueue = Vec::<String>.withCapacity(16)
+    for i in 0..bundledExecs.len() {
+        scanQueue.push(String.from(bundledExecs.at(i).view()))
+    }
+    var qi: USize = 0
+    while qi < scanQueue.len() {
+        let cur = String.from(scanQueue.at(qi).view())
+        qi += 1
+        let deps = otoolListDeps(cur.view())
+        for di in 0..deps.len() {
+            let dep = deps.at(di).view()
+            let leaf = match PathBuf.from(dep).fileName() {
+                Some(n) => String.from(n)
+                None => continue
+            }
+            if !isBundledSharedLibName(leaf.view()) {
+                continue
+            }
+            if containsStrSdk(copiedLibNames, leaf.view()) {
+                continue
+            }
+            let hostLib = resolveDarwinDylibOnHost(dep, origSearchDirs)
+            if hostLib.len() == 0 {
+                errOut = String.from("cannot locate shared library to bundle: ")
+                errOut.push(dep)
+                return false
+            }
+            let dstLib = pathJoin(libDir.view(), leaf.view())
+            if !copyFileChecked(hostLib.view(), dstLib.view()) {
+                errOut = String.from("failed to copy shared library: ")
+                errOut.push(hostLib.view())
+                return false
+            }
+            let _ = chmod(dstLib.view(), unixModeExec)
+            copiedLibNames.push(String.from(leaf.view()))
+            scanQueue.push(move dstLib)
+        }
+    }
+
+    // Patch every copied dylib's install_name & inter-dylib references, then ad-hoc sign.
+    for li in 0..copiedLibNames.len() {
+        let libName = copiedLibNames.at(li).view()
+        let dstLib = pathJoin(libDir.view(), libName)
+        var idArgs = Vec::<String>.withCapacity(4)
+        idArgs.push(String.from("-id"))
+        var idVal = String.from("@rpath/")
+        idVal.push(libName)
+        idArgs.push(move idVal)
+        idArgs.push(String.from(dstLib.view()))
+        if !runSimpleCommand("install_name_tool", idArgs, "") {
+            errOut = String.from("install_name_tool -id failed on ")
+            errOut.push(libName)
+            return false
+        }
+        let deps = otoolListDeps(dstLib.view())
+        for di in 0..deps.len() {
+            let dep = deps.at(di).view()
+            let leaf = match PathBuf.from(dep).fileName() {
+                Some(n) => String.from(n)
+                None => continue
+            }
+            if leaf.view() == libName || !containsStrSdk(copiedLibNames, leaf.view()) {
+                continue
+            }
+            var chArgs = Vec::<String>.withCapacity(4)
+            chArgs.push(String.from("-change"))
+            chArgs.push(String.from(dep))
+            var newRef = String.from("@loader_path/")
+            newRef.push(leaf.view())
+            chArgs.push(move newRef)
+            chArgs.push(String.from(dstLib.view()))
+            if !runSimpleCommand("install_name_tool", chArgs, "") {
+                errOut = String.from("install_name_tool -change failed on ")
+                errOut.push(libName)
+                return false
+            }
+        }
+        codesignDarwinAdHoc(dstLib.view())
+    }
+
+    // Patch every bundled executable under libexec/ to resolve libs via @executable_path/../lib.
+    for ei in 0..bundledExecs.len() {
+        let exePath = bundledExecs.at(ei).view()
+        let _ = chmod(exePath, unixModeExec)
+        var rpathArgs = Vec::<String>.withCapacity(4)
+        rpathArgs.push(String.from("-add_rpath"))
+        rpathArgs.push(String.from("@executable_path/../lib"))
+        rpathArgs.push(String.from(exePath))
+        let _ = runSimpleCommand("install_name_tool", rpathArgs, "")
+        let deps = otoolListDeps(exePath)
+        for di in 0..deps.len() {
+            let dep = deps.at(di).view()
+            let leaf = match PathBuf.from(dep).fileName() {
+                Some(n) => String.from(n)
+                None => continue
+            }
+            if !containsStrSdk(copiedLibNames, leaf.view()) {
+                continue
+            }
+            var chArgs = Vec::<String>.withCapacity(4)
+            chArgs.push(String.from("-change"))
+            chArgs.push(String.from(dep))
+            var newRef = String.from("@executable_path/../lib/")
+            newRef.push(leaf.view())
+            chArgs.push(move newRef)
+            chArgs.push(String.from(exePath))
+            if !runSimpleCommand("install_name_tool", chArgs, "") {
+                errOut = String.from("install_name_tool -change failed on ")
+                errOut.push(exePath)
+                return false
+            }
+        }
+        codesignDarwinAdHoc(exePath)
+    }
+    return true
+}
+
+fun patchLinuxBinariesAndLibs(
+    sdkDir: Text,
+    bundledExecs: Vec<String>,
+    mut errOut: String,
+) -> Bool {
+    let libDir = pathJoin(sdkDir, "lib")
+    if createDirAll(libDir.view()) is Err(_) {
+        errOut = String.from("cannot create sdk lib directory")
+        return false
+    }
+    let hasPatchelf = findInPathSdk("patchelf").len() > 0
+    var copiedLibs = Vec::<String>.withCapacity(12)
+    for ei in 0..bundledExecs.len() {
+        let exePath = bundledExecs.at(ei).view()
+        var cmd = Command.new("ldd")
+        cmd.arg(exePath)
+        match cmd.output() {
+            Ok(res) => {
+                if res.status.success() {
+                    match String.fromUtf8(res.stdout) {
+                        Ok(text) => {
+                            for line in text.view().lines() {
+                                let trimmed = line.trim()
+                                if !isBundledSharedLibName(trimmed) {
+                                    continue
+                                }
+                                match trimmed.find("=>") {
+                                    Some(arrow) => {
+                                        let rhs = trimmed.dropFirst(arrow + 2).trim()
+                                        let depPath = match rhs.find(" ") {
+                                            Some(sp) => rhs.slice(0, sp)
+                                            None => rhs
+                                        }
+                                        if depPath.len() > 0 && exists(depPath) {
+                                            match PathBuf.from(depPath).fileName() {
+                                                Some(leaf) => {
+                                                    if !containsStrSdk(copiedLibs, leaf) {
+                                                        let dstLib = pathJoin(libDir.view(), leaf)
+                                                        if copyFileChecked(depPath, dstLib.view()) {
+                                                            copiedLibs.push(String.from(leaf))
+                                                            if hasPatchelf {
+                                                                var pa = Vec::<String>.withCapacity(3)
+                                                                pa.push(String.from("--set-rpath"))
+                                                                pa.push(String.from("$ORIGIN"))
+                                                                pa.push(String.from(dstLib.view()))
+                                                                let _ = runSimpleCommand("patchelf", pa, "")
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if hasPatchelf {
+            var pa = Vec::<String>.withCapacity(3)
+            pa.push(String.from("--set-rpath"))
+            pa.push(String.from("$ORIGIN/../lib"))
+            pa.push(String.from(exePath))
+            let _ = runSimpleCommand("patchelf", pa, "")
+        }
+    }
+    return true
+}
+
+fun locateHostLldBinary(explicitLld: Text, triple: Text, llvmMajor: Text) -> String {
+    if explicitLld.len() > 0 && isFileOrSymlinkSdk(explicitLld) {
+        return String.from(explicitLld)
+    }
+    match env.var("ZENO_LLD") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 && isFileOrSymlinkSdk(trimmed) {
+                return String.from(trimmed)
+            }
+        }
+        None => {}
+    }
+    if triple.contains("darwin") || triple.contains("apple") {
+        let cands: Array<Text, 2> = [
+            "/opt/homebrew/opt/lld/bin/ld64.lld",
+            "/usr/local/opt/lld/bin/ld64.lld",
+        ]
+        for i in 0..cands.len() {
+            if isFileOrSymlinkSdk(cands[i]) {
+                return String.from(cands[i])
+            }
+        }
+        return findInPathSdk("ld64.lld")
+    }
+    if triple.contains("windows") {
+        let p1 = findInPathSdk("ld.lld.exe")
+        if p1.len() > 0 { return move p1 }
+        return findInPathSdk("lld-link.exe")
+    }
+    if llvmMajor.len() > 0 {
+        var verName = String.from("ld.lld-")
+        verName.push(llvmMajor)
+        let pv = findInPathSdk(verName.view())
+        if pv.len() > 0 { return move pv }
+    }
+    return findInPathSdk("ld.lld")
+}
+
+fun bundleDaemonAndLld(
+    sdkDir: Text,
+    req: SdkPackRequest,
+    triple: Text,
+    llvmMajor: Text,
+    mut components: Vec<String>,
+    mut errOut: String,
+) -> Bool {
+    let isWin = isWindowsTriple(triple)
+    let libexecDir = pathJoin(sdkDir, "libexec")
+    var bundledExecs = Vec::<String>.withCapacity(2)
+    var searchDirs = Vec::<String>.withCapacity(4)
+
+    if req.daemonPath.len() > 0 {
+        let daemonSrc = canonicalPathOrRaw(req.daemonPath.view())
+        if !exists(daemonSrc.view()) {
+            errOut = String.from("daemon binary not found: ")
+            errOut.push(daemonSrc.view())
+            return false
+        }
+        let dstName: Text = if isWin { "zeno-daemon.exe" } else { "zeno-daemon" }
+        let dst = pathJoin(libexecDir.view(), dstName)
+        if !copyFileChecked(daemonSrc.view(), dst.view()) {
+            errOut = String.from("failed to copy zeno-daemon binary")
+            return false
+        }
+        if !isWin {
+            let _ = chmod(dst.view(), unixModeExec)
+        }
+        match PathBuf.from(daemonSrc.view()).parent() {
+            Some(p) => {
+                searchDirs.push(String.from(p.join("../lib").normalize().asText()))
+            }
+            None => {}
+        }
+        bundledExecs.push(move dst)
+        components.push(String.from("daemon"))
+    }
+
+    if req.bundleLld {
+        let foundLld = locateHostLldBinary(req.lldPath.view(), triple, llvmMajor)
+        if foundLld.len() == 0 {
+            errOut = String.from("--bundle-lld requested but no host lld binary was found")
+            return false
+        }
+        let realLld = match canonicalize(foundLld.view()) {
+            Ok(p) => String.from(p.asText())
+            Err(_) => String.from(foundLld.view())
+        }
+        match PathBuf.from(realLld.view()).parent() {
+            Some(p) => {
+                searchDirs.push(String.from(p.join("../lib").normalize().asText()))
+            }
+            None => {}
+        }
+        if isWin {
+            let dst = pathJoin(libexecDir.view(), "ld.lld.exe")
+            if !copyFileChecked(realLld.view(), dst.view()) {
+                errOut = String.from("failed to copy ld.lld.exe")
+                return false
+            }
+            let linkCand = findInPathSdk("lld-link.exe")
+            if linkCand.len() > 0 {
+                let _ = copyFileChecked(linkCand.view(), pathJoin(libexecDir.view(), "lld-link.exe").view())
+            }
+        } else {
+            let dst = pathJoin(libexecDir.view(), "lld")
+            if !copyFileChecked(realLld.view(), dst.view()) {
+                errOut = String.from("failed to copy lld binary")
+                return false
+            }
+            let _ = chmod(dst.view(), unixModeExec)
+            let _ = symlink("lld", pathJoin(libexecDir.view(), "ld64.lld").view())
+            let _ = symlink("lld", pathJoin(libexecDir.view(), "ld.lld").view())
+            bundledExecs.push(move dst)
+        }
+        components.push(String.from("lld"))
+    }
+
+    if (req.bundleLlvm || req.bundleLld) && !isWin && bundledExecs.len() > 0 {
+        if triple.contains("darwin") || triple.contains("apple") {
+            if !patchDarwinBinariesAndLibs(sdkDir, bundledExecs, searchDirs, mut errOut) {
+                return false
+            }
+        } else if triple.contains("linux") {
+            if !patchLinuxBinariesAndLibs(sdkDir, bundledExecs, mut errOut) {
+                return false
+            }
+        }
+        if req.bundleLlvm {
+            components.push(String.from("llvm-libs"))
+        }
+    }
+    return true
+}
+
+struct BuildStatsSummary {
+    packagesCompiled: USize
+    packagesReused: USize
+    packageObjectsCompiled: USize
+}
+
+fun invokeSdkBuild(
+    exePath: Text,
+    projectPath: Text,
+    workDir: Text,
+    triple: Text,
+    releaseMode: Bool,
+    debugInfo: Bool,
+    fromSource: Bool,
+    exportTemplates: Bool,
+    jobs: USize,
+    mut statsOut: BuildStatsSummary,
+    mut binaryOut: String,
+    mut errOut: String,
+) -> Bool {
+    if createDirAll(workDir) is Err(_) {
+        errOut = String.from("cannot create build working directory")
+        return false
+    }
+    let cacheDir = pathJoin(workDir, "cache")
+    let statsPath = pathJoin(workDir, "stats.json")
+    let binName: Text = if isWindowsTriple(triple) { "program.exe" } else { "program" }
+    let binPath = pathJoin(workDir, binName)
+    binaryOut = String.from(binPath.view())
+
+    var cmd = Command.new(exePath)
+    cmd.arg("build")
+    cmd.arg(projectPath)
+    if releaseMode {
+        cmd.arg("--release")
+    } else {
+        cmd.arg("--debug")
+    }
+    if debugInfo {
+        cmd.arg("-g")
+    }
+    if jobs > 0 {
+        cmd.arg("--jobs")
+        cmd.arg(String.fromFormat(jobs).view())
+    }
+    cmd.arg("--cache-dir")
+    cmd.arg(cacheDir.view())
+    cmd.arg("-o")
+    cmd.arg(binPath.view())
+    let _ = cmd.env("ZENO_HOST_TRIPLE", triple)
+    let _ = cmd.env("ZENO_STDLIB_FROM_SOURCE", if fromSource { "1" } else { "0" })
+    let _ = cmd.env("ZENO_EXPORT_TEMPLATES", if exportTemplates { "1" } else { "0" })
+    let _ = cmd.env("ZENO_STATS_JSON", statsPath.view())
+    let _ = cmd.env("ZENO_DAEMON_NESTED", "1")
+    match cmd.output() {
+        Ok(res) => {
+            if !res.status.success() {
+                match String.fromUtf8(res.stderr) {
+                    Ok(s) => { errOut = move s }
+                    Err(_) => { errOut = String.from("sdk build failed") }
+                }
+                return false
+            }
+            statsOut = BuildStatsSummary {
+                packagesCompiled: 0,
+                packagesReused: 0,
+                packageObjectsCompiled: 0,
+            }
+            match readToString(statsPath.view()) {
+                Ok(text) => {
+                    match parseJson(text.view()) {
+                        Ok(val) => {
+                            match jsonU64Field(val, "packages_compiled") {
+                                Some(n) => { statsOut.packagesCompiled = n as USize }
+                                None => {}
+                            }
+                            match jsonU64Field(val, "packages_reused") {
+                                Some(n) => { statsOut.packagesReused = n as USize }
+                                None => {}
+                            }
+                            match jsonU64Field(val, "package_objects_compiled") {
+                                Some(n) => { statsOut.packageObjectsCompiled = n as USize }
+                                None => {}
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+            return true
+        }
+        Err(_) => {
+            errOut = String.from("cannot spawn zeno compiler")
+            return false
+        }
+    }
+}
+
+fun formatTomlStringArray(items: Vec<String>) -> String {
+    var out = String.from("[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.pushChar('"')
+        out.push(items.at(i).view())
+        out.pushChar('"')
+    }
+    out.pushChar(']')
+    return move out
+}
+
+fun writeFreestandingProbeProject(dir: Text, triple: Text) -> Bool {
+    let srcDir = pathJoin(dir, "src")
+    if createDirAll(srcDir.view()) is Err(_) {
+        return false
+    }
+    var toml = String.from("[package]\nname = \"sdkFreestandingProbe\"\nversion = \"0.0.0\"\n\n[target]\ntriple = \"")
+    toml.push(triple)
+    toml.push("\"\nprofile = \"freestanding\"\n\n[allocator]\ndefault = false\n\n[panic]\nstrategy = \"trap\"\nstack = \"none\"\n\n[oom]\nstrategy = \"trap\"\n\n[dependencies]\ncore = \"builtin\"\nalloc = \"builtin\"\n")
+    if writeAtomic(pathJoin(dir, "Zeno.toml").view(), toml.asBytes()) is Err(_) {
+        return false
+    }
+    let mainCode: Text = "use core.option.Option\npub fun main() -> I32 {{\n    let x: Option<I32> = Some(42)\n    match x {{\n        Some(v) => return v - 42\n        None => return 1\n    }}\n}}\n"
+    return writeAtomic(pathJoin(srcDir.view(), "main.zn").view(), mainCode.asBytes()) is Ok(_)
+}
+
+fun genericVerificationSource() -> Text {
+    return "use std.io\nstruct Entry {{ value: U64 }}\nstruct OwnedEntry {{ value: Shared<I32> }}\npub fun main() {{\n    var entries = Vec::<Entry>.withCapacity(1)\n    entries.push(Entry {{ value: 41 }})\n    entries.push(Entry {{ value: 42 }})\n    let owner = Shared.new(7)\n    if entries.at(0).value == 41 && entries.at(1).value == 42 {{\n        var owned = Vec::<OwnedEntry>.withCapacity(1)\n        owned.push(OwnedEntry {{ value: owner.clone() }})\n        owned.push(OwnedEntry {{ value: owner.clone() }})\n        if Shared::<I32>.strongCount(owner) != 3 {{ return }}\n    }} else {{ return }}\n    if Shared::<I32>.strongCount(owner) == 1 {{ io.println(\"sdk-ok\") }}\n}}\n"
+}
+
+fun runBinaryExpectSdkOk(binPath: Text) -> Bool {
+    var cmd = Command.new(binPath)
+    match cmd.output() {
+        Ok(res) => {
+            if !res.status.success() {
+                return false
+            }
+            match String.fromUtf8(res.stdout) {
+                Ok(s) => return s.view().trim() == "sdk-ok"
+                Err(_) => return false
+            }
+        }
+        Err(_) => return false
+    }
+}
+
+fun normalizeUnixPermissions(rootDir: Text) {
+    let binDir = pathJoin(rootDir, "bin")
+    let libexecDir = pathJoin(rootDir, "libexec")
+    match walkDir(rootDir) {
+        Ok(w) => {
+            var walk = move w
+            loop {
+                match walk.next() {
+                    Ok(Some(entry)) => {
+                        let p = entry.path.asText()
+                        if entry.kind == FileKind.Directory {
+                            let _ = chmod(p, unixModeExec)
+                        } else if entry.kind == FileKind.File {
+                            let isExec = match entry.path.parent() {
+                                Some(par) => par.asText() == binDir.view() || par.asText() == libexecDir.view()
+                                None => false
+                            }
+                            let _ = chmod(p, if isExec { unixModeExec } else { unixModeFile })
+                        }
+                    }
+                    Ok(None) => break
+                    Err(_) => break
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Packs, signs (`CHECKSUMS.sha256` + `target.toml` content digest + `ZPKC` v1
+/// single-file stdlib `.zpkg`s), and self-verifies a `layout = 3` Zeno SDK.
+pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
+    let triple = if req.targetTriple.len() > 0 {
+        if !supportedTargetTriple(req.targetTriple.view()) {
+            return failedSdkResult(2, "unsupported target triple")
+        }
+        String.from(req.targetTriple.view())
+    } else {
+        defaultHostTriple()
+    }
+    let isWin = isWindowsTriple(triple.view())
+    let compilerSrc = canonicalPathOrRaw(req.compilerPath.view())
+    if compilerSrc.len() == 0 || !exists(compilerSrc.view()) {
+        return failedSdkResult(1, "compiler binary not found")
+    }
+    let stdlibSrc = canonicalPathOrRaw(req.stdlibDir.view())
+    if stdlibSrc.len() == 0 || !exists(pathJoin(stdlibSrc.view(), "core/Zeno.toml").view()) {
+        return failedSdkResult(1, "invalid stdlib directory (expected core/runtime/alloc/std)")
+    }
+    if req.destDir.len() == 0 {
+        return failedSdkResult(2, "missing destination directory (-o / --dest)")
+    }
+    let dest = canonicalPathOrRaw(req.destDir.view())
+    if exists(dest.view()) && !req.force {
+        var msg = String.from("destination already exists (pass --force to overwrite): ")
+        msg.push(dest.view())
+        return failedSdkResult(1, msg.view())
+    }
+    let splitDest = if req.splitTargetDir.len() > 0 {
+        let sd = canonicalPathOrRaw(req.splitTargetDir.view())
+        if exists(sd.view()) && !req.force {
+            var msg = String.from("split target destination already exists (pass --force): ")
+            msg.push(sd.view())
+            return failedSdkResult(1, msg.view())
+        }
+        move sd
+    } else {
+        String.empty()
+    }
+
+    let destParent = match PathBuf.from(dest.view()).parent() {
+        Some(p) => String.from(p.asText())
+        None => String.from(".")
+    }
+    if createDirAll(destParent.view()) is Err(_) {
+        return failedSdkResult(1, "cannot create destination parent directory")
+    }
+    let workGuard = match TempDir.createIn(destParent.view(), ".zeno-sdk-stage") {
+        Ok(td) => move td
+        Err(_) => return failedSdkResult(1, "cannot create temporary SDK staging directory")
+    }
+    let workDir = String.from(workGuard.path())
+    let sdkDir = pathJoin(workDir.view(), "stage")
+    let binDir = pathJoin(sdkDir.view(), "bin")
+    if createDirAll(binDir.view()) is Err(_) {
+        return failedSdkResult(1, "cannot create staged bin directory")
+    }
+
+    let exeName: Text = if isWin { "zeno.exe" } else { "zeno" }
+    let exePath = pathJoin(binDir.view(), exeName)
+    if !copyFileChecked(compilerSrc.view(), exePath.view()) {
+        return failedSdkResult(1, "failed to copy compiler executable")
+    }
+    if !isWin {
+        let _ = chmod(exePath.view(), unixModeExec)
+    }
+
+    let defaultOpts = defaultCliOptions()
+    let clangPath = resolveClangPath(defaultOpts)
+    let detectedMajor = detectClangMajorVersion("", clangPath.view(), "")
+    let llvmMajor: Text = if detectedMajor.len() > 0 { detectedMajor.view() } else { "23" }
+    let commit = detectGitCommitSdk(stdlibSrc.view())
+
+    var components = Vec::<String>.withCapacity(8)
+    components.push(String.from("cli"))
+    components.push(String.from("stdlib-compiled"))
+    components.push(String.from("stdlib-src"))
+
+    var bundleErr = String.empty()
+    if !bundleDaemonAndLld(sdkDir.view(), req, triple.view(), llvmMajor, mut components, mut bundleErr) {
+        return failedSdkResult(1, bundleErr.view())
+    }
+
+    let targetDir = pathJoin(pathJoin(sdkDir.view(), "targets").view(), triple.view())
+    let runtimeDir = pathJoin(targetDir.view(), "runtime")
+    let packagesDir = pathJoin(targetDir.view(), "packages")
+    let sourcesDir = pathJoin(sdkDir.view(), "sources/stdlib")
+    if createDirAll(runtimeDir.view()) is Err(_) || createDirAll(packagesDir.view()) is Err(_) ||
+        createDirAll(sourcesDir.view()) is Err(_) {
+        return failedSdkResult(1, "cannot create staged target/sources directories")
+    }
+
+    // Write initial layout = 3 toolchain.toml & target.toml so staged compiler resolves this SDK.
+    var tcToml = String.from("layout = 3\nversion = \"0.3.0\"\ncommit = \"")
+    tcToml.push(commit.view())
+    tcToml.push("\"\nhost = \"")
+    tcToml.push(triple.view())
+    tcToml.push("\"\npkg_abi = \"")
+    tcToml.push(publishedPackageAbiVersion)
+    tcToml.push("\"\nllvm_major = \"")
+    tcToml.push(llvmMajor)
+    tcToml.push("\"\nstdlib_sources = \"sources/stdlib\"\ndoc_dir = \"share/doc\"\nartifact_format = 3\ncontainer_format = \"ZPKC-1\"\ncomponents = ")
+    tcToml.push(formatTomlStringArray(components).view())
+    tcToml.pushChar('\n')
+    if writeAtomic(pathJoin(sdkDir.view(), "toolchain.toml").view(), tcToml.asBytes()) is Err(_) {
+        return failedSdkResult(1, "cannot write toolchain.toml")
+    }
+
+    var initTargetToml = String.from("triple = \"")
+    initTargetToml.push(triple.view())
+    initTargetToml.push("\"\npkg_abi = \"")
+    initTargetToml.push(publishedPackageAbiVersion)
+    initTargetToml.push("\"\nabi_version = 1\n")
+    if writeAtomic(pathJoin(targetDir.view(), "target.toml").view(), initTargetToml.asBytes()) is Err(_) {
+        return failedSdkResult(1, "cannot write initial target.toml")
+    }
+
+    // Copy clean stdlib sources.
+    let pkgNames: Array<Text, 4> = ["core", "runtime", "alloc", "std"]
+    for i in 0..pkgNames.len() {
+        let name = pkgNames[i]
+        let srcPkg = pathJoin(stdlibSrc.view(), name)
+        let dstPkg = pathJoin(sourcesDir.view(), name)
+        if !copyDirRecursive(pathJoin(srcPkg.view(), "src").view(), pathJoin(dstPkg.view(), "src").view()) {
+            return failedSdkResult(1, "failed to copy stdlib sources")
+        }
+        let metaFiles: Array<Text, 3> = ["Zeno.toml", "Zeno.api", "Zeno.lock"]
+        for mi in 0..metaFiles.len() {
+            let mf = pathJoin(srcPkg.view(), metaFiles[mi])
+            if exists(mf.view()) {
+                let _ = copyFileChecked(mf.view(), pathJoin(dstPkg.view(), metaFiles[mi]).view())
+            }
+        }
+    }
+
+    // Build libzeno-runtime.a and libzeno-runtime.bc.
+    let rtSrc = pathJoin(sourcesDir.view(), "runtime")
+    let rtCache = pathJoin(workDir.view(), "runtime-cache")
+    let rtObj = pathJoin(workDir.view(), "runtime.o")
+    let rtBc = pathJoin(runtimeDir.view(), "libzeno-runtime.bc")
+    let rtArchive = pathJoin(runtimeDir.view(), "libzeno-runtime.a")
+
+    let emitKinds: Array<Text, 2> = ["obj", "bc"]
+    for ei in 0..emitKinds.len() {
+        let kind = emitKinds[ei]
+        let outP: Text = if ei == 0 { rtObj.view() } else { rtBc.view() }
+        var cmd = Command.new(exePath.view())
+        cmd.arg("build")
+        cmd.arg(rtSrc.view())
+        cmd.arg("--release")
+        cmd.arg("--emit")
+        cmd.arg(kind)
+        cmd.arg("--cache-dir")
+        cmd.arg(rtCache.view())
+        cmd.arg("-o")
+        cmd.arg(outP)
+        let _ = cmd.env("ZENO_HOST_TRIPLE", triple.view())
+        let _ = cmd.env("ZENO_STDLIB_FROM_SOURCE", "0")
+        let _ = cmd.env("ZENO_EXPORT_TEMPLATES", "0")
+        let _ = cmd.env("ZENO_DAEMON_NESTED", "1")
+        match cmd.output() {
+            Ok(res) => {
+                if !res.status.success() {
+                    var msg = String.from("failed to build runtime ")
+                    msg.push(kind)
+                    match String.fromUtf8(res.stderr) {
+                        Ok(s) => {
+                            msg.push(": ")
+                            msg.push(s.view())
+                        }
+                        Err(_) => {}
+                    }
+                    return failedSdkResult(1, msg.view())
+                }
+            }
+            Err(_) => return failedSdkResult(1, "cannot invoke staged compiler for runtime build")
+        }
+    }
+    var arArgs = Vec::<String>.withCapacity(3)
+    arArgs.push(String.from("rcs"))
+    arArgs.push(String.from(rtArchive.view()))
+    arArgs.push(String.from(rtObj.view()))
+    if !runSimpleCommand("ar", arArgs, workDir.view()) {
+        return failedSdkResult(1, "ar rcs libzeno-runtime.a failed")
+    }
+
+    // Prepare per-package ZPKC v1 entry accumulators.
+    var pkgEntries = Vec::<Vec<ZpkgInputEntry>>.withCapacity(4)
+    var pkgSeen = Vec::<Vec<String>>.withCapacity(4)
+    for _ in 0..4 {
+        pkgEntries.push(Vec::<ZpkgInputEntry>.withCapacity(32))
+        pkgSeen.push(Vec::<String>.withCapacity(32))
+    }
+
+    let warmZn = pathJoin(workDir.view(), "warm.zn")
+    let warmSrc: Text = "use std.io\npub fun main() {{ io.println(\"warm\") }}\n"
+    if writeAtomic(warmZn.view(), warmSrc.asBytes()) is Err(_) {
+        return failedSdkResult(1, "cannot write warm.zn")
+    }
+
+    var builtVariants = Vec::<String>.withCapacity(6)
+
+    // Hosted variants: debug, release, and optional debug -g.
+    var hostedPasses = Vec::<String>.withCapacity(3)
+    hostedPasses.push(String.from("hosted:debug"))
+    hostedPasses.push(String.from("hosted:release"))
+    if req.includeDebugInfo {
+        hostedPasses.push(String.from("hosted:debug-g"))
+    }
+    for hi in 0..hostedPasses.len() {
+        let label = hostedPasses.at(hi).view()
+        let isRel = label == "hosted:release"
+        let isDbg = label == "hosted:debug-g"
+        var subDirName = String.from("warm-")
+        subDirName.pushFormat(hi)
+        let runDir = pathJoin(workDir.view(), subDirName.view())
+        var st = BuildStatsSummary { packagesCompiled: 0, packagesReused: 0, packageObjectsCompiled: 0 }
+        var binOut = String.empty()
+        var bErr = String.empty()
+        if !invokeSdkBuild(
+            exePath.view(),
+            warmZn.view(),
+            runDir.view(),
+            triple.view(),
+            isRel,
+            isDbg,
+            true,
+            true,
+            req.jobs,
+            mut st,
+            mut binOut,
+            mut bErr,
+        ) {
+            var msg = String.from("producer build failed for ")
+            msg.push(label)
+            msg.push(": ")
+            msg.push(bErr.view())
+            return failedSdkResult(1, msg.view())
+        }
+        if st.packagesCompiled != 4 || st.packageObjectsCompiled == 0 {
+            var msg = String.from("expected 4 stdlib packages compiled for ")
+            msg.push(label)
+            return failedSdkResult(1, msg.view())
+        }
+        for pi in 0..pkgNames.len() {
+            let name = pkgNames[pi]
+            let storeBase: Text = if name == "runtime" {
+                "cache/query/package-artifacts"
+            } else {
+                "cache/build/deps"
+            }
+            let storeDir = pathJoin(pathJoin(runDir.view(), storeBase).view(), name)
+            var entries = pkgEntries.atMut(pi)
+            var seen = pkgSeen.atMut(pi)
+            if !collectCleanPackageZpkgEntries(
+                storeDir.view(),
+                "",
+                false,
+                isRel,
+                name != "runtime",
+                mut entries,
+                mut seen,
+            ) {
+                var msg = String.from("failed to collect artifacts for ")
+                msg.push(name)
+                msg.push(" (")
+                msg.push(label)
+                msg.push(")")
+                return failedSdkResult(1, msg.view())
+            }
+        }
+        builtVariants.push(String.from(label))
+    }
+
+    // Optional freestanding variants (core + alloc in debug & release).
+    // Create the probe project in the system temp directory (outside any repo
+    // containing `lib/zeno`) so `discoverBuiltinRoot` always binds to this SDK's
+    // staged `sources/stdlib` and `targets/<triple>/packages/`.
+    let freeProbeGuard = match TempDir.create("zeno-sdk-free") {
+        Ok(td) => move td
+        Err(_) => return failedSdkResult(1, "cannot create temp dir for freestanding probe")
+    }
+    let freeProbeDir = String.from(freeProbeGuard.path())
+    if req.includeFreestanding {
+        if !writeFreestandingProbeProject(freeProbeDir.view(), triple.view()) {
+            return failedSdkResult(1, "cannot create freestanding probe project")
+        }
+        let freeLabels: Array<Text, 2> = ["freestanding:debug", "freestanding:release"]
+        for fi in 0..freeLabels.len() {
+            let label = freeLabels[fi]
+            let isRel = fi == 1
+            var subDirName = String.from("warm-free-")
+            subDirName.pushFormat(fi)
+            let runDir = pathJoin(workDir.view(), subDirName.view())
+            var st = BuildStatsSummary { packagesCompiled: 0, packagesReused: 0, packageObjectsCompiled: 0 }
+            var binOut = String.empty()
+            var bErr = String.empty()
+            if !invokeSdkBuild(
+                exePath.view(),
+                freeProbeDir.view(),
+                runDir.view(),
+                triple.view(),
+                isRel,
+                false,
+                true,
+                true,
+                req.jobs,
+                mut st,
+                mut binOut,
+                mut bErr,
+            ) {
+                var msg = String.from("freestanding producer build failed for ")
+                msg.push(label)
+                msg.push(": ")
+                msg.push(bErr.view())
+                return failedSdkResult(1, msg.view())
+            }
+            // Collect core (0), runtime (1), alloc (2).
+            var pi: USize = 0
+            while pi < 3 {
+                let name = pkgNames[pi]
+                let storeBase: Text = if name == "runtime" {
+                    "cache/query/package-artifacts"
+                } else {
+                    "cache/build/deps"
+                }
+                let storeDir = pathJoin(pathJoin(runDir.view(), storeBase).view(), name)
+                var entries = pkgEntries.atMut(pi)
+                var seen = pkgSeen.atMut(pi)
+                if !collectCleanPackageZpkgEntries(
+                    storeDir.view(),
+                    "",
+                    false,
+                    isRel,
+                    name != "runtime",
+                    mut entries,
+                    mut seen,
+                ) {
+                    var msg = String.from("failed to collect freestanding artifacts for ")
+                    msg.push(name)
+                    msg.push(" (")
+                    msg.push(label)
+                    msg.push(")")
+                    return failedSdkResult(1, msg.view())
+                }
+                pi += 1
+            }
+            builtVariants.push(String.from(label))
+        }
+    }
+
+    // Seal Zeno.toml + package.id and write each stdlib package as ONE single-file ZPKC v1 `.zpkg`.
+    for pi in 0..pkgNames.len() {
+        let name = pkgNames[pi]
+        let manifestPath = pathJoin(pathJoin(sourcesDir.view(), name).view(), "Zeno.toml")
+        let manifestText = match readToString(manifestPath.view()) {
+            Ok(t) => move t
+            Err(_) => return failedSdkResult(1, "failed to read stdlib Zeno.toml")
+        }
+        var entries = pkgEntries.atMut(pi)
+        var seen = pkgSeen.atMut(pi)
+        if !containsStrSdk(seen, "Zeno.toml") {
+            seen.push(String.from("Zeno.toml"))
+            entries.push(ZpkgInputEntry {
+                relPath: String.from("Zeno.toml"),
+                data: stringToBuffer(manifestText.view()),
+            })
+        }
+        let pkgId = computePackageIdForEntries(entries, "")
+        var pkgIdText = String.from(pkgId.view())
+        pkgIdText.pushChar('\n')
+        if !containsStrSdk(seen, "package.id") {
+            seen.push(String.from("package.id"))
+            entries.push(ZpkgInputEntry {
+                relPath: String.from("package.id"),
+                data: stringToBuffer(pkgIdText.view()),
+            })
+        }
+
+        var zpkgName = String.from(name)
+        zpkgName.push(".zpkg")
+        let zpkgPath = pathJoin(packagesDir.view(), zpkgName.view())
+        if writeZpkgContainer(zpkgPath.view(), mut entries) == 0 {
+            var msg = String.from("failed to write ZPKC container: ")
+            msg.push(zpkgName.view())
+            return failedSdkResult(1, msg.view())
+        }
+
+        // Verify ZPKC container integrity & cleanliness invariants.
+        if verifyZpkgContainer(zpkgPath.view()).isNone() {
+            return failedSdkResult(1, "newly written ZPKC container failed integrity check")
+        }
+        match openZpkgIndex(zpkgPath.view()) {
+            Some(idx) => {
+                var zpaCount: USize = 0
+                for ei in 0..idx.entries.len() {
+                    let r = idx.entries.at(ei).relPath.view()
+                    if r.endsWith(".zpa") { zpaCount += 1 }
+                    if r.endsWith(".irh") || r.endsWith(".zn") || r.startsWith("artifact/blk/") ||
+                        r.startsWith("artifact/tmp/") {
+                        var msg = String.from("unclean entry found in ")
+                        msg.push(zpkgName.view())
+                        msg.push(": ")
+                        msg.push(r)
+                        return failedSdkResult(1, msg.view())
+                    }
+                }
+                if name == "std" && zpaCount != 1 {
+                    return failedSdkResult(1, "std.zpkg must deduplicate to exactly 1 shared .zpa blob")
+                }
+            }
+            None => return failedSdkResult(1, "cannot open newly written ZPKC index")
+        }
+    }
+
+    // Compute deterministic target sysroot content digest and write final target.toml.
+    let contentDigest = match computeTargetContentDigest(targetDir.view()) {
+        Some(h) => move h
+        None => return failedSdkResult(1, "failed to compute target sysroot content digest")
+    }
+    var profilesVec = Vec::<String>.withCapacity(2)
+    profilesVec.push(String.from("debug"))
+    profilesVec.push(String.from("release"))
+    var pkgsVec = Vec::<String>.withCapacity(4)
+    for i in 0..pkgNames.len() {
+        pkgsVec.push(String.from(pkgNames[i]))
+    }
+    var finalTargetToml = String.from("triple = \"")
+    finalTargetToml.push(triple.view())
+    finalTargetToml.push("\"\npkg_abi = \"")
+    finalTargetToml.push(publishedPackageAbiVersion)
+    finalTargetToml.push("\"\nabi_version = 1\nprofiles = ")
+    finalTargetToml.push(formatTomlStringArray(profilesVec).view())
+    finalTargetToml.push("\nvariants = ")
+    finalTargetToml.push(formatTomlStringArray(builtVariants).view())
+    finalTargetToml.push("\npackages = ")
+    finalTargetToml.push(formatTomlStringArray(pkgsVec).view())
+    finalTargetToml.push("\ncontent = \"")
+    finalTargetToml.push(contentDigest.view())
+    finalTargetToml.push("\"\n")
+    if writeAtomic(pathJoin(targetDir.view(), "target.toml").view(), finalTargetToml.asBytes()) is Err(_) {
+        return failedSdkResult(1, "cannot write final target.toml")
+    }
+
+    if !isWin {
+        normalizeUnixPermissions(sdkDir.view())
+    }
+    let checksumsCount = match writeChecksumsFile(sdkDir.view()) {
+        Some(n) => n
+        None => return failedSdkResult(1, "failed to generate CHECKSUMS.sha256")
+    }
+
+    // Relocate SDK to invalidate any producer path assumptions and run full self-verification.
+    let relocated = pathJoin(workDir.view(), "relocated")
+    if rename(sdkDir.view(), relocated.view()) is Err(_) {
+        return failedSdkResult(1, "failed to relocate staged SDK for verification")
+    }
+
+    if req.verify {
+        // 1. Verify full integrity (CHECKSUMS.sha256 + target.toml content + ZPKC v1 hashes).
+        let intReport = verifyToolchainIntegrity(relocated.view())
+        if !intReport.ok {
+            var msg = String.from("toolchain integrity check failed")
+            if intReport.errors.len() > 0 {
+                msg.push(": ")
+                msg.push(intReport.errors.at(0).view())
+            }
+            return failedSdkResult(1, msg.view())
+        }
+
+        // 2. Detach stdlib sources to prove 100% source-free consumption.
+        let detachedSources = pathJoin(workDir.view(), "detached-sources")
+        let relSources = pathJoin(relocated.view(), "sources")
+        if rename(relSources.view(), detachedSources.view()) is Err(_) {
+            return failedSdkResult(1, "failed to detach sources for verification")
+        }
+        let relExe = pathJoin(pathJoin(relocated.view(), "bin").view(), exeName)
+        let genericZn = pathJoin(workDir.view(), "generic.zn")
+        if writeAtomic(genericZn.view(), genericVerificationSource().asBytes()) is Err(_) {
+            return failedSdkResult(1, "cannot write generic.zn")
+        }
+
+        // 2a. zeno check (source-free)
+        var chkCmd = Command.new(relExe.view())
+        chkCmd.arg("check")
+        chkCmd.arg(genericZn.view())
+        chkCmd.arg("--cache-dir")
+        chkCmd.arg(pathJoin(workDir.view(), "verify-check").view())
+        let _ = chkCmd.env("ZENO_HOST_TRIPLE", triple.view())
+        let _ = chkCmd.env("ZENO_STDLIB_FROM_SOURCE", "0")
+        let _ = chkCmd.env("ZENO_DAEMON_NESTED", "1")
+        match chkCmd.output() {
+            Ok(res) => {
+                if !res.status.success() {
+                    return failedSdkResult(1, "relocated source-free zeno check failed")
+                }
+            }
+            Err(_) => return failedSdkResult(1, "cannot run relocated zeno check")
+        }
+
+        // 2b. Hosted debug, release, and optional debug -g builds (must reuse all 4 packages!)
+        for hi in 0..hostedPasses.len() {
+            let label = hostedPasses.at(hi).view()
+            let isRel = label == "hosted:release"
+            let isDbg = label == "hosted:debug-g"
+            var subName = String.from("verify-hosted-")
+            subName.pushFormat(hi)
+            let vDir = pathJoin(workDir.view(), subName.view())
+            var st = BuildStatsSummary { packagesCompiled: 0, packagesReused: 0, packageObjectsCompiled: 0 }
+            var binOut = String.empty()
+            var bErr = String.empty()
+            if !invokeSdkBuild(
+                relExe.view(),
+                genericZn.view(),
+                vDir.view(),
+                triple.view(),
+                isRel,
+                isDbg,
+                false,
+                false,
+                req.jobs,
+                mut st,
+                mut binOut,
+                mut bErr,
+            ) {
+                var msg = String.from("relocated verification build failed (")
+                msg.push(label)
+                msg.push("): ")
+                msg.push(bErr.view())
+                return failedSdkResult(1, msg.view())
+            }
+            if st.packagesReused != 4 || st.packageObjectsCompiled != 0 {
+                var msg = String.from("relocated SDK cache miss in ")
+                msg.push(label)
+                return failedSdkResult(1, msg.view())
+            }
+            if !runBinaryExpectSdkOk(binOut.view()) {
+                var msg = String.from("relocated generic binary failed output check in ")
+                msg.push(label)
+                return failedSdkResult(1, msg.view())
+            }
+        }
+
+        // 2c. Optional freestanding debug & release verification (must reuse core+runtime+alloc!)
+        if req.includeFreestanding {
+            for fi in 0..2 {
+                let isRel = fi == 1
+                var subName = String.from("verify-free-")
+                subName.pushFormat(fi)
+                let vDir = pathJoin(workDir.view(), subName.view())
+                var st = BuildStatsSummary { packagesCompiled: 0, packagesReused: 0, packageObjectsCompiled: 0 }
+                var binOut = String.empty()
+                var bErr = String.empty()
+                if !invokeSdkBuild(
+                    relExe.view(),
+                    freeProbeDir.view(),
+                    vDir.view(),
+                    triple.view(),
+                    isRel,
+                    false,
+                    false,
+                    false,
+                    req.jobs,
+                    mut st,
+                    mut binOut,
+                    mut bErr,
+                ) {
+                    var msg = String.from("relocated freestanding verification failed: ")
+                    msg.push(bErr.view())
+                    return failedSdkResult(1, msg.view())
+                }
+                if st.packagesReused != 3 || st.packageObjectsCompiled != 0 {
+                    var msg = String.from("relocated freestanding SDK build missed precompiled core/alloc (reused=")
+                    msg.pushFormat(st.packagesReused)
+                    msg.push(", compiled=")
+                    msg.pushFormat(st.packagesCompiled)
+                    msg.push(", objCompiled=")
+                    msg.pushFormat(st.packageObjectsCompiled)
+                    msg.push(")")
+                    return failedSdkResult(1, msg.view())
+                }
+            }
+        }
+
+        // 2d. Missing alloc.zpkg error without sources + clean source fallback with sources reattached.
+        let allocZpkg = pathJoin(pathJoin(pathJoin(relocated.view(), "targets").view(), triple.view()).view(), "packages/alloc.zpkg")
+        let stashedAlloc = pathJoin(workDir.view(), "stashed-alloc.zpkg")
+        if rename(allocZpkg.view(), stashedAlloc.view()) is Err(_) {
+            return failedSdkResult(1, "cannot temporarily move alloc.zpkg during verification")
+        }
+        var missingCmd = Command.new(relExe.view())
+        missingCmd.arg("build")
+        missingCmd.arg(genericZn.view())
+        missingCmd.arg("--cache-dir")
+        missingCmd.arg(pathJoin(workDir.view(), "verify-missing").view())
+        missingCmd.arg("-o")
+        missingCmd.arg(pathJoin(workDir.view(), "verify-missing-bin").view())
+        let _ = missingCmd.env("ZENO_HOST_TRIPLE", triple.view())
+        let _ = missingCmd.env("ZENO_STDLIB_FROM_SOURCE", "0")
+        let _ = missingCmd.env("ZENO_DAEMON_NESTED", "1")
+        match missingCmd.output() {
+            Ok(res) => {
+                if res.status.success() {
+                    let _ = rename(stashedAlloc.view(), allocZpkg.view())
+                    let _ = rename(detachedSources.view(), relSources.view())
+                    return failedSdkResult(1, "expected missing alloc.zpkg without sources to fail")
+                }
+            }
+            Err(_) => {
+                let _ = rename(stashedAlloc.view(), allocZpkg.view())
+                let _ = rename(detachedSources.view(), relSources.view())
+                return failedSdkResult(1, "cannot run missing-package verification")
+            }
+        }
+        if rename(detachedSources.view(), relSources.view()) is Err(_) {
+            let _ = rename(stashedAlloc.view(), allocZpkg.view())
+            return failedSdkResult(1, "failed to restore sources directory")
+        }
+        var fbStats = BuildStatsSummary { packagesCompiled: 0, packagesReused: 0, packageObjectsCompiled: 0 }
+        var fbBin = String.empty()
+        var fbErr = String.empty()
+        if !invokeSdkBuild(
+            relExe.view(),
+            genericZn.view(),
+            pathJoin(workDir.view(), "verify-fallback").view(),
+            triple.view(),
+            false,
+            false,
+            false,
+            false,
+            req.jobs,
+            mut fbStats,
+            mut fbBin,
+            mut fbErr,
+        ) {
+            let _ = rename(stashedAlloc.view(), allocZpkg.view())
+            var msg = String.from("source fallback verification failed: ")
+            msg.push(fbErr.view())
+            return failedSdkResult(1, msg.view())
+        }
+        if fbStats.packagesCompiled != 1 || fbStats.packagesReused != 3 ||
+            !runBinaryExpectSdkOk(fbBin.view()) || exists(allocZpkg.view()) {
+            let _ = rename(stashedAlloc.view(), allocZpkg.view())
+            return failedSdkResult(1, "source fallback failed or mutated installed packages")
+        }
+        if rename(stashedAlloc.view(), allocZpkg.view()) is Err(_) {
+            return failedSdkResult(1, "failed to restore alloc.zpkg after fallback check")
+        }
+
+        // 2e. Final integrity verification after restoring all files.
+        let postReport = verifyToolchainIntegrity(relocated.view())
+        if !postReport.ok {
+            return failedSdkResult(1, "post-verification integrity check failed")
+        }
+    }
+
+    // Optional split-target sysroot emission (standalone `targets/<triple>/` + `CHECKSUMS.sha256`).
+    if splitDest.len() > 0 {
+        let splitStage = pathJoin(workDir.view(), "split-target-stage")
+        let srcTarget = pathJoin(pathJoin(relocated.view(), "targets").view(), triple.view())
+        let dstTarget = pathJoin(pathJoin(splitStage.view(), "targets").view(), triple.view())
+        if !copyDirRecursive(srcTarget.view(), dstTarget.view()) {
+            return failedSdkResult(1, "failed to stage split target sysroot")
+        }
+        if writeChecksumsFile(splitStage.view()).isNone() {
+            return failedSdkResult(1, "failed to generate split target CHECKSUMS.sha256")
+        }
+        let splitParent = match PathBuf.from(splitDest.view()).parent() {
+            Some(p) => String.from(p.asText())
+            None => String.from(".")
+        }
+        let _ = createDirAll(splitParent.view())
+        if !replaceFileOrDirAtomic(splitStage.view(), splitDest.view(), req.force) {
+            return failedSdkResult(1, "failed to publish split target directory")
+        }
+    }
+
+    if !replaceFileOrDirAtomic(relocated.view(), dest.view(), req.force) {
+        return failedSdkResult(1, "failed to move verified SDK to destination")
+    }
+
+    return SdkPackResult {
+        ok: true,
+        exitCode: 0,
+        error: String.empty(),
+        destDir: move dest,
+        splitTargetDir: move splitDest,
+        targetTriple: move triple,
+        layout: currentToolchainLayout,
+        llvmMajor: String.from(llvmMajor),
+        pkgAbi: String.from(publishedPackageAbiVersion),
+        targetContentDigest: move contentDigest,
+        checksumsCount: checksumsCount,
+        variants: move builtVariants,
+        components: move components,
+        verified: req.verify,
+    }
+}
+
+fun failedTargetInstall(toolchainDir: Text, code: I32, msg: Text) -> TargetInstallResult {
+    return TargetInstallResult {
+        ok: false,
+        exitCode: code,
+        error: String.from(msg),
+        triple: String.empty(),
+        toolchainDir: String.from(toolchainDir),
+        destDir: String.empty(),
+        contentDigest: String.empty(),
+        zpkgsVerified: 0,
+    }
+}
+
+/// Installs an offline target sysroot directory (either `<src>/target.toml` or
+/// `<src>/targets/<triple>/target.toml`) into `<toolchainDir>/targets/<triple>/`,
+/// cryptographically verifying all `.zpkg` containers & `target.toml` content digest
+/// and refreshing `<toolchainDir>/CHECKSUMS.sha256`.
+pub fun installTargetSysroot(
+    sourcePath: Text,
+    toolchainDir: Text,
+    force: Bool,
+) -> TargetInstallResult {
+    let tc = readToolchainManifestInfo(toolchainDir)
+    if !tc.valid {
+        return failedTargetInstall(toolchainDir, 1, "destination is not a valid Zeno toolchain directory (missing toolchain.toml)")
+    }
+    let srcCanon = canonicalPathOrRaw(sourcePath)
+    if !exists(srcCanon.view()) {
+        return failedTargetInstall(toolchainDir, 1, "target sysroot path does not exist")
+    }
+
+    var targetSrcDir = String.empty()
+    if exists(pathJoin(srcCanon.view(), "target.toml").view()) {
+        targetSrcDir = String.from(srcCanon.view())
+    } else {
+        let targetsSub = pathJoin(srcCanon.view(), "targets")
+        if exists(targetsSub.view()) {
+            match readDir(targetsSub.view()) {
+                Ok(entries) => {
+                    for i in 0..entries.len() {
+                        if entries.at(i).kind == FileKind.Directory {
+                            let cand = pathJoin(targetsSub.view(), entries.at(i).name.view())
+                            if exists(pathJoin(cand.view(), "target.toml").view()) {
+                                targetSrcDir = move cand
+                                break
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if targetSrcDir.len() == 0 {
+        return failedTargetInstall(toolchainDir, 1, "no target.toml found in source directory")
+    }
+    let tInfo = readTargetSysrootInfo(targetSrcDir.view())
+    if !tInfo.valid {
+        return failedTargetInstall(toolchainDir, 1, "invalid target.toml in target sysroot")
+    }
+    if tc.pkgAbi.len() > 0 && tInfo.pkgAbi.len() > 0 && tc.pkgAbi.view() != tInfo.pkgAbi.view() {
+        var msg = String.from("incompatible package ABI: target has ")
+        msg.push(tInfo.pkgAbi.view())
+        msg.push(", toolchain expects ")
+        msg.push(tc.pkgAbi.view())
+        return failedTargetInstall(toolchainDir, 1, msg.view())
+    }
+    if tInfo.contentDigest.len() == 64 {
+        match computeTargetContentDigest(targetSrcDir.view()) {
+            Some(actual) => {
+                if actual.view() != tInfo.contentDigest.view() {
+                    return failedTargetInstall(toolchainDir, 1, "target sysroot content digest mismatch")
+                }
+            }
+            None => return failedTargetInstall(toolchainDir, 1, "cannot verify target sysroot content digest")
+        }
+    }
+    var zpkgCount: USize = 0
+    let pkgDir = pathJoin(targetSrcDir.view(), "packages")
+    if exists(pkgDir.view()) {
+        match readDir(pkgDir.view()) {
+            Ok(entries) => {
+                for i in 0..entries.len() {
+                    let nm = entries.at(i).name.view()
+                    if !nm.endsWith(".zpkg") { continue }
+                    let full = pathJoin(pkgDir.view(), nm)
+                    if isZpkgFilePath(full.view()) {
+                        if verifyZpkgContainer(full.view()).isNone() {
+                            return failedTargetInstall(toolchainDir, 1, "corrupt ZPKC container in target sysroot")
+                        }
+                        zpkgCount += 1
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    let targetsRoot = pathJoin(toolchainDir, "targets")
+    if createDirAll(targetsRoot.view()) is Err(_) {
+        return failedTargetInstall(toolchainDir, 1, "cannot create toolchain targets/ directory")
+    }
+    let destTargetDir = pathJoin(targetsRoot.view(), tInfo.triple.view())
+    if exists(destTargetDir.view()) && !force {
+        var msg = String.from("target already installed (pass --force to overwrite): ")
+        msg.push(tInfo.triple.view())
+        return failedTargetInstall(toolchainDir, 1, msg.view())
+    }
+    let stageGuard = match TempDir.createIn(targetsRoot.view(), ".target-install") {
+        Ok(td) => move td
+        Err(_) => return failedTargetInstall(toolchainDir, 1, "cannot create temporary staging directory in targets/")
+    }
+    let stageCopy = pathJoin(stageGuard.path(), tInfo.triple.view())
+    if !copyDirRecursive(targetSrcDir.view(), stageCopy.view()) {
+        return failedTargetInstall(toolchainDir, 1, "failed to copy target sysroot files")
+    }
+    if !replaceFileOrDirAtomic(stageCopy.view(), destTargetDir.view(), force) {
+        return failedTargetInstall(toolchainDir, 1, "failed to install target sysroot into toolchain")
+    }
+    if exists(pathJoin(toolchainDir, "CHECKSUMS.sha256").view()) {
+        let _ = writeChecksumsFile(toolchainDir)
+    }
+
+    return TargetInstallResult {
+        ok: true,
+        exitCode: 0,
+        error: String.empty(),
+        triple: move tInfo.triple,
+        toolchainDir: String.from(toolchainDir),
+        destDir: move destTargetDir,
+        contentDigest: move tInfo.contentDigest,
+        zpkgsVerified: zpkgCount,
+    }
+}

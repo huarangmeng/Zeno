@@ -37,8 +37,10 @@ use compiler.cache.packageArtifact.{
     computePackageCheckKey,
     computePackageObjKey,
     computePortableVariantKey,
+    publishedPackageAbiVersion,
     tryLoadPackageArtifactWithVariant,
 }
+use compiler.cache.zpkgContainer.{isZpkgStoreSpec, readStoreFileText}
 use compiler.cache.store.{
     CacheLayout,
     cachedToolContentDigest,
@@ -68,6 +70,7 @@ use compiler.manifest.{
     PanicStrategy,
     TargetProfile,
     parseManifestFile,
+    parseManifestText,
 }
 use compiler.packageArtifactTypes.{
     PackageArtifact,
@@ -77,7 +80,7 @@ use compiler.resolve.osFilter.targetOsFromTriple
 use compiler.session.sourceStage.SourceStage
 use compiler.resolve.types.{cloneManifest, discoverBuiltinRoot, pathIsDirectory, pathIsFile, pathsReferToSameDirectory}
 use compiler.scheduler.BuildScheduler
-use compiler.toolchain.{installedRoot, installedTarget, preferInstalledPackages}
+use compiler.toolchain.{installedRoot, installedStdlibSourceRoot, installedTarget, preferInstalledPackages}
 use compiler.driver.packagePlan.{
     PackageObjectJob,
     PackageObjectOutcome,
@@ -108,6 +111,7 @@ struct ParallelInterfaceBatchItem {
     sourceImplHash: String
     writeStoreDir: String
     checkKey: String
+    portableCheckKey: String
     objKey: String
     portableObjKey: String
     portableCompileTag: String
@@ -131,6 +135,7 @@ fun runParallelInterfaceTask(
     sourceImplHash: Text,
     writeStoreDir: Text,
     checkKey: Text,
+    portableCheckKey: Text,
     objKey: Text,
     portableObjKey: Text,
     portableCompileTag: Text,
@@ -167,6 +172,7 @@ fun runParallelInterfaceTask(
         clangPath,
         clangDigest,
         checkKey,
+        portableCheckKey,
         objKey,
         portableObjKey,
         portableCompileTag,
@@ -228,6 +234,7 @@ async fun runParallelInterfaceLevel(
         let srcHash = String.from(item.sourceImplHash.view())
         let storeDir = String.from(item.writeStoreDir.view())
         let cKey = String.from(item.checkKey.view())
+        let pcKey = String.from(item.portableCheckKey.view())
         let oKey = String.from(item.objKey.view())
         let pKey = String.from(item.portableObjKey.view())
         let pTag = String.from(item.portableCompileTag.view())
@@ -242,7 +249,7 @@ async fun runParallelInterfaceLevel(
         let cldCopy = String.from(clangDigest.view())
         let outCopy = sharedOut.clone()
         let t = offload(|| [
-            move pClone, move depClone, move srcHash, move storeDir, move cKey, move oKey,
+            move pClone, move depClone, move srcHash, move storeDir, move cKey, move pcKey, move oKey,
             move pKey, move pTag, move lmCopy,
             move upCopy, move optCopy, move manCopy, move biCopy, move cdCopy, move clCopy,
             move cldCopy, move outCopy, move sources,
@@ -255,6 +262,7 @@ async fun runParallelInterfaceLevel(
                 srcHash.view(),
                 storeDir.view(),
                 cKey.view(),
+                pcKey.view(),
                 oKey.view(),
                 pKey.view(),
                 pTag.view(),
@@ -352,7 +360,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
     var installedStdlib = false
     if sdk.len() > 0 && builtinRoot.len() > 0 {
         installedStdlib = pathsReferToSameDirectory(
-            builtinRoot.view(), pathJoin(sdk.view(), "sources/stdlib").view())
+            builtinRoot.view(), installedStdlibSourceRoot(sdk.view()).view())
     }
     let useInstalled = targetDir.len() > 0 && preferInstalledPackages() &&
         rootManifest.target.cpu.len() == 0 && rootManifest.target.features.len() == 0 &&
@@ -452,7 +460,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             let pkgNeedObjects = !pkgNoObjects
             var installedStore = String.empty()
             var installedId = String.empty()
-            let compiledDep = !planned.isBuiltin && planned.rootDir.view().endsWith(".zpkg")
+            let compiledDep = !planned.isBuiltin && isZpkgStoreSpec(planned.rootDir.view())
             if compiledDep {
                 installedStore = String.from(planned.rootDir.view())
             } else if useInstalled && planned.isBuiltin {
@@ -461,9 +469,12 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 installedStore = pathJoin(pathJoin(targetDir.view(), "packages").view(), filename.view())
             }
             if installedStore.len() > 0 {
-                match readToString(pathJoin(installedStore.view(), "source.id").view()) {
-                    Ok(id) => { if id.len() == 32 { installedId = move id } }
-                    Err(_) => {}
+                match readStoreFileText(installedStore.view(), "source.id") {
+                    Some(id) => {
+                        let trimmed = id.view().trim()
+                        if trimmed.len() == 32 { installedId = String.from(trimmed) }
+                    }
+                    None => {}
                 }
             }
             if compiledDep && installedId.len() == 0 {
@@ -528,14 +539,30 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 (planned.isBuiltin &&
                     (rootManifest.panic.strategy == PanicStrategy.Handler ||
                         rootManifest.oom.strategy == OomStrategy.Handler)) {
-                let mPath = pathJoin(if installedStore.len() > 0 { installedStore.view() }
-                    else { planned.rootDir.view() }, "Zeno.toml")
-                if pathIsFile(mPath.view()) {
-                    let parsedRuntime = parseManifestFile(0, mPath.view())
-                    if parsedRuntime.hasManifest {
-                        pkgPanicStrategy = parsedRuntime.manifest.panic.strategy
-                        pkgPanicStack = parsedRuntime.manifest.panic.stack
-                        pkgOomStrategy = parsedRuntime.manifest.oom.strategy
+                let manifestStore: Text = if installedStore.len() > 0 {
+                    installedStore.view()
+                } else {
+                    planned.rootDir.view()
+                }
+                match readStoreFileText(manifestStore, "Zeno.toml") {
+                    Some(mText) => {
+                        let parsedRuntime = parseManifestText(0, mText.view())
+                        if parsedRuntime.hasManifest {
+                            pkgPanicStrategy = parsedRuntime.manifest.panic.strategy
+                            pkgPanicStack = parsedRuntime.manifest.panic.stack
+                            pkgOomStrategy = parsedRuntime.manifest.oom.strategy
+                        }
+                    }
+                    None => {
+                        let mPath = pathJoin(manifestStore, "Zeno.toml")
+                        if pathIsFile(mPath.view()) {
+                            let parsedRuntime = parseManifestFile(0, mPath.view())
+                            if parsedRuntime.hasManifest {
+                                pkgPanicStrategy = parsedRuntime.manifest.panic.strategy
+                                pkgPanicStack = parsedRuntime.manifest.panic.stack
+                                pkgOomStrategy = parsedRuntime.manifest.oom.strategy
+                            }
+                        }
                     }
                 }
             }
@@ -551,11 +578,24 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 sourceImplHash.view(),
                 directDepFps,
             )
+            let portableCheckKey = computePackageCheckKey(
+                planned.name.view(),
+                targetOs,
+                triple,
+                profileCodeOf(pkgProfile),
+                panicStrategyCodeOf(pkgPanicStrategy),
+                panicStackCodeOf(pkgPanicStack),
+                oomStrategyCodeOf(pkgOomStrategy),
+                publishedPackageAbiVersion,
+                sourceImplHash.view(),
+                directDepFps,
+            )
             var portableCompileTag = String.empty()
             var portableObjKey = String.empty()
+            var legacyPortableObjKey = String.empty()
             let objKey = if clangDigest.len() > 0 && pkgNeedObjects {
                 portableCompileTag = compileCacheTag(options.compile, triple)
-                if shouldUseDebugDylib(options, .Hosted, triple) {
+                if shouldUseDebugDylib(options, pkgProfile, triple) {
                     portableCompileTag.push("-dylib")
                 }
                 if isDebugMonoEnabled(options) && !isReleaseProfile(options) {
@@ -565,6 +605,12 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     portableCompileTag.push("-dbg")
                 }
                 portableObjKey = computePortableVariantKey(
+                    portableCheckKey.view(),
+                    isReleaseProfile(options),
+                    portableCompileTag.view(),
+                    abiCompatTag.view(),
+                )
+                legacyPortableObjKey = computePortableVariantKey(
                     checkKey.view(),
                     isReleaseProfile(options),
                     portableCompileTag.view(),
@@ -631,26 +677,59 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             if !forceFreshManifest {
                 for ri in 0..readStores.len() {
                     let storeCandidate = readStores.at(ri).view()
-                    let preferPortable = storeCandidate.endsWith(".zpkg")
-                    match tryLoadPackageArtifactWithVariant(
-                        storeCandidate,
-                        checkKey.view(),
-                        objKey.view(),
-                        portableObjKey.view(),
-                        planned.name.view(),
-                        llvmMajor.view(),
-                        pkgNeedObjects,
-                        preferPortable,
-                        true,
-                    ) {
+                    let isPublishedZpkg = isZpkgStoreSpec(storeCandidate)
+                    var loadedOpt = if isPublishedZpkg {
+                        match tryLoadPackageArtifactWithVariant(
+                            storeCandidate,
+                            portableCheckKey.view(),
+                            "",
+                            portableObjKey.view(),
+                            planned.name.view(),
+                            llvmMajor.view(),
+                            pkgNeedObjects,
+                            true,
+                            true,
+                        ) {
+                            Some(v) => Some(move v)
+                            None => tryLoadPackageArtifactWithVariant(
+                                storeCandidate,
+                                checkKey.view(),
+                                "",
+                                legacyPortableObjKey.view(),
+                                planned.name.view(),
+                                llvmMajor.view(),
+                                pkgNeedObjects,
+                                true,
+                                true,
+                            )
+                        }
+                    } else {
+                        tryLoadPackageArtifactWithVariant(
+                            storeCandidate,
+                            checkKey.view(),
+                            objKey.view(),
+                            "",
+                            planned.name.view(),
+                            llvmMajor.view(),
+                            pkgNeedObjects,
+                            false,
+                            true,
+                        )
+                    }
+                    match move loadedOpt {
                         Some(loaded) => {
                             if compiledDep {
                                 let a = loaded.artifact
+                                let expectedKey: Text = if a.compilerDigest.view() == publishedPackageAbiVersion {
+                                    portableCheckKey.view()
+                                } else {
+                                    checkKey.view()
+                                }
                                 let actual = computePackageCheckKey(a.packageName.view(), a.targetOs,
                                     a.targetTriple.view(), a.profileCode, a.panicStrategyCode,
                                     a.panicStackCode, a.oomStrategyCode, a.compilerDigest.view(),
                                     a.implementationFingerprint.view(), a.dependencyFingerprints)
-                                if actual.view() != checkKey.view() || (pkgNeedObjects &&
+                                if actual.view() != expectedKey || (pkgNeedObjects &&
                                     (a.releaseMode != isReleaseProfile(options) ||
                                         (!loaded.isPortable && a.clangDigest.view() != clangDigest.view()))) {
                                     continue
@@ -764,6 +843,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     sourceImplHash: move sourceImplHash,
                     writeStoreDir: move writeStoreDir,
                     checkKey: move checkKey,
+                    portableCheckKey: move portableCheckKey,
                     objKey: move objKey,
                     portableObjKey: move portableObjKey,
                     portableCompileTag: move portableCompileTag,
@@ -839,6 +919,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                     clangPath.view(),
                     clangDigest.view(),
                     item.checkKey.view(),
+                    item.portableCheckKey.view(),
                     item.objKey.view(),
                     item.portableObjKey.view(),
                     item.portableCompileTag.view(),
