@@ -79,6 +79,8 @@ PACKAGE_TEST_PACKAGES: tuple[tuple[str, str], ...] = (
     ("core", "lib/zeno/core"),
     ("alloc", "lib/zeno/alloc"),
     ("std", "lib/zeno/std"),
+    ("verifyKernel", "packages/verifyKernel"),
+    ("verify", "packages/verify"),
     ("cli", "packages/cli"),
 )
 

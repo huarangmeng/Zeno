@@ -49,6 +49,8 @@ PACKAGE_DIR_PREFIXES = (
     "lib/zeno/alloc",
     "lib/zeno/std",
     "compiler",
+    "packages/verifyKernel",
+    "packages/verify",
     "packages/cli",
 )
 
