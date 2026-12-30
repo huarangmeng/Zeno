@@ -1,0 +1,664 @@
+//! Shared state, types, AST/HIR lookup utilities, and obligation recording for VC generation.
+
+use core.char.parseI64
+use compiler.ast.{
+    AstArena, BlockId, LiteralKind, NodeId, TypeId, UnaryOperator, noBlock, noNode, noStmt, noType,
+}
+use compiler.diag.{FileId, Span}
+use compiler.hir.{HirDeclId, HirFnId, HirModule, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType}
+use compiler.verify.solver.{SolveOutcome, solveObligationDeterministic}
+use compiler.verify.vcIr.{
+    CompileAction, Obligation, ObligationKind, ProofStatus, VcArena, VcIntWidth, VcPropId,
+    VcTermId, VerificationReport, computeObligationHash, formatVcProp, isIntegerWidth, noVcTerm,
+}
+
+pub struct VarBinding {
+    pub name: String
+    pub localId: U32
+    pub version: U32
+    pub width: VcIntWidth
+    pub termId: VcTermId
+    pub declId: HirDeclId
+}
+
+pub struct WriteRule {
+    pub isEmpty: Bool
+    pub rootName: String
+    pub fullPath: String
+}
+
+pub copy struct ResolvedCallInfo {
+    pub beginByte: USize
+    pub endByte: USize
+    pub fnId: HirFnId
+    pub isReadOnlyReceiver: Bool
+    pub preservesSelfLen: Bool
+    pub requiresIdxLtLen: Bool
+    pub returnWidth: VcIntWidth
+}
+
+pub struct HirFnSummary {
+    pub ownerDeclId: HirDeclId
+    pub returnDeclId: HirDeclId
+    pub ownerTypeName: String
+    pub paramNames: Vec<String>
+    pub requiresClauses: Vec<String>
+    pub ensuresClauses: Vec<String>
+}
+
+pub struct StructInvariantSummary {
+    pub declId: HirDeclId
+    pub typeName: String
+    pub clauses: Vec<String>
+}
+
+@Derive(Eq, Debug)
+pub copy enum GetterMappingKind {
+    None
+    Field
+    FieldDiff
+    FieldCall
+}
+
+pub struct GetterFieldMapping {
+    pub ownerDeclId: HirDeclId
+    pub methodName: String
+    pub kind: GetterMappingKind
+    pub fieldName: String
+    pub secondFieldName: String
+    pub subMethodName: String
+    pub returnWidth: VcIntWidth
+}
+
+pub struct ResolvedEnumInit {
+    pub beginByte: USize
+    pub endByte: USize
+    pub variantName: String
+}
+
+pub struct HirMethodTable {
+    pub fnNames: Vec<String>
+    pub fnSummaries: Vec<HirFnSummary>
+    pub structInvariants: Vec<StructInvariantSummary>
+    pub getterFields: Vec<GetterFieldMapping>
+    pub readOnlyNames: Vec<String>
+    pub lenPreservingNames: Vec<String>
+    pub idxLtLenNames: Vec<String>
+    pub retWidthNames: Vec<String>
+    pub retWidths: Vec<VcIntWidth>
+    pub enumVariantNames: Vec<String>
+    pub callFileIds: Vec<FileId>
+    pub calls: Vec<ResolvedCallInfo>
+    pub enumInitFileIds: Vec<FileId>
+    pub enumInits: Vec<ResolvedEnumInit>
+}
+
+pub struct FnVerifyEnv {
+    pub fnDefId: String
+    pub fnName: String
+    pub ownerTypeName: String
+    pub ownerDeclId: HirDeclId
+    pub takesSelf: Bool
+    pub returnsSelfType: Bool
+    pub returnDeclId: HirDeclId
+    pub returnTypeName: String
+    pub selfEntryTerm: VcTermId
+    pub isNoPanic: Bool
+    pub isTotal: Bool
+    pub isSpecOrLemma: Bool
+    pub targetTriple: String
+    pub ptrBits: U8
+    pub hasExplicitWrites: Bool
+    pub writeRules: Vec<WriteRule>
+    pub ensuresExprs: Vec<(NodeId, Span)>
+    pub decreasesExprs: Vec<(NodeId, Span)>
+    pub typeInvariants: Vec<(NodeId, Span)>
+    pub returnWidth: VcIntWidth
+    pub trustDeps: Vec<String>
+    pub immutableSelfMethods: Vec<String>
+    pub localWidths: Vec<(String, VcIntWidth)>
+    pub resolvedCalls: Vec<ResolvedCallInfo>
+    pub resolvedEnumInits: Vec<ResolvedEnumInit>
+    pub nextLocalId: U32
+    pub nextVersion: U32
+}
+
+pub struct PathState {
+    pub bindings: Vec<VarBinding>
+    pub assumptions: Vec<VcPropId>
+    pub pathTag: String
+}
+
+pub fun cloneBindings(src: Vec<VarBinding>) -> Vec<VarBinding> {
+    var out = Vec::<VarBinding>.withCapacity(src.len())
+    for i in 0..src.len() {
+        let b = src.at(i)
+        out.push(VarBinding {
+            name: String.from(b.name.view()),
+            localId: b.localId,
+            version: b.version,
+            width: b.width,
+            termId: b.termId,
+            declId: b.declId,
+        })
+    }
+    return move out
+}
+
+pub fun clonePropIds(src: Vec<VcPropId>) -> Vec<VcPropId> {
+    var out = Vec::<VcPropId>.withCapacity(src.len())
+    for i in 0..src.len() { out.push(src.at(i)) }
+    return move out
+}
+
+pub fun cloneStrings(src: Vec<String>) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(src.len())
+    for i in 0..src.len() { out.push(String.from(src.at(i).view())) }
+    return move out
+}
+
+pub fun clonePathState(src: PathState) -> PathState {
+    return PathState {
+        bindings: cloneBindings(src.bindings),
+        assumptions: clonePropIds(src.assumptions),
+        pathTag: String.from(src.pathTag.view()),
+    }
+}
+
+pub fun vcWidthForAstType(ast: AstArena, tyId: TypeId) -> VcIntWidth {
+    if tyId == noType || tyId >= ast.types.len() {
+        return .MathInt
+    }
+    match ast.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 {
+                let nm = nt.path.at(nt.path.len() - 1).name.view()
+                if nm == "Bool" { return .Bool }
+                if nm == "U8" { return .U8 }
+                if nm == "U16" { return .U16 }
+                if nm == "U32" { return .U32 }
+                if nm == "U64" { return .U64 }
+                if nm == "USize" { return .USize }
+                if nm == "I8" { return .I8 }
+                if nm == "I16" { return .I16 }
+                if nm == "I32" { return .I32 }
+                if nm == "I64" { return .I64 }
+                if nm == "ISize" { return .ISize }
+                if nm == "Int" { return .MathInt }
+                if nm == "F32" || nm == "F64" { return .Opaque }
+            }
+        }
+        _ => {}
+    }
+    return .MathInt
+}
+
+pub fun vcWidthForHirType(hir: HirModule, tyId: HirTypeId) -> VcIntWidth {
+    if tyId == noHirType || (tyId as USize) >= hir.types.len() {
+        return .MathInt
+    }
+    let ty = hir.types.at(tyId as USize)
+    if ty.kind == HirTypeKind.Primitive {
+        match ty.primitive {
+            .Bool => return .Bool
+            .U8 => return .U8
+            .U16 => return .U16
+            .U32 => return .U32
+            .U64 => return .U64
+            .USize => return .USize
+            .I8 => return .I8
+            .I16 => return .I16
+            .I32 => return .I32
+            .I64 => return .I64
+            .ISize => return .ISize
+            _ => return .Opaque
+        }
+    }
+    return .Opaque
+}
+
+pub fun lookupBinding(bindings: Vec<VarBinding>, name: Text) -> Option<VarBinding> {
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        let b = bindings.at(i)
+        if b.name.view() == name {
+            return Some(VarBinding {
+                name: String.from(b.name.view()),
+                localId: b.localId,
+                version: b.version,
+                width: b.width,
+                termId: b.termId,
+                declId: b.declId,
+            })
+        }
+    }
+    return None
+}
+
+pub fun updateBindingTerm(mut bindings: Vec<VarBinding>, name: Text, newVersion: U32, newTerm: VcTermId, width: VcIntWidth) {
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings.at(i).name.view() == name {
+            var b = bindings.atMut(i)
+            b.version = newVersion
+            b.termId = newTerm
+            if width != .MathInt {
+                b.width = width
+            }
+            return
+        }
+    }
+    let newId = U32.truncate((bindings.len() + 1) as U64)
+    bindings.push(VarBinding {
+        name: String.from(name),
+        localId: newId,
+        version: newVersion,
+        width: width,
+        termId: newTerm,
+        declId: noHirDecl,
+    })
+}
+
+pub fun setBindingDeclId(mut bindings: Vec<VarBinding>, name: Text, declId: HirDeclId) {
+    if declId == noHirDecl { return }
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings.at(i).name.view() == name {
+            var b = bindings.atMut(i)
+            b.declId = declId
+            return
+        }
+    }
+}
+
+pub fun lookupLocalWidth(env: FnVerifyEnv, name: Text) -> VcIntWidth {
+    for i in 0..env.localWidths.len() {
+        if env.localWidths.at(i).0.view() == name {
+            return env.localWidths.at(i).1
+        }
+    }
+    return .MathInt
+}
+
+pub fun isIdentStartByte(b: U8) -> Bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+pub fun isIdentContByte(b: U8) -> Bool {
+    return isIdentStartByte(b) || (b >= b'0' && b <= b'9')
+}
+
+pub fun parseIntLiteralText(raw: Text) -> Option<I64> {
+    var cleaned = String.withCapacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == b'_' { continue }
+        if (b >= b'0' && b <= b'9') || (i == 0 && b == b'-') {
+            cleaned.push(raw.slice(i, i + 1))
+        } else {
+            break
+        }
+    }
+    if cleaned.len() == 0 {
+        return None
+    }
+    match parseI64(cleaned.view()) {
+        Ok(v) => return Some(v)
+        Err(_) => return None
+    }
+}
+
+pub fun listHasName(names: Vec<String>, target: Text) -> Bool {
+    for i in 0..names.len() {
+        if names.at(i).view() == target { return true }
+    }
+    return false
+}
+
+pub fun pushUniqueName(mut out: Vec<String>, name: Text) {
+    if name.len() == 0 { return }
+    for k in 0..out.len() {
+        if out.at(k).view() == name { return }
+    }
+    out.push(String.from(name))
+}
+
+pub fun stripWs(text: Text) -> String {
+    var out = String.withCapacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+            out.push(text.slice(i, i + 1))
+        }
+    }
+    return move out
+}
+
+pub fun leafSegment(raw: Text) -> Text {
+    var lastDot: USize = 18446744073709551615
+    for i in 0..raw.len() {
+        if raw.byteAt(i) == b'.' {
+            lastDot = i
+        }
+    }
+    if lastDot != 18446744073709551615 && lastDot + 1 <= raw.len() {
+        return raw.dropFirst(lastDot + 1)
+    }
+    return raw
+}
+
+pub fun stripMonoSuffix(raw: Text) -> Text {
+    for i in 0..raw.len() {
+        if raw.byteAt(i) == b'$' {
+            return raw.slice(0, i)
+        }
+    }
+    return raw
+}
+
+pub fun rootPlaceName(ast: AstArena, nodeId: NodeId) -> String {
+    if nodeId == noNode || nodeId >= ast.exprs.len() {
+        return String.empty()
+    }
+    match ast.exprs.at(nodeId).kind {
+        .Name(id) => return String.from(id.name.view())
+        .Field(f) => return rootPlaceName(ast, f.object)
+        .Index(idx) => return rootPlaceName(ast, idx.object)
+        .Access(a) => return rootPlaceName(ast, a.place)
+        .Paren(p) => return rootPlaceName(ast, p.operand)
+        _ => return String.empty()
+    }
+}
+
+pub fun isLocalParamName(paramNames: Vec<String>, name: Text) -> Bool {
+    for i in 0..paramNames.len() {
+        if paramNames.at(i).view() == name {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun writeAllowedByFrame(rules: Vec<WriteRule>, targetRoot: Text, targetFull: Text) -> Bool {
+    for i in 0..rules.len() {
+        let r = rules.at(i)
+        if r.isEmpty {
+            continue
+        }
+        if r.fullPath.view() == targetRoot || r.fullPath.view() == targetFull {
+            return true
+        }
+        if r.rootName.view() == targetRoot && targetFull.startsWith(r.fullPath.view()) {
+            return true
+        }
+        // Abstract group (e.g. `self.contents`) covers private fields of `self`.
+        if r.rootName.view() == targetRoot && r.fullPath.view().endsWith(".contents") {
+            return true
+        }
+    }
+    return false
+}
+
+pub fun extractSingleExprFromBlock(ast: AstArena, blockId: BlockId) -> NodeId {
+    if blockId == noBlock || blockId >= ast.blocks.len() {
+        return noNode
+    }
+    let blk = ast.block(blockId)
+    if blk.statements.len() != 1 {
+        return noNode
+    }
+    let st = ast.statement(blk.statements.at(0))
+    match st.kind {
+        .Expression(op) => return op.operand
+        _ => return noNode
+    }
+}
+
+pub fun unwrapParensAndAccess(ast: AstArena, nodeInit: NodeId) -> NodeId {
+    var cur = nodeInit
+    var hops: USize = 0
+    while cur != noNode && cur < ast.exprs.len() && hops < 16 {
+        match ast.exprs.at(cur).kind {
+            .Paren(p) => { cur = p.operand }
+            .Access(a) => { cur = a.place }
+            .TrustBlock(tb) => {
+                let inner = extractSingleExprFromBlock(ast, tb.block)
+                if inner != noNode {
+                    cur = inner
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+        hops += 1
+    }
+    return cur
+}
+
+pub fun isBooleanPropExpr(ast: AstArena, nodeId: NodeId) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() { return false }
+    match ast.exprs.at(nodeId).kind {
+        .Literal(lit) => return lit.kind == LiteralKind.Boolean
+        .Binary(b) => {
+            return b.op == .Equal || b.op == .NotEqual ||
+                b.op == .Less || b.op == .LessEqual ||
+                b.op == .Greater || b.op == .GreaterEqual ||
+                b.op == .LogicalAnd || b.op == .LogicalOr
+        }
+        .Unary(u) => return u.op == UnaryOperator.LogicalNot
+        .Is(_) => return true
+        _ => return false
+    }
+}
+
+pub fun trySuccessVariantForEnv(env: FnVerifyEnv) -> Text {
+    if env.returnTypeName.view() == "Result" { return "Ok" }
+    if env.returnTypeName.view() == "Option" { return "Some" }
+    return ""
+}
+
+pub fun nonInterpolatedStringByteLen(ast: AstArena, nodeId: NodeId) -> Option<USize> {
+    let clean = unwrapParensAndAccess(ast, nodeId)
+    if clean == noNode || clean >= ast.exprs.len() { return None }
+    match ast.exprs.at(clean).kind {
+        .StringLiteral(sl) => {
+            if sl.hasInterpolation { return None }
+            var total: USize = 0
+            for pi in 0..sl.parts.len() {
+                total += sl.parts.at(pi).text.len()
+            }
+            return Some(total)
+        }
+        _ => return None
+    }
+}
+
+pub fun exprContainsBreak(ast: AstArena, nodeId: NodeId, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 24 {
+        return false
+    }
+    match ast.exprs.at(nodeId).kind {
+        .If(ie) => {
+            if blockContainsBreak(ast, ie.thenBlock, depth + 1) { return true }
+            if ie.hasElseBlock && blockContainsBreak(ast, ie.elseBlock, depth + 1) { return true }
+            if ie.hasElseIf && exprContainsBreak(ast, ie.elseIf, depth + 1) { return true }
+        }
+        .Match(me) => {
+            for mi in 0..me.arms.len() {
+                let arm = me.arms.at(mi)
+                if arm.body != noNode && exprContainsBreak(ast, arm.body, depth + 1) { return true }
+                if arm.hasStatementBody && arm.statementBody != noStmt && arm.statementBody < ast.statements.len() {
+                    let st = ast.statement(arm.statementBody)
+                    match st.kind {
+                        .Break(_) => return true
+                        .Expression(op) => {
+                            if exprContainsBreak(ast, op.operand, depth + 1) { return true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        .Block(b) => return blockContainsBreak(ast, b.block, depth + 1)
+        .Loop(le) => return blockContainsBreak(ast, le.body, depth + 1)
+        _ => {}
+    }
+    return false
+}
+
+pub fun blockContainsBreak(ast: AstArena, blockId: BlockId, depth: USize) -> Bool {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 24 {
+        return false
+    }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .Break(_) => return true
+            .While(w) => {
+                if blockContainsBreak(ast, w.body, depth + 1) { return true }
+            }
+            .For(f) => {
+                if blockContainsBreak(ast, f.body, depth + 1) { return true }
+            }
+            .Expression(op) => {
+                if exprContainsBreak(ast, op.operand, depth + 1) { return true }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+pub fun lookupResolvedEnumInit(env: FnVerifyEnv, sp: Span) -> Option<Text> {
+    for i in 0..env.resolvedEnumInits.len() {
+        let ei = env.resolvedEnumInits.at(i)
+        if ei.beginByte == sp.begin.byte && ei.endByte == sp.end.byte {
+            return Some(ei.variantName.view())
+        }
+    }
+    return None
+}
+
+pub fun lookupResolvedCall(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, expectedName: Text) -> Option<ResolvedCallInfo> {
+    var fallback: Option<ResolvedCallInfo> = None
+    var i = env.resolvedCalls.len()
+    while i > 0 {
+        i -= 1
+        let rc = env.resolvedCalls.at(i)
+        if rc.beginByte == sp.begin.byte && rc.endByte == sp.end.byte {
+            if expectedName.len() == 0 {
+                return Some(rc)
+            }
+            if rc.fnId != noHirFn && (rc.fnId as USize) < hirTable.fnNames.len() &&
+                hirTable.fnNames.at(rc.fnId as USize).view() == expectedName {
+                return Some(rc)
+            }
+            if fallback.isNone() {
+                fallback = Some(rc)
+            }
+        }
+    }
+    return fallback
+}
+
+pub fun callReceiverIsReadOnly(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> Bool {
+    match lookupResolvedCall(env, hirTable, sp, mName) {
+        Some(rc) => return rc.isReadOnlyReceiver
+        None => return listHasName(hirTable.readOnlyNames, mName)
+    }
+}
+
+pub fun callPreservesSelfLen(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> Bool {
+    match lookupResolvedCall(env, hirTable, sp, mName) {
+        Some(rc) => return rc.preservesSelfLen
+        None => return listHasName(hirTable.lenPreservingNames, mName)
+    }
+}
+
+pub fun callRequiresIdxLtSelfLen(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> Bool {
+    match lookupResolvedCall(env, hirTable, sp, mName) {
+        Some(rc) => return rc.requiresIdxLtLen
+        None => return listHasName(hirTable.idxLtLenNames, mName)
+    }
+}
+
+pub fun callReturnWidth(env: FnVerifyEnv, hirTable: HirMethodTable, sp: Span, mName: Text) -> VcIntWidth {
+    match lookupResolvedCall(env, hirTable, sp, leafSegment(mName)) {
+        Some(rc) => {
+            if isIntegerWidth(rc.returnWidth) { return rc.returnWidth }
+            return .MathInt
+        }
+        None => {
+            for i in 0..hirTable.retWidthNames.len() {
+                if hirTable.retWidthNames.at(i).view() == mName {
+                    return hirTable.retWidths.at(i)
+                }
+            }
+            return .MathInt
+        }
+    }
+}
+
+pub fun recordObligation(
+    mut report: VerificationReport,
+    env: FnVerifyEnv,
+    kind: ObligationKind,
+    span: Span,
+    pathSummary: Text,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    forceStatus: Option<ProofStatus>,
+    forceRule: Text,
+    isHard: Bool,
+) {
+    let solved = match forceStatus {
+        Some(st) => SolveOutcome { status: st, rule: String.from(forceRule) }
+        None => solveObligationDeterministic(report.arena, assumptions, goal, env.ptrBits)
+    }
+    let action: CompileAction = if solved.status == .Proved {
+        if env.trustDeps.len() > 0 && kind != .VacuityWarning { .Eliminated } else { .Eliminated }
+    } else if solved.status == .Refuted {
+        .Rejected
+    } else if isHard || env.isNoPanic {
+        .Rejected
+    } else {
+        .RuntimeChecked
+    }
+    let hash = computeObligationHash(
+        report.arena,
+        env.fnDefId.view(),
+        kind,
+        env.targetTriple.view(),
+        env.ptrBits,
+        assumptions,
+        goal,
+        env.trustDeps,
+    )
+    let goalText = formatVcProp(report.arena, goal, 0)
+    let obId = U32.truncate(report.obligations.len() as U64)
+    report.obligations.push(Obligation {
+        id: obId,
+        contentHash: move hash,
+        fnDefId: String.from(env.fnDefId.view()),
+        fnName: String.from(env.fnName.view()),
+        kind: kind,
+        span: span,
+        pathSummary: String.from(pathSummary),
+        assumptions: clonePropIds(assumptions),
+        goal: goal,
+        goalText: move goalText,
+        status: solved.status,
+        action: action,
+        rule: move solved.rule,
+        targetTriple: String.from(env.targetTriple.view()),
+        ptrBits: env.ptrBits,
+        trustDeps: cloneStrings(env.trustDeps),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+    })
+}

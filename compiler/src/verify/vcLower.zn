@@ -1,0 +1,943 @@
+//! AST expression -> VC term/proposition lowering and rendered contract-clause parser.
+
+use compiler.ast.{
+    AstArena, BinaryOperator, LiteralKind, NodeId, PatternId, UnaryOperator, noNode, noPattern,
+}
+use compiler.sema.annotations.renderContractExpr
+use compiler.verify.vcIr.{
+    VcArena, VcCmpOp, VcIntWidth, VcPropId, VcQuantBound, VcTermId, VcTermKind, noVcProp, noVcTerm,
+}
+use compiler.verify.vcState.{
+    FnVerifyEnv, HirMethodTable, VarBinding, callReturnWidth, cloneBindings,
+    extractSingleExprFromBlock, isIdentContByte, isIdentStartByte, leafSegment, lookupBinding,
+    parseIntLiteralText, updateBindingTerm,
+}
+
+pub fun lowerExprToVcTerm(
+    ast: AstArena,
+    nodeId: NodeId,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    bindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 48 {
+        return noVcTerm
+    }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Literal(lit) => {
+            if lit.kind == LiteralKind.Boolean {
+                return vc.addConstBool(lit.boolValue)
+            }
+            if lit.kind == LiteralKind.Byte {
+                return vc.addConstInt(lit.integerValue as I64, .MathInt)
+            }
+            if lit.kind == LiteralKind.Character {
+                return vc.addConstInt(lit.charValue as I64, .MathInt)
+            }
+            if lit.kind == LiteralKind.Integer {
+                if lit.integerValue <= 9223372036854775807u64 {
+                    return vc.addConstInt(lit.integerValue as I64, .MathInt)
+                }
+                return vc.addVar(0, 0, lit.raw.view(), .Opaque)
+            }
+            let raw = lit.raw.view()
+            if raw == "true" { return vc.addConstBool(true) }
+            if raw == "false" { return vc.addConstBool(false) }
+            match parseIntLiteralText(raw) {
+                Some(v) => return vc.addConstInt(v, .MathInt)
+                None => return vc.addVar(0, 0, raw, .Opaque)
+            }
+        }
+        .Name(ident) => {
+            let nm = ident.name.view()
+            if nm == "result" && resultTerm != noVcTerm {
+                return resultTerm
+            }
+            if nm == "result" {
+                return vc.addResult(.MathInt)
+            }
+            match lookupBinding(bindings, nm) {
+                Some(b) => return b.termId
+                None => return vc.addVar(0, 0, nm, .MathInt)
+            }
+        }
+        .Paren(op) => {
+            return lowerExprToVcTerm(ast, op.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .Field(field) => {
+            let fullField = renderContractExpr(ast, nodeId)
+            match lookupBinding(bindings, fullField.view()) {
+                Some(b) => return b.termId
+                None => {}
+            }
+            let base = lowerExprToVcTerm(ast, field.object, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addField(base, field.name.name.view(), .MathInt)
+        }
+        .Index(idx) => {
+            let base = lowerExprToVcTerm(ast, idx.object, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let index = lowerExprToVcTerm(ast, idx.index, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addIndex(base, index, .MathInt)
+        }
+        .Call(call) => {
+            // Recognize `old(expr)` snapshot!
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Name(cIdent) => {
+                        if cIdent.name.view() == "old" && call.arguments.len() == 1 {
+                            return lowerExprToVcTerm(
+                                ast, call.arguments.at(0), env, hirTable, entryBindings, entryBindings, noVcTerm, mut vc, depth + 1,
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let calleeName = renderContractExpr(ast, call.callee)
+            var args = Vec::<VcTermId>.withCapacity(call.arguments.len())
+            for i in 0..call.arguments.len() {
+                args.push(lowerExprToVcTerm(
+                    ast, call.arguments.at(i), env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1,
+                ))
+            }
+            // If callee is `obj.method(...)`, include lowered `obj` as first argument for congruence
+            // and derive return integer width directly from HIR.
+            if call.callee != noNode && call.callee < ast.exprs.len() {
+                match ast.exprs.at(call.callee).kind {
+                    .Field(f) => {
+                        let width = callReturnWidth(env, hirTable, expr.span, f.name.name.view())
+                        let recv = lowerExprToVcTerm(
+                            ast, f.object, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1,
+                        )
+                        var mArgs = Vec::<VcTermId>.withCapacity(args.len() + 1)
+                        mArgs.push(recv)
+                        for ai in 0..args.len() { mArgs.push(args.at(ai)) }
+                        var mName = String.from(".")
+                        mName.push(f.name.name.view())
+                        return vc.addCall(mName.view(), move mArgs, width)
+                    }
+                    _ => {}
+                }
+            }
+            let freeWidth = callReturnWidth(env, hirTable, expr.span, calleeName.view())
+            return vc.addCall(calleeName.view(), move args, freeWidth)
+        }
+        .Unary(u) => {
+            if u.op == UnaryOperator.LogicalNot {
+                let text = renderContractExpr(ast, nodeId)
+                return vc.addVar(0, 0, text.view(), .Bool)
+            }
+            let sub = lowerExprToVcTerm(ast, u.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            if u.op == UnaryOperator.Negate {
+                return vc.addUnary(.Neg, sub, .MathInt)
+            }
+            return vc.addUnary(.BitNot, sub, .MathInt)
+        }
+        .Binary(b) => {
+            if b.op == .Equal || b.op == .NotEqual || b.op == .Less || b.op == .LessEqual ||
+                b.op == .Greater || b.op == .GreaterEqual || b.op == .LogicalAnd || b.op == .LogicalOr ||
+                b.op == .Implication || b.op == .Iff || b.op == .RangeExclusive || b.op == .RangeInclusive {
+                let text = renderContractExpr(ast, nodeId)
+                return vc.addVar(0, 0, text.view(), .Bool)
+            }
+            let l = lowerExprToVcTerm(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let r = lowerExprToVcTerm(ast, b.right, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let kind: VcTermKind = match b.op {
+                .Add | .AddWrapping => .Add
+                .Subtract | .SubtractWrapping => .Sub
+                .Multiply | .MultiplyWrapping => .Mul
+                .Divide => .Div
+                .Remainder => .Mod
+                .BitAnd => .BitAnd
+                .BitOr => .BitOr
+                .BitXor => .BitXor
+                .ShiftLeft => .Shl
+                .ShiftRight => .Shr
+                _ => .Add
+            }
+            return vc.addBinary(kind, l, r, .MathInt)
+        }
+        .Cast(c) => {
+            return lowerExprToVcTerm(ast, c.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .Access(a) => {
+            return lowerExprToVcTerm(ast, a.place, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .StringLiteral(sl) => {
+            if !sl.hasInterpolation {
+                var total: USize = 0
+                for pi in 0..sl.parts.len() { total += sl.parts.at(pi).text.len() }
+                if total == 0 {
+                    return vc.addVar(0, 0, "\"\"", .Opaque)
+                }
+                var tag = String.from("$str#")
+                tag.push(sl.parts.at(0).text.view())
+                return vc.addVar(0, 0, tag.view(), .Opaque)
+            }
+            return vc.addVar(0, 0, "$str_interp", .Opaque)
+        }
+        .TrustBlock(tb) => {
+            let inner = extractSingleExprFromBlock(ast, tb.block)
+            if inner != noNode {
+                return lowerExprToVcTerm(ast, inner, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            }
+            let text = renderContractExpr(ast, nodeId)
+            return vc.addVar(0, 0, text.view(), .Opaque)
+        }
+        _ => {
+            let text = renderContractExpr(ast, nodeId)
+            return vc.addVar(0, 0, text.view(), .Opaque)
+        }
+    }
+}
+
+pub fun patternVariantName(ast: AstArena, patId: PatternId) -> String {
+    if patId == noPattern || patId >= ast.patterns.len() {
+        return String.empty()
+    }
+    match ast.patterns.at(patId).kind {
+        .Path(pp) => {
+            if pp.path.len() > 0 {
+                return String.from(pp.path.at(pp.path.len() - 1).name.view())
+            }
+        }
+        .Binding(ident) => return String.from(ident.name.view())
+        _ => {}
+    }
+    return String.empty()
+}
+
+pub fun collectIsPatternBindings(
+    ast: AstArena,
+    nodeId: NodeId,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    baseBindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut outBindings: Vec<VarBinding>,
+    mut vc: VcArena,
+    depth: USize,
+) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 16 { return }
+    match ast.exprs.at(nodeId).kind {
+        .Paren(op) => collectIsPatternBindings(
+            ast, op.operand, env, hirTable, baseBindings, entryBindings, resultTerm, mut outBindings, mut vc, depth + 1,
+        )
+        .Binary(b) => {
+            if b.op == BinaryOperator.LogicalAnd {
+                collectIsPatternBindings(
+                    ast, b.left, env, hirTable, baseBindings, entryBindings, resultTerm, mut outBindings, mut vc, depth + 1,
+                )
+                collectIsPatternBindings(
+                    ast, b.right, env, hirTable, baseBindings, entryBindings, resultTerm, mut outBindings, mut vc, depth + 1,
+                )
+            }
+        }
+        .Is(isExpr) => {
+            if isExpr.pattern != noPattern && (isExpr.pattern as USize) < ast.patterns.len() {
+                match ast.patterns.at(isExpr.pattern as USize).kind {
+                    .Path(pp) => {
+                        if pp.positional.len() == 1 {
+                            let posPat = pp.positional.at(0)
+                            if posPat != noPattern && (posPat as USize) < ast.patterns.len() {
+                                match ast.patterns.at(posPat as USize).kind {
+                                    .Binding(bIdent) => {
+                                        let bn = bIdent.name.view()
+                                        if bn != "_" && lookupBinding(outBindings, bn).isNone() {
+                                            let t = lowerExprToVcTerm(
+                                                ast, isExpr.expression, env, hirTable, baseBindings, entryBindings, resultTerm, mut vc, 0,
+                                            )
+                                            if t != noVcTerm {
+                                                var payArgs = Vec::<VcTermId>.withCapacity(1)
+                                                payArgs.push(t)
+                                                let payTerm = vc.addCall(".payload", move payArgs, .MathInt)
+                                                updateBindingTerm(mut outBindings, bn, 0, payTerm, .MathInt)
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fun lowerExprToVcProp(
+    ast: AstArena,
+    nodeId: NodeId,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    bindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 48 {
+        return vc.addBoolProp(true)
+    }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Paren(op) => {
+            return lowerExprToVcProp(ast, op.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+        }
+        .Literal(lit) => {
+            if lit.raw.view() == "true" { return vc.addBoolProp(true) }
+            if lit.raw.view() == "false" { return vc.addBoolProp(false) }
+            let t = lowerExprToVcTerm(ast, nodeId, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+        .Unary(u) => {
+            if u.op == UnaryOperator.LogicalNot {
+                let inner = lowerExprToVcProp(ast, u.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addNot(inner)
+            }
+            let t = lowerExprToVcTerm(ast, nodeId, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+        .Binary(b) => {
+            if b.op == BinaryOperator.LogicalAnd {
+                let l = lowerExprToVcProp(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                var rhsB = cloneBindings(bindings)
+                collectIsPatternBindings(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut rhsB, mut vc, 0)
+                let r = lowerExprToVcProp(ast, b.right, env, hirTable, rhsB, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.And, l, r)
+            }
+            if b.op == BinaryOperator.LogicalOr {
+                let l = lowerExprToVcProp(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcProp(ast, b.right, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.Or, l, r)
+            }
+            if b.op == BinaryOperator.Implication {
+                let l = lowerExprToVcProp(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                var rhsB = cloneBindings(bindings)
+                collectIsPatternBindings(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut rhsB, mut vc, 0)
+                let r = lowerExprToVcProp(ast, b.right, env, hirTable, rhsB, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.Implies, l, r)
+            }
+            if b.op == BinaryOperator.Iff {
+                let l = lowerExprToVcProp(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                var rhsB = cloneBindings(bindings)
+                collectIsPatternBindings(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut rhsB, mut vc, 0)
+                let r = lowerExprToVcProp(ast, b.right, env, hirTable, rhsB, entryBindings, resultTerm, mut vc, depth + 1)
+                return vc.addPropBin(.Iff, l, r)
+            }
+            if b.op == .Equal || b.op == .NotEqual || b.op == .Less ||
+                b.op == .LessEqual || b.op == .Greater || b.op == .GreaterEqual {
+                let l = lowerExprToVcTerm(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let r = lowerExprToVcTerm(ast, b.right, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+                let cmpOp: VcCmpOp = match b.op {
+                    .Equal => .Eq
+                    .NotEqual => .Ne
+                    .Less => .Lt
+                    .LessEqual => .Le
+                    .Greater => .Gt
+                    .GreaterEqual => .Ge
+                    _ => .Eq
+                }
+                return vc.addCmp(cmpOp, l, r)
+            }
+            let t = lowerExprToVcTerm(ast, nodeId, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+        .Is(isExpr) => {
+            let t = lowerExprToVcTerm(ast, isExpr.expression, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let vName = patternVariantName(ast, isExpr.pattern)
+            return vc.addIsVariant(t, vName.view())
+        }
+        .Quantifier(q) => {
+            var qBindings = cloneBindings(bindings)
+            var bounds = Vec::<VcQuantBound>.withCapacity(q.vars.len())
+            for vi in 0..q.vars.len() {
+                let v = q.vars.at(vi)
+                let vTerm = vc.addVar(0, 0, v.name.name.view(), .MathInt)
+                updateBindingTerm(mut qBindings, v.name.name.view(), 0, vTerm, .MathInt)
+                var hasRange = false
+                var lo = noVcTerm
+                var hi = noVcTerm
+                var inclusive = false
+                if v.hasRange && v.rangeExpr != noNode && v.rangeExpr < ast.exprs.len() {
+                    match ast.exprs.at(v.rangeExpr).kind {
+                        .Binary(rb) => {
+                            if rb.op == .RangeExclusive || rb.op == .RangeInclusive {
+                                hasRange = true
+                                inclusive = rb.op == .RangeInclusive
+                                lo = lowerExprToVcTerm(ast, rb.left, env, hirTable, qBindings, entryBindings, resultTerm, mut vc, depth + 1)
+                                hi = lowerExprToVcTerm(ast, rb.right, env, hirTable, qBindings, entryBindings, resultTerm, mut vc, depth + 1)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                bounds.push(VcQuantBound {
+                    varName: String.from(v.name.name.view()),
+                    hasRange: hasRange,
+                    rangeLo: lo,
+                    rangeHi: hi,
+                    inclusive: inclusive,
+                    width: .MathInt,
+                })
+            }
+            let bodyProp = lowerExprToVcProp(ast, q.body, env, hirTable, qBindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addQuant(q.isExists, move bounds, bodyProp)
+        }
+        _ => {
+            let t = lowerExprToVcTerm(ast, nodeId, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            return vc.addPred(t)
+        }
+    }
+}
+
+// ============================================================================
+// Rendered contract-clause text parser (`ensures` / `requires` / `invariant`)
+// ============================================================================
+
+fun ensSkipWs(s: Text, posInit: USize) -> USize {
+    var pos = posInit
+    while pos < s.len() {
+        let b = s.byteAt(pos)
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    return pos
+}
+
+fun ensStartsAt(s: Text, pos: USize, tok: Text) -> Bool {
+    if pos + tok.len() > s.len() { return false }
+    for i in 0..tok.len() {
+        if s.byteAt(pos + i) != tok.byteAt(i) { return false }
+    }
+    return true
+}
+
+fun ensMethodReturnWidth(hirTable: HirMethodTable, mName: Text) -> VcIntWidth {
+    for i in 0..hirTable.retWidthNames.len() {
+        if hirTable.retWidthNames.at(i).view() == mName {
+            return hirTable.retWidths.at(i)
+        }
+    }
+    return .MathInt
+}
+
+fun ensParsePrimaryTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    pos = ensSkipWs(s, pos)
+    if pos >= s.len() { return noVcTerm }
+    let ch = s.byteAt(pos)
+    if ch == b'(' {
+        pos += 1
+        let inner = ensParseAddTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        pos = ensSkipWs(s, pos)
+        if inner == noVcTerm || pos >= s.len() || s.byteAt(pos) != b')' {
+            return noVcTerm
+        }
+        pos += 1
+        return ensParsePostfixTerm(s, mut pos, inner, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    }
+    if ch >= b'0' && ch <= b'9' {
+        let start = pos
+        while pos < s.len() {
+            let b = s.byteAt(pos)
+            if (b >= b'0' && b <= b'9') || b == b'_' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        match parseIntLiteralText(s.slice(start, pos)) {
+            Some(v) => return vc.addConstInt(v, .MathInt)
+            None => return noVcTerm
+        }
+    }
+    if isIdentStartByte(ch) {
+        let start = pos
+        while pos < s.len() && isIdentContByte(s.byteAt(pos)) {
+            pos += 1
+        }
+        let ident = s.slice(start, pos)
+        if ident == "true" { return vc.addConstBool(true) }
+        if ident == "false" { return vc.addConstBool(false) }
+        if ident == "old" {
+            let p2 = ensSkipWs(s, pos)
+            if p2 < s.len() && s.byteAt(p2) == b'(' {
+                pos = p2 + 1
+                let inner = ensParseAddTerm(s, mut pos, hirTable, postB, preB, true, resultTerm, mut vc, depth + 1)
+                pos = ensSkipWs(s, pos)
+                if inner == noVcTerm || pos >= s.len() || s.byteAt(pos) != b')' {
+                    return noVcTerm
+                }
+                pos += 1
+                return ensParsePostfixTerm(s, mut pos, inner, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+            }
+        }
+        var baseTerm = noVcTerm
+        if ident == "result" {
+            if resultTerm == noVcTerm { return noVcTerm }
+            baseTerm = resultTerm
+        } else {
+            let active = if useOld { preB } else { postB }
+            match lookupBinding(active, ident) {
+                Some(b) => { baseTerm = b.termId }
+                None => return noVcTerm
+            }
+        }
+        return ensParsePostfixTerm(s, mut pos, baseTerm, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    }
+    return noVcTerm
+}
+
+fun ensParsePostfixTerm(
+    s: Text,
+    mut pos: USize,
+    baseInit: VcTermId,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    var base = baseInit
+    if depth > 24 || base == noVcTerm { return noVcTerm }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if p >= s.len() || s.byteAt(p) != b'.' {
+            break
+        }
+        if p + 1 < s.len() && s.byteAt(p + 1) == b'.' {
+            break
+        }
+        pos = ensSkipWs(s, p + 1)
+        if pos >= s.len() || !isIdentStartByte(s.byteAt(pos)) {
+            return noVcTerm
+        }
+        let mStart = pos
+        while pos < s.len() && isIdentContByte(s.byteAt(pos)) {
+            pos += 1
+        }
+        let member = s.slice(mStart, pos)
+        let p2 = ensSkipWs(s, pos)
+        if p2 < s.len() && s.byteAt(p2) == b'(' {
+            pos = ensSkipWs(s, p2 + 1)
+            var mArgs = Vec::<VcTermId>.withCapacity(2)
+            mArgs.push(base)
+            if pos < s.len() && s.byteAt(pos) != b')' {
+                while true {
+                    let argT = ensParseAddTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+                    if argT == noVcTerm { return noVcTerm }
+                    mArgs.push(argT)
+                    pos = ensSkipWs(s, pos)
+                    if pos < s.len() && s.byteAt(pos) == b',' {
+                        pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            pos = ensSkipWs(s, pos)
+            if pos >= s.len() || s.byteAt(pos) != b')' {
+                return noVcTerm
+            }
+            pos += 1
+            var callName = String.from(".")
+            callName.push(member)
+            let rw = ensMethodReturnWidth(hirTable, member)
+            base = vc.addCall(callName.view(), move mArgs, rw)
+        } else {
+            base = vc.addField(base, member, .MathInt)
+        }
+    }
+    return base
+}
+
+fun ensParseUnaryTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    pos = ensSkipWs(s, pos)
+    if pos < s.len() && s.byteAt(pos) == b'-' {
+        pos += 1
+        let sub = ensParseUnaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        if sub == noVcTerm { return noVcTerm }
+        return vc.addUnary(.Neg, sub, .MathInt)
+    }
+    return ensParsePrimaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+}
+
+fun ensParseMulTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    var lhs = ensParseUnaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    if lhs == noVcTerm { return noVcTerm }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if p >= s.len() { break }
+        let ch = s.byteAt(p)
+        var kind = VcTermKind.Mul
+        var matched = false
+        if ch == b'*' {
+            matched = true
+            kind = .Mul
+            pos = p + 1
+            if pos < s.len() && s.byteAt(pos) == b'%' { pos += 1 }
+        } else if ch == b'/' {
+            matched = true
+            kind = .Div
+            pos = p + 1
+        } else if ch == b'%' {
+            matched = true
+            kind = .Mod
+            pos = p + 1
+        }
+        if !matched { break }
+        let rhs = ensParseUnaryTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        if rhs == noVcTerm { return noVcTerm }
+        lhs = vc.addBinary(kind, lhs, rhs, .MathInt)
+    }
+    return lhs
+}
+
+fun ensParseAddTerm(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    useOld: Bool,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcTermId {
+    if depth > 20 { return noVcTerm }
+    var lhs = ensParseMulTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+    if lhs == noVcTerm { return noVcTerm }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if p >= s.len() { break }
+        let ch = s.byteAt(p)
+        var kind = VcTermKind.Add
+        var matched = false
+        if ch == b'+' {
+            matched = true
+            kind = .Add
+            pos = p + 1
+            if pos < s.len() && s.byteAt(pos) == b'%' { pos += 1 }
+        } else if ch == b'-' {
+            matched = true
+            kind = .Sub
+            pos = p + 1
+            if pos < s.len() && s.byteAt(pos) == b'%' { pos += 1 }
+        }
+        if !matched { break }
+        let rhs = ensParseMulTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+        if rhs == noVcTerm { return noVcTerm }
+        lhs = vc.addBinary(kind, lhs, rhs, .MathInt)
+    }
+    return lhs
+}
+
+fun ensParseAtomProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    mut postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    pos = ensSkipWs(s, pos)
+    if pos >= s.len() { return noVcProp }
+    if s.byteAt(pos) == b'(' {
+        let saved = pos
+        pos += 1
+        let inner = ensParseIffProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+        pos = ensSkipWs(s, pos)
+        if inner != noVcProp && pos < s.len() && s.byteAt(pos) == b')' {
+            let afterParen = ensSkipWs(s, pos + 1)
+            let followedByArith = afterParen < s.len() && (
+                s.byteAt(afterParen) == b'+' || s.byteAt(afterParen) == b'-' ||
+                s.byteAt(afterParen) == b'*' || s.byteAt(afterParen) == b'/' ||
+                s.byteAt(afterParen) == b'%' || s.byteAt(afterParen) == b'<' ||
+                s.byteAt(afterParen) == b'>' || s.byteAt(afterParen) == b'=' ||
+                s.byteAt(afterParen) == b'!'
+            )
+            if !followedByArith {
+                pos += 1
+                return inner
+            }
+        }
+        pos = saved
+    }
+    if ensStartsAt(s, pos, "true") && (pos + 4 >= s.len() || !isIdentContByte(s.byteAt(pos + 4))) {
+        let afterTrue = ensSkipWs(s, pos + 4)
+        if afterTrue >= s.len() || (!ensStartsAt(s, afterTrue, "==") && !ensStartsAt(s, afterTrue, "!=")) {
+            pos += 4
+            return vc.addBoolProp(true)
+        }
+    }
+    if ensStartsAt(s, pos, "false") && (pos + 5 >= s.len() || !isIdentContByte(s.byteAt(pos + 5))) {
+        let afterFalse = ensSkipWs(s, pos + 5)
+        if afterFalse >= s.len() || (!ensStartsAt(s, afterFalse, "==") && !ensStartsAt(s, afterFalse, "!=")) {
+            pos += 5
+            return vc.addBoolProp(false)
+        }
+    }
+    let lhs = ensParseAddTerm(s, mut pos, hirTable, postB, preB, false, resultTerm, mut vc, depth + 1)
+    if lhs == noVcTerm { return noVcProp }
+    pos = ensSkipWs(s, pos)
+    // Variant pattern test: `<term> is [Prefix.]Variant[(bindName)]`
+    if ensStartsAt(s, pos, "is") && (pos + 2 < s.len() && !isIdentContByte(s.byteAt(pos + 2))) {
+        pos = ensSkipWs(s, pos + 2)
+        if pos < s.len() && s.byteAt(pos) == b'.' { pos += 1 }
+        let vStart = pos
+        while pos < s.len() && (isIdentContByte(s.byteAt(pos)) || s.byteAt(pos) == b'.') {
+            pos += 1
+        }
+        let rawVar = s.slice(vStart, pos)
+        if rawVar.len() == 0 { return noVcProp }
+        let leafVar = leafSegment(rawVar)
+        pos = ensSkipWs(s, pos)
+        if pos < s.len() && s.byteAt(pos) == b'(' {
+            let pStart = pos + 1
+            var pDepth: USize = 1
+            pos += 1
+            while pos < s.len() && pDepth > 0 {
+                let c = s.byteAt(pos)
+                if c == b'(' { pDepth += 1 }
+                else if c == b')' { pDepth -= 1 }
+                pos += 1
+            }
+            if pDepth != 0 { return noVcProp }
+            let innerRaw = s.slice(pStart, pos - 1)
+            let bStart = ensSkipWs(innerRaw, 0)
+            if bStart < innerRaw.len() && isIdentStartByte(innerRaw.byteAt(bStart)) {
+                var bEnd = bStart
+                while bEnd < innerRaw.len() && isIdentContByte(innerRaw.byteAt(bEnd)) {
+                    bEnd += 1
+                }
+                let afterB = ensSkipWs(innerRaw, bEnd)
+                let bindName = innerRaw.slice(bStart, bEnd)
+                if afterB == innerRaw.len() && bindName != "_" && bindName != "true" && bindName != "false" {
+                    var payArgs = Vec::<VcTermId>.withCapacity(1)
+                    payArgs.push(lhs)
+                    let payTerm = vc.addCall(".payload", move payArgs, .MathInt)
+                    updateBindingTerm(mut postB, bindName, 0, payTerm, .MathInt)
+                }
+            }
+        }
+        return vc.addIsVariant(lhs, leafVar)
+    }
+    // Comparison operators: ==, !=, <=, >=, <, > (being careful not to eat `<==>` or `==>`)
+    var hasCmp = false
+    var cmpOp = VcCmpOp.Eq
+    if ensStartsAt(s, pos, "==") && !ensStartsAt(s, pos, "==>") {
+        hasCmp = true
+        cmpOp = .Eq
+        pos += 2
+    } else if ensStartsAt(s, pos, "!=") {
+        hasCmp = true
+        cmpOp = .Ne
+        pos += 2
+    } else if ensStartsAt(s, pos, "<=") && !ensStartsAt(s, pos, "<==>") {
+        hasCmp = true
+        cmpOp = .Le
+        pos += 2
+    } else if ensStartsAt(s, pos, ">=") {
+        hasCmp = true
+        cmpOp = .Ge
+        pos += 2
+    } else if pos < s.len() && s.byteAt(pos) == b'<' && !ensStartsAt(s, pos, "<==>") {
+        hasCmp = true
+        cmpOp = .Lt
+        pos += 1
+    } else if pos < s.len() && s.byteAt(pos) == b'>' {
+        hasCmp = true
+        cmpOp = .Gt
+        pos += 1
+    }
+    if hasCmp {
+        let rhs = ensParseAddTerm(s, mut pos, hirTable, postB, preB, false, resultTerm, mut vc, depth + 1)
+        if rhs == noVcTerm { return noVcProp }
+        return vc.addCmp(cmpOp, lhs, rhs)
+    }
+    return vc.addPred(lhs)
+}
+
+fun ensParseNotProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    mut postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    pos = ensSkipWs(s, pos)
+    if pos < s.len() && s.byteAt(pos) == b'!' && !ensStartsAt(s, pos, "!=") {
+        pos += 1
+        let sub = ensParseNotProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+        if sub == noVcProp { return noVcProp }
+        return vc.addNot(sub)
+    }
+    return ensParseAtomProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+}
+
+fun ensParseAndProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    mut postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    var lhs = ensParseNotProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if !ensStartsAt(s, p, "&&") { break }
+        pos = p + 2
+        let rhs = ensParseNotProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        lhs = vc.addPropBin(.And, lhs, rhs)
+    }
+    return lhs
+}
+
+fun ensParseOrProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    mut postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    var lhs = ensParseAndProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    while true {
+        let p = ensSkipWs(s, pos)
+        if !ensStartsAt(s, p, "||") { break }
+        pos = p + 2
+        let rhs = ensParseAndProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        lhs = vc.addPropBin(.Or, lhs, rhs)
+    }
+    return lhs
+}
+
+fun ensParseImpliesProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    mut postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    let lhs = ensParseOrProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    let p = ensSkipWs(s, pos)
+    if ensStartsAt(s, p, "==>") {
+        pos = p + 3
+        let rhs = ensParseImpliesProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        if vc.props.at(lhs as USize).kind == .BoolConst && vc.props.at(lhs as USize).boolVal {
+            return rhs
+        }
+        return vc.addPropBin(.Implies, lhs, rhs)
+    }
+    return lhs
+}
+
+fun ensParseIffProp(
+    s: Text,
+    mut pos: USize,
+    hirTable: HirMethodTable,
+    mut postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if depth > 20 { return noVcProp }
+    let lhs = ensParseImpliesProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+    if lhs == noVcProp { return noVcProp }
+    let p = ensSkipWs(s, pos)
+    if ensStartsAt(s, p, "<==>") {
+        pos = p + 4
+        let rhs = ensParseIffProp(s, mut pos, hirTable, mut postB, preB, resultTerm, mut vc, depth + 1)
+        if rhs == noVcProp { return noVcProp }
+        return vc.addPropBin(.Iff, lhs, rhs)
+    }
+    return lhs
+}
+
+pub fun parseEnsuresClauseToVcProp(
+    clause: Text,
+    hirTable: HirMethodTable,
+    postB: Vec<VarBinding>,
+    preB: Vec<VarBinding>,
+    resultTerm: VcTermId,
+    mut vc: VcArena,
+) -> VcPropId {
+    var pos: USize = 0
+    var mutPostB = cloneBindings(postB)
+    let prop = ensParseIffProp(clause, mut pos, hirTable, mut mutPostB, preB, resultTerm, mut vc, 0)
+    if prop == noVcProp { return noVcProp }
+    pos = ensSkipWs(clause, pos)
+    if pos != clause.len() { return noVcProp }
+    return prop
+}
