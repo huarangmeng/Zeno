@@ -316,3 +316,135 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
 - **P2-1 标准库核心容器 Tier 2 验证**：`core.slice.Slice.binarySearch`、`alloc.bitSet.BitSet` 全量方法、`alloc.vec.Vec` 与 `alloc.string.String` 核心方法（含固定长度 `Array<T, N>` 长度推导）在 `--tier=2 --solver=z3` 下实现 `0 refuted / 0 unknown / 0 trust assume`。
 - **P2-2 默认内置的精确有界模型检测（BMC）与 Tier 2 独立证明证书检查器**：`vcBmc` 对含循环的 `unknown` 精确函数自动执行有界展开以定位真实循环缺陷并生成迭代反例；`smtProofCheck` 在 Tier 2 + Z3 模式下自动独立校验 Z3 `(get-proof)` S-表达式 DAG、`(asserted P)` 断言匹配、推理规则与 Farkas 系数，校验失败严格 fail-closed 降级为 `unknown`。
 - **P2-3 并发与异步验证基础**：核验 `Mutex.new` 初始不变式、`m.lock()` 注入受保护 `T` 不变式、以及 `MutexGuard.unlock(move g)` 和词法作用域自动释放时的不变式重建；在 AST `.Await` 与 MIR `MirStmtKind.Suspend` 挂起点保守 havoc `self` 与共享状态，防止过期假设跨挂起点留存。
+
+## 9. 终局总体架构（V6 目标设计：全栈可验证与 Proof-Carrying 生态）
+
+> **状态：目标设计（未实现部分不得按现行行为依赖）。** 本节一次性封板 Zeno 形式化验证的**不可动摇终极目标**、**三条不可妥协工程红线（好架构易维护 / 极快编译速度 / 极快验证能力）**、完整 7 层全景、最小语法边界、全套语义与逻辑健全性规则及 M1–M4 路线图；完整的包拓扑拆迁、模块接口、五级极速漏斗、ZMM 内存模型、`ZPF1` 证书与 TCB 闭环工程架构详单见 [形式化验证系统架构方案](FORMAL_VERIFICATION_ARCHITECTURE.md)。
+
+### 9.0 不可动摇的终极目标与三条工程红线
+
+#### 终极目标（North Star — 绝不妥协、绝不阉割）
+
+Zeno 形式化验证的终局目标，不是“附带一个轻量静态契约检查器”，而是成为**全球首个在日常系统编程速度下实现「全栈机器可证明正确性（Full-Stack Machine-Checked Soundness）」的 AI 原生系统语言（Proof-Carrying Native Systems Language）**：
+
+1. **全栈可证明、无黑洞逃生舱**：安全代码（边界/溢出/算法内容/高阶闭包/`dyn Interface`/单值借用预言/可移植 32&64 位）、`trust` 底层与硬件（严格 Provenance 内存模型/原始字节与未初始化内存/分配器/双向 FFI/裸机 MMIO/静态栈上界）、全局状态与真实并发异步（`static`/`Once`/TLS/`Interior<T>`/RC11 弱内存序原子/无锁协议/死锁免疫/异步取消安全与活性）、持久存储与信息安全（崩溃一致性/IO 轨迹精化/密码学常时间非干涉/IEEE-754 浮点）全部在同一套语言内核上完成机器证明，绝不在底层或并发处退回人工审查。
+2. **证明直接变现为更高性能与供应链信任**：已证事实优先在 MIR 层直接消除安全检查与死分支，再辅以 LLVM 轻量元数据，生成**比无契约裸代码更快**的原生机器码；`.zpkg` 携带签名 `.zcs`、求解器无关证明证书 `ZPF1` 与传递性 `Trust Ledger`，下游 0ms 离线验真并自动校验契约 SemVer 兼容性。
+3. **全链路 TCB 收口与规格自证**：求解器（Z3/cvc5）与 AI 全部退出 TCB，由 `< 3,000` LOC 且 Tier 2 自证的独立包 `packages/verifyKernel` 验票；参考 MIR 语义解释器 + 差分 Soundness Fuzzing 守护 VCGen 自身可靠性；全局公理 SAT 探针 + Spec Mutation + 可执行反例沙箱实跑守护规格质量；编译器关键后端自证 + MIR→LLVM 翻译验证收口最后一公里。
+4. **AI 原生零幻觉证明工程**：源码 `src/` 保持简洁规格，重型证明外置 `proofs/`（享有同包私有字段规格访问权、正常构建零解析）；AI 与工具链自动合成、修复并裁剪证明，独立内核作为零幻觉守门员。
+
+> **明确的非目标边界**（仅排除无关领域，而非阉割系统能力）：不与 Coq/Lean 竞争纯数学基础研究（如 HoTT/代数几何）；不重写或整体验证 LLVM 百万行 C++ 优化器内部（而是用 MIR→LLVM 翻译验证以极小 TCB 获得同等端到端保证）。
+
+#### 三条不可妥协的工程红线（Hard Invariants & SLAs）
+
+| 红线维度 | 核心工程要求 | 量化门禁（SLA） |
+| --- | --- | --- |
+| **1. 好架构、易维护** | 编译器主体只保留 4 个极小正交原语；验证引擎拆包至 `packages/verify/`，检查内核独立为 `packages/verifyKernel/`；理论编码插件化互不耦合；绝不为特定标准库类型写编译器硬编码特例 | `compiler/` 零 SMT 依赖且自举瘦身；独立 `ZPF1` 检查内核 `< 3,000` LOC 且零 `trust`；改验证引擎不触发编译器自举重编 |
+| **2. 极快的编译速度** | `zeno check` / `zeno build` / `zeno test` 与重型证明完全物理隔离，正常构建不读盘不解析 `proofs/`、不启动求解器、`spec` 零成本擦除、优化仅消费只读缓存 | 带完整规格与大规模 `proofs/` 的工程，日常 `check`/`build` 耗时相对无证明基线**退化 ≤ 2%**（`proofs/` 规模对 `build` 为严格 O(0) 影响） |
+| **3. 极快的 `verify` 能力** | 单态化前多态单次验证 + 义务级语义指纹缓存 + `zeno-daemon` 常驻热 MIR 与可热轮换预热 SMT 池 + 纯 Zeno 快路径（含自动循环不变式合成）+ 强制微查询隔离 + 多核工作窃取 | 热编辑单函数增量验证 **P50 < 150ms、P95 < 500ms**；未改动/上游 `.zpkg` **0ms 命中**；泛型全工程永远只验 **1 次**；纯 Zeno 快路径拦截 **≥ 80%** 义务；多核加速比（1→8 核）**≥ 5x** |
+
+### 9.1 完整 7 层全景架构
+
+```text
+Layer 7  AI 原生证明工程闭环、渐进采纳与生态演化
+         • src/ 轻规格 + proofs/ 外置重型证明（同包私有访问、build 零解析）；包/模块级 L0–L3 渐进验证等级 + 渐进运行时边界断言
+         • 契约 SemVer 兼容性自动检查（防上游悄悄收紧 requires / 放宽 ensures）；LSP Proof State InfoView + AI 自动合成/修复/裁剪闭环
+────────────────────────────────────────────────────────────────────────────
+Layer 6  供应链与性能变现（Proof-Carrying Ecosystem）
+         • Proof-Carrying .zpkg：Ed25519 签名 .zcs + ZPF1 证书 + 传递性 Trust Ledger + 完整编译配置指纹（下游 0ms 复用）
+         • 验证驱动优化：仅消费 0-trust 且 ZPF1 通过的只读 VerifiedFacts，优先 MIR 层直接消除安全检查与死分支，LLVM 层仅发轻量元数据（禁滥用 llvm.assume）
+────────────────────────────────────────────────────────────────────────────
+Layer 5  全链路 TCB 收口、规格自检与编译器自证
+         • packages/verifyKernel（< 3,000 LOC 零依赖自证内核）独立验证 ZPF1 证书（求解器与 AI 全部退出 TCB）
+         • 参考 MIR 语义解释器（ZMM 可执行基线）+ 差分 Soundness Fuzzing 守护 VCGen；全局 SAT + Spec Mutation + 可执行反例实跑守护规格
+         • 编译器后端关键路径（layoutCalc / layoutAbi）自证 + MIR→LLVM 关键性质翻译验证 + 浮点严格 IEEE-754 禁 fast-math/隐式 FMA
+────────────────────────────────────────────────────────────────────────────
+Layer 4  全栈系统级高级性质（全部建构于 ZMM 与 Layer 1 线性 spec 原语 + 可插拔理论模块，零编译器特例）
+         • 底层内存与硬件：严格 Provenance ZMM + RawMemPerm ↔ PointsTo<MaybeUninit<T>> ↔ PointsTo<T>、分配器/TaskCell、双向 FFI（trust extern + @ExportC 重入屏障）、MMIO/静态栈上界
+         • 全局与弱内存并发：static/Once/TLS 不变式、Interior<T> 不透明建模、共享/分数 ReadPerm/GhostInv、RC11 原子权限传递、无锁协议与锁序防死锁
+         • 异步、持久化与安全：await 取消安全与不变式恢复、禁持锁跨 await、Waker 安全与活性、IO 轨迹与崩溃一致性、IEEE-754 浮点、Secret<T> 常时间非干涉
+────────────────────────────────────────────────────────────────────────────
+Layer 3  内容级功能正确性、预言借用、高阶抽象与平台可移植性
+         • 容器内容视图（SpecSeq/SpecMap/SpecSet）与算法证明；mut / -> mut T from ... 预言语义 final(...)；全退出路径 destroy 验证
+         • 高阶闭包契约（f.requires/f.ensures）、dyn Interface 契约投影、Trait 代数定律（接口 lemma + @Derive 自动定律）
+         • 跨架构可移植证明（--target portable：32/64 位符号化宽度）与 @Total const fun 直接入 spec
+────────────────────────────────────────────────────────────────────────────
+Layer 2  五级极速抗脆弱求解引擎（packages/verify，基于单态化前多态 MIR）
+         • L0 跨包 .zpkg/.zcs 与义务级指纹缓存（0ms）→ L1 daemon 共享热 MIR + 可热轮换预热 Z3/cvc5 池
+         • L2 纯 Zeno 微秒级特化快路径 + 轻量自动循环不变式合成 → L3 微查询隔离（依赖锥裁剪/@Opaque/assert by/rlimit）
+         • L4 多核 LPT 工作窃取 + 多求解器 Portfolio 竞速 + 多 seed 确定性回归 + Proof Profiler / Unsat Core
+────────────────────────────────────────────────────────────────────────────
+Layer 1  一次性封板的极小正交语言内核与逻辑健全性基石（零后续语法返工）
+         • 三态模型：exec / spec copy / spec 非 copy（严格线性 0 字节权限：禁隐式 drop、须显式消费或 spec destroy、禁逃入可循环泄漏容器）
+         • 逻辑健全性铁律：全局 decreases（含跨模块与闭包/Trait 隐式递归）、递归 spec 类型严格正性、空类型 Inhabited(T) 保护
+         • 证明原语与内建：spec 块、spec assert ... by、calc、@Opaque + reveal、@AutoLemma、final(...)、f.requires/f.ensures、trigger(...)
+```
+
+### 9.2 语法封板清单（全终局零新全局保留字、零新词法符号）
+
+由于 §2 已一次性建立后置契约子句、统一 `spec` 修饰词、`lemma fun`、接口 `lemma fun`、`trust extern` 契约与 `spec assert ... by { ... }`，通往完整 7 层全栈终局**无需新增任何全局保留字或词法符号**，也无需效仿 Verus 引入 `tracked`/`ghost`/`proof` 等多套关键字。
+
+#### 全终局仅需 3 处极小正交 EBNF 扩展 + 2 个注解
+
+1. **EBNF 扩展 1：0 字节幽灵类型声明**（扩展现有 `specDecl`）：
+   ```ebnf
+   specDecl = "spec" (typeAlias | constant | recordDecl | enumDecl) ;
+   // 严格线性权限（move-only + 禁隐式 drop + 禁逃入可循环容器）：pub spec struct PointsTo<T> { ... }
+   // 可复制数学模型 / 持久不变式凭证：                            pub spec copy struct GhostInv<I> { ... }
+   ```
+2. **EBNF 扩展 2：`exec` 函数形参与调用实参的 `spec` 权限传递**（复用上下文关键字 `spec`）：
+   ```ebnf
+   param   = "spec"? ("mut" | "move")? ident ":" type ;
+   callArg = "spec"? ("mut" | "move")? expression ;
+   // 例：pub fun ptrWrite<T>(p: CPointer<T>, move v: T, spec mut perm: PointsTo<T>)
+   //     ptrWrite(p, move v, spec mut perm)
+   ```
+   - `spec` 形参与实参完整参与类型检查、借用/线性所有权检查与 VC 生成，在 MIR→LLVM 边界按 0 字节彻底擦除，对 C ABI 与运行期零开销。
+   - 返回线性权限直接封装于含 `spec` 字段的返回结构体（如 `struct OwnedPtr<T> { ptr: CPointer<T>, spec perm: PointsTo<T> }`），复用现有 §2.2 `recordMember` 语法。
+3. **EBNF 扩展 3：证明块内的链式等式推导 `calc`**（仅在 `specDepth > 0` 启用，上下文关键字）：
+   ```ebnf
+   specStmt = ... | "calc" "{" calcStep+ "}" ;
+   calcStep = specExpr (";" | ("==" | "<=" | "<" | ">=" | ">" | "==>" | "<==>") specExpr ("by" specBlock)? ) ;
+   ```
+   - 解析/降级期直接脱糖为带传递性衔接的 `assert ... by { ... }` 序列。
+4. **仅 2 个新注解（零语法变更）**：
+   - **`@Opaque`**（作用于 `spec fun`）：默认对外部隐藏函数体定义，遏制 SMT 展开爆炸；仅在局部证明块内通过 `spec` 内建 `reveal(fnName)` / `reveal(fnName, fuel)` 按需展开。
+   - **`@AutoLemma`**（作用于 `lemma fun`）：声明按词项触发器局部自动广播的引理（受模块导入与 `@Opaque` 边界约束），配合触发器循环 lint。
+
+#### 全部由现有语法、内建谓词与标准库承载的能力（0 额外语法）
+
+| 能力 | 承载方式（无需新增语法） |
+| --- | --- |
+| `mut` 参数 / `-> mut T from ...` / `MutSlice` 预言归还语义 | `spec` 内建谓词 `final(place)`（在 MIR NLL 借用结束点自动生成预言归还方程） |
+| 局部证明块 `spec assert P by { ... }`、`spec let`/`spec var`、`spec { ... }` | **已有语法**（§2.2 已定型并接入解析器） |
+| Trait 代数定律与 `@Derive` 自动定理 | **已有语法**（接口 `lemma fun`）+ `@Derive(Eq, Ord, Hash)` 自动生成定律 `lemma` |
+| 高阶闭包 / `dyn Interface` 契约 | `spec` 内建谓词 `f.requires(args...)` / `f.ensures(args..., ret)` + `dyn Interface` 自动投影 |
+| `@Total const fun` 直接入规格 | 标记 `@Total` 的 `const fun` 可直接在 `spec` 中调用，免去逻辑/实现双写 |
+| 底层内存 / 未初始化字节 / 分配器 / FFI / MMIO | 标准库线性 `RawMemPerm` / `PointsTo<MaybeUninit<T>>` / `PointsTo<T>` / `SlicePerm<T>` / `MmioReg<T>` + `trust extern` / `@ExportC` |
+| 全局 `static`/`Once`/TLS、共享读权限、RC11 原子、无锁与异步活性 | 标准库 `ReadPerm<T>` / `GhostInv<I>` / `AtomicView<T>` / `LockLevel` / `AsyncObligation` |
+| 崩溃一致性、IO 轨迹与密码学常时间非干涉 | 标准库 `CrashInvariant` / `IoTrace` 状态机与 `core.secret.Secret<T>` |
+| 跨 32/64 位可移植证明、渐进等级、SemVer 兼容与诊断工具 | `--target portable`、`Zeno.toml` 验证等级（L0–L3）、`.zcs` 契约子类型检查、`trigger(expr)`、Proof Profiler / Unsat Core / Spec Mutation / LSP InfoView |
+
+### 9.3 核心语义健全性铁律（15 项必守边界摘要）
+
+以下关键语义与健全性铁律作为 M1–M4 不可违背的规范基准（详细编码与数据结构见 [形式化验证系统架构方案](FORMAL_VERIFICATION_ARCHITECTURE.md)）：
+
+1. **多态单次验证**：所有验证均在**单态化之前的泛型多态类型化 MIR** 上执行，每个泛型函数全工程永远只验 1 次。
+2. **Prophecy 预言借用**：`mut` 参数、`-> mut T from ...` 单值可变借用、`MutSlice.splitAt` 通过 `final(...)` 在 NLL 借用结束点自动无损回写原容器/视图，不再保守 havoc。
+3. **`Interior<T>` 不透明边界**：识别直接或间接含 `Interior<T>` 的类型，禁止对其只读传递生成值快照相等假设或 LLVM `readonly`，所有读写经同步协议展开。
+4. **严格线性与防循环泄漏**：非 `copy` 幽灵类型禁止隐式 drop（须显式转移、消费或实现 `spec destroy`），且无 `spec destroy` 的严格线性权限禁止进入可形成引用环或静默泄漏的容器（如未证明无环的 `Shared<T>`）。
+5. **全退出路径析构与异步取消**：正常返回、`?` 提前返回、部分初始化失败及未完成 `async` future 丢弃取消的每条 MIR 清理边均须核验并应用 `destroy` 契约；每个 `await` 挂起点前对外共享/类型不变式须已恢复。
+6. **全局终止、严格正性与空类型保护**：`spec fun` / `lemma fun` 强制全局良基 `decreases`（封堵跨模块互递归及经闭包/Trait 的隐式递归）；递归 `spec` 类型强制严格正性；泛型量词不隐含 `Inhabited(T)` 非空假设。
+7. **统一 Zeno 内存模型（ZMM）与字节分层**：裸指针严格携带 `(allocId, offset)` Provenance；`RawMemPerm`（含对齐与逐字节 `Init|Uninit` 掩码，padding 为 `Uninit`）↔ `PointsTo<MaybeUninit<T>>` ↔ `PointsTo<T>` 支持安全拆分、合并与初始化升降级，使语义、验证器与 LLVM 内存模型完全同构。
+8. **`static` / `Once` / TLS 与双向 FFI**：带 `invariant` 的 `static` 在 `const` 初值或 `Once` 状态机处建立持久 `GhostInv`；TLS 建模为单线程不可跨线程/跨 `await` 逃逸状态；`@ExportC` 入口不信任外部未证调用方，对外 C 调用前关闭可重入观察的共享不变式。
+9. **传递性 `Trust Ledger` 与配置指纹绑定**：每个已证函数与 `.zpkg` 记录传递闭包级信任依赖，区分 `Purely Proved（0 trust）` 与 `Conditionally Proved`；`ZPF1` 与 `VerifiedFacts` 绑定 `TargetSpec` + 溢出/OOM 策略 + Feature Flags + 规范化 MIR 哈希，差 1 bit 即 fail-closed。
+10. **MIR 优先优化与严格浮点**：仅允许 `0 transitive trust` 且经 `ZPF1` 验票的事实驱动安全检查消除，优先在 MIR 层删除越界/溢出检查与不可达分支，LLVM 层仅发轻量元数据并严禁滥用 `llvm.assume`；经浮点验证的函数强制禁用 `fast-math` 与隐式 FMA contraction。
+11. **全链路 TCB 闭环与工程演化**：`packages/verifyKernel` 验求解器；参考 MIR 语义解释器 + 差分 Soundness Fuzzing 验 VCGen；MIR→LLVM 翻译验证验后端；`proofs/` 拥有同包 `src/` 私有字段规格访问权且日常 `build` 零解析；基于 `.zcs` 自动执行契约 SemVer 兼容检查与包/模块级 L0–L3 渐进采纳。
+
+### 9.4 M1–M4 分期交付蓝图
+
+| 里程碑 | 覆盖层级 | 核心交付与不可妥协验收门槛 |
+| --- | --- | --- |
+| **M1：三包物理拆耦、语法封板与极速验证底座** | Layer 1 + Layer 2 + 工程基建 | 1) 完成 `compiler/`、`packages/verify/`、`packages/verifyKernel/` 三包拆耦与 `src/`+`proofs/` 零解析隔离（含同包私有规格访问权）；<br>2) 一次性封板 3 处 EBNF 扩展 + `@Opaque`/`@AutoLemma` + 严格线性 `spec struct`/`spec destroy`/防泄漏 + Prophecy `final(...)` + `Interior<T>` 不透明规则 + 全局 `decreases`/严格正性/空类型保护 + 高阶 `f.requires`/`f.ensures` + `@Total const fun`；<br>3) 落地单态化前多态 MIR 验证入口、义务级指纹缓存、`zeno-daemon` 共享热 MIR 与可热轮换预热 SMT 池、纯 Zeno 快路径扩容与自动循环不变式合成、`spec assert ... by` 隔离、LPT 多核并发、Proof Profiler、Unsat Core、全局 SAT 探针、传递性 `Trust Ledger` 与可执行反例实跑。<br>**门槛**：语法永久封板；`compiler` 自举耗时下降且 `build` 退化 ≤ 2%；热增量 `verify` P50 < 150ms；泛型单次验证；反例实跑一致性 100%。 |
+| **M2：ZMM 底层内存、内容正确性与生态兼容** | Layer 3 + Layer 4a | 1) 容器 `SpecSeq`/`SpecMap`/`SpecSet` 内容视图与 `binarySearch`/`Vec`/`sort`/`Map`/`base64` 往返及 `atMut`/`splitAt` 预言归还 Tier 2 证明；<br>2) 接口 `lemma`、`@Derive` 自动定律、`dyn Interface` 契约投影与 `--target portable` 32/64 位可移植证明；<br>3) 落地 ZMM（Provenance + `RawMemPerm`↔`MaybeUninit`↔`PointsTo`），验证 `Box`/`Vec`/`String`/`Arena`/`TaskCell`、双向 FFI（`trust extern` + `@ExportC` 重入屏障）与裸机 MMIO/静态栈上界；<br>4) 全路径 `destroy` 验证、渐进 L0–L3 等级与运行时边界断言、契约 SemVer 兼容检查与 Spec Mutation 门禁。<br>**门槛**：标准库核心容器 `trust` 人工信任面下降 ≥ 80%；全包多核加速比 ≥ 5x。 |
+| **M3：全局状态、真实弱内存并发、异步活性、持久化与密码学** | Layer 4b | 1) `static`/`Once`/TLS 不变式、共享/分数 `ReadPerm<T>`、`GhostInv<I>` 与 RC11 原子理论模块，验证 `Shared<T>`、`WakeSlot`/调度器与无锁队列及锁序防死锁；<br>2) `async` 挂起点取消安全、禁持锁跨 `await`、`Waker` 内存安全与有界公平/活性验证；<br>3) IO 轨迹精化与崩溃一致性（Crash Consistency）理论模块；<br>4) 严格 IEEE-754 `FP` 理论（禁 `fast-math`/FMA 漂移）与 `Secret<T>` 常时间非干涉（落地 `ed25519`）。<br>**门槛**：弱内存并发/异步取消/崩溃/侧信道对抗集 0 误放；多 seed `rlimit` 稳定性 100%。 |
+| **M4：全链路 TCB 闭环、性能优化与 AI 生态变现** | Layer 5 + Layer 6 + Layer 7 | 1) 独立零依赖包 `packages/verifyKernel`（`< 3,000` LOC 纯 Zeno Tier 2 自证）与求解器无关紧凑证书 `ZPF1`（支持 Z3 & cvc5 独立验票）；<br>2) 参考 MIR 语义解释器（ZMM 基线）+ 自动化差分 Soundness Fuzzer 接入 CI；<br>3) Proof-Carrying `.zpkg`（Ed25519 签名 `.zcs` + `ZPF1` + 传递性 `Trust Ledger` + 编译配置指纹），下游 0ms 复用；<br>4) MIR 优先检查消除 + LLVM 轻量元数据优化（仅消费 `0-trust` + `ZPF1` 验票的 `VerifiedFacts`）；<br>5) `layoutCalc`/`layoutAbi` 自证 + MIR→LLVM 关键性质翻译验证 + LSP Proof State InfoView 与全自动 AI 证明闭环。<br>**门槛**：端到端 TCB 报告可机读可复现；典型 benchmark 实测“已证版本 ≥ 无检查裸版本”性能；全仓双不动点绿灯。 |
