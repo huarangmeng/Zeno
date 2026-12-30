@@ -37,6 +37,25 @@ use compiler.verify.vcLower.lowerExprToVcProp
 use compiler.verify.vcSummaries.emitGetterBridgesForTarget
 use compiler.verify.vcChecks.verifyReturnExit
 use compiler.verify.vcControlFlow.verifyBlockMulti
+use compiler.verify.vcCache.{computeFnVerifyCacheKey, probeFnVerifyCache, storeFnVerifyCache}
+
+pub struct VerifyCacheConfig {
+    pub cacheDir: String
+    pub needSmtArena: Bool
+    pub smtSolverKind: String
+    pub smtSolverVer: String
+    pub smtTimeoutMs: U64
+}
+
+fun disabledVerifyCacheConfig() -> VerifyCacheConfig {
+    return VerifyCacheConfig {
+        cacheDir: String.empty(),
+        needSmtArena: false,
+        smtSolverKind: String.empty(),
+        smtSolverVer: String.empty(),
+        smtTimeoutMs: 0,
+    }
+}
 
 /// Returns `true` iff `hf`'s ONLY `requires` precondition is `<param1> < self.len()` (or `.length`),
 /// so a verified `BoundsCheck` obligation completely covers its runtime precondition check.
@@ -76,6 +95,8 @@ fun verifySingleFunction(
     ast: AstArena,
     hir: HirModule,
     hirTable: HirMethodTable,
+    sourceText: Text,
+    cacheCfg: VerifyCacheConfig,
     fnDecl: FunctionDecl,
     annotations: Vec<Annotation>,
     fnDefId: Text,
@@ -179,6 +200,56 @@ fun verifySingleFunction(
             }
         }
     }
+    let takesSelf = fnDecl.signature.parameters.len() > 0 && fnDecl.signature.parameters.at(0).isSelf
+    let resolvedCalls = collectFnResolvedCalls(hirTable, fnDecl.span)
+    let resolvedEnumInits = collectFnResolvedEnumInits(hirTable, fnDecl.span)
+    let fnCacheKey = if cacheCfg.cacheDir.len() > 0 {
+        computeFnVerifyCacheKey(
+            ast,
+            hirTable,
+            sourceText,
+            fnDecl.span,
+            annotations,
+            fnDefId,
+            fnName,
+            ownerTypeName,
+            returnsSelfType,
+            takesSelf,
+            returnWidth,
+            trustDeps.len() > 0,
+            ownerInvariants,
+            ownerFieldWidths,
+            immutSelfMethods,
+            modConsts,
+            localWidths,
+            resolvedCalls,
+            resolvedEnumInits,
+            report.targetTriple.view(),
+            report.ptrBits,
+        )
+    } else {
+        String.empty()
+    }
+    let tripleCopy = String.from(report.targetTriple.view())
+    if fnCacheKey.len() > 0 && probeFnVerifyCache(
+        cacheCfg.cacheDir.view(),
+        fnCacheKey.view(),
+        fnDecl.span,
+        tripleCopy.view(),
+        report.ptrBits,
+        cacheCfg.needSmtArena,
+        cacheCfg.smtSolverKind.view(),
+        cacheCfg.smtSolverVer.view(),
+        cacheCfg.smtTimeoutMs,
+        mut report,
+    ) {
+        return
+    }
+    let obStart = report.obligations.len()
+    let trustStart = report.trustLedger.len()
+    let blockedStart = report.blockedElimSpans.len()
+    report.verifiedFnCount += 1
+
     var selfEntryTerm = noVcTerm
     for pi in 0..fnDecl.signature.parameters.len() {
         let p = fnDecl.signature.parameters.at(pi)
@@ -228,7 +299,6 @@ fun verifySingleFunction(
         }
     }
 
-    let takesSelf = fnDecl.signature.parameters.len() > 0 && fnDecl.signature.parameters.at(0).isSelf
     var env = FnVerifyEnv {
         fnDefId: String.from(fnDefId),
         fnName: String.from(fnName),
@@ -253,8 +323,8 @@ fun verifySingleFunction(
         trustDeps: move trustDeps,
         immutableSelfMethods: cloneStrings(immutSelfMethods),
         localWidths: move localWidths,
-        resolvedCalls: collectFnResolvedCalls(hirTable, fnDecl.span),
-        resolvedEnumInits: collectFnResolvedEnumInits(hirTable, fnDecl.span),
+        resolvedCalls: move resolvedCalls,
+        resolvedEnumInits: move resolvedEnumInits,
         nextLocalId: U32.truncate((fnDecl.signature.parameters.len() + 1) as U64),
         nextVersion: 1,
     }
@@ -301,6 +371,11 @@ fun verifySingleFunction(
     }
 
     if !fnDecl.hasBody || fnDecl.body == noBlock {
+        if fnCacheKey.len() > 0 {
+            storeFnVerifyCache(
+                cacheCfg.cacheDir.view(), fnCacheKey.view(), fnDecl.span, report, obStart, trustStart, blockedStart,
+            )
+        }
         return
     }
 
@@ -322,6 +397,11 @@ fun verifySingleFunction(
         for fi in 0..fnExits.len() {
             verifyReturnExit(ast, noNode, fnDecl.span, mut env, hirTable, fnExits.at(fi), entryBindings, mut report)
         }
+    }
+    if fnCacheKey.len() > 0 {
+        storeFnVerifyCache(
+            cacheCfg.cacheDir.view(), fnCacheKey.view(), fnDecl.span, report, obStart, trustStart, blockedStart,
+        )
     }
 }
 
@@ -378,7 +458,22 @@ pub fun verifyResolvedPackage(
     targetTriple: Text,
     filterPattern: Text,
 ) -> VerificationReport {
-    return verifyResolvedPackageModules(package, hir, targetTriple, filterPattern, 18446744073709551615)
+    return verifyResolvedPackageModules(
+        package, hir, targetTriple, filterPattern, 18446744073709551615, disabledVerifyCacheConfig(),
+    )
+}
+
+/// Runs the unified deterministic verification pass with optional content-addressed function cache.
+pub fun verifyResolvedPackageWithCache(
+    package: ResolvedPackage,
+    hir: HirModule,
+    targetTriple: Text,
+    filterPattern: Text,
+    cacheCfg: VerifyCacheConfig,
+) -> VerificationReport {
+    return verifyResolvedPackageModules(
+        package, hir, targetTriple, filterPattern, 18446744073709551615, cacheCfg,
+    )
 }
 
 /// Runs the deterministic verification pass over a single lazily parsed module in `package`.
@@ -388,7 +483,9 @@ pub fun verifyResolvedModule(
     hir: HirModule,
     targetTriple: Text,
 ) -> VerificationReport {
-    return verifyResolvedPackageModules(package, hir, targetTriple, "", moduleIndex)
+    return verifyResolvedPackageModules(
+        package, hir, targetTriple, "", moduleIndex, disabledVerifyCacheConfig(),
+    )
 }
 
 fun verifyResolvedPackageModules(
@@ -397,6 +494,7 @@ fun verifyResolvedPackageModules(
     targetTriple: Text,
     filterPattern: Text,
     onlyModuleIdx: USize,
+    cacheCfg: VerifyCacheConfig,
 ) -> VerificationReport {
     var report = emptyVerificationReport(package.rootPackage.view(), targetTriple, "builtin-deterministic")
     let normFilter = stripMonoSuffix(filterPattern)
@@ -516,7 +614,7 @@ fun verifyResolvedPackageModules(
                         mcCopy.push((String.from(mc.0.view()), mc.1, mc.2))
                     }
                     verifySingleFunction(
-                        arena, hir, hirTable, fnDecl, item.annotations, qName.view(), qName.view(),
+                        arena, hir, hirTable, module.sourceText.view(), cacheCfg, fnDecl, item.annotations, qName.view(), qName.view(),
                         "", noHirDecl, false,
                         Vec::<TypeInvariant>.withCapacity(0),
                         Vec::<(String, VcIntWidth)>.withCapacity(0),
@@ -612,7 +710,7 @@ fun verifyResolvedPackageModules(
                                     }
                                 }
                                 verifySingleFunction(
-                                    arena, hir, hirTable, fnDecl, mem.annotations, qName.view(), qName.view(),
+                                    arena, hir, hirTable, module.sourceText.view(), cacheCfg, fnDecl, mem.annotations, qName.view(), qName.view(),
                                     targetName.view(), resolvedOwnerDecl, returnsSelfType,
                                     move invCopy, move fwCopy, move immCopy, move mcCopy, mut report,
                                 )

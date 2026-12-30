@@ -717,9 +717,17 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
         assert summary["proved"] >= min_proved, f"{rel} proof count regressed: {summary}"
         assert uniq >= min_unique_spans, f"{rel} unique proved spans regressed: {uniq} < {min_unique_spans}"
 
-    # Gate 2: deterministic repeatability on lib/zeno/core & offline ledger check on proved pilots.
+    # Gate 2: deterministic repeatability (cold vs warm cache!) on lib/zeno/core & offline ledger check on proved pilots.
     core_json_2 = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/core"), "--json"], check=True).stdout
-    assert core_json_1 == core_json_2, "verify output for lib/zeno/core was not deterministic across repeat runs"
+    core_d1 = json.loads(core_json_1)
+    core_d2 = json.loads(core_json_2)
+    c2_cache = core_d2.get("cache", {})
+    assert c2_cache.get("cachedFunctions", 0) > 0 and c2_cache.get("verifiedFunctions", 0) == 0, (
+        f"expected 100% warm function cache hit on repeat lib/zeno/core verify, got: {c2_cache}"
+    )
+    core_d1.pop("cache", None)
+    core_d2.pop("cache", None)
+    assert core_d1 == core_d2, "verify semantic output for lib/zeno/core differed between cold and cached runs"
     pilots_ledger = tmpdir / "pilots_ledger.json"
     pilots_target = ROOT / "tests/spec/compile-pass/formalVerificationPilots.zn"
     run_cmd(
@@ -753,6 +761,202 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     )
 
 
+def test_v5a_incremental_cache_persistent_smt_and_hints(compiler: str, tmpdir: Path):
+    pkg = tmpdir / "v5aCachePkg"
+    (pkg / "src").mkdir(parents=True)
+    cache_dir = tmpdir / "v5a_cache_dir"
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "v5aCachePkg"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\n',
+        encoding="utf-8",
+    )
+    src = pkg / "src" / "lib.zn"
+    base_code = (
+        "pub fun helper(x: U64) -> U64\n"
+        "    requires x < 1000\n"
+        "    ensures result >= x\n"
+        "{\n"
+        "    return x + 1\n"
+        "}\n\n"
+        "pub fun callerA(a: U64) -> U64\n"
+        "    requires a < 500\n"
+        "    ensures result >= a\n"
+        "{\n"
+        "    return helper(a)\n"
+        "}\n\n"
+        "pub fun callerB(s: Slice<U64>, i: USize) -> U64\n"
+        "    requires i < s.len()\n"
+        "{\n"
+        "    return s.at(i)\n"
+        "}\n\n"
+        "pub fun unprovedWithHint(s: Slice<U64>, i: USize) -> U64 {\n"
+        "    return s.at(i)\n"
+        "}\n"
+    )
+    src.write_text(base_code, encoding="utf-8")
+
+    # 1. Cold run populates cache and emits actionable hint for `unprovedWithHint`.
+    r1 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={cache_dir}", "--json"], check=True)
+    d1 = json.loads(r1.stdout)
+    assert d1["cache"]["cachedFunctions"] == 0 and d1["cache"]["verifiedFunctions"] == 4, d1["cache"]
+    unproved_obs = [o for o in d1["obligations"] if o["status"] == "unknown"]
+    assert len(unproved_obs) == 1 and "hint" in unproved_obs[0] and "index bound" in unproved_obs[0]["hint"], unproved_obs
+
+    # 2. Warm run hits 4/4 functions with bit-for-bit identical semantic obligations.
+    r2 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={cache_dir}", "--json"], check=True)
+    d2 = json.loads(r2.stdout)
+    assert d2["cache"]["cachedFunctions"] == 4 and d2["cache"]["verifiedFunctions"] == 0, d2["cache"]
+    d1_sem = dict(d1); d1_sem.pop("cache", None)
+    d2_sem = dict(d2); d2_sem.pop("cache", None)
+    assert d1_sem == d2_sem, "cached verification output diverged from cold run"
+
+    # 3. Body-only edit to `helper` (keeping `ensures result >= x`) invalidates ONLY `helper` (3/4 cached!)
+    #    AND inserting lines above `callerB` preserves cache hit while updating restored line numbers!
+    body_edit = base_code.replace("return x + 1", "// extra comment line 1\n    // extra comment line 2\n    return x + 2")
+    src.write_text(body_edit, encoding="utf-8")
+    r3 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={cache_dir}", "--json"], check=True)
+    d3 = json.loads(r3.stdout)
+    assert d3["cache"]["cachedFunctions"] == 3 and d3["cache"]["verifiedFunctions"] == 1, d3["cache"]
+    # Verify line number of cached `unprovedWithHint` shifted accurately by +2 lines!
+    old_line = unproved_obs[0]["line"]
+    new_unproved = [o for o in d3["obligations"] if o["status"] == "unknown"]
+    assert len(new_unproved) == 1 and new_unproved[0]["line"] == old_line + 2, (old_line, new_unproved)
+
+    # 4. Contract edit on `helper` invalidates `contractSummaryDigest` so callers re-verify cleanly!
+    contract_edit = body_edit.replace("ensures result >= x", "ensures result > x")
+    src.write_text(contract_edit, encoding="utf-8")
+    r4 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={cache_dir}", "--json"], check=True)
+    d4 = json.loads(r4.stdout)
+    assert d4["cache"]["cachedFunctions"] == 0 and d4["cache"]["verifiedFunctions"] == 4, d4["cache"]
+
+    # 5. `--no-cache` forces 0 cache hits even on warm cache.
+    r5 = run_cmd([compiler, "verify", str(pkg), f"--cache-dir={cache_dir}", "--no-cache", "--json"], check=True)
+    d5 = json.loads(r5.stdout)
+    assert d5["cache"]["cachedFunctions"] == 0 and d5["cache"]["verifiedFunctions"] == 4, d5["cache"]
+
+    # 6. Persistent incremental SMT session + parallel `--jobs 2` + SMT obligation cache (when z3 installed).
+    if shutil.which("z3") is not None:
+        smt_src = tmpdir / "v5a_smt_multi.zn"
+        smt_src.write_text(
+            "pub fun p1(x: I64) -> I64 requires x > 10 ensures result > 5 { return x }\n"
+            "pub fun p2(a: I64, b: I64) -> I64 requires a >= 0 && b >= 0 ensures result >= 0 { return a * b }\n"
+            "pub fun p3(a: I64, b: I64) -> I64 requires a > 0 && b > 0 ensures result > 0 { return a * b }\n"
+            "pub fun p4(x: I64) -> I64 requires x >= 2 ensures result >= 4 { return x * x }\n"
+            "pub fun p5(x: I64) -> I64 requires x >= 3 ensures result >= 9 { return x * x }\n",
+            encoding="utf-8",
+        )
+        smt_cache = tmpdir / "v5a_smt_cache"
+        rs1 = run_cmd(
+            [compiler, "verify", str(smt_src), "--solver=z3", "--jobs", "2", f"--cache-dir={smt_cache}", "--strict", "--json"],
+            check=True,
+        )
+        ds1 = json.loads(rs1.stdout)
+        assert ds1["summary"]["refuted"] == 0 and ds1["summary"]["unknown"] == 0, ds1["summary"]
+        assert ds1["cache"]["smtSolverCalls"] >= 4 and ds1["cache"]["smtCacheHits"] == 0, ds1["cache"]
+        # Second run hits BOTH function cache AND SMT cache (0 solver calls!).
+        rs2 = run_cmd(
+            [compiler, "verify", str(smt_src), "--solver=z3", "--jobs", "2", f"--cache-dir={smt_cache}", "--strict", "--json"],
+            check=True,
+        )
+        ds2 = json.loads(rs2.stdout)
+        assert ds2["summary"] == ds1["summary"], (ds1["summary"], ds2["summary"])
+        assert ds2["cache"]["cachedFunctions"] == 5 and ds2["cache"]["smtSolverCalls"] == 0 and ds2["cache"]["smtCacheHits"] >= 4, ds2["cache"]
+    print("  [ok] V5a function-level incremental cache, line-shift span preservation, hints & persistent parallel SMT cache")
+
+
+def test_adversarial_soundness_suite(compiler: str, tmpdir: Path):
+    """Adversarial negative suite: buggy programs MUST NEVER be falsely proved or have checks eliminated."""
+    src = tmpdir / "soundness_adversarial.zn"
+    src.write_text(
+        "pub struct Counter {\n"
+        "    pub n: USize\n"
+        "    pub limit: USize\n"
+        "    invariant self.n <= self.limit\n"
+        "}\n\n"
+        "impl Counter {\n"
+        "    pub fun badCtor(n: USize, limit: USize) -> Counter {\n"
+        "        return Counter { n: n, limit: limit }\n"
+        "    }\n"
+        "    pub fun badBump(mut self) {\n"
+        "        self.n = self.n + 1\n"
+        "    }\n"
+        "    pub fun badFrameWrite(mut self)\n"
+        "        writes self.n\n"
+        "    {\n"
+        "        self.limit = self.limit + 1\n"
+        "    }\n"
+        "}\n\n"
+        "pub fun offByOneBounds(s: Slice<U64>, i: USize) -> U64\n"
+        "    requires i <= s.len()\n"
+        "{\n"
+        "    return s.at(i)\n"
+        "}\n\n"
+        "pub fun unguardedUnsignedSub(a: U64, b: U64) -> U64 {\n"
+        "    return a - b\n"
+        "}\n\n"
+        "pub fun unguardedUnsignedAdd(a: U64, b: U64) -> U64 {\n"
+        "    return a + b\n"
+        "}\n\n"
+        "pub fun loopBreakInvalidExit(s: Slice<U64>) -> USize\n"
+        "    ensures result == s.len()\n"
+        "{\n"
+        "    var i: USize = 0\n"
+        "    while i < s.len() {\n"
+        "        if i == 0 {\n"
+        "            break\n"
+        "        }\n"
+        "        i += 1\n"
+        "    }\n"
+        "    return i\n"
+        "}\n\n"
+        "pub fun unknownMutator(mut v: Vec<U64>) {\n"
+        "    v.clear()\n"
+        "}\n\n"
+        "pub fun postUnknownCallNotPreserved(mut v: Vec<U64>, i: USize) -> U64\n"
+        "    requires i < v.len()\n"
+        "{\n"
+        "    unknownMutator(mut v)\n"
+        "    return v.at(i)\n"
+        "}\n\n"
+        "pub fun vacuousRequires(x: I64) -> I64\n"
+        "    requires x > 10\n"
+        "    requires x < 5\n"
+        "    ensures result == 999\n"
+        "{\n"
+        "    return x\n"
+        "}\n\n"
+        "pub fun sameFieldMutatedNotRetained(mut c: Counter)\n"
+        "    ensures c.n == old(c.n)\n"
+        "{\n"
+        "    c.n = 0\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--no-cache", "--json"], check=False)
+    data = json.loads(res.stdout)
+    obs = data["obligations"]
+
+    def statuses_for(fn_suffix: str, kind: str | None = None):
+        return [
+            o["status"]
+            for o in obs
+            if o["function"].endswith(fn_suffix) and (kind is None or o["kind"] == kind)
+        ]
+
+    assert "unknown" in statuses_for("Counter.badCtor", "type-invariant-exit") or "refuted" in statuses_for("Counter.badCtor", "type-invariant-exit"), obs
+    assert "proved" not in statuses_for("Counter.badCtor", "type-invariant-exit"), obs
+    assert "proved" not in statuses_for("Counter.badBump", "type-invariant-exit"), obs
+    assert "refuted" in statuses_for("Counter.badFrameWrite", "frame-write"), obs
+    assert "proved" not in statuses_for("offByOneBounds", "bounds-check"), obs
+    assert "proved" not in statuses_for("unguardedUnsignedSub", "arithmetic-overflow"), obs
+    assert "proved" not in statuses_for("unguardedUnsignedAdd", "arithmetic-overflow"), obs
+    assert "proved" not in statuses_for("loopBreakInvalidExit", "postcondition"), obs
+    assert "proved" not in statuses_for("postUnknownCallNotPreserved", "bounds-check"), obs
+    assert "refuted" in statuses_for("vacuousRequires", "vacuity-warning"), obs
+    assert "proved" not in statuses_for("sameFieldMutatedNotRetained", "postcondition"), obs
+    print("  [ok] adversarial soundness suite (10/10 buggy patterns rejected/unproved, 0 false positives)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -777,6 +981,8 @@ def main():
         test_contract_clauses_and_fmt(compiler, tmpdir)
         test_preview_writes_and_trust_compatibility(compiler, tmpdir)
         test_context_and_check_audit_trust(compiler, tmpdir)
+        test_v5a_incremental_cache_persistent_smt_and_hints(compiler, tmpdir)
+        test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")
     return 0

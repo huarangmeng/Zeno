@@ -254,3 +254,41 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
 | V4 深度求解与证书生态 | 引入 `zeno verify` 外部 SMT 后端、反例转可执行 `example`、证书重放/锁定账本与 `zeno context` 未证义务导出；并发另建资源协议与原子内存模型后再纳入 | 仅因机器安装求解器就改变 `zeno check`/`build` 结论；超时被误报为反例；未建模的共享写入被顺序规则忽略 |
 
 每批均需固定报告 5 项硬指标：**按性质分类的已证/未知比例、注错反例的误放数（必须为 0）、规格与证明代码行数比、冷验/增量验证耗时、以及实际消除的运行时检查数与发现的真实缺陷数**。出现任何误放或跨目标错用证明即阻断发布，不能用总体证明率抵消。规范版本、目标配置、检查器版本、依赖契约指纹与信任清单均进入证明缓存键。
+
+## 7. 大规模代码的形式化验证架构（V5 规模化演进）
+
+将形式化验证从标准库示范扩展到十万行至百万行级工程，核心挑战不在单条公式的求解能力，而在**增量复用、求解吞吐、可控路径复杂度、内容级规格抽象与人工标注成本**。V5 按四个阶段递进演进：
+
+### 7.1 V5a：工程规模化、并发缓存、可解释诊断与健全性门禁（现行落地）
+
+1. **函数级内容寻址增量证明缓存（`vcCache`）**：
+   - 每个函数的验证缓存键 `fnVerifyKey = Digest256(verifierSpecVersion, verifierEngineVersion, targetTriple, ptrBits, fnDefId, fnSourceSlice, ownerInvariants, ownerFieldWidths, modConsts, localWidths, resolvedCalls, resolvedEnumInits, contractSummaryDigest)`。
+   - **关键解耦性质**：`contractSummaryDigest` 只摘要被调函数的公开契约（`requires`/`ensures`/`writes`/只读/保长/索引边界/返回位宽）、类型不变式、零参 getter 映射与枚举变体，**不包含任何普通函数体**。修改函数实现体而不改变其契约或 getter 语义时，包内其余全部函数直接命中磁盘缓存，实现 $O(\Delta)$ 增量验证。
+   - 缓存记录保存相对于函数起始位置的字节与行偏移，在函数上方增删注释或代码后依然命中缓存并精确还原最新源码 `Span`。
+   - `zeno verify` 默认启用缓存，可通过 `--no-cache` 强制冷验；文本与 `--json` 报告显式输出 `cachedFunctions` / `verifiedFunctions` 命中统计。
+2. **常驻持久化 SMT 增量会话与义务级 SMT 缓存（`smt`）**：
+   - 外部求解器（`z3 -in -smt2` / `cvc5 --incremental --lang=smt2`）改用长连接管道会话，通过 `(push 1)` / `(pop 1)` 与确定性回显分隔符复用单个求解进程，彻底消除每条义务建临时文件与 `fork/exec` 的开销；进程异常时自动重启或安全降级为单次调用。
+   - 每条义务的 SMT 结论按 `Digest256(obligationContentHash, solverKind, solverVersion, timeoutMs)` 独立持久化缓存，二次验证仅对新增或改动的 `Unknown` 义务发起求解。
+   - 支持 `--jobs N` 将未命中缓存的 SMT 义务按 worker 分片并行求解，最终严格按义务原序号写回以保证输出位级确定性。
+3. **可操作失败归因诊断（Actionable Diagnostics）**：
+   - 每条 `Unknown` / `Refuted` 义务附带面向人类与 AI 的 `hint` 字段（写入文本与 `--json` 报告），自动拆解未证出的合取/蕴含子目标、区分越界下界/上界、无符号下溢/上溢、除零、循环初始化/保持/下降失败，并识别经调用或循环 havoc 后的 SSA 版本以提示补充 `ensures` 或 `invariant`。
+4. **AST-First 极速 IDE CodeLens**：
+   - `zeno lsp` 的 `textDocument/codeLens` 走纯单文件 AST 解析路径（`< 5ms`），不阻塞等待冷包全量语义索引构建，且天然无单态化 `$` 重复条目。
+5. **Soundness 对抗回归套件**：
+   - 将系统性对抗负样例（越界差一、无符号下溢/上溢、`break` 提前出循环、无 `ensures` 可变调用、`writes` 越权、矛盾前置空真、构造破坏不变式、同字段修改不误保留旧值、缓存精确失效）纳入 `scripts/test_formal_verification.py`，要求误放数恒为 `0`。
+
+### 7.2 V5b：SSA MIR CFG 单公式 WP 编码与跨包契约摘要（目标设计）
+
+- **下沉至 SSA MIR**：以 `compiler/src/ssaMir.zn` 的 SSA CFG、支配边界与借用检查后的精确 `Place` 投影替代 AST 路径枚举，通过单公式 Weakest Precondition（WP）消除分支路径复制与 AST 启发式 TCB，把所有权无别名优势直接转化为精确帧条件。
+- **跨包持久化契约摘要**：将依赖包的公开契约摘要、结构体不变式与 getter 映射写入包产物接口元数据（`packageArtifact.zn`），使多包大仓库无需重扫上游 HIR 即可按单函数局部化验证。
+
+### 7.3 V5c：内容级幽灵视图与 SMT 理论补全（目标设计）
+
+- **幽灵模型视图**：打通 `core.spec` 中零运行时开销的 `SpecSeq<T>` / `SpecMap<K, V>` / `SpecSet<T>` 与 `spec fun view(self)` 约定，使容器契约与业务算法正确性证明不再暴露私有字段。
+- **求解理论扩展**：为 SMT 后端补齐 Array 理论（`select`/`store` 切片元素推理）、精确 64 位 BitVec（位运算/编码/加密）、递归 `spec fun` 受控 fuel 展开以及 Trait 契约继承（里氏替换）检查。
+
+### 7.4 V5d：分级验证、自动推断与 AI-Verify 零幻觉闭环（目标设计）
+
+- **分级采用策略（Tiered Verification）**：Tier 0（全仓零注解自动消除越界/溢出/除零）→ Tier 1（公开 API 契约 + `@NoPanic` + 零 `unknown`）→ Tier 2（关键算法/协议功能正确性 + 离线 Ledger 锁文件门禁）。
+- **轻量抽象解释推断**：对常见线性计数循环与私有辅助函数自动推断区间/差约束不变式与局部摘要，显著降低人工标注税。
+- **AI 生成规格 + 确定性验证器裁决**：通过 `zeno verify --json`（含 `hint` 与反例）和 `zeno context` 形成自动化迭代闭环，AI 负责候选 `invariant`/`ensures`/`lemma` 合成，Zeno 验证器与 Trust Ledger 做零幻觉绝对裁判。

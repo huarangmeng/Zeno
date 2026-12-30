@@ -11,8 +11,8 @@
 //! Guaranteed zero external solver dependence, zero timeouts, bit-for-bit reproducible.
 
 use compiler.verify.vcIr.{
-    ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind, VcQuantBound, VcTermId,
-    VcTermKind, flipCmpOp, formatVcProp, formatVcTerm, intWidthBounds, isUnsignedWidth,
+    ObligationKind, ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind, VcQuantBound,
+    VcTermId, VcTermKind, flipCmpOp, formatVcProp, formatVcTerm, intWidthBounds, isUnsignedWidth,
     negateCmpOp, noVcProp, noVcTerm,
 }
 
@@ -1627,6 +1627,139 @@ pub fun solveObligationDeterministic(
         return checkPropInContext(arena, goal, ctx, 0)
     }
     return move firstPass
+}
+
+/// Finds the first unproved sub-conjunct inside an `Implies` / `And` goal for actionable diagnostics.
+fun findFirstUnprovedSubGoal(
+    arena: VcArena,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    ptrBits: U8,
+    depth: USize,
+) -> VcPropId {
+    if goal == noVcProp || (goal as USize) >= arena.props.len() || depth > 8 {
+        return goal
+    }
+    let p = arena.prop(goal)
+    if p.kind == .Implies {
+        var ext = Vec::<VcPropId>.withCapacity(assumptions.len() + 1)
+        for i in 0..assumptions.len() { ext.push(assumptions.at(i)) }
+        ext.push(p.lhsProp)
+        return findFirstUnprovedSubGoal(arena, ext, p.rhsProp, ptrBits, depth + 1)
+    }
+    if p.kind == .And {
+        let lhsOut = solveObligationDeterministic(arena, assumptions, p.lhsProp, ptrBits)
+        if lhsOut.status != ProofStatus.Proved {
+            return findFirstUnprovedSubGoal(arena, assumptions, p.lhsProp, ptrBits, depth + 1)
+        }
+        return findFirstUnprovedSubGoal(arena, assumptions, p.rhsProp, ptrBits, depth + 1)
+    }
+    return goal
+}
+
+/// Generates a deterministic, actionable failure-attribution hint for an `Unknown` or `Refuted`
+/// obligation so developers and AI tools immediately know what premise or invariant is missing.
+pub fun diagnoseObligationHint(
+    arena: VcArena,
+    kind: ObligationKind,
+    rule: Text,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    ptrBits: U8,
+) -> String {
+    if kind == .VacuityWarning {
+        return String.from("requires clauses are mutually contradictory; remove conflicting preconditions")
+    }
+    if kind == .FrameWrite {
+        return String.from("assignment writes outside the declared writes(...) frame; add target to writes or avoid mutating it")
+    }
+    let subGoal = findFirstUnprovedSubGoal(arena, assumptions, goal, ptrBits, 0)
+    let subText = formatVcProp(arena, subGoal, 0)
+    let hasMutatedSsa = subText.view().contains("#")
+    match kind {
+        .BoundsCheck => {
+            var h = String.from("could not prove index bound '")
+            h.push(subText.view())
+            h.push("'; ")
+            if hasMutatedSsa {
+                h.push("index or container was modified earlier — add a loop invariant or callee ensures preserving this bound")
+            } else {
+                h.push("add a requires clause or an explicit bounds check before indexing")
+            }
+            return move h
+        }
+        .ArithmeticOverflow => {
+            var h = String.from("could not prove overflow-free arithmetic '")
+            h.push(subText.view())
+            h.push("'; ")
+            if hasMutatedSsa {
+                h.push("add a loop invariant or callee ensures relating the updated operands, or guard the operation")
+            } else {
+                h.push("add a requires bound or guard the operands before arithmetic")
+            }
+            return move h
+        }
+        .DivisionByZero => {
+            var h = String.from("could not prove non-zero divisor '")
+            h.push(subText.view())
+            h.push("'; add requires divisor != 0 or guard before division")
+            return move h
+        }
+        .Postcondition => {
+            var h = String.from("unproved postcondition clause '")
+            h.push(subText.view())
+            h.push("'; ")
+            if hasMutatedSsa {
+                h.push("state changed across a call or loop — add callee ensures or a loop invariant preserving this fact")
+            } else {
+                h.push("strengthen requires/callee ensures, or run zeno verify --solver=z3 for nonlinear/quantified reasoning")
+            }
+            return move h
+        }
+        .Precondition => {
+            var h = String.from("caller could not establish callee precondition '")
+            h.push(subText.view())
+            h.push("'; add a guard or strengthen caller requires/invariant before the call")
+            return move h
+        }
+        .TypeInvariantExit => {
+            var h = String.from("unproved type invariant '")
+            h.push(subText.view())
+            h.push("' on return; ensure mutated fields re-establish the invariant before returning")
+            return move h
+        }
+        .LoopInvariantInit => {
+            var h = String.from("loop invariant '")
+            h.push(subText.view())
+            h.push("' not established on loop entry; check initial values or function requires")
+            return move h
+        }
+        .LoopInvariantPreservation => {
+            var h = String.from("loop invariant '")
+            h.push(subText.view())
+            h.push("' not preserved at loop back-edge; strengthen invariant or add callee ensures inside the loop")
+            return move h
+        }
+        .LoopDecreasesNonNeg | .LoopDecreasesStrict | .RecursionDecreases => {
+            var h = String.from("could not prove termination measure '")
+            h.push(subText.view())
+            h.push("'; ensure the measure strictly decreases and stays non-negative on every iteration/recursion")
+            return move h
+        }
+        .StaticAssert => {
+            var h = String.from("unproved static assertion '")
+            h.push(subText.view())
+            h.push("'; add intermediate proof steps in a by {{ ... }} block or strengthen callee ensures")
+            return move h
+        }
+        _ => {
+            let _ = rule
+            var h = String.from("could not prove '")
+            h.push(subText.view())
+            h.push("'; try strengthening contracts or running zeno verify --solver=z3")
+            return move h
+        }
+    }
 }
 
 example deterministicKernelProvesLinearAndMidpointAndVacuity {

@@ -1,0 +1,535 @@
+//! Content-addressed function-level and SMT-obligation-level incremental proof cache.
+//!
+//! Decouples per-function VC verification from unrelated function bodies:
+//! - Function cache keys depend on the function's exact source slice, owner invariants/fields,
+//!   module constants, local integer widths, relative call/enum spans, and the package
+//!   `contractSummaryDigest` (contracts, invariants, getter bridges, enum variants — never
+//!   ordinary callee bodies).
+//! - Restores exact `Span`s via signed relative byte/line deltas from `fnSpan.begin`, so edits
+//!   above a function still hit the cache cleanly while preserving accurate line numbers.
+//! - Per-obligation SMT cache keys bind `(obligationHash, solverKind, solverVersion, timeoutMs)`
+//!   so repeated `zeno verify --solver=z3` runs skip previously solved `Unknown` obligations.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use std.fs.{createDirAll, readToString, writeAtomic}
+use compiler.ast.{Annotation, AstArena, TypeInvariant}
+use compiler.diag.{Position, Span}
+use compiler.sema.annotations.renderContractExpr
+use compiler.stableId.Digest256
+use compiler.verify.vcIr.{
+    Obligation, ProofStatus, TrustEntry, VcIntWidth, VcPropId, VerificationReport,
+    compileActionText, noVcProp, obligationKindText, parseCompileActionText,
+    parseObligationKindText, parseProofStatusText, parseTrustOriginKindText, proofStatusText,
+    trustOriginKindText, vcIntWidthTag, verifierEngineVersion, verifierSpecVersion,
+}
+use compiler.verify.vcState.{HirMethodTable, ResolvedCallInfo, ResolvedEnumInit}
+
+const verifyCacheFormatVersion: U64 = 1
+
+pub struct CachedSmtOutcome {
+    pub hit: Bool
+    pub status: ProofStatus
+    pub rule: String
+    pub counterexample: String
+    pub counterexampleExample: String
+}
+
+fun emptyCachedSmtOutcome() -> CachedSmtOutcome {
+    return CachedSmtOutcome {
+        hit: false,
+        status: .Unknown,
+        rule: String.empty(),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+    }
+}
+
+fun jsonStr(val: JsonValue, key: Text) -> String {
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => {
+                    match obj.at(idx).asString() {
+                        Some(s) => return String.from(s)
+                        None => return String.empty()
+                    }
+                }
+                None => return String.empty()
+            }
+        }
+        None => return String.empty()
+    }
+}
+
+fun jsonI64(val: JsonValue, key: Text) -> I64 {
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => return obj.at(idx).asI64().unwrapOr(0)
+                None => return 0
+            }
+        }
+        None => return 0
+    }
+}
+
+fun jsonU64(val: JsonValue, key: Text) -> U64 {
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => return obj.at(idx).asU64().unwrapOr(0)
+                None => return 0
+            }
+        }
+        None => return 0
+    }
+}
+
+fun jsonStrVec(val: JsonValue, key: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(0)
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => {
+                    match obj.at(idx).asArray() {
+                        Some(arr) => {
+                            for i in 0..arr.len() {
+                                match arr.at(i).asString() {
+                                    Some(s) => out.push(String.from(s))
+                                    None => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return move out
+}
+
+fun cacheShardPath(cacheDir: Text, bucket: Text, keyHex: Text, ext: Text) -> (String, String) {
+    let prefix = if keyHex.len() >= 2 { keyHex.slice(0, 2) } else { "00" }
+    var dir = String.from(cacheDir)
+    dir.push("/verify/")
+    dir.push(bucket)
+    dir.pushChar('/')
+    dir.push(prefix)
+    var file = String.from(dir.view())
+    file.pushChar('/')
+    file.push(keyHex)
+    file.push(ext)
+    return (move dir, move file)
+}
+
+fun addSignedDelta(base: USize, delta: I64) -> USize {
+    let sum = (base as I64) +% delta
+    if sum < 0 { return 0 }
+    return sum as USize
+}
+
+fun writeRelativeSpanFields(mut w: JsonTextWriter, sp: Span, fnSpan: Span) {
+    w.putI64("db", (sp.begin.byte as I64) -% (fnSpan.begin.byte as I64))
+    w.putI64("de", (sp.end.byte as I64) -% (fnSpan.begin.byte as I64))
+    w.putI64("dl", (sp.begin.line as I64) -% (fnSpan.begin.line as I64))
+    w.putI64("del", (sp.end.line as I64) -% (fnSpan.begin.line as I64))
+    w.putU64("bc", sp.begin.column as U64)
+    w.putU64("ec", sp.end.column as U64)
+}
+
+fun readRelativeSpan(val: JsonValue, fnSpan: Span) -> Span {
+    let bb = addSignedDelta(fnSpan.begin.byte, jsonI64(val, "db"))
+    let eb = addSignedDelta(fnSpan.begin.byte, jsonI64(val, "de"))
+    let bl = addSignedDelta(fnSpan.begin.line, jsonI64(val, "dl"))
+    let el = addSignedDelta(fnSpan.begin.line, jsonI64(val, "del"))
+    let bc = jsonU64(val, "bc") as USize
+    let ec = jsonU64(val, "ec") as USize
+    return Span {
+        file: fnSpan.file,
+        begin: Position { byte: bb, line: bl, column: bc },
+        end: Position { byte: eb, line: el, column: ec },
+    }
+}
+
+/// Computes the deterministic content-addressed key for caching a single function's VC results.
+pub fun computeFnVerifyCacheKey(
+    ast: AstArena,
+    hirTable: HirMethodTable,
+    sourceText: Text,
+    fnSpan: Span,
+    annotations: Vec<Annotation>,
+    fnDefId: Text,
+    fnName: Text,
+    ownerTypeName: Text,
+    returnsSelfType: Bool,
+    takesSelf: Bool,
+    returnWidth: VcIntWidth,
+    hasTrustSelf: Bool,
+    ownerInvariants: Vec<TypeInvariant>,
+    ownerFieldWidths: Vec<(String, VcIntWidth)>,
+    immutSelfMethods: Vec<String>,
+    modConsts: Vec<(String, I64, VcIntWidth)>,
+    localWidths: Vec<(String, VcIntWidth)>,
+    resolvedCalls: Vec<ResolvedCallInfo>,
+    resolvedEnumInits: Vec<ResolvedEnumInit>,
+    targetTriple: Text,
+    ptrBits: U8,
+) -> String {
+    if fnSpan.begin.byte > fnSpan.end.byte || fnSpan.end.byte > sourceText.len() {
+        return String.empty()
+    }
+    var d = Digest256.new()
+    d.updateField("ZENO_FN_VERIFY_CACHE_V1")
+    d.updateU64(verifyCacheFormatVersion)
+    d.updateU64(verifierSpecVersion as U64)
+    d.updateField(verifierEngineVersion)
+    d.updateField(targetTriple)
+    d.updateU64(ptrBits as U64)
+    d.updateField(fnDefId)
+    d.updateField(fnName)
+    d.updateField(ownerTypeName)
+    d.updateBool(returnsSelfType)
+    d.updateBool(takesSelf)
+    d.updateU64(vcIntWidthTag(returnWidth))
+    d.updateBool(hasTrustSelf)
+    d.updateField(sourceText.slice(fnSpan.begin.byte, fnSpan.end.byte))
+
+    d.updateU64(annotations.len() as U64)
+    for ai in 0..annotations.len() {
+        d.updateField(annotations.at(ai).name.name.view())
+    }
+    d.updateU64(ownerInvariants.len() as U64)
+    for ii in 0..ownerInvariants.len() {
+        let rendered = renderContractExpr(ast, ownerInvariants.at(ii).expr)
+        d.updateField(rendered.view())
+    }
+    d.updateU64(ownerFieldWidths.len() as U64)
+    for fi in 0..ownerFieldWidths.len() {
+        let fw = ownerFieldWidths.at(fi)
+        d.updateField(fw.0.view())
+        d.updateU64(vcIntWidthTag(fw.1))
+    }
+    d.updateU64(immutSelfMethods.len() as U64)
+    for imi in 0..immutSelfMethods.len() {
+        d.updateField(immutSelfMethods.at(imi).view())
+    }
+    d.updateU64(modConsts.len() as U64)
+    for ci in 0..modConsts.len() {
+        let mc = modConsts.at(ci)
+        d.updateField(mc.0.view())
+        d.updateU64(mc.1 as U64)
+        d.updateU64(vcIntWidthTag(mc.2))
+    }
+    d.updateU64(localWidths.len() as U64)
+    for li in 0..localWidths.len() {
+        let lw = localWidths.at(li)
+        d.updateField(lw.0.view())
+        d.updateU64(vcIntWidthTag(lw.1))
+    }
+    // Hash resolved call & enum init sites using RELATIVE byte offsets from `fnSpan.begin.byte`
+    // so adding/removing lines above this function never invalidates its cache entry!
+    d.updateU64(resolvedCalls.len() as U64)
+    for rci in 0..resolvedCalls.len() {
+        let rc = resolvedCalls.at(rci)
+        d.updateU64(((rc.beginByte as I64) -% (fnSpan.begin.byte as I64)) as U64)
+        d.updateU64(((rc.endByte as I64) -% (fnSpan.begin.byte as I64)) as U64)
+        if (rc.fnId as USize) < hirTable.fnNames.len() {
+            d.updateField(hirTable.fnNames.at(rc.fnId as USize).view())
+        }
+        d.updateBool(rc.isReadOnlyReceiver)
+        d.updateBool(rc.preservesSelfLen)
+        d.updateBool(rc.requiresIdxLtLen)
+        d.updateU64(vcIntWidthTag(rc.returnWidth))
+    }
+    d.updateU64(resolvedEnumInits.len() as U64)
+    for rei in 0..resolvedEnumInits.len() {
+        let ei = resolvedEnumInits.at(rei)
+        d.updateU64(((ei.beginByte as I64) -% (fnSpan.begin.byte as I64)) as U64)
+        d.updateU64(((ei.endByte as I64) -% (fnSpan.begin.byte as I64)) as U64)
+        d.updateField(ei.variantName.view())
+    }
+    d.updateField(hirTable.contractSummaryDigest.view())
+    return d.finishHex()
+}
+
+pub fun computeSmtCacheKey(
+    obligationHash: Text,
+    solverKind: Text,
+    solverVer: Text,
+    timeoutMs: U64,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_SMT_OB_CACHE_V1")
+    d.updateU64(verifyCacheFormatVersion)
+    d.updateField(obligationHash)
+    d.updateField(solverKind)
+    d.updateField(solverVer)
+    d.updateU64(timeoutMs)
+    return d.finishHex()
+}
+
+pub fun probeSmtObligationCache(
+    cacheDir: Text,
+    obligationHash: Text,
+    solverKind: Text,
+    solverVer: Text,
+    timeoutMs: U64,
+) -> CachedSmtOutcome {
+    if cacheDir.len() == 0 || obligationHash.len() == 0 {
+        return emptyCachedSmtOutcome()
+    }
+    let key = computeSmtCacheKey(obligationHash, solverKind, solverVer, timeoutMs)
+    let (_, filePath) = cacheShardPath(cacheDir, "smt", key.view(), ".zsmt")
+    let raw = match readToString(filePath.view()) {
+        Ok(s) => move s
+        Err(_) => return emptyCachedSmtOutcome()
+    }
+    let parsed = match parseJson(raw.view()) {
+        Ok(v) => move v
+        Err(_) => return emptyCachedSmtOutcome()
+    }
+    if jsonU64(parsed, "v") != verifyCacheFormatVersion {
+        return emptyCachedSmtOutcome()
+    }
+    return CachedSmtOutcome {
+        hit: true,
+        status: parseProofStatusText(jsonStr(parsed, "status").view()),
+        rule: jsonStr(parsed, "rule"),
+        counterexample: jsonStr(parsed, "ce"),
+        counterexampleExample: jsonStr(parsed, "ex"),
+    }
+}
+
+pub fun storeSmtObligationCache(
+    cacheDir: Text,
+    obligationHash: Text,
+    solverKind: Text,
+    solverVer: Text,
+    timeoutMs: U64,
+    status: ProofStatus,
+    rule: Text,
+    counterexample: Text,
+    counterexampleExample: Text,
+) {
+    if cacheDir.len() == 0 || obligationHash.len() == 0 { return }
+    let key = computeSmtCacheKey(obligationHash, solverKind, solverVer, timeoutMs)
+    let (dirPath, filePath) = cacheShardPath(cacheDir, "smt", key.view(), ".zsmt")
+    let _ = createDirAll(dirPath.view())
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putU64("v", verifyCacheFormatVersion)
+    w.putString("status", proofStatusText(status))
+    w.putString("rule", rule)
+    if counterexample.len() > 0 { w.putString("ce", counterexample) }
+    if counterexampleExample.len() > 0 { w.putString("ex", counterexampleExample) }
+    w.endObject()
+    let payload = w.finish()
+    let _ = writeAtomic(filePath.view(), payload.asBytes())
+}
+
+/// Attempts to satisfy `verifySingleFunction` from the content-addressed disk cache.
+/// When `needSmtArena` is true (external SMT solver active), if any cached `Unknown` obligation
+/// is not yet present in the SMT cache, returns `false` so live `VcArena` terms are generated for SMT.
+pub fun probeFnVerifyCache(
+    cacheDir: Text,
+    fnCacheKey: Text,
+    fnSpan: Span,
+    targetTriple: Text,
+    ptrBits: U8,
+    needSmtArena: Bool,
+    smtSolverKind: Text,
+    smtSolverVer: Text,
+    smtTimeoutMs: U64,
+    mut report: VerificationReport,
+) -> Bool {
+    if cacheDir.len() == 0 || fnCacheKey.len() == 0 {
+        return false
+    }
+    let (_, filePath) = cacheShardPath(cacheDir, "fn", fnCacheKey, ".zvc")
+    let raw = match readToString(filePath.view()) {
+        Ok(s) => move s
+        Err(_) => return false
+    }
+    let parsed = match parseJson(raw.view()) {
+        Ok(v) => move v
+        Err(_) => return false
+    }
+    let rootObj = match parsed.asObject() {
+        Some(o) => o
+        None => return false
+    }
+    if jsonU64(parsed, "v") != verifyCacheFormatVersion {
+        return false
+    }
+    // Check if SMT needs live VcArena terms for any uncached `Unknown` obligation first.
+    if needSmtArena {
+        match rootObj.indexOf("obligations") {
+            Some(oi) => {
+                match rootObj.at(oi).asArray() {
+                    Some(arr) => {
+                        for i in 0..arr.len() {
+                            let item = arr.at(i)
+                            if parseProofStatusText(jsonStr(item, "status").view()) == ProofStatus.Unknown {
+                                let h = jsonStr(item, "hash")
+                                let smtHit = probeSmtObligationCache(
+                                    cacheDir, h.view(), smtSolverKind, smtSolverVer, smtTimeoutMs,
+                                )
+                                if !smtHit.hit {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    match rootObj.indexOf("obligations") {
+        Some(oi) => {
+            match rootObj.at(oi).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        let obId = U32.truncate(report.obligations.len() as U64)
+                        report.obligations.push(Obligation {
+                            id: obId,
+                            contentHash: jsonStr(item, "hash"),
+                            fnDefId: jsonStr(item, "fnDefId"),
+                            fnName: jsonStr(item, "fnName"),
+                            kind: parseObligationKindText(jsonStr(item, "kind").view()),
+                            span: readRelativeSpan(item, fnSpan),
+                            pathSummary: jsonStr(item, "path"),
+                            assumptions: Vec::<VcPropId>.withCapacity(0),
+                            goal: noVcProp,
+                            goalText: jsonStr(item, "goal"),
+                            status: parseProofStatusText(jsonStr(item, "status").view()),
+                            action: parseCompileActionText(jsonStr(item, "action").view()),
+                            rule: jsonStr(item, "rule"),
+                            targetTriple: String.from(targetTriple),
+                            ptrBits: ptrBits,
+                            trustDeps: jsonStrVec(item, "trustDeps"),
+                            hint: jsonStr(item, "hint"),
+                            counterexample: jsonStr(item, "ce"),
+                            counterexampleExample: jsonStr(item, "ex"),
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    match rootObj.indexOf("trust") {
+        Some(ti) => {
+            match rootObj.at(ti).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        report.trustLedger.push(TrustEntry {
+                            kind: parseTrustOriginKindText(jsonStr(item, "kind").view()),
+                            fnDefId: jsonStr(item, "fnDefId"),
+                            fnName: jsonStr(item, "fnName"),
+                            detail: jsonStr(item, "detail"),
+                            span: readRelativeSpan(item, fnSpan),
+                        })
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    match rootObj.indexOf("blocked") {
+        Some(bi) => {
+            match rootObj.at(bi).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        report.blockedElimSpans.push(readRelativeSpan(arr.at(i), fnSpan))
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    report.cachedFnCount += 1
+    return true
+}
+
+pub fun storeFnVerifyCache(
+    cacheDir: Text,
+    fnCacheKey: Text,
+    fnSpan: Span,
+    report: VerificationReport,
+    obStart: USize,
+    trustStart: USize,
+    blockedStart: USize,
+) {
+    if cacheDir.len() == 0 || fnCacheKey.len() == 0 {
+        return
+    }
+    let (dirPath, filePath) = cacheShardPath(cacheDir, "fn", fnCacheKey, ".zvc")
+    let _ = createDirAll(dirPath.view())
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putU64("v", verifyCacheFormatVersion)
+
+    w.field("obligations")
+    w.beginArray()
+    for i in obStart..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        w.beginObject()
+        w.putString("hash", ob.contentHash.view())
+        w.putString("fnDefId", ob.fnDefId.view())
+        w.putString("fnName", ob.fnName.view())
+        w.putString("kind", obligationKindText(ob.kind))
+        writeRelativeSpanFields(mut w, ob.span, fnSpan)
+        if ob.pathSummary.len() > 0 { w.putString("path", ob.pathSummary.view()) }
+        w.putString("goal", ob.goalText.view())
+        w.putString("status", proofStatusText(ob.status))
+        w.putString("action", compileActionText(ob.action))
+        if ob.rule.len() > 0 { w.putString("rule", ob.rule.view()) }
+        if ob.trustDeps.len() > 0 { w.putStringArray("trustDeps", ob.trustDeps) }
+        if ob.hint.len() > 0 { w.putString("hint", ob.hint.view()) }
+        if ob.counterexample.len() > 0 { w.putString("ce", ob.counterexample.view()) }
+        if ob.counterexampleExample.len() > 0 { w.putString("ex", ob.counterexampleExample.view()) }
+        w.endObject()
+    }
+    w.endArray()
+
+    w.field("trust")
+    w.beginArray()
+    for i in trustStart..report.trustLedger.len() {
+        let te = report.trustLedger.at(i)
+        w.beginObject()
+        w.putString("kind", trustOriginKindText(te.kind))
+        w.putString("fnDefId", te.fnDefId.view())
+        w.putString("fnName", te.fnName.view())
+        if te.detail.len() > 0 { w.putString("detail", te.detail.view()) }
+        writeRelativeSpanFields(mut w, te.span, fnSpan)
+        w.endObject()
+    }
+    w.endArray()
+
+    w.field("blocked")
+    w.beginArray()
+    for i in blockedStart..report.blockedElimSpans.len() {
+        w.beginObject()
+        writeRelativeSpanFields(mut w, report.blockedElimSpans.at(i), fnSpan)
+        w.endObject()
+    }
+    w.endArray()
+
+    w.endObject()
+    let payload = w.finish()
+    let _ = writeAtomic(filePath.view(), payload.asBytes())
+}

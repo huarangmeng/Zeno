@@ -7,15 +7,19 @@
 //! - Range-filtered InlayHint (inferred local `: Type` + `@May(...)` effects)
 //! - CodeLens (`example` runners + bare `requires`/`ensures` contract verifiers)
 
+use std.fs.readToString
+use compiler.ast.{AstArena, TypeId, noType}
 use compiler.cache.store.canonicalPathOrRaw
 use compiler.cli.lspEngine.{
     LspEngineState, LspLocation, LspRootSnapshot, LspTarget, LspTargetKind,
     buildFunctionTarget, declKindLabel, ensureSnapshotIndexForFile, extractIdentAtByte,
-    findEnclosingFnAtByte, findModuleIndexForFile, findReferencesAcrossEngine, getDocText,
-    isMonomorphizedHirDecl, isMonomorphizedHirFn, pushUniqueLocation, resolveCursorTarget,
-    resolveReceiverDeclAtByte, resolveSpanAbsPath, resolveTargetAtByte, sortLocations,
-    spanToLspRange, stripMonoQualifiedName,
+    findEnclosingFnAtByte, findModuleIndexForFile, findProjectTargetForFile,
+    findReferencesAcrossEngine, getDocText, isMonomorphizedHirDecl, isMonomorphizedHirFn,
+    pushUniqueLocation, resolveCursorTarget, resolveReceiverDeclAtByte, resolveSpanAbsPath,
+    resolveTargetAtByte, sortLocations, spanToLspRange, stripMonoQualifiedName,
 }
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.parse.parseSource
 use compiler.cli.lspText.{
     LspPos, LspRange, byteOffsetToLineCol, findAutoImportInsertLine, findEnclosingCallSite,
     headerHasContractClause, isIdentByte, lineColToByteOffset, lineLenInEncoding, lineTextAt0,
@@ -608,6 +612,192 @@ pub fun collectInlayHints(
                     kind: 1,
                 })
             }
+        }
+    }
+    return move out
+}
+
+fun parsePackageNameFromManifest(manifestText: Text) -> String {
+    var inPackage = false
+    var pos: USize = 0
+    var start: USize = 0
+    let len = manifestText.len()
+    while pos <= len {
+        if pos == len || manifestText.byteAt(pos) == b'\n' {
+            let line = manifestText.slice(start, pos).trim()
+            if line.startsWith("[") {
+                inPackage = line == "[package]"
+            } else if inPackage && line.startsWith("name") {
+                match line.find("=") {
+                    Some(eqIdx) => {
+                        let rhs = line.dropFirst(eqIdx + 1).trim()
+                        if rhs.len() >= 2 && rhs.byteAt(0) == b'"' {
+                            var endQ: USize = 1
+                            while endQ < rhs.len() && rhs.byteAt(endQ) != b'"' {
+                                endQ += 1
+                            }
+                            if endQ > 1 {
+                                return String.from(rhs.slice(1, endQ))
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    return String.empty()
+}
+
+fun pathBaseStem(path: Text) -> String {
+    var lastSlash: USize = 0
+    var hasSlash = false
+    for i in 0..path.len() {
+        let b = path.byteAt(i)
+        if b == b'/' || b == b'\\' {
+            lastSlash = i
+            hasSlash = true
+        }
+    }
+    let base = if hasSlash { path.dropFirst(lastSlash + 1) } else { path }
+    if base.endsWith(".zn") && base.len() > 3 {
+        return String.from(base.slice(0, base.len() - 3))
+    }
+    return String.from(base)
+}
+
+fun deriveFastModulePath(rootKey: Text, isSingleFile: Bool, canonFile: Text) -> String {
+    if isSingleFile || rootKey.len() == 0 {
+        return pathBaseStem(canonFile)
+    }
+    let manifestPath = pathJoin(rootKey, "Zeno.toml")
+    var pkgName = match readToString(manifestPath.view()) {
+        Ok(txt) => parsePackageNameFromManifest(txt.view())
+        Err(_) => String.empty()
+    }
+    if pkgName.len() == 0 {
+        pkgName = pathBaseStem(rootKey)
+    }
+    var prefix = String.from(rootKey)
+    if !prefix.view().endsWith("/") { prefix.pushChar('/') }
+    if !canonFile.startsWith(prefix.view()) {
+        return move pkgName
+    }
+    let rel = canonFile.dropFirst(prefix.len())
+    var sub = String.empty()
+    var prependPkg = false
+    if rel.startsWith("src/") {
+        let inner = rel.dropFirst(4)
+        if inner == "lib.zn" || inner == "main.zn" {
+            return move pkgName
+        }
+        sub = String.from(inner)
+        prependPkg = true
+    } else if rel.startsWith("tests/") {
+        sub = String.from(rel)
+    } else {
+        return move pkgName
+    }
+    if sub.view().endsWith(".zn") && sub.len() > 3 {
+        sub = String.from(sub.view().slice(0, sub.len() - 3))
+    }
+    var modPath = if prependPkg { String.from(pkgName.view()) } else { String.empty() }
+    if prependPkg && sub.len() > 0 { modPath.pushChar('.') }
+    for i in 0..sub.len() {
+        let b = sub.view().byteAt(i)
+        if b == b'/' || b == b'\\' {
+            modPath.pushChar('.')
+        } else {
+            modPath.push(sub.view().slice(i, i + 1))
+        }
+    }
+    return move modPath
+}
+
+fun extractImplTargetLeaf(arena: AstArena, tyId: TypeId) -> String {
+    if tyId != noType && tyId < arena.types.len() {
+        match arena.typeNode(tyId).kind {
+            .Named(nt) => {
+                if nt.path.len() > 0 {
+                    return String.from(nt.path.at(nt.path.len() - 1).name.view())
+                }
+            }
+            _ => {}
+        }
+    }
+    return String.empty()
+}
+
+/// Instant pure-AST `textDocument/codeLens` implementation (< 5 ms, zero full-package sema wait!):
+/// - `Run example` on every `example <name>` declaration
+/// - `Verify contracts` on every top-level or `impl` function with `requires`/`ensures`/`writes`/`decreases`
+/// Guarantees zero monomorphized `$` duplicates and works immediately on cold open.
+pub fun collectCodeLensesFastAst(canonFile: Text, docText: Text) -> Vec<LspCodeLensInfo> {
+    var out = Vec::<LspCodeLensInfo>.withCapacity(16)
+    let (rootKey, isSingleFile) = findProjectTargetForFile(canonFile)
+    let targetPath: Text = if !isSingleFile && rootKey.len() > 0 { rootKey.view() } else { canonFile }
+    let modPath = deriveFastModulePath(rootKey.view(), isSingleFile, canonFile)
+    let parsed = parseSource(0, docText)
+    let arena = parsed.arena
+    for ii in 0..parsed.file.items.len() {
+        let item = arena.item(parsed.file.items.at(ii))
+        match item.declaration {
+            .Example(ex) => {
+                let line0: U64 = if ex.span.begin.line > 0 { (ex.span.begin.line - 1) as U64 } else { 0 }
+                out.push(LspCodeLensInfo {
+                    line0: line0,
+                    endChar0: ex.name.name.len() as U64,
+                    title: String.from("Run example"),
+                    command: String.from("zeno.runExample"),
+                    arg1: String.from(targetPath),
+                    arg2: String.from(ex.name.name.view()),
+                })
+            }
+            .Function(fnDecl) => {
+                if fnDecl.contracts.len() == 0 { continue }
+                let line0: U64 = if fnDecl.span.begin.line > 0 { (fnDecl.span.begin.line - 1) as U64 } else { 0 }
+                var qName = String.from(modPath.view())
+                if qName.len() > 0 { qName.pushChar('.') }
+                qName.push(fnDecl.signature.name.name.view())
+                out.push(LspCodeLensInfo {
+                    line0: line0,
+                    endChar0: 1,
+                    title: String.from("Verify contracts"),
+                    command: String.from("zeno.verifyFunction"),
+                    arg1: String.from(targetPath),
+                    arg2: move qName,
+                })
+            }
+            .Impl(imp) => {
+                let typeLeaf = extractImplTargetLeaf(arena, imp.targetType)
+                for mi in 0..imp.members.len() {
+                    match imp.members.at(mi).kind {
+                        .Function(fnDecl) => {
+                            if fnDecl.contracts.len() == 0 { continue }
+                            let line0: U64 = if fnDecl.span.begin.line > 0 { (fnDecl.span.begin.line - 1) as U64 } else { 0 }
+                            var qName = String.from(modPath.view())
+                            if qName.len() > 0 { qName.pushChar('.') }
+                            if typeLeaf.len() > 0 {
+                                qName.push(typeLeaf.view())
+                                qName.pushChar('.')
+                            }
+                            qName.push(fnDecl.signature.name.name.view())
+                            out.push(LspCodeLensInfo {
+                                line0: line0,
+                                endChar0: 1,
+                                title: String.from("Verify contracts"),
+                                command: String.from("zeno.verifyFunction"),
+                                arg1: String.from(targetPath),
+                                arg2: move qName,
+                            })
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
     return move out
