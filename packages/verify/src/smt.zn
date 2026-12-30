@@ -16,7 +16,11 @@ use std.fs.{createDirAll, readToString, removeFile, writeAtomic}
 use std.process.{Child, Command}
 use std.temp.TempDir
 use std.thread.{Thread, ThreadHandle}
-use compiler.verify.smtProofCheck.verifyZ3ProofCertificate
+use verify.smtPool.{
+    checkSmtWorkerRotation, configureIsolatedSolverCommand, defaultSmtWorkerLimits,
+    effectivePoolWorkerCount, reapSolverProcessTree,
+}
+use verify.smtProofCheck.verifyZ3ProofCertificate
 use compiler.verify.vcCache.{probeSmtObligationCache, storeSmtObligationCache}
 use compiler.verify.vcIr.{
     CompileAction, Obligation, ProofStatus, VcArena, VcCmpOp, VcCollectionKind, VcIntWidth,
@@ -1160,7 +1164,7 @@ struct PersistentSmtSession {
 
 fun spawnPersistentSmtSession(binary: Text, kind: SmtSolverChoice, timeoutMs: U64, produceProofs: Bool) -> Option<PersistentSmtSession> {
     var cmd = Command.new(binary)
-    cmd.newProcessGroup()
+    configureIsolatedSolverCommand(mut cmd)
     if kind == .Z3 {
         cmd.arg("-in")
         cmd.arg("-smt2")
@@ -1196,8 +1200,7 @@ fun spawnPersistentSmtSession(binary: Text, kind: SmtSolverChoice, timeoutMs: U6
     match sess.child.writeStdinAll(preamble.asBytes()) {
         Ok(_) => return Some(move sess)
         Err(_) => {
-            let _ = sess.child.kill(9)
-            let _ = sess.child.wait()
+            reapSolverProcessTree(mut sess.child)
             return None
         }
     }
@@ -1245,8 +1248,7 @@ fun closePersistentSmtSession(mut sess: PersistentSmtSession) {
         let _ = sess.child.closeStdin()
         let _ = sess.child.wait()
     } else {
-        let _ = sess.child.killGroup()
-        let _ = sess.child.wait()
+        reapSolverProcessTree(mut sess.child)
     }
     sess.alive = false
 }
@@ -1530,6 +1532,8 @@ fun runSmtWorkerShard(
     items: Vec<SmtWorkItem>,
 ) -> Vec<SmtWorkResult> {
     var results = Vec::<SmtWorkResult>.withCapacity(items.len())
+    let limits = defaultSmtWorkerLimits()
+    var queriesOnSession: USize = 0
     var sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs, verifyProofs)
     for i in 0..items.len() {
         let item = items.at(i)
@@ -1538,11 +1542,18 @@ fun runSmtWorkerShard(
             Some(s) => {
                 var sess = move s
                 solvedOpt = solveItemInPersistentSession(mut sess, item, emitCounterexamples)
-                if sess.alive {
+                queriesOnSession += 1
+                let health = checkSmtWorkerRotation(queriesOnSession, limits)
+                if sess.alive && !health.shouldRotate {
                     sessOpt = Some(move sess)
                 } else {
                     closePersistentSmtSession(mut sess)
-                    sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs, verifyProofs)
+                    queriesOnSession = 0
+                    if i + 1 < items.len() {
+                        sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs, verifyProofs)
+                    } else {
+                        sessOpt = None
+                    }
                 }
             }
             None => {
@@ -1673,15 +1684,7 @@ pub fun refineUnknownObligationsWithSmtOptions(
         return
     }
 
-    let workerCount: USize = if jobs <= 1 || workItems.len() < 4 {
-        1
-    } else if jobs > workItems.len() {
-        workItems.len()
-    } else if jobs > 8 {
-        8
-    } else {
-        jobs
-    }
+    let workerCount = effectivePoolWorkerCount(jobs, workItems.len(), defaultSmtWorkerLimits())
 
     var allResults = Vec::<SmtWorkResult>.withCapacity(workItems.len())
     if workerCount == 1 {

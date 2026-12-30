@@ -1,0 +1,609 @@
+//! M3 Out-of-Line `proofs/` Proof Directory Loader & `proof impl` Attachment Engine.
+//!
+//! Enforces `FORMAL_VERIFICATION_ARCHITECTURE.md §2.2`:
+//! - Normal compilation (`zeno check` / `zeno build` / `zeno test`) NEVER reads, parses,
+//!   or resolves `<packageRoot>/proofs/` — 0% impact on normal build speed!
+//! - Only `zeno verify` discovers `<packageRoot>/proofs/**/*.zn` deterministically, parses
+//!   them, validates every declaration is proof-only (`spec`/`lemma`/`proof impl`), resolves
+//!   `proof impl Type` attachment strictly inside the current package (rejecting missing or
+//!   ambiguous targets), grants same-package private spec read visibility, registers `spec fun`
+//!   definitions into `HirMethodTable`, and verifies all out-of-line lemmas!
+
+use std.fs.{FileKind, exists, readDir, readToString}
+use compiler.ast.{
+    Annotation, AstArena, FunctionDecl, GenericParameter, TypeInvariant, noNode, noType,
+}
+use compiler.diag.{FileId, Position, Span}
+use compiler.hir.{HirDeclId, HirDeclKind, HirModule, ResolvedPackage, noHirDecl}
+use compiler.parse.{ParseResult, parseSource}
+use compiler.verify.mirVcGen.{
+    VerifyCacheConfig, cloneTypeInvariants, extractNamedTypeLeaf, verifySingleFunction,
+}
+use compiler.verify.vcHirTable.extractSpecFnBodyText
+use compiler.verify.vcIr.{
+    CompileAction, Obligation, ObligationKind, ProofStatus, VcIntWidth, VerificationReport,
+    computeObligationBaseHash, finalizeObligationHash, noVcProp,
+}
+use compiler.verify.vcState.{
+    HirMethodTable, SpecFnSummary, vcWidthForAstType,
+}
+
+fun pushProofRefutedObligation(
+    mut report: VerificationReport,
+    fnDefId: Text,
+    fnName: Text,
+    rule: Text,
+    goalText: Text,
+    hint: Text,
+    span: Span,
+) {
+    let emptyAssumps = Vec::<U32>.withCapacity(0)
+    let goalProp = report.arena.addBoolProp(false)
+    let baseHash = computeObligationBaseHash(
+        report.arena,
+        fnDefId,
+        ObligationKind.StaticAssert,
+        report.targetTriple.view(),
+        report.ptrBits,
+        emptyAssumps,
+        goalProp,
+    )
+    let trustDeps = Vec::<String>.withCapacity(0)
+    let unresolvedDeps = Vec::<String>.withCapacity(0)
+    let finalHash = finalizeObligationHash(baseHash.view(), trustDeps, unresolvedDeps)
+    let nextId = U32.truncate(report.obligations.len() as U64)
+    report.obligations.push(Obligation {
+        id: nextId,
+        fnDefId: String.from(fnDefId),
+        fnName: String.from(fnName),
+        kind: .StaticAssert,
+        status: .Refuted,
+        action: .Rejected,
+        span: span,
+        pathSummary: String.empty(),
+        goalText: String.from(goalText),
+        rule: String.from(rule),
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        hint: String.from(hint),
+        suggestedClause: String.empty(),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+        assumptions: move emptyAssumps,
+        goal: goalProp,
+        baseContentHash: move baseHash,
+        contentHash: move finalHash,
+        trustDeps: move trustDeps,
+        unresolvedDeps: move unresolvedDeps,
+        activeAssumptions: Vec::<String>.withCapacity(0),
+        proofVerified: false,
+        zpf1Certified: false,
+        zpf1Hash: String.empty(),
+    })
+}
+
+fun sortStringsLex(mut items: Vec<String>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).view() < items.at(j - 1).view() {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun collectProofFilesRecursive(dirPath: Text, depth: USize, mut out: Vec<String>) {
+    if depth > 16 || !exists(dirPath) { return }
+    let entries = match readDir(dirPath) {
+        Ok(list) => move list
+        Err(_) => return
+    }
+    var subDirs = Vec::<String>.withCapacity(4)
+    var files = Vec::<String>.withCapacity(8)
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        if e.kind == FileKind.Directory {
+            subDirs.push(String.from(e.path.asText()))
+        } else if e.kind == FileKind.File && e.name.view().endsWith(".zn") {
+            files.push(String.from(e.path.asText()))
+        }
+    }
+    sortStringsLex(mut files)
+    sortStringsLex(mut subDirs)
+    for fi in 0..files.len() {
+        out.push(String.from(files.at(fi).view()))
+    }
+    for di in 0..subDirs.len() {
+        collectProofFilesRecursive(subDirs.at(di).view(), depth + 1, mut out)
+    }
+}
+
+fun proofModuleStem(proofsRoot: Text, filePath: Text) -> String {
+    var rel = filePath
+    if rel.startsWith(proofsRoot) {
+        rel = rel.dropFirst(proofsRoot.len())
+        if rel.startsWith("/") { rel = rel.dropFirst(1) }
+    }
+    if rel.endsWith(".zn") {
+        rel = rel.slice(0, rel.len() - 3)
+    }
+    var out = String.withCapacity(rel.len())
+    for i in 0..rel.len() {
+        let b = rel.byteAt(i)
+        if b == b'/' || b == b'\\' {
+            out.pushChar('.')
+        } else {
+            match Char.fromU32(b as U32) {
+                Some(ch) => out.pushChar(ch)
+                None => out.pushChar('_')
+            }
+        }
+    }
+    return move out
+}
+
+struct ProofTargetMatch {
+    foundCount: USize
+    declId: HirDeclId
+    invariants: Vec<TypeInvariant>
+    fieldWidths: Vec<(String, VcIntWidth)>
+    fieldArrayLens: Vec<(String, I64)>
+}
+
+fun resolveProofImplTarget(
+    package: ResolvedPackage,
+    hir: HirModule,
+    targetLeaf: Text,
+) -> ProofTargetMatch {
+    var foundCount: USize = 0
+    var matchedDecl = noHirDecl
+    var matchedInvs = Vec::<TypeInvariant>.withCapacity(0)
+    var matchedFieldWidths = Vec::<(String, VcIntWidth)>.withCapacity(0)
+    var matchedFieldArrLens = Vec::<(String, I64)>.withCapacity(0)
+    if targetLeaf.len() == 0 {
+        return ProofTargetMatch {
+            foundCount: 0,
+            declId: noHirDecl,
+            invariants: move matchedInvs,
+            fieldWidths: move matchedFieldWidths,
+            fieldArrayLens: move matchedFieldArrLens,
+        }
+    }
+    for mi in 0..package.modules.len() {
+        let m = package.modules.at(mi)
+        if m.packageName.view() != package.rootPackage.view() { continue }
+        for ii in 0..m.ast.items.len() {
+            let item = m.arena.item(m.ast.items.at(ii))
+            match item.declaration {
+                .Record(rec) => {
+                    if rec.name.name.view() == targetLeaf {
+                        foundCount += 1
+                        if foundCount == 1 {
+                            matchedInvs = cloneTypeInvariants(rec.invariants)
+                            for fi in 0..rec.fields.len() {
+                                let fld = rec.fields.at(fi)
+                                matchedFieldWidths.push((
+                                    String.from(fld.name.name.view()),
+                                    vcWidthForAstType(m.arena, fld.typeId),
+                                ))
+                            }
+                            for di in 0..hir.decls.len() {
+                                let d = hir.decls.at(di)
+                                if d.kind == HirDeclKind.Struct && d.moduleId == mi &&
+                                    d.name.view() == targetLeaf {
+                                    matchedDecl = U32.truncate(di as U64)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                .Enum(en) => {
+                    if en.name.name.view() == targetLeaf {
+                        foundCount += 1
+                        if foundCount == 1 {
+                            matchedInvs = cloneTypeInvariants(en.invariants)
+                            for di in 0..hir.decls.len() {
+                                let d = hir.decls.at(di)
+                                if d.kind == HirDeclKind.Enum && d.moduleId == mi &&
+                                    d.name.view() == targetLeaf {
+                                    matchedDecl = U32.truncate(di as U64)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return ProofTargetMatch {
+        foundCount: foundCount,
+        declId: matchedDecl,
+        invariants: move matchedInvs,
+        fieldWidths: move matchedFieldWidths,
+        fieldArrayLens: move matchedFieldArrLens,
+    }
+}
+
+fun hasOpaqueAnnotation(anns: Vec<Annotation>) -> Bool {
+    for i in 0..anns.len() {
+        if anns.at(i).name.name.view() == "Opaque" { return true }
+    }
+    return false
+}
+
+fun registerSpecFnSummaryFromProof(
+    ast: AstArena,
+    fnDecl: FunctionDecl,
+    anns: Vec<Annotation>,
+    ownerTypeName: Text,
+    mut hirTable: HirMethodTable,
+) {
+    let bodyTxt = extractSpecFnBodyText(ast, fnDecl)
+    if bodyTxt.len() == 0 { return }
+    var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+    for pi in 0..fnDecl.signature.parameters.len() {
+        let p = fnDecl.signature.parameters.at(pi)
+        if p.isSelf {
+            pNames.push(String.from("self"))
+        } else {
+            pNames.push(String.from(p.name.name.view()))
+        }
+    }
+    let fnName = fnDecl.signature.name.name.view()
+    var recCallPat = String.from(fnName)
+    recCallPat.pushChar('(')
+    let isRec = bodyTxt.view().contains(recCallPat.view())
+    hirTable.specFns.push(SpecFnSummary {
+        name: String.from(fnName),
+        ownerTypeName: String.from(ownerTypeName),
+        paramNames: move pNames,
+        bodyText: move bodyTxt,
+        isRecursive: isRec,
+        isOpaque: hasOpaqueAnnotation(anns),
+    })
+}
+
+/// Discovers, validates, and verifies out-of-line proof files in `<packageRoot>/proofs/**/*.zn`.
+/// Returns the number of proof files loaded (0 if `proofs/` does not exist).
+pub fun loadAndVerifyOutOfLineProofs(
+    packageRoot: Text,
+    mut package: ResolvedPackage,
+    hir: HirModule,
+    mut hirTable: HirMethodTable,
+    cacheCfg: VerifyCacheConfig,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) -> USize {
+    if packageRoot.len() == 0 { return 0 }
+    var proofsRoot = String.from(packageRoot)
+    if !proofsRoot.view().endsWith("/") {
+        proofsRoot.pushChar('/')
+    }
+    proofsRoot.push("proofs")
+    if !exists(proofsRoot.view()) {
+        return 0
+    }
+    var proofPaths = Vec::<String>.withCapacity(8)
+    collectProofFilesRecursive(proofsRoot.view(), 0, mut proofPaths)
+    if proofPaths.len() == 0 {
+        return 0
+    }
+
+    var parsedFiles = Vec::<(String, FileId, String, ParseResult)>.withCapacity(proofPaths.len())
+    for i in 0..proofPaths.len() {
+        let p = proofPaths.at(i).view()
+        let src = match readToString(p) {
+            Ok(s) => move s
+            Err(_) => {
+                let fid = package.files.add(p)
+                let sp = Span {
+                    file: fid,
+                    begin: Position { byte: 0, line: 1, column: 1 },
+                    end: Position { byte: 0, line: 1, column: 1 },
+                }
+                pushProofRefutedObligation(
+                    mut report, p, p, "proofs-dir-io-error",
+                    "cannot read proof file",
+                    "ensure proof file is valid UTF-8 and readable",
+                    sp,
+                )
+                continue
+            }
+        }
+        let fid = package.files.add(p)
+        let pr = parseSource(fid, src.view())
+        if !pr.accepted() {
+            var msg = String.from("syntax error in out-of-line proof file ")
+            msg.push(p)
+            if pr.diagnostics.len() > 0 {
+                msg.push(": ")
+                msg.push(pr.diagnostics.at(0).message.view())
+            }
+            let sp = if pr.diagnostics.len() > 0 {
+                pr.diagnostics.at(0).primarySpan
+            } else {
+                Span {
+                    file: fid,
+                    begin: Position { byte: 0, line: 1, column: 1 },
+                    end: Position { byte: 0, line: 1, column: 1 },
+                }
+            }
+            pushProofRefutedObligation(
+                mut report, p, p, "proofs-dir-parse-error",
+                msg.view(),
+                "fix syntax error in proofs/ file",
+                sp,
+            )
+            continue
+        }
+        parsedFiles.push((String.from(p), fid, move src, move pr))
+    }
+
+    // Pass 1: Register all out-of-line `spec fun` summaries into `hirTable` first so lemmas
+    // across `proofs/*.zn` can reference them deterministically.
+    for fi in 0..parsedFiles.len() {
+        let entry = parsedFiles.at(fi)
+        let arena = entry.3.arena
+        for ii in 0..entry.3.file.items.len() {
+            let item = arena.item(entry.3.file.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    if fnDecl.isSpec {
+                        registerSpecFnSummaryFromProof(arena, fnDecl, item.annotations, "", mut hirTable)
+                    }
+                }
+                .Impl(imp) => {
+                    if imp.isProof {
+                        let targetName = extractNamedTypeLeaf(arena, imp.targetType)
+                        for mi in 0..imp.members.len() {
+                            let mem = imp.members.at(mi)
+                            match mem.kind {
+                                .Function(fnDecl) => {
+                                    if fnDecl.isSpec {
+                                        registerSpecFnSummaryFromProof(
+                                            arena, fnDecl, mem.annotations, targetName.view(), mut hirTable,
+                                        )
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 2: Validate every item in `proofs/` and verify all `lemma fun` / `spec fun` / `proof impl`.
+    for fi in 0..parsedFiles.len() {
+        let entry = parsedFiles.at(fi)
+        let filePath = entry.0.view()
+        let srcText = entry.2.view()
+        let arena = entry.3.arena
+        let stem = proofModuleStem(proofsRoot.view(), filePath)
+        var modPrefix = String.from(package.rootPackage.view())
+        modPrefix.push(".proofs.")
+        modPrefix.push(stem.view())
+
+        for ii in 0..entry.3.file.items.len() {
+            let item = arena.item(entry.3.file.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    var qName = String.from(modPrefix.view())
+                    qName.pushChar('.')
+                    qName.push(fnDecl.signature.name.name.view())
+                    if !fnDecl.isSpec && !fnDecl.isLemma {
+                        pushProofRefutedObligation(
+                            mut report, qName.view(), qName.view(),
+                            "proofs-dir-executable-item-forbidden",
+                            "executable `fun` is forbidden inside `proofs/`",
+                            "declare out-of-line proof items with `spec fun` or `lemma fun`",
+                            fnDecl.span,
+                        )
+                        continue
+                    }
+                    if filterPattern.len() > 0 && !qName.view().contains(filterPattern) {
+                        continue
+                    }
+                    verifySingleFunction(
+                        arena, hir, hirTable, srcText, cacheCfg, fnDecl, item.annotations,
+                        Vec::<GenericParameter>.withCapacity(0), qName.view(), qName.view(),
+                        "", noHirDecl, false,
+                        Vec::<TypeInvariant>.withCapacity(0),
+                        Vec::<(String, VcIntWidth)>.withCapacity(0),
+                        Vec::<(String, I64)>.withCapacity(0),
+                        Vec::<String>.withCapacity(0),
+                        Vec::<(String, I64, VcIntWidth)>.withCapacity(0),
+                        mut report,
+                    )
+                }
+                .Impl(imp) => {
+                    let targetName = extractNamedTypeLeaf(arena, imp.targetType)
+                    var implId = String.from(modPrefix.view())
+                    implId.push(".proof_impl.")
+                    implId.push(targetName.view())
+                    if !imp.isProof {
+                        pushProofRefutedObligation(
+                            mut report, implId.view(), implId.view(),
+                            "proofs-dir-executable-item-forbidden",
+                            "non-proof `impl` is forbidden inside `proofs/`",
+                            "use `proof impl Type {{ ... }}` inside `proofs/`",
+                            imp.span,
+                        )
+                        continue
+                    }
+                    let targetMatch = resolveProofImplTarget(package, hir, targetName.view())
+                    if targetMatch.foundCount == 0 {
+                        var msg = String.from("proof impl target '")
+                        msg.push(targetName.view())
+                        msg.push("' not found in current package")
+                        pushProofRefutedObligation(
+                            mut report, implId.view(), implId.view(),
+                            "proof-impl-missing-target",
+                            msg.view(),
+                            "ensure `proof impl` targets a struct or enum declared in this package",
+                            imp.span,
+                        )
+                        continue
+                    }
+                    if targetMatch.foundCount > 1 {
+                        var msg = String.from("proof impl target '")
+                        msg.push(targetName.view())
+                        msg.push("' is ambiguous across multiple declarations in current package")
+                        pushProofRefutedObligation(
+                            mut report, implId.view(), implId.view(),
+                            "proof-impl-ambiguous-target",
+                            msg.view(),
+                            "disambiguate target type name in current package",
+                            imp.span,
+                        )
+                        continue
+                    }
+                    for mi in 0..imp.members.len() {
+                        let mem = imp.members.at(mi)
+                        match mem.kind {
+                            .Function(fnDecl) => {
+                                var qName = String.from(modPrefix.view())
+                                qName.pushChar('.')
+                                qName.push(targetName.view())
+                                qName.pushChar('.')
+                                qName.push(fnDecl.signature.name.name.view())
+                                if !fnDecl.isSpec && !fnDecl.isLemma {
+                                    pushProofRefutedObligation(
+                                        mut report, qName.view(), qName.view(),
+                                        "proof-impl-executable-member-forbidden",
+                                        "executable method is forbidden inside `proof impl`",
+                                        "only `spec fun` and `lemma fun` are allowed in `proof impl`",
+                                        fnDecl.span,
+                                    )
+                                    continue
+                                }
+                                if filterPattern.len() > 0 && !qName.view().contains(filterPattern) {
+                                    continue
+                                }
+                                var fwCopy = Vec::<(String, VcIntWidth)>.withCapacity(targetMatch.fieldWidths.len())
+                                for k in 0..targetMatch.fieldWidths.len() {
+                                    fwCopy.push((String.from(targetMatch.fieldWidths.at(k).0.view()), targetMatch.fieldWidths.at(k).1))
+                                }
+                                var faCopy = Vec::<(String, I64)>.withCapacity(targetMatch.fieldArrayLens.len())
+                                for k in 0..targetMatch.fieldArrayLens.len() {
+                                    faCopy.push((String.from(targetMatch.fieldArrayLens.at(k).0.view()), targetMatch.fieldArrayLens.at(k).1))
+                                }
+                                verifySingleFunction(
+                                    arena, hir, hirTable, srcText, cacheCfg, fnDecl, mem.annotations,
+                                    imp.generics, qName.view(), qName.view(),
+                                    targetName.view(), targetMatch.declId, false,
+                                    Vec::<TypeInvariant>.withCapacity(0),
+                                    move fwCopy, move faCopy,
+                                    Vec::<String>.withCapacity(0),
+                                    Vec::<(String, I64, VcIntWidth)>.withCapacity(0),
+                                    mut report,
+                                )
+                            }
+                            .Constant(cDecl) => {
+                                if !cDecl.isSpec {
+                                    pushProofRefutedObligation(
+                                        mut report, implId.view(), implId.view(),
+                                        "proof-impl-executable-member-forbidden",
+                                        "non-spec `const` is forbidden inside `proof impl`",
+                                        "mark proof constants with `spec const`",
+                                        cDecl.span,
+                                    )
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Record(rec) => {
+                    if !rec.isSpec {
+                        pushProofRefutedObligation(
+                            mut report, modPrefix.view(), rec.name.name.view(),
+                            "proofs-dir-executable-item-forbidden",
+                            "runtime `struct` is forbidden inside `proofs/`",
+                            "declare proof-only structs with `spec struct`",
+                            rec.span,
+                        )
+                    }
+                }
+                .Enum(en) => {
+                    if !en.isSpec {
+                        pushProofRefutedObligation(
+                            mut report, modPrefix.view(), en.name.name.view(),
+                            "proofs-dir-executable-item-forbidden",
+                            "runtime `enum` is forbidden inside `proofs/`",
+                            "declare proof-only enums with `spec enum`",
+                            en.span,
+                        )
+                    }
+                }
+                .Constant(cDecl) => {
+                    if !cDecl.isSpec {
+                        pushProofRefutedObligation(
+                            mut report, modPrefix.view(), cDecl.name.name.view(),
+                            "proofs-dir-executable-item-forbidden",
+                            "runtime `const` is forbidden inside `proofs/`",
+                            "declare proof-only constants with `spec const`",
+                            cDecl.span,
+                        )
+                    }
+                }
+                .TypeAlias(ta) => {
+                    if !ta.isSpec {
+                        pushProofRefutedObligation(
+                            mut report, modPrefix.view(), ta.name.name.view(),
+                            "proofs-dir-executable-item-forbidden",
+                            "runtime `type` alias is forbidden inside `proofs/`",
+                            "declare proof-only type aliases with `spec type`",
+                            ta.span,
+                        )
+                    }
+                }
+                .Static(st) => {
+                    pushProofRefutedObligation(
+                        mut report, modPrefix.view(), st.name.name.view(),
+                        "proofs-dir-executable-item-forbidden",
+                        "`static` is forbidden inside `proofs/`",
+                        "remove runtime `static` from `proofs/`",
+                        st.span,
+                    )
+                }
+                .Foreign(ext) => {
+                    pushProofRefutedObligation(
+                        mut report, modPrefix.view(), ext.signature.name.name.view(),
+                        "proofs-dir-executable-item-forbidden",
+                        "`extern` is forbidden inside `proofs/`",
+                        "remove `extern` from `proofs/`",
+                        ext.span,
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    return parsedFiles.len()
+}
+
+example m3ProofImplParserAndStemCheck {
+    let src = "proof impl Counter {{\n    spec fun doubled(self) -> I64 {{\n        return self.value + self.value\n    }}\n    lemma fun nonNeg(x: U64)\n        ensures x >= 0\n    {{\n    }}\n}}\n"
+    let parsed = parseSource(0, src)
+    expect parsed.accepted()
+    expect parsed.file.items.len() == 1
+    let item = parsed.arena.item(parsed.file.items.at(0))
+    match item.declaration {
+        .Impl(imp) => {
+            expect imp.isProof
+            expect !imp.isTrust
+            expect imp.members.len() == 2
+        }
+        _ => { expect false }
+    }
+    let stem = proofModuleStem("/pkg/proofs", "/pkg/proofs/sub/ring.zn")
+    expect stem.view() == "sub.ring"
+}

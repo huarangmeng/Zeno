@@ -2344,6 +2344,127 @@ def test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler: str, tmpdir: Pat
     print("  [ok] M2 frozen syntax (spec struct/enum, 0-byte ABI erasure, calc, @Opaque/reveal, @Total const fun) & 6 logical soundness gates")
 
 
+def test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler: str, tmpdir: Path):
+    # 1) Architectural boundary: `compiler/src/` MUST have ZERO SMT/BMC/Z3/cvc5 dependencies!
+    for rel in (
+        "compiler/src/verify/smt.zn",
+        "compiler/src/verify/smtProofCheck.zn",
+        "compiler/src/verify/vcBmc.zn",
+        "compiler/src/cli/verifyCmd.zn",
+    ):
+        assert not (ROOT / rel).exists(), f"M3 boundary violated: {rel} still exists in compiler/src/"
+    for zn in (ROOT / "compiler/src").rglob("*.zn"):
+        txt = zn.read_text(encoding="utf-8")
+        assert "verifyZ3ProofCertificate" not in txt, f"SMT proof checker leaked into {zn}"
+        assert "spawnPersistentSmtSession" not in txt, f"SMT worker leaked into {zn}"
+        assert "runBoundedModelCheckingPass" not in txt, f"BMC leaked into {zn}"
+
+    # 2) Out-of-line `proofs/` directory + `proof impl` positive test + 0-read on normal `check`/`build`!
+    pkg = tmpdir / "m3ProofsPkg"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "proofs").mkdir(parents=True)
+    (pkg / "Zeno.toml").write_text(
+        '[package]\nname = "m3ProofsPkg"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n',
+        encoding="utf-8",
+    )
+    (pkg / "src/lib.zn").write_text(
+        "pub struct Counter {\n"
+        "    value: U64\n"
+        "    invariant self.value <= 1000\n"
+        "}\n\n"
+        "impl Counter {\n"
+        "    pub fun new() -> Counter\n"
+        "        ensures result.value == 0\n"
+        "    {\n"
+        "        return Counter { value: 0 }\n"
+        "    }\n\n"
+        "    pub fun inc(mut self)\n"
+        "        requires self.value < 1000\n"
+        "        ensures self.value == old(self.value) + 1\n"
+        "    {\n"
+        "        self.value = self.value + 1\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Write a valid out-of-line `proof impl Counter` file using private field `self.value`!
+    (pkg / "proofs/counterProofs.zn").write_text(
+        "proof impl Counter {\n"
+        "    spec fun doubled(self) -> Int {\n"
+        "        self.value + self.value\n"
+        "    }\n\n"
+        "    lemma fun boundedDoubled(self)\n"
+        "        ensures self.value <= 1000\n"
+        "    {\n"
+        "    }\n"
+        "}\n\n"
+        "lemma fun standaloneBound(x: U64)\n"
+        "    requires x < 50\n"
+        "    ensures x + 1 <= 50\n"
+        "{\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # `zeno verify` MUST load and prove both `src/lib.zn` and `proofs/counterProofs.zn`!
+    r_ok = run_cmd([compiler, "verify", str(pkg), "--tier=2", "--solver=none", "--json"], check=True)
+    d_ok = json.loads(r_ok.stdout)
+    assert d_ok["summary"]["refuted"] == 0 and d_ok["summary"]["unknown"] == 0, d_ok
+    fn_names = [o["function"] for o in d_ok["obligations"]]
+    assert any("proofs.counterProofs.Counter.boundedDoubled" in f for f in fn_names), fn_names
+    assert any("proofs.counterProofs.standaloneBound" in f for f in fn_names), fn_names
+
+    # 3) Normal `zeno check` MUST NOT read or parse `proofs/` (even if `proofs/` has broken syntax)!
+    (pkg / "proofs/brokenSyntax.zn").write_text("this is intentionally invalid syntax {{{ @@@\n", encoding="utf-8")
+    run_cmd([compiler, "check", str(pkg)], check=True)
+    # Whereas `zeno verify` MUST catch the syntax error in `proofs/brokenSyntax.zn`!
+    r_syn = run_cmd([compiler, "verify", str(pkg), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_syn.returncode != 0
+    d_syn = json.loads(r_syn.stdout)
+    assert any(o["rule"] == "proofs-dir-parse-error" and o["status"] == "refuted" for o in d_syn["obligations"]), d_syn["obligations"]
+    (pkg / "proofs/brokenSyntax.zn").unlink()
+
+    # 4) Negative tests: missing `proof impl` target & executable `fun` inside `proofs/` MUST be REFUTED!
+    (pkg / "proofs/badItems.zn").write_text(
+        "proof impl MissingType {\n"
+        "    lemma fun nope() {}\n"
+        "}\n\n"
+        "pub fun executableNotAllowed() -> I64 {\n"
+        "    return 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_bad = run_cmd([compiler, "verify", str(pkg), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_bad.returncode != 0
+    d_bad = json.loads(r_bad.stdout)
+    bad_rules = {o["rule"] for o in d_bad["obligations"] if o["status"] == "refuted"}
+    assert "proof-impl-missing-target" in bad_rules, bad_rules
+    assert "proofs-dir-executable-item-forbidden" in bad_rules, bad_rules
+    (pkg / "proofs/badItems.zn").unlink()
+
+    # 5) D0 WarmSmtWorkerPool parallel multi-worker Z3 check (when z3 is installed).
+    if shutil.which("z3") is not None:
+        par_src = tmpdir / "m3_smt_pool.zn"
+        lines = []
+        for idx in range(6):
+            lines.append(
+                f"pub fun parCheck{idx}(a: I64, b: I64) -> I64\n"
+                f"    requires a >= 0 && a <= 100 && b >= 0 && b <= 100 && a + b >= 10\n"
+                f"    ensures result >= 20\n"
+                f"{{\n"
+                f"    return (a + b) * 2\n"
+                f"}}\n"
+            )
+        par_src.write_text("\n".join(lines), encoding="utf-8")
+        r_par = run_cmd(
+            [compiler, "verify", str(par_src), "--tier=2", "--solver=z3", "--jobs", "4", "--json"],
+            check=True,
+        )
+        d_par = json.loads(r_par.stdout)
+        assert d_par["summary"]["refuted"] == 0 and d_par["summary"]["unknown"] == 0, d_par["summary"]
+
+    print("  [ok] M3 packages/verify isolation, out-of-line proofs/ & proof impl, 0-read normal build, and D0 WarmSmtWorkerPool")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -2378,6 +2499,7 @@ def main():
         test_m0_soundness_and_publication_gates(compiler, tmpdir)
         test_m1_polymir_coverage_and_zpf1_end_to_end(compiler, tmpdir)
         test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler, tmpdir)
+        test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")

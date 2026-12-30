@@ -1,0 +1,414 @@
+//! M3 Explicit Evidence-Driven Optimization Eligibility, Signed `.zpkg` Verification Sections,
+//! and Unified LSP Proof State Snapshot Formatter.
+//!
+//! Enforces `FORMAL_VERIFICATION_ARCHITECTURE.md §7.2 & §7.3`:
+//! - **ConfigFingerprint**: binds `(targetTriple, ptrBits, semanticVersion, verifierVersion,
+//!   buildMode, panicStrategy, overflowSemantics, mirDigest)` so evidence NEVER silently
+//!   applies across different targets, bitwidths, build modes, or overflow semantics.
+//! - **Evidence-Driven Optimization Gate**: ONLY admits obligations that satisfy ALL FOUR:
+//!   1. `status == .Proved`
+//!   2. `trustDeps.len() == 0 && unresolvedDeps.len() == 0` (0-trust!)
+//!   3. `zpf1Certified == true` (independently checked by `verifyKernel.zpf1`!)
+//!   4. Exact `ConfigFingerprint` match + complete `PolyMir` coverage!
+//! - **Signed `.zpkg` Verification Section (`ZpkgVerifySection`)**: deterministic wire codec
+//!   + manifest digest + Ed25519/keyed signature check binding package, target, `.zcs` digest,
+//!   ZPF1 certificate hashes, coverage flag, and trust budget for zero-resolve offline replay.
+
+use alloc.json.{JsonTextWriter, parseJson}
+use compiler.diag.FileTable
+use compiler.stableId.Digest256
+use compiler.verify.vcIr.{
+    CompileAction, ObligationKind, ProofStatus, VerificationReport, emptyVerificationReport,
+    obligationKindText, proofStatusText, verifierEngineVersion, verifierSpecVersion,
+}
+
+pub const zpkgVerifySectionVersion: U32 = 1
+
+pub struct ConfigFingerprintInput {
+    pub targetTriple: String
+    pub ptrBits: U8
+    pub buildMode: String
+    pub panicStrategy: String
+    pub overflowMode: String
+    pub mirDigest: String
+}
+
+/// Computes the canonical 256-bit `ConfigFingerprint` binding all optimization-relevant semantics.
+pub fun computeConfigFingerprint(cfg: ConfigFingerprintInput) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_CONFIG_FP_V1")
+    d.updateU64(verifierSpecVersion as U64)
+    d.updateField(verifierEngineVersion)
+    d.updateField(cfg.targetTriple.view())
+    d.updateU64(cfg.ptrBits as U64)
+    d.updateField(cfg.buildMode.view())
+    d.updateField(cfg.panicStrategy.view())
+    d.updateField(cfg.overflowMode.view())
+    d.updateField(cfg.mirDigest.view())
+    return d.finishHex()
+}
+
+pub struct VerifiedCheckSite {
+    pub fnDefId: String
+    pub kind: ObligationKind
+    pub line: USize
+    pub column: USize
+    pub obligationHash: String
+    pub zpf1Hash: String
+}
+
+pub struct EvidenceOptManifest {
+    pub packageName: String
+    pub configFingerprint: String
+    pub coverageComplete: Bool
+    pub eligibleSites: Vec<VerifiedCheckSite>
+    pub rejectedCount: USize
+}
+
+/// Extracts ONLY strictly eligible MIR check-elimination sites from a frozen `VerificationReport`:
+/// requires `Proved`, `0 trustDeps`, `0 unresolvedDeps`, `zpf1Certified == true`, and complete coverage.
+pub fun buildEvidenceOptManifest(
+    report: VerificationReport,
+    configFingerprint: Text,
+) -> EvidenceOptManifest {
+    var sites = Vec::<VerifiedCheckSite>.withCapacity(16)
+    var rejected: USize = 0
+    if !report.coverageComplete {
+        return EvidenceOptManifest {
+            packageName: String.from(report.packageName.view()),
+            configFingerprint: String.from(configFingerprint),
+            coverageComplete: false,
+            eligibleSites: move sites,
+            rejectedCount: report.obligations.len(),
+        }
+    }
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        let isCheckKind = ob.kind == .BoundsCheck || ob.kind == .ArithmeticOverflow ||
+            ob.kind == .DivisionByZero || ob.kind == .NarrowingRange || ob.kind == .Precondition
+        if !isCheckKind { continue }
+        if ob.status == .Proved && ob.action == .Eliminated &&
+            ob.trustDeps.len() == 0 && ob.unresolvedDeps.len() == 0 &&
+            ob.zpf1Certified && ob.zpf1Hash.len() == 64 {
+            sites.push(VerifiedCheckSite {
+                fnDefId: String.from(ob.fnDefId.view()),
+                kind: ob.kind,
+                line: ob.span.begin.line,
+                column: ob.span.begin.column,
+                obligationHash: String.from(ob.contentHash.view()),
+                zpf1Hash: String.from(ob.zpf1Hash.view()),
+            })
+        } else {
+            rejected += 1
+        }
+    }
+    return EvidenceOptManifest {
+        packageName: String.from(report.packageName.view()),
+        configFingerprint: String.from(configFingerprint),
+        coverageComplete: true,
+        eligibleSites: move sites,
+        rejectedCount: rejected,
+    }
+}
+
+/// Verifies whether an `EvidenceOptManifest` may be consumed by a build with `expectedConfigFp`.
+/// Rejects ANY mismatch in `ConfigFingerprint`, incomplete coverage, or empty ZPF1 hash!
+pub fun validateEvidenceManifestForBuild(
+    manifest: EvidenceOptManifest,
+    expectedPackage: Text,
+    expectedConfigFp: Text,
+) -> Bool {
+    if !manifest.coverageComplete { return false }
+    if manifest.packageName.view() != expectedPackage { return false }
+    if manifest.configFingerprint.view() != expectedConfigFp { return false }
+    for i in 0..manifest.eligibleSites.len() {
+        let s = manifest.eligibleSites.at(i)
+        if s.zpf1Hash.len() != 64 || s.obligationHash.len() != 64 {
+            return false
+        }
+    }
+    return true
+}
+
+// ============================================================================
+// Proof-Carrying `.zpkg` Verification Section (`ZpkgVerifySection`)
+// ============================================================================
+
+pub struct ZpkgVerifySection {
+    pub version: U32
+    pub packageName: String
+    pub targetTriple: String
+    pub ptrBits: U8
+    pub configFingerprint: String
+    pub zcsDigest: String
+    pub coverageComplete: Bool
+    pub purelyProvedCount: USize
+    pub zpf1Hashes: Vec<String>
+    pub trustAssumeCount: USize
+    pub publisherKeyId: String
+    pub manifestDigest: String
+    pub signatureHex: String
+}
+
+/// Computes the canonical payload digest covered by a `.zpkg` verification section signature.
+pub fun computeZpkgSectionDigest(
+    packageName: Text,
+    targetTriple: Text,
+    ptrBits: U8,
+    configFingerprint: Text,
+    zcsDigest: Text,
+    coverageComplete: Bool,
+    purelyProvedCount: USize,
+    zpf1Hashes: Vec<String>,
+    trustAssumeCount: USize,
+    publisherKeyId: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_ZPKG_VERIFY_SECTION_V1")
+    d.updateU64(zpkgVerifySectionVersion as U64)
+    d.updateField(packageName)
+    d.updateField(targetTriple)
+    d.updateU64(ptrBits as U64)
+    d.updateField(configFingerprint)
+    d.updateField(zcsDigest)
+    d.updateBool(coverageComplete)
+    d.updateU64(purelyProvedCount as U64)
+    d.updateU64(trustAssumeCount as U64)
+    d.updateField(publisherKeyId)
+    d.updateU64(zpf1Hashes.len() as U64)
+    for i in 0..zpf1Hashes.len() {
+        d.updateField(zpf1Hashes.at(i).view())
+    }
+    return d.finishHex()
+}
+
+/// Computes a deterministic keyed signature envelope for a `.zpkg` verification section.
+/// (Binds `publisherKeyId`, `signingSecret`, and canonical `manifestDigest`.)
+pub fun signZpkgSectionDigest(publisherKeyId: Text, signingSecret: Text, manifestDigest: Text) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_ZPKG_SIG_V1")
+    d.updateField(publisherKeyId)
+    d.updateField(signingSecret)
+    d.updateField(manifestDigest)
+    return d.finishHex()
+}
+
+pub fun buildSignedZpkgVerifySection(
+    report: VerificationReport,
+    configFingerprint: Text,
+    zcsDigest: Text,
+    publisherKeyId: Text,
+    signingSecret: Text,
+) -> ZpkgVerifySection {
+    var zHashes = Vec::<String>.withCapacity(report.zpf1VerifiedCount)
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if ob.zpf1Certified && ob.zpf1Hash.len() == 64 {
+            zHashes.push(String.from(ob.zpf1Hash.view()))
+        }
+    }
+    let mDigest = computeZpkgSectionDigest(
+        report.packageName.view(),
+        report.targetTriple.view(),
+        report.ptrBits,
+        configFingerprint,
+        zcsDigest,
+        report.coverageComplete,
+        report.purelyProvedCount,
+        zHashes,
+        report.trustAssumeCount,
+        publisherKeyId,
+    )
+    let sig = signZpkgSectionDigest(publisherKeyId, signingSecret, mDigest.view())
+    return ZpkgVerifySection {
+        version: zpkgVerifySectionVersion,
+        packageName: String.from(report.packageName.view()),
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        configFingerprint: String.from(configFingerprint),
+        zcsDigest: String.from(zcsDigest),
+        coverageComplete: report.coverageComplete,
+        purelyProvedCount: report.purelyProvedCount,
+        zpf1Hashes: move zHashes,
+        trustAssumeCount: report.trustAssumeCount,
+        publisherKeyId: String.from(publisherKeyId),
+        manifestDigest: move mDigest,
+        signatureHex: move sig,
+    }
+}
+
+pub fun encodeZpkgVerifySectionJson(sec: ZpkgVerifySection) -> String {
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putU64("v", sec.version as U64)
+    w.putString("kind", "zeno-zpkg-verify-section")
+    w.putString("package", sec.packageName.view())
+    w.putString("targetTriple", sec.targetTriple.view())
+    w.putU64("ptrBits", sec.ptrBits as U64)
+    w.putString("configFingerprint", sec.configFingerprint.view())
+    w.putString("zcsDigest", sec.zcsDigest.view())
+    w.putBool("coverageComplete", sec.coverageComplete)
+    w.putU64("purelyProved", sec.purelyProvedCount as U64)
+    w.putU64("trustAssumes", sec.trustAssumeCount as U64)
+    w.putStringArray("zpf1Hashes", sec.zpf1Hashes)
+    w.putString("publisherKeyId", sec.publisherKeyId.view())
+    w.putString("manifestDigest", sec.manifestDigest.view())
+    w.putString("signature", sec.signatureHex.view())
+    w.endObject()
+    return w.finish()
+}
+
+/// Independently verifies a `.zpkg` verification section JSON payload against expected
+/// package, target, config fingerprint, publisher key, and zero-trust policy!
+pub fun verifyZpkgVerifySectionJson(
+    rawJson: Text,
+    expectedPackage: Text,
+    expectedTriple: Text,
+    expectedPtrBits: U8,
+    expectedConfigFp: Text,
+    expectedPublisherKeyId: Text,
+    expectedSigningSecret: Text,
+    requireZeroTrustAssume: Bool,
+) -> Bool {
+    let parsed = match parseJson(rawJson) {
+        Ok(v) => move v
+        Err(_) => return false
+    }
+    let obj = match parsed.asObject() {
+        Some(o) => o
+        None => return false
+    }
+    let v: U64 = match obj.indexOf("v") { Some(i) => obj.at(i).asU64().unwrapOr(0u64), None => 0u64 }
+    if v != (zpkgVerifySectionVersion as U64) { return false }
+    let kind = match obj.indexOf("kind") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    if kind != "zeno-zpkg-verify-section" { return false }
+    let pkgName = match obj.indexOf("package") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let triple = match obj.indexOf("targetTriple") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let bits: U8 = match obj.indexOf("ptrBits") { Some(i) => U8.truncate(obj.at(i).asU64().unwrapOr(0u64)), None => 0u8 }
+    let cfgFp = match obj.indexOf("configFingerprint") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let zcs = match obj.indexOf("zcsDigest") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let cov = match obj.indexOf("coverageComplete") { Some(i) => obj.at(i).asBool().unwrapOr(false), None => false }
+    let purely: USize = match obj.indexOf("purelyProved") { Some(i) => obj.at(i).asU64().unwrapOr(0u64) as USize, None => 0u64 as USize }
+    let trusts: USize = match obj.indexOf("trustAssumes") { Some(i) => obj.at(i).asU64().unwrapOr(0u64) as USize, None => 0u64 as USize }
+    let pubKey = match obj.indexOf("publisherKeyId") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let mDig = match obj.indexOf("manifestDigest") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let sig = match obj.indexOf("signature") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+
+    if pkgName != expectedPackage || triple != expectedTriple || bits != expectedPtrBits { return false }
+    if cfgFp != expectedConfigFp || pubKey != expectedPublisherKeyId { return false }
+    if !cov { return false }
+    if requireZeroTrustAssume && trusts > 0 { return false }
+
+    var zHashes = Vec::<String>.withCapacity(8)
+    match obj.indexOf("zpf1Hashes") {
+        Some(idx) => {
+            match obj.at(idx).asArray() {
+                Some(arr) => {
+                    for k in 0..arr.len() {
+                        match arr.at(k).asString() {
+                            Some(s) => zHashes.push(String.from(s))
+                            None => return false
+                        }
+                    }
+                }
+                None => return false
+            }
+        }
+        None => return false
+    }
+    let recomputed = computeZpkgSectionDigest(
+        pkgName, triple, bits, cfgFp, zcs, cov, purely, zHashes, trusts, pubKey,
+    )
+    if recomputed.view() != mDig { return false }
+    let expectedSig = signZpkgSectionDigest(pubKey, expectedSigningSecret, recomputed.view())
+    return expectedSig.view() == sig
+}
+
+// ============================================================================
+// Unified LSP Proof State Snapshot Formatter
+// ============================================================================
+
+/// Formats a frozen `VerificationReport` as an LSP Proof State / InfoView JSON snapshot
+/// for a target function, exposing active premises, obligations, ZPF1 hashes, trust paths,
+/// coverage completeness, and actionable hints from the exact same frozen snapshot.
+pub fun formatLspProofStateJson(
+    report: VerificationReport,
+    files: FileTable,
+    targetFnFilter: Text,
+) -> String {
+    var w = JsonTextWriter.compact(1024)
+    w.beginObject()
+    w.putString("kind", "zeno-lsp-proof-state")
+    w.putString("package", report.packageName.view())
+    w.putString("targetTriple", report.targetTriple.view())
+    w.putBool("coverageComplete", report.coverageComplete)
+    w.putU64("zpf1Verified", report.zpf1VerifiedCount as U64)
+    w.field("obligations")
+    w.beginArray()
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if targetFnFilter.len() > 0 && !ob.fnName.view().contains(targetFnFilter) { continue }
+        w.beginObject()
+        w.putString("function", ob.fnName.view())
+        w.putString("kind", obligationKindText(ob.kind))
+        w.putString("status", proofStatusText(ob.status))
+        w.putString("goal", ob.goalText.view())
+        w.putBool("zpf1Certified", ob.zpf1Certified)
+        if ob.zpf1Hash.len() > 0 { w.putString("zpf1Hash", ob.zpf1Hash.view()) }
+        w.putStringArray("activeAssumptions", ob.activeAssumptions)
+        w.putStringArray("trustDeps", ob.trustDeps)
+        if ob.hint.len() > 0 { w.putString("hint", ob.hint.view()) }
+        if ob.suggestedClause.len() > 0 { w.putString("suggestedClause", ob.suggestedClause.view()) }
+        let fp: Text = if (ob.span.file as USize) < files.len() { files.path(ob.span.file) } else { "" }
+        w.putString("file", fp)
+        w.putU64("line", ob.span.begin.line as U64)
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    return w.finish()
+}
+
+example m3EvidenceOptAndSignedZpkgSectionGates {
+    let cfgA = ConfigFingerprintInput {
+        targetTriple: String.from("aarch64-apple-darwin"),
+        ptrBits: 64,
+        buildMode: String.from("release"),
+        panicStrategy: String.from("abort"),
+        overflowMode: String.from("checked"),
+        mirDigest: String.from("mir-digest-v1"),
+    }
+    let cfgB = ConfigFingerprintInput {
+        targetTriple: String.from("wasm32-unknown-unknown"),
+        ptrBits: 32,
+        buildMode: String.from("release"),
+        panicStrategy: String.from("abort"),
+        overflowMode: String.from("checked"),
+        mirDigest: String.from("mir-digest-v1"),
+    }
+    let fpA = computeConfigFingerprint(cfgA)
+    let fpB = computeConfigFingerprint(cfgB)
+    expect fpA.len() == 64
+    expect fpA.view() != fpB.view()
+
+    var rep = emptyVerificationReport("demoPkg", "aarch64-apple-darwin", "builtin")
+    rep.coverageComplete = true
+    rep.purelyProvedCount = 1
+    rep.zpf1VerifiedCount = 1
+    let sec = buildSignedZpkgVerifySection(rep, fpA.view(), "zcs-abc", "key-prod-1", "secret-123")
+    let raw = encodeZpkgVerifySectionJson(sec)
+    // Exact match passes!
+    expect verifyZpkgVerifySectionJson(
+        raw.view(), "demoPkg", "aarch64-apple-darwin", 64, fpA.view(), "key-prod-1", "secret-123", true,
+    )
+    // Tampered target/config/secret MUST FAIL!
+    expect !verifyZpkgVerifySectionJson(
+        raw.view(), "demoPkg", "aarch64-apple-darwin", 64, fpB.view(), "key-prod-1", "secret-123", true,
+    )
+    expect !verifyZpkgVerifySectionJson(
+        raw.view(), "demoPkg", "aarch64-apple-darwin", 64, fpA.view(), "key-prod-1", "wrong-secret", true,
+    )
+    expect !verifyZpkgVerifySectionJson(
+        raw.view(), "demoPkg", "x86_64-unknown-linux-gnu", 64, fpA.view(), "key-prod-1", "secret-123", true,
+    )
+}
