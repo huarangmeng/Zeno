@@ -28,15 +28,20 @@ SPEC_EXAMPLES="${CHG_SPEC_EXAMPLES:-true}"
 
 SEED_BIN="$SEED_DIR/bin/zeno"
 if [[ ! -x "$SEED_BIN" ]]; then
-    SEED_BIN="$SEED_DIR/zeno"
+    echo "error: layout-3 SDK seed missing executable bin/zeno: $SEED_BIN" >&2
+    exit 2
 fi
-SEED_RT_DIR="$SEED_DIR"
+SEED_RT_DIR=""
 for cand_rt in "$SEED_DIR"/targets/*/runtime; do
     if [[ -f "$cand_rt/libzeno-runtime.a" ]]; then
         SEED_RT_DIR="$cand_rt"
         break
     fi
 done
+if [[ -z "$SEED_RT_DIR" ]]; then
+    echo "error: layout-3 SDK seed missing targets/*/runtime/libzeno-runtime.a under $SEED_DIR" >&2
+    exit 2
+fi
 
 if [[ "$BUILD_TOOLCHAIN" == "true" ]]; then
     BOOT_ARGS=(

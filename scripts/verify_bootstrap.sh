@@ -406,7 +406,7 @@ mkdir -p "$OUT_PATH" "$STAGES_PATH"
 if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
         "$HOME/.zeno/bootstrap/zeno" \
-        "$ROOT/out/seed-bootstrap/zeno" \
+        "$ROOT/out/seed-bootstrap/bin/zeno" \
         "$ROOT/out/bootstrap/zeno" \
         "$ROOT/out/release/zeno"; do
         if [[ -x "$candidate" ]]; then
@@ -417,7 +417,7 @@ if [[ -z "$SEED_BIN" ]]; then
 fi
 
 if [[ -z "$SEED_BIN" ]] && fetch_release_seed "$ROOT"; then
-    SEED_BIN="$ROOT/out/seed-bootstrap/zeno"
+    SEED_BIN="$ROOT/out/seed-bootstrap/bin/zeno"
 fi
 
 if [[ -z "$SEED_BIN" ]]; then
@@ -434,7 +434,7 @@ fi
 
 if [[ -z "$SEED_RUNTIME_DIR" ]]; then
     SEED_DIR="$(dirname "$SEED_ABS")"
-    for rt_dir in "$SEED_DIR" "$SEED_DIR/../lib"; do
+    for rt_dir in "$SEED_DIR" "$SEED_DIR/../lib" "$SEED_DIR"/../targets/*/runtime; do
         if [[ -f "$rt_dir/libzeno-runtime.a" ]]; then
             SEED_RUNTIME_DIR="$(cd "$rt_dir" && pwd)"
             break

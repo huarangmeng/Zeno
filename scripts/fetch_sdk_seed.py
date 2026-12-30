@@ -35,7 +35,6 @@ ASSETS = {
     "x86_64-pc-windows-gnu": (
         "zeno-sdk-x86_64-pc-windows-gnu.tar.zst",
         "zeno-sdk-x86_64-pc-windows-gnu.tar.gz",
-        "zeno-x86_64-windows-gnu.tar.gz",  # legacy flat Windows seed fallback
     ),
 }
 
@@ -91,7 +90,7 @@ def _extract_archive(archive: Path, asset_name: str, stage: Path):
 def _verify_sdk_checksums(stage: Path):
     checksums = stage / "CHECKSUMS.sha256"
     if not checksums.is_file():
-        return
+        raise SystemExit("incomplete SDK: missing CHECKSUMS.sha256")
     for raw_line in checksums.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -148,34 +147,23 @@ def fetch(dest, tag, triple):
             raise SystemExit("seed digest mismatch")
         _extract_archive(archive, asset, stage)
         _verify_sdk_checksums(stage)
-        is_full_sdk = (stage / "toolchain.toml").is_file()
-        if is_full_sdk:
-            target = stage / "targets" / triple
-            exe_rel = Path("bin") / ("zeno.exe" if windows else "zeno")
-            for p in [
-                stage / "toolchain.toml",
-                target / "target.toml",
-                stage / exe_rel,
-                target / "runtime" / "libzeno-runtime.a",
-            ]:
-                if not p.is_file():
-                    raise SystemExit(f"incomplete SDK: {p.name}")
-            if not windows:
-                # Zero-cost POSIX symlinks preserve backward compatibility for scripts
-                # referencing `<seed>/zeno` while keeping canonical `bin/zeno` layout.
-                if not (stage / "zeno").exists():
-                    (stage / "zeno").symlink_to("bin/zeno")
-                for name in ("libzeno-runtime.a", "libzeno-runtime.bc"):
-                    rt_file = target / "runtime" / name
-                    if rt_file.is_file() and not (stage / name).exists():
-                        (stage / name).symlink_to(Path("targets") / triple / "runtime" / name)
-            binary = stage / exe_rel
-        else:
-            if not windows:
-                raise SystemExit("incomplete SDK: toolchain.toml")
-            binary = stage / "zeno.exe"
-            if not (stage / "libzeno-runtime.a").is_file():
-                raise SystemExit("incomplete legacy seed")
+        manifest_path = stage / "toolchain.toml"
+        if not manifest_path.is_file():
+            raise SystemExit("incomplete SDK: toolchain.toml")
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        if not re.search(r"^\s*layout\s*=\s*3\s*$", manifest_text, re.MULTILINE):
+            raise SystemExit("unsupported SDK toolchain layout: expected layout = 3")
+        target = stage / "targets" / triple
+        exe_rel = Path("bin") / ("zeno.exe" if windows else "zeno")
+        for p in [
+            manifest_path,
+            target / "target.toml",
+            stage / exe_rel,
+            target / "runtime" / "libzeno-runtime.a",
+        ]:
+            if not p.is_file():
+                raise SystemExit(f"incomplete SDK: {p.name}")
+        binary = stage / exe_rel
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise SystemExit("incomplete seed binary")
         release_lines = f"{actual}\n{asset}\n{info['digest']}\n"

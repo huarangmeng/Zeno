@@ -1,10 +1,10 @@
-# 可发布编译包与目标工具链（SDK Layout 3 / `ZPKC` v2 LZ4 单文件容器）
+# 可发布编译包与目标工具链（SDK Layout 3 / `ZPKC` v1 LZ4 单文件容器）
 
-当前发布格式采用**单文件随机访问压缩容器 `ZPKC` v2**（向后兼容读取 `ZPKC` v1 及目录态 `.zpkg`；按条目自动启用纯 Zeno LZ4 块压缩，配合单次打开 `ZpkgArchiveReader` 复用索引；内部承载拆分格式 v3：`ZPKA` v3 语义接口、`ZPKT` v1 独立 HIR 模板、`ZPKI` v3 语义索引、`ZPKV` v1 便携代码变体与扁平 `objects/*.zobj`），并配合 `layout = 3` 工具链目录（向后兼容读取 `layout = 1 | 2`）。宿主决定 `bin/zeno`、`libexec/zeno-daemon` 与可选内嵌 `libexec/lld` 如何运行；工程选定的目标决定布局、ABI、标准包、可选 C/CRT sysroot 与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录、构建机 `clang` 精确哈希及补丁版编译器二进制哈希无关。
+当前发布格式采用**单文件随机访问压缩容器 `ZPKC` v1**（按条目自动启用纯 Zeno LZ4 块压缩，配合单次打开 `ZpkgArchiveReader` 复用索引；内部承载拆分格式 v3：`ZPKA` v3 语义接口、`ZPKT` v1 独立 HIR 模板、`ZPKI` v3 语义索引、`ZPKV` v1 便携代码变体与扁平 `objects/*.zobj`），工具链目录采用 `layout = 3`。宿主决定 `bin/zeno`、`libexec/zeno-daemon` 与可选内嵌 `libexec/lld` 如何运行；工程选定的目标决定布局、ABI、标准包、可选 C/CRT sysroot 与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录、构建机 `clang` 精确哈希及补丁版编译器二进制哈希无关。
 
 ```text
 zeno-sdk-<triple>/
-├── toolchain.toml                          # layout = 3, host, pkg_abi = "zeno-pkg-abi-1", llvm_major, container_format = "ZPKC-2", components
+├── toolchain.toml                          # layout = 3, host, pkg_abi = "zeno-pkg-abi-1", llvm_major, container_format = "ZPKC-1", components
 ├── CHECKSUMS.sha256                        # 全目录确定性 FIPS SHA-256 校验清单（`zeno toolchain verify` / `shasum -a 256 -c` 校验）
 ├── CHECKSUMS.sig                           # [可选] 纯 Zeno RFC 8032 Ed25519 签名（`ed25519:<pubHex>:<sigHex>`）
 ├── bin/zeno[.exe]                          # 原生统一 CLI（内置 `zeno package` / `zeno toolchain` / `zeno clean`）
@@ -16,14 +16,14 @@ zeno-sdk-<triple>/
 │   ├── target.toml                         # triple, pkg_abi, profiles, variants, packages, content sha256
 │   ├── sysroot/                            # [可选] 跨目标 C/CRT sysroot（`--sysroot <dir>`，`directLink` 自动注入 `--sysroot`）
 │   ├── runtime/libzeno-runtime.{a,bc}
-│   └── packages/{core,runtime,alloc,std}.zpkg  # 单文件 ZPKC v2 LZ4 容器（含 hosted debug/release/debug-g 与 freestanding 变体）
+│   └── packages/{core,runtime,alloc,std}.zpkg  # 单文件 ZPKC v1 LZ4 容器（含 hosted debug/release/debug-g 与 freestanding 变体）
 └── sources/stdlib/{core,runtime,alloc,std}/    # 源码映射供 LSP 跳转与缺包回退重建
 ```
 
-## 单文件 `ZPKC` v2（LZ4）容器与单次打开索引读取器
+## 单文件 `ZPKC` v1（LZ4）容器与单次打开索引读取器
 
 每个 `.zpkg` 是单个 8 字节对齐的随机访问容器（`compiler/src/cache/zpkgContainer.zn` + `compiler/src/cache/lz4.zn`）：
-- 64 字节固定头：`"ZPKC"` 魔数、版本 `2`（兼容读取版本 `1`）、条目数、目录表偏移/长度、以及覆盖全部载荷+目录表的完整 `Hash256` 校验和。
+- 64 字节固定头：`"ZPKC"` 魔数、版本 `1`、条目数、目录表偏移/长度、以及覆盖全部载荷+目录表的完整 `Hash256` 校验和。
 - 按条目自动 LZ4 压缩：条目 ≥ 64B 且压缩可节省 ≥ 16B 时写入 `codec = 1`（LZ4），否则原样存储 `codec = 0`；目录表记录 `offset`、`storedLen`、`rawLen`、`codec` 与解压后明文 `Hash256`。
 - `ZpkgArchiveReader` 单次打开：打开 `.zpkg` 一次即缓存句柄与目录表，一次包加载内的 `.zpv`、全部 `.zobj`、`.zpa`、`.zpt` 共享同一文件句柄与索引（从每包 ~10 次 `open()` 降至 1 次）。
 - 扁平内部路径（零 `artifact/blk/<h2>/` 256 路扇出、零 `.irh`、零 `.zn`、零 `tmp/`）：
@@ -99,7 +99,7 @@ zeno toolchain keygen -o release.key [--force] [--json]
 # 检查已安装工具链元信息、目标变体、sysroot 与项目 zeno-toolchain.toml 锁定
 zeno toolchain info [dir] [--json]
 
-# 校验 CHECKSUMS.sha256、Ed25519 CHECKSUMS.sig（可指定公钥强制校验）、target.toml 与全部 ZPKC v1/v2 容器
+# 校验 CHECKSUMS.sha256、Ed25519 CHECKSUMS.sig（可指定公钥强制校验）、target.toml 与全部 ZPKC v1 容器
 zeno toolchain verify [dir] [--public-key <hex|file>] [--json]
 
 # 校验并安装 SDK（支持本地目录、.tar.gz/.tar.zst/.zip、HTTP(S) URL 或 Release tag）

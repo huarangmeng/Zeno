@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2279,23 +2280,19 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     finally:
         os.chmod(ro_dep, 0o755)
 
-    # 7. Legacy `<app>/build/dev/` is safely cleaned by `cache prune` + `zeno clean` works across domains.
-    legacy_dev_dir = app_dir / "build" / "dev"
-    legacy_dev_dir.mkdir(parents=True, exist_ok=True)
-    (legacy_dev_dir / "myApp").write_bytes(b"stale-dev-binary")
-    prune_res = json.loads(assert_run([local_zeno, "cache", "prune", app_dir, "--scope", "build", "--json"]).stdout)
-    assert not legacy_dev_dir.exists() and prune_res["removed_files"] >= 1, prune_res
+    # 7. Canonical `cache prune` and `zeno clean` operate cleanly across local/deps/global v1 domains.
+    prune_res = json.loads(
+        assert_run([local_zeno, "cache", "prune", app_dir, "--scope", "build", "--max-mb", "0", "--json"]).stdout
+    )
+    assert prune_res["removed_files"] >= 1, prune_res
 
-    legacy_dir = fake_home / ".zeno" / "cache" / "objects-v1"
-    legacy_dir.mkdir(parents=True, exist_ok=True)
-    (legacy_dir / "old.blob").write_bytes(b"legacy-v1-data")
     clean_local = json.loads(assert_run([local_zeno, "clean", app_dir, "--json"]).stdout)
     assert clean_local["status"] == "ok" and not (app_dir / "build").exists(), clean_local
     assert (dep_dir / "build").exists(), "default clean must not remove dep/build"
     clean_deps = json.loads(assert_run([local_zeno, "clean", app_dir, "--deps", "--json"]).stdout)
     assert clean_deps["status"] == "ok" and not (dep_dir / "build").exists(), clean_deps
     clean_global = json.loads(assert_run([local_zeno, "clean", app_dir, "--global", "--json"]).stdout)
-    assert clean_global["status"] == "ok" and not global_cache_v1.exists() and not legacy_dir.exists(), clean_global
+    assert clean_global["status"] == "ok" and not global_cache_v1.exists(), clean_global
 
 
 def upstream_package_continuous_incremental_and_multi_unit(zeno, root):
@@ -2586,9 +2583,10 @@ def sdk_seed_uses_workspace_sources(zeno: Path, root: Path):
     sdk_stdlib = sdk / "sources/stdlib"
     target = sdk / "targets" / triple
     (sdk / "bin").mkdir(parents=True)
-    (sdk / "toolchain.toml").write_text("layout = 1\n")
+    (sdk / "toolchain.toml").write_text("layout = 3\n")
     target.mkdir(parents=True)
     (target / "target.toml").write_text(f'triple = "{triple}"\n')
+    (target / "packages").mkdir(parents=True)
     for name in packages:
         src = ROOT / "lib/zeno" / name
         for base in (workspace_stdlib, sdk_stdlib):
@@ -2598,10 +2596,29 @@ def sdk_seed_uses_workspace_sources(zeno: Path, root: Path):
             for filename in ("Zeno.toml", "Zeno.api", "Zeno.lock"):
                 if (src / filename).is_file():
                     shutil.copy2(src / filename, dst / filename)
+        # Write a valid minimal single-file ZPKC v1 placeholder under targets/<triple>/packages/<name>.zpkg
+        # to prove workspace lib/zeno still takes precedence over an installed layout-3 SDK.
         fake = target / "packages" / (name + ".zpkg")
-        fake.mkdir(parents=True)
-        shutil.copy2(sdk_stdlib / name / "Zeno.toml", fake / "Zeno.toml")
-        (fake / "source.id").write_text("00000000000000000000000000000000\n")
+        entries = [
+            ("Zeno.toml", (sdk_stdlib / name / "Zeno.toml").read_bytes()),
+            ("source.id", b"00000000000000000000000000000000\n"),
+        ]
+        body = bytearray()
+        table = bytearray()
+        data_off = 64
+        for rel, blob in entries:
+            rel_b = rel.encode("utf-8")
+            off = data_off + len(body)
+            body.extend(blob)
+            table.extend(struct.pack("<I", len(rel_b)))
+            table.extend(rel_b)
+            table.extend(struct.pack("<QQQHH", off, len(blob), len(blob), 0, 0))
+            table.extend(b"\x00" * 32)
+        tbl_off = data_off + len(body)
+        hdr = bytearray(64)
+        hdr[0:4] = b"ZPKC"
+        struct.pack_into("<HHIQQ", hdr, 4, 1, 0, len(entries), tbl_off, len(table))
+        fake.write_bytes(bytes(hdr) + bytes(body) + bytes(table))
     sdk_zeno = sdk / "bin" / zeno.name
     shutil.copy2(zeno, sdk_zeno)
     env = dict(os.environ)

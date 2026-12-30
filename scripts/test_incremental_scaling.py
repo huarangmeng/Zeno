@@ -106,7 +106,6 @@ def verify_scaling(zeno: Path, daemon_bin: Path | None, target_lines: int) -> No
         env["ZENO_CACHE_DIR"] = str(cache)
         if daemon_bin is not None and daemon_bin.is_file():
             env["ZENO_DAEMON_BIN"] = str(daemon_bin)
-            env["ZENO_BACKEND_WORKER"] = str(daemon_bin)
         else:
             env["ZENO_NO_DAEMON"] = "1"
 

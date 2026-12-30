@@ -1,13 +1,13 @@
-//! Single-file random-access `.zpkg` container (`ZPKC` v2, backward-compatible with v1)
-//! with per-entry LZ4 block compression, single-open `ZpkgArchiveReader`, and unified
-//! package-store read abstraction (transparently supporting single-file `ZPKC` v1/v2
-//! archives, nested virtual subpackages `<archive>.zpkg!/deps/<name>.zpkg`, and
-//! directory-backed package stores).
+//! Single-file random-access `.zpkg` container (`ZPKC` v1) with per-entry LZ4
+//! block compression, single-open `ZpkgArchiveReader`, and unified package-store
+//! read abstraction (supporting single-file `ZPKC` v1 archives, nested virtual
+//! subpackages `<archive>.zpkg!/deps/<name>.zpkg`, thin `cas:<pkgId>.zpkg`
+//! references, and mutable local build cache directories).
 //!
-//! Wire format (`ZPKC` v1 / v2):
+//! Wire format (`ZPKC` v1):
 //!   Header (64 bytes):
 //!     [0..4)   magic        = "ZPKC"
-//!     [4..6)   version      = 1 (raw) or 2 (per-entry codec: 0=raw, 1=lz4) (u16 LE)
+//!     [4..6)   version      = 1 (per-entry codec: 0=raw, 1=lz4) (u16 LE)
 //!     [6..8)   flags        = 0 (u16 LE)
 //!     [8..12)  entryCount   = N (u32 LE)
 //!     [12..20) tableOffset  = byte offset of directory table (u64 LE)
@@ -18,10 +18,7 @@
 //!     Entries in deterministic lexicographic POSIX path order, each starting on an
 //!     8-byte boundary (zero-padded).
 //!   Directory table [tableOffset .. tableOffset + tableLen):
-//!     v1 per entry:
-//!       pathLen (u32 LE) + pathUtf8 + offset (u64 LE) + length (u64 LE) +
-//!       contentHash (Hash256, 32B LE)
-//!     v2 per entry:
+//!     Per entry (60B fixed tail):
 //!       pathLen (u32 LE) + pathUtf8 + offset (u64 LE) + storedLen (u64 LE) +
 //!       rawLen (u64 LE) + codec (u16 LE: 0=raw, 1=lz4) + reserved (u16 LE) +
 //!       contentHash (Hash256 over RAW uncompressed bytes, 32B LE)
@@ -38,8 +35,7 @@ use compiler.cache.lz4.{lz4Compress, lz4Decompress}
 use compiler.stableId.{Hash256, fastDigestBytes, hash256ToHex}
 
 pub const zpkgMagic: Text = "ZPKC"
-pub const zpkgVersionV1: U16 = 1
-pub const zpkgVersion: U16 = 2
+pub const zpkgVersion: U16 = 1
 pub const zpkgHeaderSize: USize = 64
 
 pub const zpkgCodecRaw: U16 = 0
@@ -442,7 +438,7 @@ fun sortInputEntries(mut entries: Vec<ZpkgInputEntry>) {
     }
 }
 
-/// Encodes `entries` into a deterministic, 8-byte aligned, authenticated `ZPKC` v2
+/// Encodes `entries` into a deterministic, 8-byte aligned, authenticated `ZPKC` v1
 /// container image with automatic per-entry LZ4 compression (storing raw when
 /// compression does not save >= 16 bytes).
 pub fun encodeZpkgContainer(mut entries: Vec<ZpkgInputEntry>) -> Buffer {
@@ -537,7 +533,7 @@ fun parseIndexFromOpenFile(archivePath: Text, fileSize: U64, mut f: File) -> Opt
         return None
     }
     let ver = readLeU16(hb, 4)
-    if ver != zpkgVersionV1 && ver != zpkgVersion {
+    if ver != zpkgVersion {
         return None
     }
     let count = readLeU32(hb, 8) as USize
@@ -557,7 +553,6 @@ fun parseIndexFromOpenFile(archivePath: Text, fileSize: U64, mut f: File) -> Opt
         None => return None
     }
     let tb = tbl.view()
-    let fixedTail: USize = if ver == zpkgVersionV1 { 48 } else { 60 }
     var pos: USize = 0
     var entries = Vec::<ZpkgTableEntry>.withCapacity(count)
     for _ in 0..count {
@@ -566,7 +561,7 @@ fun parseIndexFromOpenFile(archivePath: Text, fileSize: U64, mut f: File) -> Opt
         }
         let plen = readLeU32(tb, pos) as USize
         pos += 4
-        if plen == 0 || plen > 4096 || pos + plen + fixedTail > tb.len() {
+        if plen == 0 || plen > 4096 || pos + plen + 60 > tb.len() {
             return None
         }
         var pBuf = Buffer.withCapacity(plen)
@@ -580,18 +575,10 @@ fun parseIndexFromOpenFile(archivePath: Text, fileSize: U64, mut f: File) -> Opt
         pos += plen
         let off = readLeU64(tb, pos)
         let storedLen = readLeU64(tb, pos + 8)
-        var rawLen = storedLen
-        var codec: U16 = zpkgCodecRaw
-        var eh = Hash256 { w0: 0, w1: 0, w2: 0, w3: 0 }
-        if ver == zpkgVersionV1 {
-            eh = readHash256(tb, pos + 16)
-            pos += 48
-        } else {
-            rawLen = readLeU64(tb, pos + 16)
-            codec = readLeU16(tb, pos + 24)
-            eh = readHash256(tb, pos + 28)
-            pos += 60
-        }
+        let rawLen = readLeU64(tb, pos + 16)
+        let codec = readLeU16(tb, pos + 24)
+        let eh = readHash256(tb, pos + 28)
+        pos += 60
         if (codec != zpkgCodecRaw && codec != zpkgCodecLz4) ||
             off < (zpkgHeaderSize as U64) || off > tableOffset || storedLen > tableOffset - off {
             return None
@@ -618,7 +605,7 @@ fun parseIndexFromOpenFile(archivePath: Text, fileSize: U64, mut f: File) -> Opt
     })
 }
 
-/// Parses ONLY the 64-byte header and directory table of a `ZPKC` v1/v2 container
+/// Parses ONLY the 64-byte header and directory table of a `ZPKC` v1 container
 /// via two targeted reads (O(table size), never loads object payloads).
 pub fun openZpkgIndex(archivePath: Text) -> Option<ZpkgIndex> {
     var fileSize: U64 = 0
@@ -638,7 +625,7 @@ pub fun openZpkgIndex(archivePath: Text) -> Option<ZpkgIndex> {
     return parseIndexFromOpenFile(archivePath, fileSize, mut f)
 }
 
-/// Performs full cryptographic verification of a `ZPKC` v1/v2 container:
+/// Performs full cryptographic verification of a `ZPKC` v1 container:
 /// checks header, directory table structure, and full-payload hash.
 pub fun verifyZpkgContainer(archivePath: Text) -> Option<String> {
     let idx = match openZpkgIndex(archivePath) {
@@ -807,9 +794,9 @@ impl ZpkgArchiveReader {
     }
 }
 
-/// Transparently reads a relative file from either a single-file `ZPKC` v1/v2
+/// Transparently reads a relative file from either a single-file `ZPKC` v1
 /// container (including virtual `<archive>.zpkg!/deps/<name>.zpkg` subpackages)
-/// or a regular directory store. Verifies per-entry hash after optional LZ4 decompression.
+/// or a mutable local build cache directory. Verifies per-entry hash after optional LZ4 decompression.
 pub fun readStoreFileBytes(storeSpec: Text, relPath: Text) -> Option<Buffer> {
     if storeSpec.len() == 0 || relPath.len() == 0 {
         return None
@@ -858,7 +845,7 @@ pub fun storeFileExists(storeSpec: Text, relPath: Text) -> Bool {
 }
 
 /// Lists relative paths of files under `subdir` (e.g. `"artifact/var"`) in either
-/// a `ZPKC` v1/v2 archive (respecting virtual `!/deps/...` prefix) or a directory store.
+/// a `ZPKC` v1 archive (respecting virtual `!/deps/...` prefix) or a mutable local build cache directory.
 pub fun listStoreFilesUnder(storeSpec: Text, subdir: Text) -> Vec<String> {
     var out = Vec::<String>.withCapacity(8)
     if storeSpec.len() == 0 {
@@ -957,7 +944,7 @@ example zpkgContainerRoundTripAndVirtualPaths {
     expect normalizeArchiveRelPath("deps/a.zpkg/../leaf.zpkg/Zeno.toml").view() == "deps/leaf.zpkg/Zeno.toml"
     expect normalizeArchiveRelPath("artifact\\sem\\abc.zpa").view() == "artifact/sem/abc.zpa"
 
-    // 2. Encode ZPKC v2 with compressible + tiny entries & verify compression + hash
+    // 2. Encode ZPKC v1 with compressible + tiny entries & verify compression + hash
     var entries = Vec::<ZpkgInputEntry>.withCapacity(2)
     var tiny = Buffer.withCapacity(4)
     tiny.push(b'a')

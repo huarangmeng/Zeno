@@ -297,7 +297,7 @@ if [[ -z "$SEED_BIN" ]]; then
     for candidate in \
         "$ROOT/out/bootstrap/zeno" \
         "$HOME/.zeno/bootstrap/zeno" \
-        "$ROOT/out/seed-bootstrap/zeno" \
+        "$ROOT/out/seed-bootstrap/bin/zeno" \
         "$ROOT/out/release/zeno"; do
         if [[ -x "$candidate" ]]; then
             SEED_BIN="$candidate"
@@ -307,7 +307,7 @@ if [[ -z "$SEED_BIN" ]]; then
 fi
 
 if [[ -z "$SEED_BIN" ]] && fetch_release_seed "$ROOT"; then
-    SEED_BIN="$ROOT/out/seed-bootstrap/zeno"
+    SEED_BIN="$ROOT/out/seed-bootstrap/bin/zeno"
 fi
 
 if [[ -z "$SEED_BIN" || ! -x "$SEED_BIN" ]]; then
@@ -321,10 +321,11 @@ if [[ -z "$SEED_RUNTIME_DIR" ]]; then
     SEED_DIR="$(cd "$(dirname "$SEED_BIN")" && pwd)"
     for rt_dir in \
         "$SEED_DIR" \
+        "$SEED_DIR"/../targets/*/runtime \
         "$ROOT/out/bootstrap" \
         "$HOME/.zeno/bootstrap"; do
         if [[ -f "$rt_dir/libzeno-runtime.a" ]]; then
-            SEED_RUNTIME_DIR="$rt_dir"
+            SEED_RUNTIME_DIR="$(cd "$rt_dir" && pwd)"
             break
         fi
     done

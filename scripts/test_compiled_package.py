@@ -1,4 +1,4 @@
-"""Integration test for ZPKC v2 (LZ4), thin CAS .zpkg, Ed25519 signing, remote cache, direct lld, and layout-3 SDKs."""
+"""Integration test for ZPKC v1 (LZ4), thin CAS .zpkg, Ed25519 signing, remote cache, direct lld, and layout-3 SDKs."""
 import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -71,12 +71,12 @@ def _lz4_decompress_block(src: bytes, expected_raw_len: int) -> bytes:
 
 
 def read_zpkg_container(pkg_file: Path, return_meta: bool = False):
-    assert pkg_file.is_file(), f"expected single-file ZPKC container, got {pkg_file}"
+    assert pkg_file.is_file(), f"expected single-file ZPKC v1 container, got {pkg_file}"
     raw = pkg_file.read_bytes()
     assert len(raw) >= 64, pkg_file
     assert raw[0:4] == b"ZPKC", f"bad magic in {pkg_file}: {raw[0:4]!r}"
     ver, _flags, count, tbl_off, tbl_len = struct.unpack_from("<HHIQQ", raw, 4)
-    assert ver in (1, 2), f"unexpected ZPKC version {ver}"
+    assert ver == 1, f"expected ZPKC v1, got v{ver}"
     assert tbl_off + tbl_len == len(raw), pkg_file
     entries = {}
     compressed_entries = 0
@@ -89,24 +89,17 @@ def read_zpkg_container(pkg_file: Path, return_meta: bool = False):
         pos += 4
         rel = raw[pos : pos + plen].decode("utf-8")
         pos += plen
-        if ver == 1:
-            off, length = struct.unpack_from("<QQ", raw, pos)
-            pos += 48  # off(8) + len(8) + hash256(32)
-            entries[rel] = raw[off : off + length]
-            total_stored += length
-            total_raw += length
+        off, stored_len, raw_len, codec, _res = struct.unpack_from("<QQQHH", raw, pos)
+        pos += 60  # off(8) + storedLen(8) + rawLen(8) + codec(2) + res(2) + hash256(32)
+        blob = raw[off : off + stored_len]
+        if codec == 1:
+            compressed_entries += 1
+            entries[rel] = _lz4_decompress_block(blob, raw_len)
         else:
-            off, stored_len, raw_len, codec, _res = struct.unpack_from("<QQQHH", raw, pos)
-            pos += 60  # off(8) + storedLen(8) + rawLen(8) + codec(2) + res(2) + hash256(32)
-            blob = raw[off : off + stored_len]
-            if codec == 1:
-                compressed_entries += 1
-                entries[rel] = _lz4_decompress_block(blob, raw_len)
-            else:
-                assert codec == 0 and stored_len == raw_len, (rel, codec, stored_len, raw_len)
-                entries[rel] = blob
-            total_stored += stored_len
-            total_raw += raw_len
+            assert codec == 0 and stored_len == raw_len, (rel, codec, stored_len, raw_len)
+            entries[rel] = blob
+        total_stored += stored_len
+        total_raw += raw_len
     assert pos == end, pkg_file
     if return_meta:
         return entries, dict(
@@ -221,7 +214,7 @@ def _assert_clean_zpkg_scope(entries: dict, prefix: str, expected_variants: int,
 
 def assert_clean_zpkg(pkg_file: Path, expected_variants: int, compiler_sha: str, expected_deps=()):
     entries, meta = read_zpkg_container(pkg_file, return_meta=True)
-    assert meta["version"] == 2, f"expected ZPKC v2 container, got v{meta['version']}"
+    assert meta["version"] == 1, f"expected ZPKC v1 container, got v{meta['version']}"
     assert meta["compressed_entries"] >= 1 and meta["total_stored"] < meta["total_raw"], (
         f"expected LZ4 compression savings in {pkg_file}: {meta}"
     )
@@ -624,7 +617,7 @@ def verify(exe):
                 ) == (3, 0, 0), fstats
 
         print(
-            "PASS: ZPKC v2 LZ4 .zpkg, thin CAS dedup, HTTP remote cache, Ed25519 keygen, "
+            "PASS: ZPKC v1 LZ4 .zpkg, thin CAS dedup, HTTP remote cache, Ed25519 keygen, "
             "direct lld, tamper detection, and layout-3 SDK (install/shim/pin/debug-g/freestanding)"
         )
 
