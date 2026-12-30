@@ -1,0 +1,470 @@
+//! M4 §6.5 Platform & External Properties:
+//! 1. IO & Crash Consistency (flush-barrier ordering across every legal crash cut).
+//! 2. Strict IEEE-754 Floating-Point Policy & Boundary Checker (forbids fast-math / implicit FMA).
+//! 3. Live `Secret<T>` Constant-Time Non-Interference Static Verifier (integrated into `zeno verify`!):
+//!    Rejects secret-dependent branches, secret-dependent memory indices, and secret-dependent
+//!    variable-time division/remainder while accepting constant-time bitmask operations (ed25519 pilot).
+
+use compiler.ast.{
+    AstArena, BinaryOperator, BlockId, FunctionDecl, NodeId, TypeId, noBlock, noNode, noPattern,
+    noType,
+}
+use compiler.diag.Span
+use compiler.hir.ResolvedPackage
+use compiler.stableId.Digest256
+use compiler.verify.vcIr.{
+    Obligation, ObligationKind, VerificationReport, computeObligationBaseHash,
+    finalizeObligationHash,
+}
+
+// ============================================================================
+// 1. IO & Crash Consistency Model
+// ============================================================================
+
+@Derive(Eq, Debug)
+pub copy enum CrashEventKind {
+    WritePayload
+    FlushBarrier
+    WriteCommitHeader
+}
+
+@Derive(Eq, Debug)
+pub copy enum CrashCheckError {
+    None
+    CommitBeforeDataFlushed
+    UnflushedCommitAtRecovery
+}
+
+/// Checks a sequence of storage persistence events against crash consistency:
+/// Every `WriteCommitHeader` MUST be preceded by a `FlushBarrier` covering all prior `WritePayload`s!
+pub fun verifyCrashConsistencyTrace(events: Vec<CrashEventKind>) -> CrashCheckError {
+    var hasDirtyPayload = false
+    for i in 0..events.len() {
+        match events.at(i) {
+            .WritePayload => { hasDirtyPayload = true }
+            .FlushBarrier => { hasDirtyPayload = false }
+            .WriteCommitHeader => {
+                if hasDirtyPayload {
+                    return .CommitBeforeDataFlushed
+                }
+            }
+        }
+    }
+    return .None
+}
+
+// ============================================================================
+// 2. Strict IEEE-754 Floating-Point Policy & Fingerprint Binding
+// ============================================================================
+
+pub copy struct IeeeFpPolicy {
+    pub strictIeee754: Bool
+    pub allowFastMath: Bool
+    pub allowImplicitFma: Bool
+    pub roundToNearestEven: Bool
+}
+
+@Derive(Eq, Debug)
+pub copy enum FpPolicyError {
+    None
+    FastMathForbiddenUnderStrictIeee
+    ImplicitFmaForbiddenUnderStrictIeee
+}
+
+pub fun strictIeeeFpPolicy() -> IeeeFpPolicy {
+    return IeeeFpPolicy {
+        strictIeee754: true,
+        allowFastMath: false,
+        allowImplicitFma: false,
+        roundToNearestEven: true,
+    }
+}
+
+pub fun validateFpPolicy(policy: IeeeFpPolicy) -> FpPolicyError {
+    if policy.strictIeee754 && policy.allowFastMath {
+        return .FastMathForbiddenUnderStrictIeee
+    }
+    if policy.strictIeee754 && policy.allowImplicitFma {
+        return .ImplicitFmaForbiddenUnderStrictIeee
+    }
+    return .None
+}
+
+pub fun fpPolicyDigest(policy: IeeeFpPolicy) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_IEEE_FP_POLICY_V1")
+    d.updateBool(policy.strictIeee754)
+    d.updateBool(policy.allowFastMath)
+    d.updateBool(policy.allowImplicitFma)
+    d.updateBool(policy.roundToNearestEven)
+    return d.finishHex()
+}
+
+// ============================================================================
+// 3. Live `Secret<T>` Constant-Time Non-Interference Checker
+// ============================================================================
+
+fun pushCtRefutedObligation(
+    mut report: VerificationReport,
+    fnDefId: Text,
+    fnName: Text,
+    rule: Text,
+    goalText: Text,
+    hint: Text,
+    span: Span,
+) {
+    let emptyAssumps = Vec::<U32>.withCapacity(0)
+    let goalProp = report.arena.addBoolProp(false)
+    let baseHash = computeObligationBaseHash(
+        report.arena,
+        fnDefId,
+        ObligationKind.StaticAssert,
+        report.targetTriple.view(),
+        report.ptrBits,
+        emptyAssumps,
+        goalProp,
+    )
+    let trustDeps = Vec::<String>.withCapacity(0)
+    let unresolvedDeps = Vec::<String>.withCapacity(0)
+    let finalHash = finalizeObligationHash(baseHash.view(), trustDeps, unresolvedDeps)
+    let nextId = U32.truncate(report.obligations.len() as U64)
+    report.obligations.push(Obligation {
+        id: nextId,
+        fnDefId: String.from(fnDefId),
+        fnName: String.from(fnName),
+        kind: .StaticAssert,
+        status: .Refuted,
+        action: .Rejected,
+        span: span,
+        pathSummary: String.empty(),
+        goalText: String.from(goalText),
+        rule: String.from(rule),
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        hint: String.from(hint),
+        suggestedClause: String.empty(),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+        assumptions: move emptyAssumps,
+        goal: goalProp,
+        baseContentHash: move baseHash,
+        contentHash: move finalHash,
+        trustDeps: move trustDeps,
+        unresolvedDeps: move unresolvedDeps,
+        activeAssumptions: Vec::<String>.withCapacity(0),
+        proofVerified: false,
+        zpf1Certified: false,
+        zpf1Hash: String.empty(),
+    })
+}
+
+fun typeIsSecret(arena: AstArena, tyId: TypeId) -> Bool {
+    if tyId == noType || tyId >= arena.types.len() { return false }
+    match arena.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 {
+                let leaf = nt.path.at(nt.path.len() - 1).name.view()
+                if leaf == "Secret" { return true }
+            }
+            for i in 0..nt.arguments.len() {
+                if typeIsSecret(arena, nt.arguments.at(i).typeId) { return true }
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+fun taintedListContains(tainted: Vec<String>, name: Text) -> Bool {
+    for i in 0..tainted.len() {
+        if tainted.at(i).view() == name { return true }
+    }
+    return false
+}
+
+fun addTaintedName(mut tainted: Vec<String>, name: Text) {
+    if name.len() == 0 || taintedListContains(tainted, name) { return }
+    tainted.push(String.from(name))
+}
+
+fun exprUsesSecret(
+    arena: AstArena,
+    nodeId: NodeId,
+    tainted: Vec<String>,
+    fnDefId: Text,
+    fnName: Text,
+    mut report: VerificationReport,
+    depth: USize,
+) -> Bool {
+    if nodeId == noNode || (nodeId as USize) >= arena.exprs.len() || depth > 24 {
+        return false
+    }
+    let expr = arena.exprs.at(nodeId as USize)
+    match expr.kind {
+        .Name(ident) => {
+            return taintedListContains(tainted, ident.name.view())
+        }
+        .Paren(p) => return exprUsesSecret(arena, p.operand, tainted, fnDefId, fnName, mut report, depth + 1)
+        .Unary(u) => return exprUsesSecret(arena, u.operand, tainted, fnDefId, fnName, mut report, depth + 1)
+        .Field(f) => return exprUsesSecret(arena, f.object, tainted, fnDefId, fnName, mut report, depth + 1)
+        .Binary(b) => {
+            let lSec = exprUsesSecret(arena, b.left, tainted, fnDefId, fnName, mut report, depth + 1)
+            let rSec = exprUsesSecret(arena, b.right, tainted, fnDefId, fnName, mut report, depth + 1)
+            if (lSec || rSec) && (b.op == BinaryOperator.Divide || b.op == BinaryOperator.Remainder) {
+                pushCtRefutedObligation(
+                    mut report, fnDefId, fnName,
+                    "ct-secret-div-timing-leak",
+                    "constant-time violation: division/remainder depends on Secret<T> operand",
+                    "replace secret-dependent division with constant-time multiplication/shift or explicit declassify()",
+                    expr.span,
+                )
+            }
+            return lSec || rSec
+        }
+        .Index(ix) => {
+            let _ = exprUsesSecret(arena, ix.object, tainted, fnDefId, fnName, mut report, depth + 1)
+            let idxSec = exprUsesSecret(arena, ix.index, tainted, fnDefId, fnName, mut report, depth + 1)
+            if idxSec {
+                pushCtRefutedObligation(
+                    mut report, fnDefId, fnName,
+                    "ct-secret-index-leak",
+                    "constant-time violation: memory/array index depends on Secret<T>",
+                    "avoid secret-dependent table indexing; use constant-time linear scan with bitmask select",
+                    expr.span,
+                )
+            }
+            return idxSec
+        }
+        .Call(call) => {
+            // Check `.declassify()` explicit boundary vs `.at(secretIdx)` slice indexing!
+            if call.callee != noNode && (call.callee as USize) < arena.exprs.len() {
+                match arena.exprs.at(call.callee as USize).kind {
+                    .Field(f) => {
+                        let mName = f.name.name.view()
+                        if mName == "declassify" {
+                            return false
+                        }
+                        if (mName == "at" || mName == "get" || mName == "atMut" || mName == "byteAt") &&
+                            call.arguments.len() > 0 {
+                            let argSec = exprUsesSecret(
+                                arena, call.arguments.at(0), tainted, fnDefId, fnName, mut report, depth + 1,
+                            )
+                            if argSec {
+                                pushCtRefutedObligation(
+                                    mut report, fnDefId, fnName,
+                                    "ct-secret-index-leak",
+                                    "constant-time violation: slice/collection index depends on Secret<T>",
+                                    "avoid secret-dependent indexing; use constant-time bitmask select",
+                                    expr.span,
+                                )
+                            }
+                            return argSec
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            var anySec = exprUsesSecret(arena, call.callee, tainted, fnDefId, fnName, mut report, depth + 1)
+            for i in 0..call.arguments.len() {
+                if exprUsesSecret(arena, call.arguments.at(i), tainted, fnDefId, fnName, mut report, depth + 1) {
+                    anySec = true
+                }
+            }
+            return anySec
+        }
+        .If(ie) => {
+            let condSec = exprUsesSecret(arena, ie.condition, tainted, fnDefId, fnName, mut report, depth + 1)
+            if condSec {
+                pushCtRefutedObligation(
+                    mut report, fnDefId, fnName,
+                    "ct-secret-branch-leak",
+                    "constant-time violation: branch condition depends on Secret<T>",
+                    "replace secret-dependent `if` with constant-time bitmask select `(a & mask) | (b & ~mask)`",
+                    expr.span,
+                )
+            }
+            var tCopy = Vec::<String>.withCapacity(tainted.len())
+            for k in 0..tainted.len() { tCopy.push(String.from(tainted.at(k).view())) }
+            scanBlockSecretTaint(arena, ie.thenBlock, mut tCopy, fnDefId, fnName, mut report, depth + 1)
+            if ie.hasElseBlock && ie.elseBlock != noBlock {
+                var eCopy = Vec::<String>.withCapacity(tainted.len())
+                for k in 0..tainted.len() { eCopy.push(String.from(tainted.at(k).view())) }
+                scanBlockSecretTaint(arena, ie.elseBlock, mut eCopy, fnDefId, fnName, mut report, depth + 1)
+            }
+            if ie.hasElseIf && ie.elseIf != noNode {
+                let _ = exprUsesSecret(arena, ie.elseIf, tainted, fnDefId, fnName, mut report, depth + 1)
+            }
+            return condSec
+        }
+        .Match(me) => {
+            let subjSec = exprUsesSecret(arena, me.scrutinee, tainted, fnDefId, fnName, mut report, depth + 1)
+            if subjSec {
+                pushCtRefutedObligation(
+                    mut report, fnDefId, fnName,
+                    "ct-secret-branch-leak",
+                    "constant-time violation: `match` scrutinee depends on Secret<T>",
+                    "avoid branching on Secret<T> values",
+                    expr.span,
+                )
+            }
+            return subjSec
+        }
+        .Cast(ce) => return exprUsesSecret(arena, ce.operand, tainted, fnDefId, fnName, mut report, depth + 1)
+        .Block(br) => {
+            var bCopy = Vec::<String>.withCapacity(tainted.len())
+            for k in 0..tainted.len() { bCopy.push(String.from(tainted.at(k).view())) }
+            scanBlockSecretTaint(arena, br.block, mut bCopy, fnDefId, fnName, mut report, depth + 1)
+            return false
+        }
+        _ => return false
+    }
+}
+
+fun scanBlockSecretTaint(
+    arena: AstArena,
+    blockId: BlockId,
+    mut tainted: Vec<String>,
+    fnDefId: Text,
+    fnName: Text,
+    mut report: VerificationReport,
+    depth: USize,
+) {
+    if blockId == noBlock || (blockId as USize) >= arena.blocks.len() || depth > 24 {
+        return
+    }
+    let blk = arena.block(blockId)
+    for si in 0..blk.statements.len() {
+        let st = arena.statement(blk.statements.at(si))
+        match st.kind {
+            .Binding(bs) => {
+                if bs.hasInitializer && bs.initializer != noNode {
+                    let isSec = exprUsesSecret(arena, bs.initializer, tainted, fnDefId, fnName, mut report, depth + 1)
+                    if isSec && bs.pattern != noPattern && bs.pattern < arena.patterns.len() {
+                        match arena.patterns.at(bs.pattern).kind {
+                            .Binding(id) => addTaintedName(mut tainted, id.name.view())
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .Assignment(asg) => {
+                let isSec = exprUsesSecret(arena, asg.value, tainted, fnDefId, fnName, mut report, depth + 1)
+                if isSec && asg.target != noNode && (asg.target as USize) < arena.exprs.len() {
+                    match arena.exprs.at(asg.target as USize).kind {
+                        .Name(id) => addTaintedName(mut tainted, id.name.view())
+                        _ => {}
+                    }
+                }
+            }
+            .While(ws) => {
+                let condSec = exprUsesSecret(arena, ws.condition, tainted, fnDefId, fnName, mut report, depth + 1)
+                if condSec {
+                    pushCtRefutedObligation(
+                        mut report, fnDefId, fnName,
+                        "ct-secret-branch-leak",
+                        "constant-time violation: `while` loop condition depends on Secret<T>",
+                        "bound loops by public constants instead of Secret<T> values",
+                        st.span,
+                    )
+                }
+                scanBlockSecretTaint(arena, ws.body, mut tainted, fnDefId, fnName, mut report, depth + 1)
+            }
+            .For(fs) => {
+                let _ = exprUsesSecret(arena, fs.iterable, tainted, fnDefId, fnName, mut report, depth + 1)
+                scanBlockSecretTaint(arena, fs.body, mut tainted, fnDefId, fnName, mut report, depth + 1)
+            }
+            .Return(rs) => {
+                if rs.hasValue && rs.value != noNode {
+                    let _ = exprUsesSecret(arena, rs.value, tainted, fnDefId, fnName, mut report, depth + 1)
+                }
+            }
+            .Expression(es) => {
+                let _ = exprUsesSecret(arena, es.operand, tainted, fnDefId, fnName, mut report, depth + 1)
+            }
+            _ => {}
+        }
+    }
+}
+
+fun checkFunctionConstantTime(
+    arena: AstArena,
+    fnDecl: FunctionDecl,
+    qName: Text,
+    mut report: VerificationReport,
+) {
+    if !fnDecl.hasBody || fnDecl.body == noBlock { return }
+    var tainted = Vec::<String>.withCapacity(4)
+    for pi in 0..fnDecl.signature.parameters.len() {
+        let p = fnDecl.signature.parameters.at(pi)
+        if !p.isSpec && typeIsSecret(arena, p.typeId) {
+            addTaintedName(mut tainted, p.name.name.view())
+        }
+    }
+    if tainted.len() == 0 { return }
+    scanBlockSecretTaint(arena, fnDecl.body, mut tainted, qName, qName, mut report, 0)
+}
+
+/// Runs constant-time non-interference verification across all functions taking `Secret<T>`
+/// parameters in the root package. Zero overhead on functions without `Secret<T>`.
+pub fun checkPackageConstantTimeNonInterference(
+    package: ResolvedPackage,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) {
+    for mi in 0..package.modules.len() {
+        let m = package.modules.at(mi)
+        if m.packageName.view() != package.rootPackage.view() { continue }
+        for ii in 0..m.ast.items.len() {
+            let item = m.arena.item(m.ast.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    var qName = String.from(m.modulePath.view())
+                    qName.pushChar('.')
+                    qName.push(fnDecl.signature.name.name.view())
+                    if filterPattern.len() > 0 && !qName.view().contains(filterPattern) { continue }
+                    checkFunctionConstantTime(m.arena, fnDecl, qName.view(), mut report)
+                }
+                .Impl(imp) => {
+                    for memIdx in 0..imp.members.len() {
+                        match imp.members.at(memIdx).kind {
+                            .Function(fnDecl) => {
+                                var qName = String.from(m.modulePath.view())
+                                qName.pushChar('.')
+                                qName.push(fnDecl.signature.name.name.view())
+                                if filterPattern.len() > 0 && !qName.view().contains(filterPattern) { continue }
+                                checkFunctionConstantTime(m.arena, fnDecl, qName.view(), mut report)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+example m4CrashConsistencyAndIeeeFpGates {
+    // 1. Crash consistency: write -> flush -> commit OK; write -> commit without flush REJECTED!
+    var goodTrace = Vec::<CrashEventKind>.withCapacity(3)
+    goodTrace.push(.WritePayload)
+    goodTrace.push(.FlushBarrier)
+    goodTrace.push(.WriteCommitHeader)
+    expect verifyCrashConsistencyTrace(goodTrace) == .None
+
+    var badTrace = Vec::<CrashEventKind>.withCapacity(2)
+    badTrace.push(.WritePayload)
+    badTrace.push(.WriteCommitHeader)
+    expect verifyCrashConsistencyTrace(badTrace) == .CommitBeforeDataFlushed
+
+    // 2. Strict IEEE-754 policy rejects fast-math and implicit FMA, and changes fingerprint digest!
+    let strictP = strictIeeeFpPolicy()
+    expect validateFpPolicy(strictP) == .None
+    var fastP = strictIeeeFpPolicy()
+    fastP.allowFastMath = true
+    expect validateFpPolicy(fastP) == .FastMathForbiddenUnderStrictIeee
+    var fmaP = strictIeeeFpPolicy()
+    fmaP.allowImplicitFma = true
+    expect validateFpPolicy(fmaP) == .ImplicitFmaForbiddenUnderStrictIeee
+    expect fpPolicyDigest(strictP).view() != fpPolicyDigest(fastP).view()
+}

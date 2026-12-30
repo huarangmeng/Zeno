@@ -2465,6 +2465,125 @@ def test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler: str, tmpdir: Pa
     print("  [ok] M3 packages/verify isolation, out-of-line proofs/ & proof impl, 0-read normal build, and D0 WarmSmtWorkerPool")
 
 
+def test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler: str, tmpdir: Path):
+    # 1) `verifyKernel` TCB budget (< 3,000 LOC, zero `trust`, zero `std`/`compiler` deps) + self-verification!
+    vk_files = sorted((ROOT / "packages/verifyKernel/src").glob("*.zn"))
+    vk_loc = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in vk_files)
+    assert vk_loc < 3000, f"verifyKernel LOC {vk_loc} exceeded strict 3,000-LOC budget!"
+    for f in vk_files:
+        txt = f.read_text(encoding="utf-8")
+        assert "trust {" not in txt and "trust extern" not in txt, f"forbidden trust in {f}"
+    r_vk = run_cmd(
+        [compiler, "verify", str(ROOT / "packages/verifyKernel"), "--filter", "verifyKernel.bigInt.BigInt.zero", "--tier=2", "--solver=none", "--json"],
+        check=True,
+    )
+    d_vk = json.loads(r_vk.stdout)
+    assert d_vk["summary"]["proved"] >= 1 and d_vk["summary"]["refuted"] == 0 and d_vk["summary"]["unknown"] == 0, d_vk["summary"]
+    assert d_vk["summary"]["trustEntries"] == 0, d_vk["summary"]
+
+    # 2) `compiler.backend.layoutAbi` overflow & alignment contracts 100% proved at Tier 2!
+    for fn_pat in (
+        "compiler.backend.layoutAbi.addLayoutSize",
+        "compiler.backend.layoutAbi.multiplyLayoutSize",
+        "compiler.backend.layoutAbi.alignLayoutSize",
+    ):
+        r_la = run_cmd(
+            [compiler, "verify", str(ROOT / "compiler"), "--filter", fn_pat, "--tier=2", "--solver=none", "--json"],
+            check=True,
+        )
+        d_la = json.loads(r_la.stdout)
+        assert d_la["summary"]["proved"] >= 1 and d_la["summary"]["refuted"] == 0 and d_la["summary"]["unknown"] == 0, (fn_pat, d_la["summary"])
+
+    # 3) `core.verifySpec` ZMM ghost types + Constant-Time `Secret<T>` Non-Interference (ed25519 cswap pilot)!
+    ct_ok = tmpdir / "m4_ed25519_ct_ok.zn"
+    ct_ok.write_text(
+        "use core.verifySpec.{GhostInv, RawMemPerm, Secret}\n\n"
+        "pub fun ed25519Cswap(a: U64, b: U64, swapBit: U64, spec mut perm: RawMemPerm) -> (U64, U64) {\n"
+        "    let bit = swapBit & 1u64\n"
+        "    let mask = 0u64 -% bit\n"
+        "    let diff = (a ^ b) & mask\n"
+        "    return (a ^ diff, b ^ diff)\n"
+        "}\n\n"
+        "pub fun constantTimeDeclassifyOk(s: Secret<U64>, a: U64, b: U64) -> U64 {\n"
+        "    let pubBit = s.declassify() & 1u64\n"
+        "    if pubBit == 1u64 { return a }\n"
+        "    return b\n"
+        "}\n\n"
+        "pub fun strictFpAdd(x: F64, y: F64) -> F64 {\n"
+        "    return x + y\n"
+        "}\n\n"
+        "pub fun main() -> I32 {\n"
+        "    spec var p = RawMemPerm { allocId: 1u64, generation: 1u64, baseAddr: 64, byteLen: 8, align: 8, initMask: 255u64 }\n"
+        "    let (x, y) = ed25519Cswap(10u64, 20u64, 1u64, spec mut p)\n"
+        "    let z = strictFpAdd(1.5, 2.5)\n"
+        "    if x == 20u64 && y == 10u64 && z > 3.0 { return 0 }\n"
+        "    return 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ctok = run_cmd([compiler, "verify", str(ct_ok), "--tier=2", "--solver=none", "--json"], check=True)
+    d_ctok = json.loads(r_ctok.stdout)
+    assert d_ctok["summary"]["refuted"] == 0 and d_ctok["summary"]["unknown"] == 0, d_ctok
+
+    # Translation validation on emitted LLVM IR:
+    # - `ed25519Cswap` MUST erase `spec mut perm: RawMemPerm` (only 3 i64 params in LLVM IR!)
+    # - `strictFpAdd` MUST emit zero fast-math flags (`fast`, `nnan`, `ninf`, `nsz`, `reassoc`, `contract`)!
+    ir_file = tmpdir / "m4_tv.ll"
+    run_cmd([compiler, "build", str(ct_ok), "--emit=llvm-ir", "-o", str(ir_file)], check=True)
+    ir_txt = ir_file.read_text(encoding="utf-8")
+    found_cswap = False
+    found_fp = False
+    in_fp = False
+    for ln in ir_txt.splitlines():
+        if ln.startswith("define ") and "ed25519Cswap" in ln:
+            found_cswap = True
+            sig = ln[ln.find("(") + 1 : ln.find(")")]
+            assert sig.count(",") == 2, f"RawMemPerm spec param NOT erased in LLVM IR: {ln}"
+        if ln.startswith("define ") and "strictFpAdd" in ln:
+            found_fp = True
+            in_fp = True
+            continue
+        if in_fp:
+            if ln == "}":
+                in_fp = False
+            else:
+                for bad_flag in ("fadd fast ", " nnan ", " ninf ", " nsz ", " reassoc ", " contract "):
+                    assert bad_flag not in ln, f"strict IEEE-754 violated by LLVM IR: {ln}"
+    assert found_cswap and found_fp
+
+    # 4) Adversarial `Secret<T>` non-interference leaks: branch, index, and division MUST ALL be REFUTED!
+    ct_bad = tmpdir / "m4_ct_leaks.zn"
+    ct_bad.write_text(
+        "pub copy struct Secret<T> {\n"
+        "    pub val: T\n"
+        "}\n\n"
+        "pub fun leakBranch(s: Secret<U64>) -> U64 {\n"
+        "    let v = s.val\n"
+        "    if v == 1u64 { return 1u64 }\n"
+        "    return 2u64\n"
+        "}\n\n"
+        "pub fun leakIndex(table: Slice<U64>, idx: Secret<USize>) -> U64\n"
+        "    requires idx.val < table.len()\n"
+        "{\n"
+        "    return table.at(idx.val)\n"
+        "}\n\n"
+        "pub fun leakDiv(s: Secret<U64>, pubD: U64) -> U64\n"
+        "    requires pubD > 0u64\n"
+        "{\n"
+        "    return s.val / pubD\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ctbad = run_cmd([compiler, "verify", str(ct_bad), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_ctbad.returncode != 0
+    d_ctbad = json.loads(r_ctbad.stdout)
+    ct_rules = {o["rule"] for o in d_ctbad["obligations"] if o["status"] == "refuted"}
+    for exp in ("ct-secret-branch-leak", "ct-secret-index-leak", "ct-secret-div-timing-leak"):
+        assert exp in ct_rules, f"missing constant-time leak rule {exp} in {ct_rules}"
+
+    print(f"  [ok] M4 verifyKernel ({vk_loc} LOC < 3000, 0 trust), layoutAbi self-proof, Secret<T> constant-time non-interference, and LLVM TV")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -2500,6 +2619,7 @@ def main():
         test_m1_polymir_coverage_and_zpf1_end_to_end(compiler, tmpdir)
         test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler, tmpdir)
         test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler, tmpdir)
+        test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")

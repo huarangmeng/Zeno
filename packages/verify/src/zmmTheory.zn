@@ -1,0 +1,370 @@
+//! M4 §6.3 Zeno Memory Model (ZMM) & Linear Memory Permission Checker.
+//!
+//! Formally models:
+//! - Logical allocation identity (`allocId` + `generation`): reusing the same numeric address
+//!   after free ALWAYS allocates a fresh `(allocId, generation)` and NEVER shares provenance!
+//! - Byte-level initialization mask (`initBytes`): prevents reading uninitialized or struct
+//!   padding bytes even within a live allocation!
+//! - Conservation of permission split & merge: forbids merging across different `allocId`,
+//!   different `generation`, non-adjacent byte ranges, or mismatched fractional shares!
+//! - Strict layout & full-range check on `deallocate`: forbids double-free, partial-perm free,
+//!   wrong-size/wrong-align free, and integer-to-pointer forged addresses with zero provenance!
+//! - Reallocation failure preservation: failed `realloc` leaves original provenance intact!
+
+@Derive(Eq, Debug)
+pub copy enum ZmmError {
+    None
+    ZeroAlignOrNotPow2
+    StaleOrInvalidAlloc
+    StaleGeneration
+    OutOfBounds
+    MisalignedAccess
+    UninitializedByteRead
+    CrossAllocMerge
+    NonAdjacentMerge
+    FractionalShareMismatch
+    PartialOrSharedDealloc
+    DoubleFree
+    WrongLayoutDealloc
+    IntegerForgedPointer
+    ReallocFailedPreserved
+}
+
+pub struct ZmmAllocation {
+    pub allocId: U64
+    pub generation: U64
+    pub baseAddr: U64
+    pub byteLen: USize
+    pub align: USize
+    pub freed: Bool
+    pub initBytes: Vec<Bool>
+}
+
+pub copy struct ZmmPerm {
+    pub allocId: U64
+    pub generation: U64
+    pub offset: USize
+    pub len: USize
+    pub align: USize
+    pub fracNum: U64
+    pub fracDen: U64
+}
+
+pub struct ZmmHeap {
+    pub nextAllocId: U64
+    pub nextGen: U64
+    pub allocs: Vec<ZmmAllocation>
+}
+
+fun isPow2Usize(n: USize) -> Bool {
+    return n > 0 && (n & (n - 1)) == 0
+}
+
+impl ZmmHeap {
+    pub fun new() -> ZmmHeap {
+        return ZmmHeap {
+            nextAllocId: 1u64,
+            nextGen: 1u64,
+            allocs: Vec::<ZmmAllocation>.withCapacity(16),
+        }
+    }
+
+    /// Allocates a fresh logical region at `baseAddr` with `byteLen` bytes and `align`.
+    /// Even if `baseAddr` equals a previously freed address, `(allocId, generation)` is strictly fresh!
+    pub fun allocate(mut self, baseAddr: U64, byteLen: USize, align: USize) -> (ZmmError, ZmmPerm) {
+        if !isPow2Usize(align) {
+            return (.ZeroAlignOrNotPow2, ZmmPerm {
+                allocId: 0u64, generation: 0u64, offset: 0, len: 0, align: 0, fracNum: 0u64, fracDen: 1u64,
+            })
+        }
+        if baseAddr == 0u64 || (baseAddr % (align as U64)) != 0u64 {
+            return (.MisalignedAccess, ZmmPerm {
+                allocId: 0u64, generation: 0u64, offset: 0, len: 0, align: 0, fracNum: 0u64, fracDen: 1u64,
+            })
+        }
+        let aid = self.nextAllocId
+        let gen = self.nextGen
+        self.nextAllocId += 1u64
+        self.nextGen += 1u64
+        var initBytes = Vec::<Bool>.withCapacity(byteLen)
+        for _ in 0..byteLen {
+            initBytes.push(false)
+        }
+        self.allocs.push(ZmmAllocation {
+            allocId: aid,
+            generation: gen,
+            baseAddr: baseAddr,
+            byteLen: byteLen,
+            align: align,
+            freed: false,
+            initBytes: move initBytes,
+        })
+        return (.None, ZmmPerm {
+            allocId: aid,
+            generation: gen,
+            offset: 0,
+            len: byteLen,
+            align: align,
+            fracNum: 1u64,
+            fracDen: 1u64,
+        })
+    }
+
+    fun findAllocIndex(self, allocId: U64) -> Option<USize> {
+        for i in 0..self.allocs.len() {
+            if self.allocs.at(i).allocId == allocId {
+                return Some(i)
+            }
+        }
+        return None
+    }
+
+    /// Forging a permission from a raw integer address with no provenance (`allocId == 0`) is ALWAYS rejected.
+    pub fun accessRawAddrWithoutProvenance(self, addr: U64) -> ZmmError {
+        let _ = addr
+        return .IntegerForgedPointer
+    }
+
+    /// Splits a permission `[offset, offset + len)` at `splitPos` into two disjoint adjacent tokens.
+    pub fun splitPerm(perm: ZmmPerm, splitPos: USize) -> (ZmmError, ZmmPerm, ZmmPerm) {
+        if perm.allocId == 0u64 {
+            return (.IntegerForgedPointer, perm, perm)
+        }
+        if splitPos > perm.len {
+            return (.OutOfBounds, perm, perm)
+        }
+        let left = ZmmPerm {
+            allocId: perm.allocId,
+            generation: perm.generation,
+            offset: perm.offset,
+            len: splitPos,
+            align: perm.align,
+            fracNum: perm.fracNum,
+            fracDen: perm.fracDen,
+        }
+        let right = ZmmPerm {
+            allocId: perm.allocId,
+            generation: perm.generation,
+            offset: perm.offset + splitPos,
+            len: perm.len - splitPos,
+            align: 1,
+            fracNum: perm.fracNum,
+            fracDen: perm.fracDen,
+        }
+        return (.None, left, right)
+    }
+
+    /// Merges two adjacent permissions of the EXACT same `(allocId, generation, share)`.
+    pub fun mergePerm(left: ZmmPerm, right: ZmmPerm) -> (ZmmError, ZmmPerm) {
+        if left.allocId == 0u64 || right.allocId == 0u64 {
+            return (.IntegerForgedPointer, left)
+        }
+        if left.allocId != right.allocId {
+            return (.CrossAllocMerge, left)
+        }
+        if left.generation != right.generation {
+            return (.StaleGeneration, left)
+        }
+        if left.fracNum * right.fracDen != right.fracNum * left.fracDen {
+            return (.FractionalShareMismatch, left)
+        }
+        if left.offset + left.len != right.offset {
+            return (.NonAdjacentMerge, left)
+        }
+        return (.None, ZmmPerm {
+            allocId: left.allocId,
+            generation: left.generation,
+            offset: left.offset,
+            len: left.len + right.len,
+            align: left.align,
+            fracNum: left.fracNum,
+            fracDen: left.fracDen,
+        })
+    }
+
+    /// Writes `accessLen` bytes at `relOffset` under exclusive `perm`, marking those bytes initialized.
+    pub fun writeBytes(
+        mut self,
+        perm: ZmmPerm,
+        relOffset: USize,
+        accessLen: USize,
+        reqAlign: USize,
+    ) -> ZmmError {
+        if perm.allocId == 0u64 { return .IntegerForgedPointer }
+        if perm.fracNum != perm.fracDen { return .PartialOrSharedDealloc }
+        if !isPow2Usize(reqAlign) { return .ZeroAlignOrNotPow2 }
+        let idx = match self.findAllocIndex(perm.allocId) {
+            Some(i) => i
+            None => return .StaleOrInvalidAlloc
+        }
+        var alloc = self.allocs.atMut(idx)
+        if alloc.freed { return .DoubleFree }
+        if alloc.generation != perm.generation { return .StaleGeneration }
+        if relOffset > perm.len || accessLen > perm.len - relOffset { return .OutOfBounds }
+        let absOff = perm.offset + relOffset
+        if absOff > alloc.byteLen || accessLen > alloc.byteLen - absOff { return .OutOfBounds }
+        if ((alloc.baseAddr + (absOff as U64)) % (reqAlign as U64)) != 0u64 {
+            return .MisalignedAccess
+        }
+        for k in 0..accessLen {
+            let _ = alloc.initBytes.replaceAt(absOff + k, true)
+        }
+        return .None
+    }
+
+    /// Reads `accessLen` bytes at `relOffset`; rejects uninitialized / padding bytes!
+    pub fun readBytes(
+        self,
+        perm: ZmmPerm,
+        relOffset: USize,
+        accessLen: USize,
+        reqAlign: USize,
+    ) -> ZmmError {
+        if perm.allocId == 0u64 { return .IntegerForgedPointer }
+        if perm.fracNum == 0u64 || perm.fracDen == 0u64 { return .FractionalShareMismatch }
+        if !isPow2Usize(reqAlign) { return .ZeroAlignOrNotPow2 }
+        let idx = match self.findAllocIndex(perm.allocId) {
+            Some(i) => i
+            None => return .StaleOrInvalidAlloc
+        }
+        let alloc = self.allocs.at(idx)
+        if alloc.freed { return .StaleGeneration }
+        if alloc.generation != perm.generation { return .StaleGeneration }
+        if relOffset > perm.len || accessLen > perm.len - relOffset { return .OutOfBounds }
+        let absOff = perm.offset + relOffset
+        if absOff > alloc.byteLen || accessLen > alloc.byteLen - absOff { return .OutOfBounds }
+        if ((alloc.baseAddr + (absOff as U64)) % (reqAlign as U64)) != 0u64 {
+            return .MisalignedAccess
+        }
+        for k in 0..accessLen {
+            if !alloc.initBytes.at(absOff + k) {
+                return .UninitializedByteRead
+            }
+        }
+        return .None
+    }
+
+    /// Deallocates ONLY when full exclusive permission (`offset == 0 && len == byteLen && 1/1`)
+    /// matches exact `(layoutSize, layoutAlign)` and allocation is live.
+    pub fun deallocate(
+        mut self,
+        perm: ZmmPerm,
+        layoutSize: USize,
+        layoutAlign: USize,
+    ) -> ZmmError {
+        if perm.allocId == 0u64 { return .IntegerForgedPointer }
+        let idx = match self.findAllocIndex(perm.allocId) {
+            Some(i) => i
+            None => return .StaleOrInvalidAlloc
+        }
+        var alloc = self.allocs.atMut(idx)
+        if alloc.freed { return .DoubleFree }
+        if alloc.generation != perm.generation { return .StaleGeneration }
+        if perm.offset != 0 || perm.len != alloc.byteLen || perm.fracNum != perm.fracDen {
+            return .PartialOrSharedDealloc
+        }
+        if layoutSize != alloc.byteLen || layoutAlign != alloc.align {
+            return .WrongLayoutDealloc
+        }
+        alloc.freed = true
+        return .None
+    }
+
+    /// Reallocation attempt: on failure (`simulateOom == true`), preserves original allocation
+    /// and initialization mask untouched and returns `.ReallocFailedPreserved` + original `perm`.
+    pub fun tryReallocate(
+        mut self,
+        perm: ZmmPerm,
+        newAddr: U64,
+        newLen: USize,
+        align: USize,
+        simulateOom: Bool,
+    ) -> (ZmmError, ZmmPerm) {
+        if simulateOom {
+            return (.ReallocFailedPreserved, perm)
+        }
+        let idx = match self.findAllocIndex(perm.allocId) {
+            Some(i) => i
+            None => return (.StaleOrInvalidAlloc, perm)
+        }
+        let oldLen = self.allocs.at(idx).byteLen
+        let oldAlign = self.allocs.at(idx).align
+        var savedInit = Vec::<Bool>.withCapacity(oldLen)
+        for k in 0..oldLen {
+            savedInit.push(self.allocs.at(idx).initBytes.at(k))
+        }
+        let dErr = self.deallocate(perm, oldLen, oldAlign)
+        if dErr != .None {
+            return (dErr, perm)
+        }
+        let (aErr, newPerm) = self.allocate(newAddr, newLen, align)
+        if aErr != .None {
+            return (aErr, perm)
+        }
+        // Preserve initialized byte mask on the overlapping prefix!
+        match self.findAllocIndex(newPerm.allocId) {
+            Some(ni) => {
+                var nAlloc = self.allocs.atMut(ni)
+                let copyN = if oldLen < newLen { oldLen } else { newLen }
+                for k in 0..copyN {
+                    let _ = nAlloc.initBytes.replaceAt(k, savedInit.at(k))
+                }
+            }
+            None => {}
+        }
+        return (.None, newPerm)
+    }
+}
+
+example m4ZmmMemoryModelPositiveAndAdversarial {
+    var heap = ZmmHeap.new()
+    // 1. Box/Vec lifecycle: allocate -> split -> write -> merge -> read -> tryReallocate(OOM preserves!) -> deallocate.
+    let (e1, p1) = heap.allocate(0x1000u64, 16, 8)
+    expect e1 == .None
+    // Reading uninitialized bytes or padding MUST fail!
+    expect heap.readBytes(p1, 0, 8, 8) == .UninitializedByteRead
+    // Misaligned access MUST fail!
+    expect heap.writeBytes(p1, 2, 8, 8) == .MisalignedAccess
+    // Out-of-bounds write MUST fail!
+    expect heap.writeBytes(p1, 12, 8, 4) == .OutOfBounds
+    // Split into [0..8) and [8..16), write first 4 bytes (leaving [4..8) padding uninit!).
+    let (se, pLeft, pRight) = ZmmHeap.splitPerm(p1, 8)
+    expect se == .None
+    expect heap.writeBytes(pLeft, 0, 4, 4) == .None
+    expect heap.readBytes(pLeft, 0, 4, 4) == .None
+    // Reading padding bytes [4..8) MUST fail!
+    expect heap.readBytes(pLeft, 0, 8, 4) == .UninitializedByteRead
+    // Partial permission deallocate MUST fail!
+    expect heap.deallocate(pLeft, 16, 8) == .PartialOrSharedDealloc
+    // Non-adjacent merge (pRight + pLeft reversed) MUST fail!
+    let (ne, _) = ZmmHeap.mergePerm(pRight, pLeft)
+    expect ne == .NonAdjacentMerge
+    // Cross-alloc merge MUST fail!
+    let (e2, p2) = heap.allocate(0x2000u64, 16, 8)
+    expect e2 == .None
+    let (ce, _) = ZmmHeap.mergePerm(pLeft, p2)
+    expect ce == .CrossAllocMerge
+    // Proper merge succeeds & recovers full permission!
+    let (me, pFull) = ZmmHeap.mergePerm(pLeft, pRight)
+    expect me == .None
+    // Realloc OOM preserves original permission & initialized prefix!
+    let (oomErr, pKept) = heap.tryReallocate(pFull, 0x3000u64, 32, 8, true)
+    expect oomErr == .ReallocFailedPreserved
+    expect heap.readBytes(pKept, 0, 4, 4) == .None
+    // Wrong-layout deallocate MUST fail!
+    expect heap.deallocate(pKept, 32, 8) == .WrongLayoutDealloc
+    expect heap.deallocate(pKept, 16, 16) == .WrongLayoutDealloc
+    // Exact deallocate succeeds!
+    expect heap.deallocate(pKept, 16, 8) == .None
+    // Double-free MUST fail!
+    expect heap.deallocate(pKept, 16, 8) == .DoubleFree
+    // Re-allocating at the EXACT SAME numeric address 0x1000 yields fresh generation; old token STILL fails!
+    let (e3, pReused) = heap.allocate(0x1000u64, 16, 8)
+    expect e3 == .None
+    expect pReused.allocId != pKept.allocId
+    expect heap.readBytes(pKept, 0, 4, 4) == .StaleGeneration
+    // Integer-to-pointer forged address MUST fail!
+    expect heap.accessRawAddrWithoutProvenance(0x1000u64) == .IntegerForgedPointer
+    expect heap.deallocate(p2, 16, 8) == .None
+    expect heap.deallocate(pReused, 16, 8) == .None
+}

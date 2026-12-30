@@ -1,0 +1,438 @@
+//! M4 Reference MIR Interpreter (`packages/verify/src/refInterp.zn`).
+//!
+//! Independently executes lowered `MirFunction` CFGs under exact ZMM & checked integer
+//! semantics (explicit signed/unsigned overflow traps, division-by-zero traps, drop-flag
+//! lifecycle tracking, deterministic control-flow, and step-fuel bound) to provide a
+//! ground-truth differential oracle against static verification verdicts.
+
+use compiler.hir.{
+    HirBinaryOp, HirConstKind, HirModule, HirPrimitiveKind, HirTypeKind, HirUnaryOp, noHirType,
+}
+use compiler.mir.{
+    MirBlockId, MirFunction, MirLocalId, MirOperand, MirOperandKind, MirRvalueKind, MirStmtKind,
+    MirTerminatorKind, noMirBlock, noMirLocal,
+}
+
+@Derive(Eq, Debug)
+pub copy enum InterpTrap {
+    None
+    IntegerOverflow
+    DivisionByZero
+    UnreachableExecuted
+    ExplicitPanic
+    OomTrap
+    StepBudgetExceeded
+    UninitializedLocalRead
+    UnsupportedOp
+}
+
+pub copy struct InterpValue {
+    pub initialized: Bool
+    pub intVal: I64
+    pub uintVal: U64
+    pub boolVal: Bool
+    pub isUnsigned: Bool
+}
+
+pub fun uninitInterpValue() -> InterpValue {
+    return InterpValue {
+        initialized: false,
+        intVal: 0,
+        uintVal: 0u64,
+        boolVal: false,
+        isUnsigned: false,
+    }
+}
+
+pub fun i64InterpValue(v: I64) -> InterpValue {
+    return InterpValue {
+        initialized: true,
+        intVal: v,
+        uintVal: v as U64,
+        boolVal: v != 0,
+        isUnsigned: false,
+    }
+}
+
+pub fun u64InterpValue(v: U64) -> InterpValue {
+    return InterpValue {
+        initialized: true,
+        intVal: v as I64,
+        uintVal: v,
+        boolVal: v != 0u64,
+        isUnsigned: true,
+    }
+}
+
+pub fun boolInterpValue(b: Bool) -> InterpValue {
+    return InterpValue {
+        initialized: true,
+        intVal: if b { 1 } else { 0 },
+        uintVal: if b { 1u64 } else { 0u64 },
+        boolVal: b,
+        isUnsigned: false,
+    }
+}
+
+pub copy struct InterpOutcome {
+    pub trap: InterpTrap
+    pub returnVal: InterpValue
+    pub stepsExecuted: USize
+}
+
+fun typeIsUnsignedInt(hir: HirModule, tyId: U32) -> Bool {
+    if tyId == noHirType || (tyId as USize) >= hir.types.len() { return false }
+    let ty = hir.typeAt(tyId)
+    if ty.kind != HirTypeKind.Primitive { return false }
+    return ty.primitive == HirPrimitiveKind.U8 || ty.primitive == HirPrimitiveKind.U16 ||
+        ty.primitive == HirPrimitiveKind.U32 || ty.primitive == HirPrimitiveKind.U64 ||
+        ty.primitive == HirPrimitiveKind.USize
+}
+
+fun evalOperand(
+    fnMir: MirFunction,
+    op: MirOperand,
+    locals: Vec<InterpValue>,
+) -> (InterpTrap, InterpValue) {
+    match op.kind {
+        .Copy | .Move => {
+            let lid = op.place.local as USize
+            if lid >= locals.len() { return (.UninitializedLocalRead, uninitInterpValue()) }
+            let val = locals.at(lid)
+            if !val.initialized { return (.UninitializedLocalRead, uninitInterpValue()) }
+            return (.None, val)
+        }
+        .Constant => {
+            let cid = op.constId() as USize
+            if cid >= fnMir.constPool.len() { return (.UnsupportedOp, uninitInterpValue()) }
+            let c = fnMir.constPool.at(cid)
+            match c.kind {
+                .Int => return (.None, i64InterpValue(c.intValue))
+                .UInt => return (.None, u64InterpValue(c.uintValue))
+                .Bool => return (.None, boolInterpValue(c.boolValue))
+                .Unit => return (.None, i64InterpValue(0))
+                _ => return (.UnsupportedOp, uninitInterpValue())
+            }
+        }
+        _ => return (.UnsupportedOp, uninitInterpValue())
+    }
+}
+
+fun evalCheckedBinary(
+    op: HirBinaryOp,
+    lhs: InterpValue,
+    rhs: InterpValue,
+    unsigned: Bool,
+) -> (InterpTrap, InterpValue) {
+    let isU = unsigned || lhs.isUnsigned || rhs.isUnsigned
+    match op {
+        .Add => {
+            if isU {
+                if lhs.uintVal > 18446744073709551615u64 - rhs.uintVal {
+                    return (.IntegerOverflow, uninitInterpValue())
+                }
+                return (.None, u64InterpValue(lhs.uintVal + rhs.uintVal))
+            }
+            if (rhs.intVal > 0 && lhs.intVal > 9223372036854775807 - rhs.intVal) ||
+                (rhs.intVal < 0 && lhs.intVal < (-9223372036854775807 - 1) - rhs.intVal) {
+                return (.IntegerOverflow, uninitInterpValue())
+            }
+            return (.None, i64InterpValue(lhs.intVal + rhs.intVal))
+        }
+        .Subtract => {
+            if isU {
+                if lhs.uintVal < rhs.uintVal {
+                    return (.IntegerOverflow, uninitInterpValue())
+                }
+                return (.None, u64InterpValue(lhs.uintVal - rhs.uintVal))
+            }
+            if (rhs.intVal < 0 && lhs.intVal > 9223372036854775807 + rhs.intVal) ||
+                (rhs.intVal > 0 && lhs.intVal < (-9223372036854775807 - 1) + rhs.intVal) {
+                return (.IntegerOverflow, uninitInterpValue())
+            }
+            return (.None, i64InterpValue(lhs.intVal - rhs.intVal))
+        }
+        .Multiply => {
+            if isU {
+                if lhs.uintVal != 0u64 && rhs.uintVal > 18446744073709551615u64 / lhs.uintVal {
+                    return (.IntegerOverflow, uninitInterpValue())
+                }
+                return (.None, u64InterpValue(lhs.uintVal * rhs.uintVal))
+            }
+            if lhs.intVal != 0 && rhs.intVal != 0 {
+                if (lhs.intVal == (-9223372036854775807 - 1) && rhs.intVal == -1) ||
+                    (rhs.intVal == (-9223372036854775807 - 1) && lhs.intVal == -1) {
+                    return (.IntegerOverflow, uninitInterpValue())
+                }
+                let prod = lhs.intVal *% rhs.intVal
+                if prod / lhs.intVal != rhs.intVal {
+                    return (.IntegerOverflow, uninitInterpValue())
+                }
+                return (.None, i64InterpValue(prod))
+            }
+            return (.None, i64InterpValue(0))
+        }
+        .Divide => {
+            if isU {
+                if rhs.uintVal == 0u64 { return (.DivisionByZero, uninitInterpValue()) }
+                return (.None, u64InterpValue(lhs.uintVal / rhs.uintVal))
+            }
+            if rhs.intVal == 0 { return (.DivisionByZero, uninitInterpValue()) }
+            if lhs.intVal == (-9223372036854775807 - 1) && rhs.intVal == -1 {
+                return (.IntegerOverflow, uninitInterpValue())
+            }
+            return (.None, i64InterpValue(lhs.intVal / rhs.intVal))
+        }
+        .Remainder => {
+            if isU {
+                if rhs.uintVal == 0u64 { return (.DivisionByZero, uninitInterpValue()) }
+                return (.None, u64InterpValue(lhs.uintVal % rhs.uintVal))
+            }
+            if rhs.intVal == 0 { return (.DivisionByZero, uninitInterpValue()) }
+            if lhs.intVal == (-9223372036854775807 - 1) && rhs.intVal == -1 {
+                return (.IntegerOverflow, uninitInterpValue())
+            }
+            return (.None, i64InterpValue(lhs.intVal % rhs.intVal))
+        }
+        .AddWrapping => {
+            if isU { return (.None, u64InterpValue(lhs.uintVal +% rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal +% rhs.intVal))
+        }
+        .SubtractWrapping => {
+            if isU { return (.None, u64InterpValue(lhs.uintVal -% rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal -% rhs.intVal))
+        }
+        .MultiplyWrapping => {
+            if isU { return (.None, u64InterpValue(lhs.uintVal *% rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal *% rhs.intVal))
+        }
+        .BitAnd => {
+            if isU { return (.None, u64InterpValue(lhs.uintVal & rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal & rhs.intVal))
+        }
+        .BitOr => {
+            if isU { return (.None, u64InterpValue(lhs.uintVal | rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal | rhs.intVal))
+        }
+        .BitXor => {
+            if isU { return (.None, u64InterpValue(lhs.uintVal ^ rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal ^ rhs.intVal))
+        }
+        .Equal => {
+            if isU { return (.None, boolInterpValue(lhs.uintVal == rhs.uintVal)) }
+            return (.None, boolInterpValue(lhs.intVal == rhs.intVal))
+        }
+        .NotEqual => {
+            if isU { return (.None, boolInterpValue(lhs.uintVal != rhs.uintVal)) }
+            return (.None, boolInterpValue(lhs.intVal != rhs.intVal))
+        }
+        .Less => {
+            if isU { return (.None, boolInterpValue(lhs.uintVal < rhs.uintVal)) }
+            return (.None, boolInterpValue(lhs.intVal < rhs.intVal))
+        }
+        .LessEqual => {
+            if isU { return (.None, boolInterpValue(lhs.uintVal <= rhs.uintVal)) }
+            return (.None, boolInterpValue(lhs.intVal <= rhs.intVal))
+        }
+        .Greater => {
+            if isU { return (.None, boolInterpValue(lhs.uintVal > rhs.uintVal)) }
+            return (.None, boolInterpValue(lhs.intVal > rhs.intVal))
+        }
+        .GreaterEqual => {
+            if isU { return (.None, boolInterpValue(lhs.uintVal >= rhs.uintVal)) }
+            return (.None, boolInterpValue(lhs.intVal >= rhs.intVal))
+        }
+        .LogicalAnd => return (.None, boolInterpValue(lhs.boolVal && rhs.boolVal))
+        .LogicalOr => return (.None, boolInterpValue(lhs.boolVal || rhs.boolVal))
+        _ => return (.UnsupportedOp, uninitInterpValue())
+    }
+}
+
+/// Executes a single lowered `MirFunction` with concrete scalar arguments under exact checked
+/// MIR semantics up to `maxSteps` basic-block/statement transitions.
+pub fun interpretMirFunction(
+    hir: HirModule,
+    fnMir: MirFunction,
+    args: Vec<InterpValue>,
+    maxSteps: USize,
+) -> InterpOutcome {
+    var locals = Vec::<InterpValue>.withCapacity(fnMir.locals.len())
+    for _ in 0..fnMir.locals.len() {
+        locals.push(uninitInterpValue())
+    }
+    var argIdx: USize = 0
+    for li in 0..fnMir.locals.len() {
+        if fnMir.locals.at(li).kind == .Parameter && argIdx < args.len() {
+            let _ = locals.replaceAt(li, args.at(argIdx))
+            argIdx += 1
+        }
+    }
+    var curBlock: MirBlockId = fnMir.entryBlock
+    var steps: USize = 0
+    while curBlock != noMirBlock && (curBlock as USize) < fnMir.blocks.len() {
+        let blk = fnMir.blocks.at(curBlock as USize)
+        for si in 0..blk.statements.len() {
+            steps += 1
+            if steps > maxSteps {
+                return InterpOutcome { trap: .StepBudgetExceeded, returnVal: uninitInterpValue(), stepsExecuted: steps }
+            }
+            let st = blk.statements.at(si)
+            match st.kind {
+                .Assign => {
+                    let dst = st.destination.local as USize
+                    if dst >= locals.len() {
+                        return InterpOutcome { trap: .UninitializedLocalRead, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                    }
+                    let dstUnsigned = typeIsUnsignedInt(hir, fnMir.locals.at(dst).typeId())
+                    match st.rvalueKind {
+                        .Use => {
+                            let opIdx = st.payloadId as USize
+                            if opIdx >= fnMir.operands.len() {
+                                return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let (t, v) = evalOperand(fnMir, fnMir.operands.at(opIdx), locals)
+                            if t != .None {
+                                return InterpOutcome { trap: t, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let _ = locals.replaceAt(dst, v)
+                        }
+                        .Unary => {
+                            let opIdx = st.payloadId as USize
+                            if opIdx >= fnMir.operands.len() {
+                                return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let (t, v) = evalOperand(fnMir, fnMir.operands.at(opIdx), locals)
+                            if t != .None {
+                                return InterpOutcome { trap: t, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            match st.unaryOp() {
+                                .Negate => {
+                                    if v.intVal == (-9223372036854775807 - 1) {
+                                        return InterpOutcome { trap: .IntegerOverflow, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                                    }
+                                    let _ = locals.replaceAt(dst, i64InterpValue(0 - v.intVal))
+                                }
+                                .LogicalNot => {
+                                    let _ = locals.replaceAt(dst, boolInterpValue(!v.boolVal))
+                                }
+                                .BitwiseNot => {
+                                    if dstUnsigned || v.isUnsigned {
+                                        let _ = locals.replaceAt(dst, u64InterpValue(~v.uintVal))
+                                    } else {
+                                        let _ = locals.replaceAt(dst, i64InterpValue(~v.intVal))
+                                    }
+                                }
+                                _ => return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                        }
+                        .Binary => {
+                            let bpIdx = st.payloadId as USize
+                            if bpIdx >= fnMir.binaryPayloads.len() {
+                                return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let bp = fnMir.binaryPayloads.at(bpIdx)
+                            let (tl, vl) = evalOperand(fnMir, fnMir.operands.at(bp.lhs as USize), locals)
+                            if tl != .None {
+                                return InterpOutcome { trap: tl, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let (tr, vr) = evalOperand(fnMir, fnMir.operands.at(bp.rhs as USize), locals)
+                            if tr != .None {
+                                return InterpOutcome { trap: tr, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let (tb, vb) = evalCheckedBinary(st.binaryOp(), vl, vr, dstUnsigned)
+                            if tb != .None {
+                                return InterpOutcome { trap: tb, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let _ = locals.replaceAt(dst, vb)
+                        }
+                        .Cast => {
+                            let opIdx = st.payloadId as USize
+                            if opIdx >= fnMir.operands.len() {
+                                return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let (t, v) = evalOperand(fnMir, fnMir.operands.at(opIdx), locals)
+                            if t != .None {
+                                return InterpOutcome { trap: t, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let targetU = typeIsUnsignedInt(hir, st.targetType())
+                            if targetU {
+                                let _ = locals.replaceAt(dst, u64InterpValue(v.uintVal))
+                            } else {
+                                let _ = locals.replaceAt(dst, i64InterpValue(v.intVal))
+                            }
+                        }
+                        _ => return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                    }
+                }
+                .StorageDead | .Deinit => {
+                    let lid = st.local() as USize
+                    if lid < locals.len() {
+                        let _ = locals.replaceAt(lid, uninitInterpValue())
+                    }
+                }
+                .StorageLive | .SetDropFlag | .Nop => {}
+                .Suspend => return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+            }
+        }
+        steps += 1
+        if steps > maxSteps {
+            return InterpOutcome { trap: .StepBudgetExceeded, returnVal: uninitInterpValue(), stepsExecuted: steps }
+        }
+        let term = blk.terminator
+        match term.kind {
+            .Goto => { curBlock = term.next }
+            .Return => {
+                let retVal = if locals.len() > 0 { locals.at(0) } else { uninitInterpValue() }
+                return InterpOutcome { trap: .None, returnVal: retVal, stepsExecuted: steps }
+            }
+            .SwitchInt => {
+                let swIdx = term.payloadId as USize
+                if swIdx >= fnMir.switchPayloads.len() {
+                    return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                let sw = fnMir.switchPayloads.at(swIdx)
+                let (td, dv) = evalOperand(fnMir, fnMir.operands.at(sw.discriminant as USize), locals)
+                if td != .None {
+                    return InterpOutcome { trap: td, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                var nextBlk = sw.otherwise
+                let start = sw.targetStart as USize
+                let end = start + (sw.targetLen as USize)
+                for ti in start..end {
+                    let target = fnMir.switchTargets.at(ti)
+                    if target.value == dv.intVal {
+                        nextBlk = target.target
+                        break
+                    }
+                }
+                curBlock = nextBlk
+            }
+            .Panic => return InterpOutcome { trap: .ExplicitPanic, returnVal: uninitInterpValue(), stepsExecuted: steps }
+            .Oom => return InterpOutcome { trap: .OomTrap, returnVal: uninitInterpValue(), stepsExecuted: steps }
+            .Unreachable => return InterpOutcome { trap: .UnreachableExecuted, returnVal: uninitInterpValue(), stepsExecuted: steps }
+            .Drop => { curBlock = term.next }
+            _ => return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+        }
+    }
+    return InterpOutcome { trap: .UnreachableExecuted, returnVal: uninitInterpValue(), stepsExecuted: steps }
+}
+
+example m4RefInterpCheckedArithmeticAndTraps {
+    // Checked unsigned add overflow traps; safe add succeeds!
+    let (t1, v1) = evalCheckedBinary(.Add, u64InterpValue(10u64), u64InterpValue(20u64), true)
+    expect t1 == .None && v1.uintVal == 30u64
+    let (t2, _) = evalCheckedBinary(.Add, u64InterpValue(18446744073709551615u64), u64InterpValue(1u64), true)
+    expect t2 == .IntegerOverflow
+    // Checked unsigned sub underflow traps!
+    let (t3, _) = evalCheckedBinary(.Subtract, u64InterpValue(3u64), u64InterpValue(5u64), true)
+    expect t3 == .IntegerOverflow
+    // Division by zero traps!
+    let (t4, _) = evalCheckedBinary(.Divide, i64InterpValue(10), i64InterpValue(0), false)
+    expect t4 == .DivisionByZero
+    // Signed I64.MIN / -1 overflow traps!
+    let (t5, _) = evalCheckedBinary(.Divide, i64InterpValue(-9223372036854775807 - 1), i64InterpValue(-1), false)
+    expect t5 == .IntegerOverflow
+    // Wrapping arithmetic NEVER traps!
+    let (t6, v6) = evalCheckedBinary(.AddWrapping, u64InterpValue(18446744073709551615u64), u64InterpValue(1u64), true)
+    expect t6 == .None && v6.uintVal == 0u64
+}

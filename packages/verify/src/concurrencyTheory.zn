@@ -1,0 +1,392 @@
+//! M4 §6.4 Concurrency, Fractional Permissions, `GhostInv`, RC11 Atomics, Lock Order,
+//! Async Cancellation & Bounded Liveness Verification Theory.
+//!
+//! Enforces every mandatory rule and adversarial gate in `FORMAL_VERIFICATION_ARCHITECTURE.md §6.4`:
+//! 1. Fractional `ReadPerm` conservation: active shares sum <= 1; exclusive write recovery
+//!    requires exact 1/1 (blocks two readers recovering write or incomplete share merge).
+//! 2. `GhostInv` open/close mask: blocks nested re-open of same invariant ID, blocks `await`
+//!    or external callback while any invariant is open.
+//! 3. RC11 Release/Acquire/CAS/SeqCst: distinguishes observing a persistent Release fact from
+//!    uniquely claiming an exclusive write permission (blocks double-claim of single Release,
+//!    blocks failed CAS obtaining write perm, blocks Relaxed load claiming happens-before!).
+//! 4. Lock-order graph cycle detection & MutexGuard-across-`await` rejection.
+//! 5. Fairness-explicit liveness verdict: separates Safety, DeadlockFreedom, and ConditionalLiveness
+//!    (blocks claiming unconditional completion when fairness is omitted or wakeup is lost!).
+
+@Derive(Eq, Debug)
+pub copy enum ConcError {
+    None
+    ShareOverflow
+    IncompleteShareForExclusive
+    NestedInvariantReopen
+    SuspendWhileInvariantOpen
+    CallbackWhileInvariantOpen
+    DoubleClaimExclusiveRelease
+    FailedCasNoWritePerm
+    RelaxedNoSynchronizesWith
+    StaleGenerationAba
+    LockOrderCycle
+    GuardHeldAcrossAwait
+    UnconditionalLivenessWithoutFairness
+    MissingWakeupDeadlock
+}
+
+// ============================================================================
+// 1. Fractional ReadPerm Conservation
+// ============================================================================
+
+pub copy struct FracShare {
+    pub num: U64
+    pub den: U64
+}
+
+pub fun fracGcd(aInit: U64, bInit: U64) -> U64 {
+    var a = aInit
+    var b = bInit
+    while b != 0u64 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    return if a == 0u64 { 1u64 } else { a }
+}
+
+pub fun fracAdd(a: FracShare, b: FracShare) -> FracShare {
+    if a.den == 0u64 || b.den == 0u64 {
+        return FracShare { num: 2u64, den: 1u64 }
+    }
+    let n = a.num * b.den + b.num * a.den
+    let d = a.den * b.den
+    let g = fracGcd(n, d)
+    return FracShare { num: n / g, den: d / g }
+}
+
+/// Checks whether a list of active read shares satisfies conservation (`sum <= 1`).
+pub fun checkActiveSharesValid(shares: Vec<FracShare>) -> ConcError {
+    var acc = FracShare { num: 0u64, den: 1u64 }
+    for i in 0..shares.len() {
+        let s = shares.at(i)
+        if s.den == 0u64 || s.num == 0u64 { return .ShareOverflow }
+        acc = fracAdd(acc, s)
+        if acc.num > acc.den {
+            return .ShareOverflow
+        }
+    }
+    return .None
+}
+
+/// Recovers exclusive write permission ONLY when returned shares sum to exact `1/1`.
+pub fun recoverExclusiveFromShares(shares: Vec<FracShare>) -> ConcError {
+    var acc = FracShare { num: 0u64, den: 1u64 }
+    for i in 0..shares.len() {
+        let s = shares.at(i)
+        if s.den == 0u64 || s.num == 0u64 { return .IncompleteShareForExclusive }
+        acc = fracAdd(acc, s)
+        if acc.num > acc.den { return .ShareOverflow }
+    }
+    if acc.num != acc.den {
+        return .IncompleteShareForExclusive
+    }
+    return .None
+}
+
+// ============================================================================
+// 2. `GhostInv` Re-entrancy & Suspension / Callback Mask
+// ============================================================================
+
+pub struct GhostInvMask {
+    pub openInvIds: Vec<U64>
+}
+
+impl GhostInvMask {
+    pub fun new() -> GhostInvMask {
+        return GhostInvMask { openInvIds: Vec::<U64>.withCapacity(4) }
+    }
+
+    pub fun openInv(mut self, invId: U64) -> ConcError {
+        for i in 0..self.openInvIds.len() {
+            if self.openInvIds.at(i) == invId {
+                return .NestedInvariantReopen
+            }
+        }
+        self.openInvIds.push(invId)
+        return .None
+    }
+
+    pub fun closeInv(mut self, invId: U64) -> Bool {
+        for i in 0..self.openInvIds.len() {
+            if self.openInvIds.at(i) == invId {
+                let last = self.openInvIds.len() - 1
+                if i != last {
+                    self.openInvIds.swap(i, last)
+                }
+                let _ = self.openInvIds.pop()
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fun checkSuspendAllowed(self) -> ConcError {
+        if self.openInvIds.len() > 0 { return .SuspendWhileInvariantOpen }
+        return .None
+    }
+
+    pub fun checkExternalCallbackAllowed(self) -> ConcError {
+        if self.openInvIds.len() > 0 { return .CallbackWhileInvariantOpen }
+        return .None
+    }
+}
+
+// ============================================================================
+// 3. RC11 Release / Acquire / CAS / SeqCst Synchronization & Ownership Transfer
+// ============================================================================
+
+@Derive(Eq, Debug)
+pub copy enum AtomicOrdering {
+    Relaxed
+    Acquire
+    Release
+    AcqRel
+    SeqCst
+}
+
+pub struct Rc11ReleaseRecord {
+    pub eventId: U64
+    pub value: U64
+    pub generation: U64
+    pub ordering: AtomicOrdering
+    pub hasPersistentFact: Bool
+    pub hasExclusivePerm: Bool
+    pub exclusiveClaimed: Bool
+}
+
+pub struct Rc11Model {
+    pub releases: Vec<Rc11ReleaseRecord>
+    pub currentGen: U64
+}
+
+impl Rc11Model {
+    pub fun new() -> Rc11Model {
+        return Rc11Model {
+            releases: Vec::<Rc11ReleaseRecord>.withCapacity(8),
+            currentGen: 1u64,
+        }
+    }
+
+    pub fun publishRelease(
+        mut self,
+        value: U64,
+        ordering: AtomicOrdering,
+        hasPersistentFact: Bool,
+        hasExclusivePerm: Bool,
+    ) -> U64 {
+        let eid = (self.releases.len() as U64) + 1u64
+        self.releases.push(Rc11ReleaseRecord {
+            eventId: eid,
+            value: value,
+            generation: self.currentGen,
+            ordering: ordering,
+            hasPersistentFact: hasPersistentFact,
+            hasExclusivePerm: hasExclusivePerm,
+            exclusiveClaimed: false,
+        })
+        return eid
+    }
+
+    pub fun advanceGeneration(mut self) {
+        self.currentGen += 1u64
+    }
+
+    /// Acquire-observing a persistent fact (duplicable across multiple Acquire readers).
+    /// REJECTS `Relaxed` load trying to claim happens-before synchronization!
+    pub fun observePersistentFact(
+        self,
+        releaseEventId: U64,
+        readOrder: AtomicOrdering,
+        expectedGen: U64,
+    ) -> ConcError {
+        if readOrder == .Relaxed { return .RelaxedNoSynchronizesWith }
+        if releaseEventId == 0u64 || (releaseEventId as USize) > self.releases.len() {
+            return .RelaxedNoSynchronizesWith
+        }
+        let rec = self.releases.at((releaseEventId - 1u64) as USize)
+        if rec.ordering != .Release && rec.ordering != .AcqRel && rec.ordering != .SeqCst {
+            return .RelaxedNoSynchronizesWith
+        }
+        if rec.generation != expectedGen {
+            return .StaleGenerationAba
+        }
+        return .None
+    }
+
+    /// Claiming a linear exclusive write permission via atomic RMW / CAS!
+    /// - Failed CAS (`casSucceeded == false`) NEVER transfers write permission!
+    /// - Two threads claiming the SAME Release exclusive permission -> second is REJECTED!
+    /// - Relaxed ordering NEVER establishes synchronizes-with!
+    pub fun claimExclusiveViaCas(
+        mut self,
+        releaseEventId: U64,
+        successOrder: AtomicOrdering,
+        casSucceeded: Bool,
+        expectedGen: U64,
+    ) -> ConcError {
+        if !casSucceeded {
+            return .FailedCasNoWritePerm
+        }
+        if successOrder != .Acquire && successOrder != .AcqRel && successOrder != .SeqCst {
+            return .RelaxedNoSynchronizesWith
+        }
+        if releaseEventId == 0u64 || (releaseEventId as USize) > self.releases.len() {
+            return .RelaxedNoSynchronizesWith
+        }
+        var rec = self.releases.atMut((releaseEventId - 1u64) as USize)
+        if rec.ordering != .Release && rec.ordering != .AcqRel && rec.ordering != .SeqCst {
+            return .RelaxedNoSynchronizesWith
+        }
+        if rec.generation != expectedGen {
+            return .StaleGenerationAba
+        }
+        if !rec.hasExclusivePerm || rec.exclusiveClaimed {
+            return .DoubleClaimExclusiveRelease
+        }
+        rec.exclusiveClaimed = true
+        return .None
+    }
+}
+
+// ============================================================================
+// 4. Lock-Order Cycle Detector & Async Guard-Across-Await
+// ============================================================================
+
+pub struct LockOrderGraph {
+    pub edges: Vec<(U32, U32)> // (heldRank, acquiredRank)
+}
+
+impl LockOrderGraph {
+    pub fun new() -> LockOrderGraph {
+        return LockOrderGraph { edges: Vec::<(U32, U32)>.withCapacity(8) }
+    }
+
+    pub fun addAcquisition(mut self, heldRank: U32, acquiredRank: U32) {
+        self.edges.push((heldRank, acquiredRank))
+    }
+
+    fun canReach(self, start: U32, target: U32, depth: USize) -> Bool {
+        if depth > 32 { return true }
+        for i in 0..self.edges.len() {
+            let e = self.edges.at(i)
+            if e.0 == start {
+                if e.1 == target { return true }
+                if self.canReach(e.1, target, depth + 1) { return true }
+            }
+        }
+        return false
+    }
+
+    pub fun verifyAcyclic(self) -> ConcError {
+        for i in 0..self.edges.len() {
+            let e = self.edges.at(i)
+            if e.0 == e.1 || self.canReach(e.1, e.0, 0) {
+                return .LockOrderCycle
+            }
+        }
+        return .None
+    }
+}
+
+/// Checks whether suspending at an `await` point is legal given active held lock guard count.
+pub fun checkAwaitWithHeldGuards(heldGuardCount: USize) -> ConcError {
+    if heldGuardCount > 0 { return .GuardHeldAcrossAwait }
+    return .None
+}
+
+// ============================================================================
+// 5. Fairness-Explicit Liveness Judgment
+// ============================================================================
+
+pub copy struct LivenessSpec {
+    pub safetyProved: Bool
+    pub deadlockFree: Bool
+    pub wakeupPreserved: Bool
+    pub fairnessAssumed: Bool
+    pub claimsUnconditionalTermination: Bool
+}
+
+pub fun verifyLivenessClaim(spec: LivenessSpec) -> ConcError {
+    if !spec.wakeupPreserved || !spec.deadlockFree {
+        return .MissingWakeupDeadlock
+    }
+    if spec.claimsUnconditionalTermination && !spec.fairnessAssumed {
+        return .UnconditionalLivenessWithoutFairness
+    }
+    return .None
+}
+
+example m4ConcurrencyRc11GhostInvAndLivenessGates {
+    // 1. Fractional permissions: 1/2 + 1/2 == 1/1 succeeds; 1/2 alone cannot recover exclusive; 1/2 + 2/3 overflows!
+    var okShares = Vec::<FracShare>.withCapacity(2)
+    okShares.push(FracShare { num: 1u64, den: 2u64 })
+    okShares.push(FracShare { num: 1u64, den: 2u64 })
+    expect checkActiveSharesValid(okShares) == .None
+    expect recoverExclusiveFromShares(okShares) == .None
+
+    var partialShares = Vec::<FracShare>.withCapacity(1)
+    partialShares.push(FracShare { num: 1u64, den: 2u64 })
+    expect recoverExclusiveFromShares(partialShares) == .IncompleteShareForExclusive
+
+    var overShares = Vec::<FracShare>.withCapacity(2)
+    overShares.push(FracShare { num: 1u64, den: 2u64 })
+    overShares.push(FracShare { num: 2u64, den: 3u64 })
+    expect checkActiveSharesValid(overShares) == .ShareOverflow
+
+    // 2. GhostInv: nested reopen, await while open, external callback while open all REJECTED!
+    var mask = GhostInvMask.new()
+    expect mask.openInv(42u64) == .None
+    expect mask.openInv(42u64) == .NestedInvariantReopen
+    expect mask.checkSuspendAllowed() == .SuspendWhileInvariantOpen
+    expect mask.checkExternalCallbackAllowed() == .CallbackWhileInvariantOpen
+    expect mask.closeInv(42u64)
+    expect mask.checkSuspendAllowed() == .None
+
+    // 3. RC11 Release/Acquire/CAS: two readers may observe persistent fact, ONLY ONE claims exclusive!
+    var rc = Rc11Model.new()
+    let relId = rc.publishRelease(1u64, .Release, true, true)
+    expect rc.observePersistentFact(relId, .Acquire, 1u64) == .None
+    expect rc.observePersistentFact(relId, .Acquire, 1u64) == .None
+    // Relaxed load MUST NOT claim happens-before!
+    expect rc.observePersistentFact(relId, .Relaxed, 1u64) == .RelaxedNoSynchronizesWith
+    // Failed CAS MUST NOT obtain write perm!
+    expect rc.claimExclusiveViaCas(relId, .AcqRel, false, 1u64) == .FailedCasNoWritePerm
+    // First successful CAS claims exclusive perm!
+    expect rc.claimExclusiveViaCas(relId, .AcqRel, true, 1u64) == .None
+    // Second claim of the SAME Release MUST be rejected!
+    expect rc.claimExclusiveViaCas(relId, .AcqRel, true, 1u64) == .DoubleClaimExclusiveRelease
+    // Stale generation ABA check!
+    rc.advanceGeneration()
+    expect rc.observePersistentFact(relId, .Acquire, 2u64) == .StaleGenerationAba
+
+    // 4. Lock order cycle & guard across await!
+    var lg = LockOrderGraph.new()
+    lg.addAcquisition(1, 2)
+    lg.addAcquisition(2, 3)
+    expect lg.verifyAcyclic() == .None
+    lg.addAcquisition(3, 1)
+    expect lg.verifyAcyclic() == .LockOrderCycle
+    expect checkAwaitWithHeldGuards(0) == .None
+    expect checkAwaitWithHeldGuards(1) == .GuardHeldAcrossAwait
+
+    // 5. Fairness-explicit liveness!
+    expect verifyLivenessClaim(LivenessSpec {
+        safetyProved: true, deadlockFree: true, wakeupPreserved: true,
+        fairnessAssumed: true, claimsUnconditionalTermination: true,
+    }) == .None
+    expect verifyLivenessClaim(LivenessSpec {
+        safetyProved: true, deadlockFree: true, wakeupPreserved: true,
+        fairnessAssumed: false, claimsUnconditionalTermination: true,
+    }) == .UnconditionalLivenessWithoutFairness
+    expect verifyLivenessClaim(LivenessSpec {
+        safetyProved: true, deadlockFree: true, wakeupPreserved: false,
+        fairnessAssumed: true, claimsUnconditionalTermination: false,
+    }) == .MissingWakeupDeadlock
+}

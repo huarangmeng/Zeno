@@ -1,0 +1,206 @@
+//! M4 Backend LLVM IR Translation Validation & Machine-Readable TCB Manifest.
+//!
+//! Enforces `FORMAL_VERIFICATION_ARCHITECTURE.md §6.3, §6.5, §7.3 & §9 (M4)`:
+//! 1. **LLVM IR Translation Validation (`validateLlvmIrTranslation`)**:
+//!    - Verifies zero-byte ABI erasure of `spec` parameters on every audited function.
+//!    - Verifies `Interior<T>` parameters NEVER carry unsound LLVM `readonly`/`readnone` attributes.
+//!    - Verifies strict IEEE-754 functions emit ZERO fast-math flags (`fast`, `nnan`, `ninf`,
+//!      `nsz`, `reassoc`, `contract`) in emitted LLVM IR.
+//!    - Verifies no unverified `llvm.assume` is injected into audited functions.
+//! 2. **Machine-Readable TCB Manifest (`formatTcbManifestJson`)**:
+//!    - Emits deterministic JSON enumerating `verifyKernel` TCB budget (`< 3,000` LOC, `0` trust),
+//!      active verification theories, `ConfigFingerprint`, coverage status, and strict zero-trust counts.
+
+use alloc.json.JsonTextWriter
+use compiler.verify.vcIr.VerificationReport
+
+pub struct LlvmTvSpec {
+    pub llvmSymbolSubstring: String
+    pub expectedNonSpecParamCount: USize
+    pub hasInteriorParam: Bool
+    pub strictIeeeFp: Bool
+    pub forbidLlvmAssume: Bool
+}
+
+pub struct LlvmTvResult {
+    pub ok: Bool
+    pub matchedDefines: USize
+    pub failures: Vec<String>
+}
+
+fun countLlvmSigParams(sigText: Text) -> USize {
+    let trimmed = sigText.trim()
+    if trimmed.len() == 0 { return 0 }
+    var count: USize = 1
+    var depth: USize = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byteAt(i)
+        if b == b'(' || b == b'{' || b == b'[' || b == b'<' {
+            depth += 1
+        } else if (b == b')' || b == b'}' || b == b']' || b == b'>') && depth > 0 {
+            depth -= 1
+        } else if b == b',' && depth == 0 {
+            count += 1
+        }
+    }
+    return count
+}
+
+/// Independently validates emitted LLVM IR text against translation-validation obligations!
+pub fun validateLlvmIrTranslation(llvmIr: Text, specs: Vec<LlvmTvSpec>) -> LlvmTvResult {
+    var failures = Vec::<String>.withCapacity(4)
+    var matchedDefines: USize = 0
+    var pos: USize = 0
+    var activeSpecIdx: Option<USize> = None
+    while pos < llvmIr.len() {
+        var lineEnd = pos
+        while lineEnd < llvmIr.len() && llvmIr.byteAt(lineEnd) != b'\n' {
+            lineEnd += 1
+        }
+        let line = llvmIr.slice(pos, lineEnd)
+        pos = if lineEnd < llvmIr.len() { lineEnd + 1 } else { llvmIr.len() }
+
+        if line.startsWith("define ") {
+            activeSpecIdx = None
+            for si in 0..specs.len() {
+                let sp = specs.at(si)
+                if line.contains(sp.llvmSymbolSubstring.view()) {
+                    activeSpecIdx = Some(si)
+                    matchedDefines += 1
+                    // 1. Check exact parameter count (zero-byte `spec` parameter erasure!).
+                    match line.findByte(b'(') {
+                        Some(lp) => {
+                            let afterLp = line.dropFirst(lp + 1)
+                            match afterLp.findByte(b')') {
+                                Some(rp) => {
+                                    let sig = afterLp.slice(0, rp)
+                                    let actualParams = countLlvmSigParams(sig)
+                                    if actualParams != sp.expectedNonSpecParamCount {
+                                        var msg = String.from("ABI param count mismatch for ")
+                                        msg.push(sp.llvmSymbolSubstring.view())
+                                        msg.push(": expected ")
+                                        msg.pushFormat(sp.expectedNonSpecParamCount)
+                                        msg.push(" got ")
+                                        msg.pushFormat(actualParams)
+                                        failures.push(move msg)
+                                    }
+                                    // 2. Forbid `readonly`/`readnone` on Interior<T> parameters!
+                                    if sp.hasInteriorParam && (sig.contains("readonly") || sig.contains("readnone")) {
+                                        var msg = String.from("unsound readonly/readnone on Interior<T> param in ")
+                                        msg.push(sp.llvmSymbolSubstring.view())
+                                        failures.push(move msg)
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if line == "}}" {
+            activeSpecIdx = None
+            continue
+        }
+        match activeSpecIdx {
+            Some(si) => {
+                let sp = specs.at(si)
+                // 3. Forbid fast-math flags under strict IEEE-754!
+                if sp.strictIeeeFp {
+                    if line.contains("fadd fast ") || line.contains("fsub fast ") ||
+                        line.contains("fmul fast ") || line.contains("fdiv fast ") ||
+                        line.contains(" nnan ") || line.contains(" ninf ") ||
+                        line.contains(" nsz ") || line.contains(" reassoc ") ||
+                        line.contains(" contract ") {
+                        var msg = String.from("strict IEEE-754 violation: fast-math flag emitted in ")
+                        msg.push(sp.llvmSymbolSubstring.view())
+                        failures.push(move msg)
+                    }
+                }
+                // 4. Forbid unverified `llvm.assume`!
+                if sp.forbidLlvmAssume && line.contains("@llvm.assume") {
+                    var msg = String.from("unauthorized @llvm.assume emitted in ")
+                    msg.push(sp.llvmSymbolSubstring.view())
+                    failures.push(move msg)
+                }
+            }
+            None => {}
+        }
+    }
+    return LlvmTvResult {
+        ok: failures.len() == 0 && matchedDefines >= specs.len(),
+        matchedDefines: matchedDefines,
+        failures: move failures,
+    }
+}
+
+/// Emits a deterministic machine-readable TCB manifest JSON describing the exact
+/// Trusted Computing Base for an end-to-end verified Zeno package.
+pub fun formatTcbManifestJson(
+    report: VerificationReport,
+    configFingerprint: Text,
+    verifyKernelLoc: USize,
+    verifyKernelTrustCount: USize,
+) -> String {
+    var w = JsonTextWriter.compact(512)
+    w.beginObject()
+    w.putU64("schemaVersion", 1u64)
+    w.putString("kind", "zeno-tcb-manifest")
+    w.putString("package", report.packageName.view())
+    w.putString("targetTriple", report.targetTriple.view())
+    w.putU64("ptrBits", report.ptrBits as U64)
+    w.putString("configFingerprint", configFingerprint)
+    w.putU64("verifyKernelLoc", verifyKernelLoc as U64)
+    w.putU64("verifyKernelLocBudget", 3000u64)
+    w.putU64("verifyKernelTrustCount", verifyKernelTrustCount as U64)
+    w.putBool("coverageComplete", report.coverageComplete)
+    w.putU64("purelyProved", report.purelyProvedCount as U64)
+    w.putU64("zpf1Verified", report.zpf1VerifiedCount as U64)
+    w.putU64("trustAssumes", report.trustAssumeCount as U64)
+    w.putU64("unresolvedDeps", report.unresolvedDepCount as U64)
+    w.putBool(
+        "strictZeroTrustClean",
+        report.coverageComplete && report.refutedCount == 0 && report.unknownCount == 0 &&
+            report.trustAssumeCount == 0 && report.unresolvedDepCount == 0 &&
+            verifyKernelTrustCount == 0 && verifyKernelLoc < 3000,
+    )
+    w.endObject()
+    return w.finish()
+}
+
+example m4LlvmTranslationValidationGates {
+    let goodIr = "define i64 @demo_writeWithPerm(i64 %x) {{\n  %r = add i64 %x, 1\n  ret i64 %r\n}}\ndefine double @demo_strictAdd(double %a, double %b) {{\n  %r = fadd double %a, %b\n  ret double %r\n}}\n"
+    var specs = Vec::<LlvmTvSpec>.withCapacity(2)
+    specs.push(LlvmTvSpec {
+        llvmSymbolSubstring: String.from("writeWithPerm"),
+        expectedNonSpecParamCount: 1,
+        hasInteriorParam: false,
+        strictIeeeFp: false,
+        forbidLlvmAssume: true,
+    })
+    specs.push(LlvmTvSpec {
+        llvmSymbolSubstring: String.from("strictAdd"),
+        expectedNonSpecParamCount: 2,
+        hasInteriorParam: false,
+        strictIeeeFp: true,
+        forbidLlvmAssume: true,
+    })
+    let okRes = validateLlvmIrTranslation(goodIr, specs)
+    expect okRes.ok && okRes.matchedDefines == 2
+
+    // Bad IR with fast-math flag & readonly on Interior<T> & @llvm.assume MUST be REJECTED!
+    let badIr = "define double @demo_strictAdd(ptr readonly %cell, double %a, double %b) {{\n  call void @llvm.assume(i1 true)\n  %r = fadd fast double %a, %b\n  ret double %r\n}}\n"
+    var badSpecs = Vec::<LlvmTvSpec>.withCapacity(1)
+    badSpecs.push(LlvmTvSpec {
+        llvmSymbolSubstring: String.from("strictAdd"),
+        expectedNonSpecParamCount: 2,
+        hasInteriorParam: true,
+        strictIeeeFp: true,
+        forbidLlvmAssume: true,
+    })
+    let badRes = validateLlvmIrTranslation(badIr, badSpecs)
+    expect !badRes.ok && badRes.failures.len() == 4
+}
