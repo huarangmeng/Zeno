@@ -1770,6 +1770,10 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
     assert d_bmc["summary"]["bmcRefuted"] >= 1, d_bmc
     assert d_bmc["summary"]["refuted"] >= 1, d_bmc
     assert any(o["rule"] == "bmc-depth-counterexample" and o["status"] == "refuted" for o in d_bmc["obligations"]), d_bmc["obligations"]
+    if has_z3:
+        r_bmc_z3 = run_cmd([compiler, "verify", str(bmc_bug), "--bmc-depth=6", "--solver=z3", "--no-cache", "--json"], check=False)
+        d_bmc_z3 = json.loads(r_bmc_z3.stdout)
+        assert d_bmc_z3["summary"]["bmcRefuted"] >= 1 and d_bmc_z3["summary"]["refuted"] >= 1, d_bmc_z3
 
     # 3. P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (`--verify-proofs`)
     if has_z3:
