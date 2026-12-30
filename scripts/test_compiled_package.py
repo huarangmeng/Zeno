@@ -783,6 +783,9 @@ def verify_app_packaging_and_resources(exe: Path, root: Path, triple: str, env: 
     expected_out = b"APP_RES_OK|title=hello-zeno|body[color:#fff]|CREATE TABLE t(id INT);|logo=12\n"
 
     # 5. `zeno package --dry-run` from `myApp` root plans build/out/<triple>/release/myApp[.exe].
+    #    Application packaging rejects `-o` (always outputs under build/out/<triple>/<profile>/).
+    bad_app_out = subprocess.run([exe, "package", "-o", root / "customApp"], cwd=my_app, env=env, capture_output=True)
+    assert bad_app_out.returncode == 2, (bad_app_out.returncode, bad_app_out.stderr)
     dry = json.loads(
         subprocess.check_output([exe, "package", "--dry-run", "--json"], cwd=my_app, env=env)
     )

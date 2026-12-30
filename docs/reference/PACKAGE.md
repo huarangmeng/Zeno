@@ -29,6 +29,8 @@ members = ["app", "platform", "tools/*"]
 
 成员相对工作区根展开，规范化路径并按稳定顺序去重。每个成员保留自己的包身份。共享锁文件和输出目录，成员解析不自动授予跨包可见性。不允许重复身份、歧义来源和依赖环。循环诊断须标出路径上每个声明位置。
 
+每个包（应用或库）的非代码静态资源固定放在包根目录 `res/` 下，按原始未压缩字节纳入（不压缩），统一按 `<pkgName>/<path>` 命名空间隔离。发布产物统一落在各自 `<pkgRoot>/build/out/<triple>/<profile>/`（库为 `<name>-<version>.zpkg`，应用为 `<name>[.exe]` 及 `external` 模式下的同级 `<name>.zres`），详见 [可发布编译包](COMPILED_PACKAGES.md) 与 [Manifest](MANIFEST.md)。
+
 ## 解析与复现
 
 1. 校验清单。支持本地路径、工作区、内建与固定提交 `rev` 的 Git 依赖（`git` + `rev`，仅分支或标签无效）。`zeno fetch [dir]` 负责将 Git 依赖递归物化到内容寻址本地缓存（默认 `~/.zeno/git/<hash(url)[0..16]>/<rev>/`，可用 `ZENO_GIT_CACHE_DIR` 覆盖）并写出确定性 `Zeno.lock`；`check`/`build`/`test` 始终完全离线，未拉取的 Git 依赖或未接入的 Registry 依赖报 `E9002` 并禁止静默联网。脚手架可用 `zeno new <dir> [--bin|--lib]` 与 `zeno init [dir] [--bin|--lib]`。

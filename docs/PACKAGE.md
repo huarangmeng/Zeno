@@ -4,7 +4,12 @@
 
 一份清单描述生产、黑盒测试和基准的直接依赖。测试和基准可通过公开接口使用被测包，各自决定还能直接导入谁。依赖闭包用于构建，直接依赖用于名字解析；两者分开，生产包就能被复用，而不必安装其维护者的测试工具。锁定解析结果与稳定包身份，使源码移到另一台机器仍能复现。
 
-交付已经编译的库时，语义接口、泛型模板和目标代码有不同的消费者。接口用于类型检查，模板用于实例化，代码变体用于目标链接；匹配一个接口不代表某段机器码可以在当前目标执行。SDK 的安装位置不是包身份，目标能力也不能由执行编译器的那台机器代替。
+交付产物按形态统一收口：
+
+- **SDK（`layout = 3`）**：由 `toolchain.toml`、`CHECKSUMS.sha256`、`bin/zeno`、可选 `libexec/{zeno-daemon,lld}` + `lib/`、按目标拆分的 `targets/<triple>/{runtime,packages/*.zpkg,sysroot}` 与 `sources/stdlib/` 组成；语义接口、泛型模板和目标代码分层存储于单文件 `ZPKC` v1 容器，包身份与安装路径及补丁版编译器解耦。
+- **库包（`kind = "library"`）**：`zeno package` 在 `<pkgRoot>/build/out/<triple>/<profile>/` 产出单文件 `.zpkg`（支持 `--thin` CAS 去重），并自动携带本包未压缩的 `res/` 资源。
+- **应用包（`kind = "application"`）**：在 `Zeno.toml` 所在目录执行 `zeno package`，将主模块、全部传递依赖及多模块 `res/` 合并打包为可搬迁静态可执行产物，固定输出至 `<appRoot>/build/out/<triple>/<profile>/<name>[.exe]`（默认 `release`；资源默认 `embed` 直嵌只读段，可选 `external` 在同目录生成 `<name>.zres` 运行时只读 `mmap`）。
+- **静态资源（`res/`）**：固定位于每个包根目录 `res/`，按原始字节存储（不做自动压缩），按 `<pkgName>/<path>` 命名空间隔离，运行时经 `std.res` 提供零拷贝只读访问。
 
 ## 一份清单，三个导入范围
 

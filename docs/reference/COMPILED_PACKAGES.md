@@ -91,15 +91,15 @@ zeno package [path] [--target <triple>] [--debug] [--release] [-o <out>] \
 
 ## 应用打包与多模块资源体系（`zeno package` + `std.res`）
 
-在 `kind = "application"` 的 `Zeno.toml` 目录执行 `zeno package`（或传 `[path]`）可将主模块、全部传递依赖模块（本地路径、Git、预编译 `.zpkg`、标准库与运行时）及各模块 `res/` 静态资源打包为可搬迁运行产物，输出严格落在对应模块的 `build/out/` 下：
+在 `kind = "application"` 的 `Zeno.toml` 目录执行 `zeno package`（或传 `[path]`）可将主模块、全部传递依赖模块（本地路径、Git、预编译 `.zpkg`、标准库与运行时）及各模块 `res/` 静态资源打包为可搬迁静态可执行产物。产物名固定使用 `[package].name`（Windows 自动追加 `.exe`，macOS/Linux 无后缀），严格输出在对应模块的 `<appRoot>/build/out/<target-triple>/<profile>/` 下（应用打包不接受 `-o` 覆盖输出路径）：
 
 ```sh
 # 应用根目录零参数打包（默认 --release、静态链接、embed 单文件自包含）
 zeno package
 
-# 可选参数：切换 Debug（强制静态链接）、外置 .zres 资源包、自定义输出路径或干跑
+# 可选参数：切换 Debug（强制静态链接）、外置 .zres 资源包、覆盖已有产物或干跑
 zeno package [path] [--target <triple>] [--debug] [--release] \
-  [--res-mode embed|external] [-o <out>] [--force] [--no-verify] [--dry-run] [--jobs <N>] [--json]
+  [--res-mode embed|external] [--force] [--no-verify] [--dry-run] [--jobs <N>] [--json]
 ```
 
 默认产物结构（位于 `<appRoot>/build/out/<target-triple>/<profile>/`）：
