@@ -491,7 +491,7 @@ if [[ "$WITH_RUNTIME" -eq 1 ]]; then
                 fi
                 echo "  -> check std ($triple)"
                 (cd "$ROOT" && ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$ACTIVE_CLI_BIN" check lib/zeno/std)
-                ZENO_DAEMON_DIR="$t_daemon" "$ACTIVE_CLI_BIN" daemon stop >/dev/null 2>&1 || true
+                ZENO_HOST_TRIPLE="$triple" ZENO_DAEMON_DIR="$t_daemon" "$ACTIVE_CLI_BIN" daemon stop >/dev/null 2>&1 || true
             ) >"$CROSS_LOGS/$triple.log" 2>&1 &
             CROSS_PIDS+=($!)
         done

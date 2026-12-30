@@ -1,6 +1,6 @@
 # 可发布编译包与目标工具链（SDK Layout 3 / `ZPKC` v1 LZ4 单文件容器）
 
-当前发布格式采用**单文件随机访问压缩容器 `ZPKC` v1**（按条目自动启用纯 Zeno LZ4 块压缩，配合单次打开 `ZpkgArchiveReader` 复用索引；内部承载拆分格式 v3：`ZPKA` v3 语义接口、`ZPKT` v1 独立 HIR 模板、`ZPKI` v3 语义索引、`ZPKV` v1 便携代码变体与扁平 `objects/*.zobj`），工具链目录采用 `layout = 3`。宿主决定 `bin/zeno`、`libexec/zeno-daemon` 与可选内嵌 `libexec/lld` 如何运行；工程选定的目标决定布局、ABI、标准包、可选 C/CRT sysroot 与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录、构建机 `clang` 精确哈希及补丁版编译器二进制哈希无关。
+当前发布格式采用**单文件随机访问压缩容器 `ZPKC` v1**（按条目自动启用纯 Zeno LZ4 块压缩，配合单次打开 `ZpkgArchiveReader` 复用索引；内部承载拆分格式 v3：`ZPKA` v3 语义接口、`ZPKT` v1 独立 HIR 模板、`ZPKI` v3 语义索引、`ZPKV` v1 便携代码变体与扁平 `objects/*.zobj`），工具链目录采用 `layout = 3`。宿主决定 `bin/zeno`、可选隔离执行器 `libexec/zeno-llvm-worker` 与可选内嵌 `libexec/lld` 如何运行；工程选定的目标决定布局、ABI、标准包、可选 C/CRT sysroot 与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录、构建机 `clang` 精确哈希及补丁版编译器二进制哈希无关。
 
 ```text
 zeno-sdk-<triple>/
@@ -9,7 +9,7 @@ zeno-sdk-<triple>/
 ├── CHECKSUMS.sig                           # [可选] 纯 Zeno RFC 8032 Ed25519 签名（`ed25519:<pubHex>:<sigHex>`）
 ├── bin/zeno[.exe]                          # 原生统一 CLI（内置 `zeno package` / `zeno toolchain` / `zeno clean`）
 ├── libexec/
-│   ├── zeno-daemon[.exe]                   # [可选 Full 组件] 配合 lib/libLLVM-* 相对 rpath 搬迁（支持零 clang 进程内 Debug/Release Bitcode）
+│   ├── zeno-llvm-worker[.exe]              # [可选 Full 组件] 配合 lib/libLLVM-* 相对 rpath 搬迁（SHM 零拷贝 Debug/Release Bitcode 与隔离 MCJIT）
 │   └── lld (+ ld64.lld / ld.lld / lld-link)# [可选 Full 组件] 环境版本匹配优先、缺失/版本不符时自动回退内嵌 lld，支持直接调用 lld 零 clang 链接
 ├── lib/                                    # [可选 Full 组件] libLLVM-23 与 liblld* 共享库（相对 rpath）
 ├── targets/<triple>/                       # 亦可拆分为独立 `zeno-target-<triple>.tar.{gz,zst}` 离线/在线安装
@@ -46,7 +46,7 @@ zeno-sdk-<triple>/
 
 ## 零外部 `clang` 流水线与智能 `lld` 链接器驱动
 
-1. **进程内 Release ThinLTO Bitcode**：`zeno-daemon`（`libLLVM-23`）在 `ZENO_INPROC_RELEASE=1` 或 `ZENO_NO_CLANG=1` 下可直接进程内运行 `thinlto-pre-link<O3>` 并产出 Bitcode，无需调用外部 `clang`。
+1. **隔离 Worker Release ThinLTO Bitcode**：`zeno-llvm-worker`（`libLLVM-23`）在 `ZENO_INPROC_RELEASE=1` 或 `ZENO_NO_CLANG=1` 下可直接经 `SharedMemory` 零拷贝运行 `thinlto-pre-link<O3>` 并产出 Bitcode，无需调用外部 `clang`。
 2. **直接 `lld` 链接驱动**（`compiler/src/backend/directLink.zn`）：在 `--linker=direct-lld`、`ZENO_LINK_DRIVER=lld`、`ZENO_NO_CLANG=1` 或宿主缺少 `clang` 时，直接调用 `ld64.lld`（macOS `SDKROOT`）或 `ld.lld`（Linux 宿主 CRT / `<sdk>/targets/<triple>/sysroot/` / freestanding `-nostdlib -static`），全程零 `clang` 依赖。
 3. **智能 `lld` 发现优先级**（`compiler/src/backend/linkConfig.zn`）：
    - 显式 `--linker` / `ZENO_LINKER`（`direct-lld` 直接调用 `lld`；`bundled` 强制使用 SDK 内嵌 `<sdk>/libexec/<lld>`；`lld` 触发智能 `lld` 解析）；
@@ -142,9 +142,9 @@ zeno toolchain target list [dir] [--json]
 zeno toolchain target add <dir|archive|url|triple> [--toolchain <dir>] [--force] [--json]
 
 # 原生打包 layout = 3 SDK（预编 hosted debug/release/debug-g 与 freestanding core/alloc，
-# 并可选内嵌 daemon/libLLVM/lld、跨目标 --sysroot、Ed25519 --sign-key 与独立 --split-target）
+# 并可选内嵌 llvm-worker/libLLVM/lld、跨目标 --sysroot、Ed25519 --sign-key 与独立 --split-target）
 zeno toolchain pack --compiler out/bootstrap/zeno --stdlib lib/zeno -o out/host-sdk \
-  [--daemon out/debug/zeno-daemon --bundle-llvm --bundle-lld] \
+  [--llvm-worker out/debug/zeno-llvm-worker --bundle-llvm --bundle-lld] \
   [--sysroot /path/to/sysroot] [--sign-key release.key] \
   [--split-target out/target-sysroot] [--force] [--json]
 ```

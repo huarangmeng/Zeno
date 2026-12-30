@@ -1,0 +1,550 @@
+//! Unified resource scheduler (`DaemonScheduler`) and single-ledger real-RSS
+//! memory governor (`MemoryGovernor`) for `zeno-daemon` Plane 4.
+//!
+//! Guarantees:
+//! - ONE process-wide `Executor` sized via `std.os.availableParallelism()`.
+//! - 3-tier priority admission (`L0Interactive` always reserves >= 2 slots and
+//!   never starves behind `L1Foreground` heavy builds; `L2Background` pauses
+//!   whenever foreground work is active or RSS is above Green).
+//! - Single-ledger memory accounting + `AsyncSemaphore` byte leases for in-flight
+//!   IR/ZMW1/object buffers + closed-loop OS RSS monitoring (`processMemoryInfo`,
+//!   `releaseUnusedMemory`, L2 trim/clear, and LLVM worker drain-and-recycle).
+
+use alloc.shared.Shared
+use std.os.{availableParallelism, processMemoryInfo, releaseUnusedMemory}
+use std.sync.{
+    AsyncSemaphore, AtomicBool, AtomicUsize, Mutex, MutexGuard, SemaphorePermit,
+}
+use std.task.{CancellationToken, CancelledError, Executor, withCancellation}
+use compiler.daemon.capability.{PriorityLane, ResourceClass}
+use compiler.driver.queryResident.ResidentQueryPool
+use compiler.scheduler.BuildScheduler
+
+@Derive(Eq, Debug)
+pub copy enum MemoryWaterline {
+    Green
+    Yellow
+    Red
+}
+
+pub copy struct MemoryTelemetry {
+    pub waterline: MemoryWaterline
+    pub maxMemBytes: U64
+    pub daemonRssBytes: U64
+    pub daemonPeakRssBytes: U64
+    pub workerRssBytes: U64
+    pub totalRssBytes: U64
+    pub l1EstimatedBytes: U64
+    pub l2EstimatedBytes: U64
+    pub byteLeaseLimitBytes: U64
+    pub byteLeaseInUseBytes: U64
+    pub gcRuns: U64
+    pub workerRecyclesRequested: U64
+}
+
+struct GovernorState {
+    waterline: MemoryWaterline
+    lastDaemonRss: U64
+    lastDaemonPeakRss: U64
+    lastWorkerRss: U64
+    l1EstimatedBytes: U64
+    gcRuns: U64
+    workerRecyclesRequested: U64
+}
+
+/// Process-wide single-ledger memory governor backed by real OS RSS telemetry.
+pub struct MemoryGovernor {
+    pub maxMemBytes: U64
+    pub byteLeaseLimitBytes: U64
+    byteLeaseSem: AsyncSemaphore
+    l2Pool: ResidentQueryPool
+    workerRecycleNeeded: Shared<AtomicBool>
+    state: Shared<Mutex<GovernorState>>
+}
+
+pub fun computeByteLeaseBudget(maxMemBytes: U64) -> U64 {
+    let sixteenth = maxMemBytes / 8u64
+    let minLease: U64 = 16u64 * 1024u64 * 1024u64
+    let maxLease: U64 = 128u64 * 1024u64 * 1024u64
+    if sixteenth < minLease {
+        return minLease
+    }
+    if sixteenth > maxLease {
+        return maxLease
+    }
+    return sixteenth
+}
+
+pub fun classifyWaterline(usedBytes: U64, maxMemBytes: U64) -> MemoryWaterline {
+    if maxMemBytes == 0u64 {
+        return .Green
+    }
+    let yellowThreshold = (maxMemBytes * 65u64) / 100u64
+    let redThreshold = (maxMemBytes * 85u64) / 100u64
+    if usedBytes >= redThreshold {
+        return .Red
+    }
+    if usedBytes >= yellowThreshold {
+        return .Yellow
+    }
+    return .Green
+}
+
+impl MemoryGovernor {
+    pub fun new(maxMemMb: U64, l2Pool: ResidentQueryPool) -> MemoryGovernor {
+        let clampedMb: U64 = if maxMemMb < 128u64 {
+            128u64
+        } else if maxMemMb > 32768u64 {
+            32768u64
+        } else {
+            maxMemMb
+        }
+        let maxBytes = clampedMb * 1024u64 * 1024u64
+        let leaseBytes = computeByteLeaseBudget(maxBytes)
+        return MemoryGovernor {
+            maxMemBytes: maxBytes,
+            byteLeaseLimitBytes: leaseBytes,
+            byteLeaseSem: AsyncSemaphore.new(leaseBytes),
+            l2Pool: l2Pool.share(),
+            workerRecycleNeeded: Shared.new(AtomicBool.new(false)),
+            state: Shared.new(Mutex.new(GovernorState {
+                waterline: .Green,
+                lastDaemonRss: 0u64,
+                lastDaemonPeakRss: 0u64,
+                lastWorkerRss: 0u64,
+                l1EstimatedBytes: 0u64,
+                gcRuns: 0u64,
+                workerRecyclesRequested: 0u64,
+            })),
+        }
+    }
+
+    pub fun share(self) -> MemoryGovernor {
+        return MemoryGovernor {
+            maxMemBytes: self.maxMemBytes,
+            byteLeaseLimitBytes: self.byteLeaseLimitBytes,
+            byteLeaseSem: self.byteLeaseSem.share(),
+            l2Pool: self.l2Pool.share(),
+            workerRecycleNeeded: self.workerRecycleNeeded.clone(),
+            state: self.state.clone(),
+        }
+    }
+
+    pub fun queryPool(self) -> ResidentQueryPool {
+        return self.l2Pool.share()
+    }
+
+    pub fun setL1EstimatedBytes(self, bytes: U64) {
+        var g = self.state.lock()
+        g.l1EstimatedBytes = bytes
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun setWorkerRssBytes(self, bytes: U64) {
+        var g = self.state.lock()
+        g.lastWorkerRss = bytes
+        MutexGuard.unlock(move g)
+    }
+
+    /// Acquires a cancellable in-flight buffer byte lease (capped at `byteLeaseLimitBytes`
+    /// so a single oversized CGU never deadlocks against the lease ceiling).
+    pub async fun acquireByteLeaseAsync(
+        self,
+        bytes: U64,
+        move cancel: CancellationToken,
+    ) -> Result<SemaphorePermit, CancelledError> {
+        let clamped = if bytes == 0u64 {
+            1u64
+        } else if bytes > self.byteLeaseLimitBytes {
+            self.byteLeaseLimitBytes
+        } else {
+            bytes
+        }
+        match await withCancellation(move cancel, self.byteLeaseSem.acquire(clamped)) {
+            Ok(Ok(permit)) => return Ok(move permit)
+            _ => return Err(CancelledError.Cancelled)
+        }
+    }
+
+    pub fun acquireByteLeaseBlocking(self, bytes: U64) -> Option<SemaphorePermit> {
+        let clamped = if bytes == 0u64 {
+            1u64
+        } else if bytes > self.byteLeaseLimitBytes {
+            self.byteLeaseLimitBytes
+        } else {
+            bytes
+        }
+        match self.byteLeaseSem.acquireBlocking(clamped) {
+            Ok(p) => return Some(move p)
+            Err(_) => return None
+        }
+    }
+
+    /// Samples real OS RSS (`std.os.processMemoryInfo`) + worker RSS + L1/L2 caches,
+    /// updates the waterline, and enforces Yellow/Red reclamation when needed.
+    /// Returns the resulting `MemoryWaterline` (`Red` signals callers to evict L1 and
+    /// drain/recycle fragmented LLVM workers).
+    pub fun sampleAndEnforce(self) -> MemoryWaterline {
+        var rss: U64 = 0u64
+        var peak: U64 = 0u64
+        match processMemoryInfo() {
+            Ok(stats) => {
+                rss = stats.rssBytes
+                peak = stats.peakRssBytes
+            }
+            Err(_) => {}
+        }
+        let l2Bytes = self.l2Pool.estimatedBytes() as U64
+        var g = self.state.lock()
+        g.lastDaemonRss = rss
+        if peak > g.lastDaemonPeakRss {
+            g.lastDaemonPeakRss = peak
+        }
+        let totalRss = rss + g.lastWorkerRss
+        let logicalBytes = g.l1EstimatedBytes + l2Bytes
+        let effectiveUsed = if totalRss > logicalBytes { totalRss } else { logicalBytes }
+        let wl = classifyWaterline(effectiveUsed, self.maxMemBytes)
+        g.waterline = wl
+        if wl == .Red {
+            g.gcRuns += 1u64
+            if g.lastWorkerRss > (self.maxMemBytes / 3u64) {
+                g.workerRecyclesRequested += 1u64
+                self.workerRecycleNeeded.store(true)
+            }
+        }
+        MutexGuard.unlock(move g)
+
+        if wl == .Yellow {
+            let l2Target = ((self.maxMemBytes / 4u64) / 2u64) as USize
+            self.l2Pool.shrinkToBytes(l2Target)
+        } else if wl == .Red {
+            self.l2Pool.clear()
+            let _ = releaseUnusedMemory()
+        }
+        return wl
+    }
+
+    /// Explicitly triggers GC (`zeno daemon gc`): clears evictable L2 caches and
+    /// releases unused allocator pages back to the OS.
+    pub fun forceGc(self) -> MemoryTelemetry {
+        self.l2Pool.clear()
+        let _ = releaseUnusedMemory()
+        var g = self.state.lock()
+        g.gcRuns += 1u64
+        g.workerRecyclesRequested += 1u64
+        MutexGuard.unlock(move g)
+        self.workerRecycleNeeded.store(true)
+        let _ = self.sampleAndEnforce()
+        return self.telemetry()
+    }
+
+    pub fun takeWorkerRecycleRequest(self) -> Bool {
+        return self.workerRecycleNeeded.exchange(false)
+    }
+
+    pub fun waterline(self) -> MemoryWaterline {
+        let g = self.state.lock()
+        let wl = g.waterline
+        MutexGuard.unlock(move g)
+        return wl
+    }
+
+    pub fun telemetry(self) -> MemoryTelemetry {
+        let l2Bytes = self.l2Pool.estimatedBytes() as U64
+        let availLease = self.byteLeaseSem.availablePermits()
+        let inUseLease = if self.byteLeaseLimitBytes >= availLease {
+            self.byteLeaseLimitBytes - availLease
+        } else {
+            0u64
+        }
+        let g = self.state.lock()
+        let out = MemoryTelemetry {
+            waterline: g.waterline,
+            maxMemBytes: self.maxMemBytes,
+            daemonRssBytes: g.lastDaemonRss,
+            daemonPeakRssBytes: g.lastDaemonPeakRss,
+            workerRssBytes: g.lastWorkerRss,
+            totalRssBytes: g.lastDaemonRss + g.lastWorkerRss,
+            l1EstimatedBytes: g.l1EstimatedBytes,
+            l2EstimatedBytes: l2Bytes,
+            byteLeaseLimitBytes: self.byteLeaseLimitBytes,
+            byteLeaseInUseBytes: inUseLease,
+            gcRuns: g.gcRuns,
+            workerRecyclesRequested: g.workerRecyclesRequested,
+        }
+        MutexGuard.unlock(move g)
+        return out
+    }
+}
+
+// ============================================================================
+// Process-Wide Single Executor + 3-Tier Priority Admission (`DaemonScheduler`)
+// ============================================================================
+
+struct CounterGuard {
+    isHeavy: Bool
+    activeCounter: Shared<AtomicUsize>
+    heavyCounter: Shared<AtomicUsize>
+}
+
+impl CounterGuard {
+    destroy {
+        if self.isHeavy {
+            let _ = self.heavyCounter.fetchSub(1)
+        }
+        let _ = self.activeCounter.fetchSub(1)
+    }
+}
+
+pub struct AdmissionPermit {
+    pub lane: PriorityLane
+    pub workerQuota: USize
+    pub isHeavy: Bool
+    permit: SemaphorePermit
+    counterGuard: CounterGuard
+}
+
+pub struct DaemonScheduler {
+    pub hostCores: USize
+    pub maxHeavyConcurrent: USize
+    exec: Shared<Executor>
+    l0InteractiveSem: AsyncSemaphore
+    l1MediumSem: AsyncSemaphore
+    l1HeavySem: AsyncSemaphore
+    l2BackgroundSem: AsyncSemaphore
+    activeForeground: Shared<AtomicUsize>
+    activeHeavy: Shared<AtomicUsize>
+}
+
+impl DaemonScheduler {
+    pub fun new(requestedJobs: USize) -> Result<DaemonScheduler, String> {
+        let detected = availableParallelism()
+        var cores = if requestedJobs > 0 && requestedJobs < detected {
+            requestedJobs
+        } else {
+            detected
+        }
+        if cores == 0 { cores = 1 }
+        if cores > 32 { cores = 32 }
+
+        var asyncWorkers = cores / 2
+        if asyncWorkers < 2 { asyncWorkers = 2 }
+        if asyncWorkers > 8 { asyncWorkers = 8 }
+
+        var blockingWorkers = cores
+        if blockingWorkers < 4 { blockingWorkers = 4 }
+        if blockingWorkers > 32 { blockingWorkers = 32 }
+
+        let exec = match Executor.withWorkerCounts(asyncWorkers, blockingWorkers) {
+            Ok(e) => move e
+            Err(_) => return Err(String.from("failed to start global daemon Executor"))
+        }
+
+        // L0 Interactive ALWAYS guarantees >= 2 concurrent slots even under heavy build load.
+        let l0Slots: U64 = if cores >= 2 { cores as U64 } else { 2u64 }
+        let l1MediumSlots: U64 = if cores >= 4 { (cores / 2) as U64 } else { 2u64 }
+        let heavySlots: USize = if cores >= 8 { 2 } else if cores >= 4 { 2 } else { 1 }
+
+        return Ok(DaemonScheduler {
+            hostCores: cores,
+            maxHeavyConcurrent: heavySlots,
+            exec: Shared.new(move exec),
+            l0InteractiveSem: AsyncSemaphore.new(l0Slots),
+            l1MediumSem: AsyncSemaphore.new(l1MediumSlots),
+            l1HeavySem: AsyncSemaphore.new(heavySlots as U64),
+            l2BackgroundSem: AsyncSemaphore.new(1u64),
+            activeForeground: Shared.new(AtomicUsize.new(0)),
+            activeHeavy: Shared.new(AtomicUsize.new(0)),
+        })
+    }
+
+    pub fun share(self) -> DaemonScheduler {
+        return DaemonScheduler {
+            hostCores: self.hostCores,
+            maxHeavyConcurrent: self.maxHeavyConcurrent,
+            exec: self.exec.clone(),
+            l0InteractiveSem: self.l0InteractiveSem.share(),
+            l1MediumSem: self.l1MediumSem.share(),
+            l1HeavySem: self.l1HeavySem.share(),
+            l2BackgroundSem: self.l2BackgroundSem.share(),
+            activeForeground: self.activeForeground.clone(),
+            activeHeavy: self.activeHeavy.clone(),
+        }
+    }
+
+    pub fun executor(self) -> Shared<Executor> {
+        return self.exec.clone()
+    }
+
+    pub fun activeForegroundCount(self) -> USize {
+        return self.activeForeground.load()
+    }
+
+    pub fun activeHeavyCount(self) -> USize {
+        return self.activeHeavy.load()
+    }
+
+    /// Acquires an admission permit for `(lane, resourceClass)` honoring cancellation
+    /// and dynamic CPU quota splitting across concurrent heavy builds.
+    pub async fun admitAsync(
+        self,
+        lane: PriorityLane,
+        resourceClass: ResourceClass,
+        waterline: MemoryWaterline,
+        move cancel: CancellationToken,
+    ) -> Result<AdmissionPermit, CancelledError> {
+        match lane {
+            .L0Control | .L0Interactive => {
+                let p = match await withCancellation(move cancel, self.l0InteractiveSem.acquire(1u64)) {
+                    Ok(Ok(perm)) => move perm
+                    _ => return Err(CancelledError.Cancelled)
+                }
+                let _ = self.activeForeground.fetchAdd(1)
+                let quota: USize = if self.hostCores >= 4 { self.hostCores / 2 } else { 2 }
+                return Ok(AdmissionPermit {
+                    lane: lane,
+                    workerQuota: quota,
+                    isHeavy: false,
+                    permit: move p,
+                    counterGuard: CounterGuard {
+                        isHeavy: false,
+                        activeCounter: self.activeForeground.clone(),
+                        heavyCounter: self.activeHeavy.clone(),
+                    },
+                })
+            }
+            .L1Foreground => {
+                if resourceClass == ResourceClass.Heavy {
+                    // Under Yellow/Red memory pressure, cap concurrent heavy builds to 1
+                    // by acquiring all heavy permits while keeping L0 interactive unaffected.
+                    let need: U64 = if waterline != MemoryWaterline.Green && self.maxHeavyConcurrent > 1 {
+                        self.maxHeavyConcurrent as U64
+                    } else {
+                        1u64
+                    }
+                    let p = match await withCancellation(move cancel, self.l1HeavySem.acquire(need)) {
+                        Ok(Ok(perm)) => move perm
+                        _ => return Err(CancelledError.Cancelled)
+                    }
+                    let _ = self.activeForeground.fetchAdd(1)
+                    let curHeavy = self.activeHeavy.fetchAdd(1) + 1
+                    var share: USize = self.hostCores
+                    if curHeavy > 1 {
+                        let half: USize = self.hostCores / curHeavy
+                        share = if half < 1 { 1 as USize } else { half }
+                    }
+                    return Ok(AdmissionPermit {
+                        lane: lane,
+                        workerQuota: share,
+                        isHeavy: true,
+                        permit: move p,
+                        counterGuard: CounterGuard {
+                            isHeavy: true,
+                            activeCounter: self.activeForeground.clone(),
+                            heavyCounter: self.activeHeavy.clone(),
+                        },
+                    })
+                }
+                let p = match await withCancellation(move cancel, self.l1MediumSem.acquire(1u64)) {
+                    Ok(Ok(perm)) => move perm
+                    _ => return Err(CancelledError.Cancelled)
+                }
+                let _ = self.activeForeground.fetchAdd(1)
+                let quota: USize = if self.hostCores >= 4 { self.hostCores / 2 } else { self.hostCores }
+                return Ok(AdmissionPermit {
+                    lane: lane,
+                    workerQuota: quota,
+                    isHeavy: false,
+                    permit: move p,
+                    counterGuard: CounterGuard {
+                        isHeavy: false,
+                        activeCounter: self.activeForeground.clone(),
+                        heavyCounter: self.activeHeavy.clone(),
+                    },
+                })
+            }
+            .L2Background => {
+                let p = match await withCancellation(move cancel, self.l2BackgroundSem.acquire(1u64)) {
+                    Ok(Ok(perm)) => move perm
+                    _ => return Err(CancelledError.Cancelled)
+                }
+                let dummyCounter = Shared.new(AtomicUsize.new(1))
+                return Ok(AdmissionPermit {
+                    lane: lane,
+                    workerQuota: 1,
+                    isHeavy: false,
+                    permit: move p,
+                    counterGuard: CounterGuard {
+                        isHeavy: false,
+                        activeCounter: move dummyCounter,
+                        heavyCounter: self.activeHeavy.clone(),
+                    },
+                })
+            }
+        }
+    }
+
+    /// Creates a request-scoped `BuildScheduler` sharing the global daemon `Executor`.
+    pub fun requestBuildScheduler(
+        self,
+        requestedJobs: USize,
+        quota: USize,
+        cancel: CancellationToken,
+    ) -> BuildScheduler {
+        var eff = if requestedJobs > 0 && requestedJobs < quota {
+            requestedJobs
+        } else {
+            quota
+        }
+        if eff == 0 { eff = 1 }
+        return BuildScheduler.fromShared(self.exec.clone(), eff, cancel)
+    }
+}
+
+async fun testL0UnblockedWhenHeavySaturated(move sched: DaemonScheduler) -> Bool {
+    let tok = CancellationToken.new()
+    // Saturate all heavy L1 slots.
+    var heavyPermits = Vec::<AdmissionPermit>.withCapacity(sched.maxHeavyConcurrent)
+    for _ in 0..sched.maxHeavyConcurrent {
+        match await sched.admitAsync(.L1Foreground, .Heavy, .Green, tok.clone()) {
+            Ok(p) => heavyPermits.push(move p)
+            Err(_) => return false
+        }
+    }
+    // L0 interactive MUST still admit immediately!
+    let l0 = match await sched.admitAsync(.L0Interactive, .Light, .Green, tok.clone()) {
+        Ok(p) => move p
+        Err(_) => return false
+    }
+    let ok = l0.workerQuota >= 2 && sched.activeForegroundCount() >= (sched.maxHeavyConcurrent + 1)
+    let _ = move l0
+    let _ = move heavyPermits
+    return ok
+}
+
+example memoryGovernorWaterlinesAndPriorityLanes {
+    expect classifyWaterline(500u64, 1000u64) == MemoryWaterline.Green
+    expect classifyWaterline(700u64, 1000u64) == MemoryWaterline.Yellow
+    expect classifyWaterline(900u64, 1000u64) == MemoryWaterline.Red
+
+    let pool = ResidentQueryPool.new(32 * 1024 * 1024)
+    let gov = MemoryGovernor.new(512u64, pool)
+    let lease1 = gov.acquireByteLeaseBlocking(1024u64 * 1024u64)
+    expect lease1.isSome()
+    expect gov.telemetry().byteLeaseInUseBytes == 1024u64 * 1024u64
+    match move lease1 {
+        Some(p) => (move p).release()
+        None => { expect false }
+    }
+    expect gov.telemetry().byteLeaseInUseBytes == 0u64
+
+    let sched = match DaemonScheduler.new(4) {
+        Ok(s) => move s
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    let res = sched.executor().run(testL0UnblockedWhenHeavySaturated(sched.share()))
+    expect res == Ok(true)
+}

@@ -74,7 +74,7 @@ zeno build <file.zn | dir> [--manifest <Zeno.toml>] [--debug | --release] [-g | 
 - Debug 使用 LLVM 低延迟配置（`-O0`）并严格链接 `libzeno-runtime.a`；全部宿主目标（macOS/Linux/Windows）的 `--release` 统一使用 `-O3` + 全平台并行 ThinLTO（`-flto=thin`）：Linux/Windows 自动选用 `lld`、macOS 优先探测并使用 `ld64.lld`（缺失或 `--linker default` 时回退 Apple `ld`），按 `--jobs`（默认 `all`）显式传递并行 ThinLTO 与链接线程参数（ELF/Mach-O/MinGW `lld` 使用 `--thinlto-jobs` + `--threads`，MSVC `lld-link` 使用 `/opt:lldltojobs` + `/threads`）、链接期 ThinLTO 增量缓存（`<buildRoot>/thinlto-cache` 与 2 GiB/336h 淘汰策略，配合稳定相对对象路径 `obj0.o..objN-1.o` 避免临时目录名破坏缓存键）、可重现链接标志（macOS `-Wl,-reproducible` / Linux `-Wl,--build-id=none` / Windows GNU `-Wl,--no-insert-timestamp` / Windows MSVC `-Wl,/Brepro`）并严格链接 `libzeno-runtime.bc` 以跨包内联消除 `std -> runtime` 薄 C ABI 包装层，不做静默降级（缺失对应运行时产物时直接以 `E0902` 失败）；种子与源码树模式的运行时目录由环境变量 `ZENO_RUNTIME_DIR` 指定（未设置时自动按 `zeno` 同级目录、`../lib`、`build/{bootstrap,release,debug}`、`out/{bootstrap,release,debug}` 探测）；
 - 安装版从可执行文件定位 `toolchain.toml`，只使用所选 `targets/<triple>/runtime/`；不跨目标搜索宿主运行时。常规 `build` 与 `check` 可直接读取 `targets/<triple>/packages/`，`--cache-dir` 只改变可写缓存位置。`ZENO_STDLIB_FROM_SOURCE=1` 禁用已安装的标准包以验证源码构建；配合新建的空缓存可测量完全冷编译。若输入项目位于包含 `lib/zeno` 的源码工作区，则优先使用工作区的标准库源码并从源码编译标准包，不复用 SDK 的 `sources/stdlib` 或已安装包；自举 Stage 0 会脱离 SDK 目录运行种子编译器，以编译当前仓库源码并支持 `ZENO_RUNTIME_DIR` 回退。
 - 编译器可通过环境变量 `ZENO_LLVM_CLANG` 指定 `clang` 路径（macOS 默认自动探测 Homebrew LLVM 23）；链接器通过 `--linker auto|mold|wild|lld|default`（或 `ZENO_LINKER`）与 `--link-arg <arg>` 控制（Linux/Windows ThinLTO 自动保证使用 `lld`）。
-- **零开关极速默认路径**：`check`/`build`/`test`/`api`/`outline`/`search`/`callers`/`impls`/`context`/`preview`/`diff` 始终透明接入统一单实例多工作区常驻服务 `zeno-daemon`（按 `(compilerDigest, toolchainEnv)` 全局共享、有界 LRU 多工作区缓存池、1024 MiB 默认内存预算、空闲 `60s` 自动收缩冷工作区、`300s` 自动退出、POSIX `kill(pid, 0)` 0ms 僵死锁清理与崩溃自动单次重试），所有查询命令均在 daemon 进程内直接复用常驻文件/模块摘要及 L2 查询池；Debug 构建在 `zeno-daemon` 进程内经 `Condvar` 零二次 IPC 直调 `libLLVM-23` 多线程编译 CGU，并默认启用多态泛型代码共享（`polyGeneric`）与多包动态库拆分缓存（单文件与 `--release` 自动静态链接）；`zeno test` 在 Debug 宿主环境下默认由 `zeno-daemon` 按需托管单线程 fork 隔离 MCJIT 子进程执行（退出时自动回收，缺失 `zeno-daemon` 或 `--release`/Windows 时自动回退测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
+- **零开关极速默认路径**：`check`/`build`/`test`/`api`/`query *`/`lsp` 始终透明接入纯 Zeno 多路复用常驻主控服务 `zeno daemon serve`（零 `libLLVM` 依赖，按 `(compilerDigest, toolchainEnv)` 隔离端点、POSIX UDS `0600` / Windows 环回 TCP 10B 帧多路复用、0ms 内核文件排他锁选主、Per-Workspace MVCC 不可变快照与 Single-Flight 去重、原生 `FileWatcher` 零轮询监听、`MemoryGovernor` 真实 RSS 三级水位治理与默认 `1024 MiB` 软上限、实时 `FRAME_STDERR` 流式输出与 `SIGINT` -> `FRAME_CANCEL` 级联取消）；所有只读语义查询与 `zeno lsp` 共享常驻文件/模块摘要与全局 L2 查询池；仅在需要代码生成/JIT 时按需懒拉起隔离的 `zeno-llvm-worker`（`SharedMemory` 零拷贝 8×2MiB 环直连 `libLLVM-23` 多线程编译与崩溃自愈、默认启用 Debug 多态泛型代码共享与多包动态库拆分缓存）和并行单线程 fork 隔离 `JitWorkerPool`（缺失 `zeno-llvm-worker` 或 `--release`/Windows 时自动无缝回退 `clang` / 测试二进制）；`--release` 始终执行全单态化用户泛型 + `-O3` + ThinLTO。
 
 ### 2.3 `zeno test`
 
@@ -231,9 +231,7 @@ zeno clean [path] [--deps] [--global] [--all] [--cache-dir <dir>] [--json]
 
 `zeno fmt <源文件.zn|目录> [--check] [--write|-w]` 对单文件默认将格式化源码写到标准输出；`--check` 只比较，已符合返回 0，需要格式化返回 1；`--write` 原子原地写回；传入目录时须配合 `--check` 或 `--write` 递归处理全部 `.zn` 源码（跳过 `build`/`out`/`target` 与隐藏目录）。格式化按括号深度统一缩进并折叠连续 3 行以上空行，不改写字面量与普通注释。可执行的[惯用法速查](../../examples/idioms.zn)（<4 KiB）随 examples 进入 CI。
 
-`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的常驻 IDE 语言服务：使用独立读入线程合并同一 URI 的连续 `didChange` 并响应 `$/cancelRequest` 取消；协商 UTF-8/UTF-16 位置编码与完整 RFC 3986 URI 编解码；按每个打开文件的路径向上自动定位最近 `Zeno.toml`（无清单时自动回退单文件模式，原生支持无根清单的多包单仓），为最近 4 个包根常驻带 O(1) 哈希索引的内存 `(ResolvedPackage, SemaState)` 快照并复用查询缓存；函数体内编辑走单函数快速重降级路径，输入期语法残缺时保留最近有效（LKG）语义快照以保证补全/悬停不断流；支持 `publishDiagnostics`（未保存覆盖层与 `workspace/didChangeWatchedFiles` 磁盘失效）、`hover`、`definition`（含 `use` 导入与上游泛型方法模板回溯）、`implementation`、`references`（函数按需物化精确 `callSpans` + 跨热包引用、字段/变体 HIR 语义精确匹配）、`documentSymbol`、`workspace/symbol`、`codeAction`（按请求区间裁剪并映射 `suggestions[].edits`）、`completion`（链式点号补全、LKG 残缺语法补全与智能 `use` 插入位置）、`signatureHelp`、`inlayHint`（视口裁剪的局部变量推断类型与 `@May(...)` 效果提示）、`codeLens`（`example` 与裸 `requires`/`ensures` 契约验证入口）、`formatting`（直连 `zeno fmt`）以及 `prepareRename`/`rename`。仓库内另提供薄 VS Code 扩展脚手架 [editors/vscode/](../../editors/vscode/README.md)。
-
-> **目标重写演进（D0–D5）**：`zeno lsp` 规划收口为薄协议适配层，直接连接统一的 `zeno-daemon` 有状态会话并与 CLI / AI 查询共享工作区 MVCC 不可变快照与标准库镜像，移除独立的常驻快照池（详见[常驻控制面重写方案](COMPILER_ARCHITECTURE_PLAN.md#八常驻编译与语义控制面重写方案d0d5)）。
+`zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的常驻 IDE 语言服务：默认作为薄适配层通过 `FRAME_LSP_MSG` 接入统一纯 Zeno 常驻服务 `zeno daemon serve`（零 `libLLVM` 驻留，直接共享工作区 MVCC 快照、原生 `FileWatcher` 失效与标准库/L2 查询池；`ZENO_DAEMON_NESTED=1` 或离线时自动回退本地会话），本地读入线程合并同一 URI 的连续 `didChange` 并透传 `$/cancelRequest` 取消；协商 UTF-8/UTF-16 位置编码与完整 RFC 3986 URI 编解码；按每个打开文件的路径向上自动定位最近 `Zeno.toml`（无清单时自动回退单文件模式，原生支持无根清单的多包单仓）；函数体内编辑走单函数快速重降级路径，输入期语法残缺时保留最近有效（LKG）语义快照以保证补全/悬停不断流；支持 `publishDiagnostics`、`hover`、`definition`、`implementation`、`references`、`documentSymbol`、`workspace/symbol`、`codeAction`、`completion`、`signatureHelp`、`inlayHint`、`codeLens`、`formatting` 以及 `prepareRename`/`rename`。仓库内另提供薄 VS Code 扩展脚手架 [editors/vscode/](../../editors/vscode/README.md)。
 
 ### 2.10 `zeno verify`
 
@@ -256,14 +254,15 @@ zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit
 
 ### 2.11 `zeno daemon`
 
-管理按工作区隔离的纯 Zeno 常驻编译服务 `zenod`：
+管理统一纯 Zeno 多路复用常驻编译与语义控制面（零 `libLLVM` 链接）：
 
 ```sh
-zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
+zeno daemon <status|stop|gc|serve|stdio> [workspace] [--cache-dir <dir>] [--max-mem-mb <N>] [--idle-secs <N>]
 ```
 
-- 统一单实例常驻服务 `zeno-daemon` 由 `check`/`build`/`test`/`api` 始终透明自动拉起（按 `(compilerDigest, toolchainEnv)` 隔离全局端点，通过原子目录选主避免并发双启，内置多工作区 LRU 缓存池，默认最多 6 个热工作区、内存上限 `1024 MiB`，空闲 `60s` 收缩冷工作区、`300s` 无活动自动退出，维护后台文件监听、单调 `revision`、常驻文件/模块/查询摘要缓存与进程内 `libLLVM` 编译/MCJIT 测试执行）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止（内部同时支持 `start` 与 `stdio`）。
-- **目标重写契约（D0–D5，无旧协议兼容层）**：`zeno-daemon` 规划一次性重写为纯 Zeno 主控进程（零 `libLLVM` 链接），经 POSIX UDS / Windows Loopback TCP 多路复用帧协议、内核文件排他锁选主、Per-Workspace MVCC + Single-Flight 跨请求并发、统一 `MemoryGovernor`（真实 RSS 三级水位）以及隔离的 `zeno-llvm-worker`（`SharedMemory` 零拷贝）/`zeno-jit-worker`/`WarmSmtWorkerPool` 进程池服务全部命令与 `zeno lsp`；届时彻底移除旧目录邮箱与轮询心跳实现，`status` 将额外汇报真实 RSS、活跃并发流与 Worker 池健康度（详见[常驻控制面重写方案](COMPILER_ARCHITECTURE_PLAN.md#八常驻编译与语义控制面重写方案d0d5)）。
+- 纯 Zeno 主控常驻服务 `zeno daemon serve` 由 `check`/`build`/`test`/`api`/`query *`/`lsp` 透明自动拉起（按 `(compilerDigest, toolchainEnv)` 隔离端点，通过 0ms OS 内核文件排他锁 `daemon.lock` 选主，POSIX 使用 `0600` Unix Domain Socket、Windows 使用环回 TCP + 32 字节随机令牌鉴权，经 10 字节小端多路复用帧协议承载多连接并发流、控制面零阻塞响应与客户端 `SIGINT` 级联取消）。
+- 内置 Per-Workspace MVCC 不可变 `WorkspaceSnapshot` + `Single-Flight` 去重、原生 `std.fs.FileWatcher` 零轮询监听、全局单 `Executor` 3 级优先级通道、单一总账 `MemoryGovernor`（真实 `processMemoryInfo()` RSS、Green/Yellow/Red 三级水位、`AsyncSemaphore` 字节租约背压、`releaseUnusedMemory()`），并按需懒拉起受监管的隔离 `zeno-llvm-worker`（`SharedMemory` 零拷贝环 + 多线程 `libLLVM-23` + `SIGKILL` 崩溃自愈）与并行单线程 fork 隔离 `JitWorkerPool`。
+- `status` 汇报运行状态、PID、协议版本、真实 RSS（主控与 Worker）、活跃并发流、LSP 会话数、Single-Flight 命中数与 Worker 池健康度；`gc` 主动触发 L1/L2 收缩、Worker 平滑轮换与空闲页归还；`stop` 优雅停机并清理全部子进程；`serve` 前台运行服务（支持 `--max-mem-mb`、`--idle-secs`）；`stdio` 提供单会话 NDJSON 覆盖层接口。
 
 ## 3. 输出流与诊断 JSON Lines 契约
 

@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 ZENO_BIN="${ZENO_BIN:-$ROOT_DIR/out/debug/zeno}"
-OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/debug/zeno-daemon}"
+OUT_BIN="${OUT_BIN:-$ROOT_DIR/out/debug/zeno-llvm-worker}"
 RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT_DIR/out/debug}"
 
 if [[ ! -x "$ZENO_BIN" ]]; then
@@ -52,12 +52,13 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> Building unified zeno-daemon (LLVM $LLVM_VER at $LLVM_LIBDIR, flags=${BUILD_MODE_FLAGS[*]})"
+echo "==> Building isolated zeno-llvm-worker (LLVM $LLVM_VER at $LLVM_LIBDIR, flags=${BUILD_MODE_FLAGS[*]})"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_LLVM_CLANG="$LLVM_CLANG" \
 ZENO_DEBUG_BACKEND=clang \
 ZENO_DEBUG_STATIC=1 \
-  "$ZENO_BIN" build packages/daemon \
+ZENO_DAEMON_NESTED=1 \
+  "$ZENO_BIN" build packages/llvm-worker \
   "${BUILD_MODE_FLAGS[@]}" \
   --link-arg "-L$LLVM_LIBDIR" \
   --link-arg "$LLVM_LIB_FLAG" \

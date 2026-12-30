@@ -1,19 +1,27 @@
-//! Daemon endpoint discovery, lockfile metadata, JSON helpers, and mailbox response codec.
+//! Daemon endpoint discovery, 0ms OS-kernel exclusive file-lock leader election,
+//! 32-byte loopback cookie authentication, and shared JSON extraction helpers.
+//!
+//! Zero legacy filesystem mailbox (`inbox/` / `outbox/` / `leader.d` / heartbeat polling).
+//! Leadership is held strictly by an OS kernel exclusive file lock (`OwnedFile.tryLockExclusive`)
+//! on `<endpoint>/daemon.lock`: the instant the daemon exits or crashes, the OS kernel
+//! releases the lock and clients detect dead endpoints in 0ms.
 
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use std.env
-use std.fs.{createDirAll, metadata, readToString, removeDirAll, removeFile, writeAtomic}
+use std.fs.{chmod, createDirAll, readToString, removeFile, writeAtomic}
+use std.io.{File, IoError, OpenOptions, OwnedFile}
 use std.path.PathBuf
 use std.process.processId
+use std.random
+use std.temp.TempDir
 use std.time.SystemTime
-use compiler.cache.store.{cachedToolContentDigestReadOnly, canonicalPathOrRaw}
-use compiler.cli.options.CliOptions
-use compiler.driver.buildState.resolveCacheLayoutForOptions
+use compiler.cache.store.canonicalPathOrRaw
+use compiler.daemon.frame.daemonProtocolVersion
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.stableId.Digest256
 
 // ============================================================================
-// Endpoint discovery & daemon.lock metadata
+// Endpoint Directory Keying
 // ============================================================================
 
 pub fun daemonBaseDir() -> String {
@@ -33,6 +41,14 @@ pub fun daemonBaseDir() -> String {
         }
         None => {}
     }
+    match env.var("USERPROFILE") {
+        Some(profile) => {
+            if profile.len() > 0 {
+                return pathJoin(profile.view(), ".zeno/daemon")
+            }
+        }
+        None => {}
+    }
     return canonicalPathOrRaw("build/.zeno-daemon")
 }
 
@@ -46,6 +62,23 @@ pub fun envVarOrEmpty(name: Text) -> String {
 pub fun envFlagOne(name: Text) -> Text {
     let v = envVarOrEmpty(name)
     return if v.view() == "1" { "1" } else { "0" }
+}
+
+pub fun absolutizeAgainstCwd(path: Text, cwd: Text) -> String {
+    if path.len() == 0 {
+        return String.empty()
+    }
+    let b0 = path.byteAt(0)
+    if b0 == b'/' || b0 == b'\\' {
+        return String.from(path)
+    }
+    if path.len() >= 2 && path.byteAt(1) == b':' {
+        return String.from(path)
+    }
+    if cwd.len() == 0 {
+        return String.from(path)
+    }
+    return pathJoin(cwd, path)
 }
 
 pub fun absolutizePreservingSymlinks(path: Text) -> String {
@@ -63,12 +96,12 @@ pub fun absolutizePreservingSymlinks(path: Text) -> String {
 }
 
 /// Computes the global single-instance daemon endpoint directory keyed on
-/// `(compilerDigest, absCompilerBin, toolchainEnv)` so ONE `zeno-daemon`
-/// serves all workspaces for a given installed compiler / SDK while relocated
-/// SDK copies or workspace-symlinked compilers never collide on stdlib lookup.
+/// `(compilerDigest, absCompilerBin, toolchainEnv)` so ONE pure-Zeno `zeno-daemon`
+/// serves all workspaces for a given installed compiler / SDK while relocated SDK
+/// copies or distinct backend env configurations stay cleanly isolated.
 pub fun globalDaemonEndpointDir(compilerDigest: Text, compilerBin: Text) -> String {
     var d = Digest256.new()
-    d.updateField("ZENO_DAEMON_GLOBAL_V6")
+    d.updateField("ZENO_DAEMON_V7_UDS")
     d.updateField(compilerDigest)
     d.updateField(absolutizePreservingSymlinks(compilerBin).view())
     d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
@@ -77,7 +110,7 @@ pub fun globalDaemonEndpointDir(compilerDigest: Text, compilerBin: Text) -> Stri
     d.updateField(envVarOrEmpty("ZENO_HOST_TRIPLE").view())
     d.updateField(envVarOrEmpty("ZENO_EXTRA_LINK_FLAGS").view())
     d.updateField(envVarOrEmpty("ZENO_CACHE_MAX_MB").view())
-    d.updateField(envVarOrEmpty("ZENO_DAEMON_BIN").view())
+    d.updateField(envVarOrEmpty("ZENO_LLVM_WORKER_BIN").view())
     d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
     d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
     d.updateField(envVarOrEmpty("ZENO_DEBUG_BACKEND").view())
@@ -88,136 +121,251 @@ pub fun globalDaemonEndpointDir(compilerDigest: Text, compilerBin: Text) -> Stri
     d.updateField(envVarOrEmpty("ZENO_RES_MODE").view())
     let key = d.finishHex()
     let base = daemonBaseDir()
-    var name = String.from("daemon_")
-    name.push(key.view().slice(0, 16))
-    return pathJoin(base.view(), name.view())
-}
-
-/// Computes a deterministic per-workspace endpoint directory (used by unit tests
-/// and isolated workspace identity checks).
-pub fun daemonEndpointDir(
-    workspaceRoot: Text,
-    compilerDigest: Text,
-    cacheDirOverride: Text,
-) -> String {
-    let canonWs = canonicalPathOrRaw(workspaceRoot)
-    let canonCache = if cacheDirOverride.len() > 0 {
-        canonicalPathOrRaw(cacheDirOverride)
-    } else {
-        String.empty()
-    }
-    var d = Digest256.new()
-    d.updateField("ZENOD_ENDPOINT_V3")
-    d.updateField(canonWs.view())
-    d.updateField(compilerDigest)
-    d.updateField(canonCache.view())
-    d.updateField(envVarOrEmpty("ZENO_RUNTIME_DIR").view())
-    d.updateField(envVarOrEmpty("ZENO_STDLIB_FROM_SOURCE").view())
-    d.updateField(envVarOrEmpty("ZENO_DAEMON_BIN").view())
-    d.updateField(envVarOrEmpty("ZENO_PGO_GENERATE").view())
-    d.updateField(envVarOrEmpty("ZENO_PGO_USE").view())
-    d.updateField(envVarOrEmpty("ZENO_DEBUG_BACKEND").view())
-    d.updateField(envVarOrEmpty("ZENO_DEBUG_STATIC").view())
-    d.updateField(envVarOrEmpty("ZENO_DEBUG_MONO").view())
-    d.updateField(envVarOrEmpty("ZENO_DEBUG_TEST_BIN").view())
-    d.updateField(envVarOrEmpty("ZENO_PACKAGE_APP").view())
-    d.updateField(envVarOrEmpty("ZENO_RES_MODE").view())
-    let key = d.finishHex()
-    let base = daemonBaseDir()
-    return pathJoin(base.view(), key.view().slice(0, 16))
-}
-
-pub fun readDaemonLockPid(endpointDir: Text) -> U64 {
-    return readDaemonLock(endpointDir).pid
-}
-
-pub fun clearStaleDaemonLeader(endpointDir: Text) {
-    let _ = removeFile(daemonLockPath(endpointDir).view())
-    let _ = removeDirAll(daemonLeaderDir(endpointDir).view())
-}
-
-pub fun daemonLeaderDir(endpointDir: Text) -> String {
-    return pathJoin(endpointDir, "leader.d")
-}
-
-pub fun isPathAbsoluteText(path: Text) -> Bool {
-    if path.len() == 0 {
-        return false
-    }
-    if path.byteAt(0) == b'/' || path.byteAt(0) == b'\\' {
-        return true
-    }
-    if path.len() >= 2 && path.byteAt(1) == b':' {
-        return true
-    }
-    return false
-}
-
-pub fun absolutizeAgainstCwd(path: Text, cwd: Text) -> String {
-    if path.len() == 0 || isPathAbsoluteText(path) || cwd.len() == 0 {
-        return String.from(path)
-    }
-    return pathJoin(cwd, path)
+    var sub = String.from("hub_")
+    sub.push(key.view().slice(0, 16))
+    return pathJoin(base.view(), sub.view())
 }
 
 pub fun daemonLockPath(endpointDir: Text) -> String {
     return pathJoin(endpointDir, "daemon.lock")
 }
 
-pub fun daemonInboxDir(endpointDir: Text) -> String {
-    return pathJoin(endpointDir, "inbox")
+pub fun daemonEndpointMetaPath(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "endpoint.json")
 }
 
-pub fun daemonOutboxDir(endpointDir: Text) -> String {
-    return pathJoin(endpointDir, "outbox")
+pub fun daemonAuthTokenPath(endpointDir: Text) -> String {
+    return pathJoin(endpointDir, "auth.token")
 }
 
-pub fun resolveCompilerDigestForDaemon(options: CliOptions) -> String {
-    if options.programPath.len() == 0 {
-        return String.from("debug")
-    }
-    let layout = resolveCacheLayoutForOptions(options)
-    let cacheDir: Text = if layout.queryRoot.len() > 0 {
-        layout.queryRoot.view()
-    } else {
-        layout.buildRoot.view()
-    }
-    if cacheDir.len() > 0 {
-        let dig = cachedToolContentDigestReadOnly(cacheDir, options.programPath.view())
-        if dig.len() > 0 {
-            return move dig
-        }
+/// Returns a POSIX Unix domain socket path guaranteed to fit well under macOS's
+/// 104-byte `sockaddr_un.sun_path` limit (using `<endpointDir>/daemon.sock` when
+/// short enough, otherwise `/tmp/zn-<hash16>.sock`).
+pub fun resolveUnixSocketPath(endpointDir: Text) -> String {
+    let direct = pathJoin(endpointDir, "daemon.sock")
+    if direct.len() <= 96 {
+        return move direct
     }
     var d = Digest256.new()
-    d.updateField("ZENOD_PROG_FALLBACK")
-    d.updateField(canonicalPathOrRaw(options.programPath.view()).view())
-    return d.finishHex()
+    d.updateField("ZENO_UDS_SHORT_V1")
+    d.updateField(endpointDir)
+    let hex = d.finishHex()
+    var short = String.from("/tmp/zn-")
+    short.push(hex.view().slice(0, 16))
+    short.push(".sock")
+    return move short
 }
 
-pub struct DaemonLockInfo {
-    pub valid: Bool
-    pub pid: U64
-    pub workspace: String
-    pub compilerDigest: String
-    pub heartbeatUnixSecs: U64
-    pub revision: U64
-    pub requestsServed: U64
+// ============================================================================
+// 32-Byte Random Cookie Auth Token (for TCP / Loopback Auth)
+// ============================================================================
+
+fun hexDigitByte(n: U8) -> U8 {
+    if n < 10u8 {
+        return b'0' + n
+    }
+    return b'a' + (n - 10u8)
 }
 
-pub fun emptyLockInfo() -> DaemonLockInfo {
-    return DaemonLockInfo {
-        valid: false,
-        pid: 0,
-        workspace: String.empty(),
-        compilerDigest: String.empty(),
-        heartbeatUnixSecs: 0,
-        revision: 0,
-        requestsServed: 0,
+pub fun generateRandomHexToken() -> Result<String, IoError> {
+    var raw = Buffer.withCapacity(32)
+    for _ in 0..32 {
+        raw.push(0u8)
+    }
+    var view = raw.viewMut()
+    random.fill(mut view)?
+    var hex = Buffer.withCapacity(64)
+    for i in 0..raw.len() {
+        let b = raw.at(i)
+        hex.push(hexDigitByte((b >> 4u8) & 15u8))
+        hex.push(hexDigitByte(b & 15u8))
+    }
+    match String.fromUtf8(move hex) {
+        Ok(s) => return Ok(move s)
+        Err(_) => return Err(IoError.Other)
     }
 }
 
-pub fun jsonTextField(value: JsonValue, key: Text) -> Option<String> {
-    let obj = match value.asObject() {
+pub fun createAuthTokenFile(endpointDir: Text) -> Result<(String, String), IoError> {
+    let token = generateRandomHexToken()?
+    let tokenPath = daemonAuthTokenPath(endpointDir)
+    writeAtomic(tokenPath.view(), token.asBytes())?
+    let _ = chmod(tokenPath.view(), 384u32) // 0600
+    return Ok((move tokenPath, move token))
+}
+
+/// Constant-time comparison for authentication tokens.
+pub fun constantTimeTokenEq(a: Text, b: Text) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var diff: U8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byteAt(i) ^ b.byteAt(i))
+    }
+    return diff == 0u8
+}
+
+// ============================================================================
+// 0ms OS-Kernel Exclusive Lock Leader Election & Endpoint Descriptor
+// ============================================================================
+
+pub struct DaemonEndpointInfo {
+    pub pid: U64
+    pub protocolVersion: U64
+    pub transport: String
+    pub address: String
+    pub authTokenPath: String
+    pub compilerDigest: String
+    pub startedUnixSecs: U64
+    pub endpointDir: String
+}
+
+/// Holds the OS-kernel exclusive lock on `<endpointDir>/daemon.lock` for the
+/// lifetime of the daemon process. Automatically unlocks and cleans up endpoint
+/// metadata on drop; if the daemon crashes (`SIGKILL`), the OS kernel immediately
+/// releases the exclusive lock so clients recover in 0ms.
+pub struct DaemonLeaderGuard {
+    lockFile: OwnedFile
+    pub endpointDir: String
+    pub metaPath: String
+    pub authTokenPath: String
+}
+
+impl DaemonLeaderGuard {
+    /// Atomically attempts to claim leadership for `endpointDir`.
+    /// Returns `Ok(Some(guard))` if this process won leadership, `Ok(None)` if another
+    /// live daemon already holds the exclusive kernel lock.
+    pub fun tryAcquire(endpointDir: Text) -> Result<Option<DaemonLeaderGuard>, IoError> {
+        createDirAll(endpointDir)?
+        let lockPath = daemonLockPath(endpointDir)
+        let opts = OpenOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: false,
+            append: false,
+            createNew: false,
+        }
+        let file = File.openWith(lockPath.view(), opts)?
+        let locked = file.tryLockExclusive()?
+        if !locked {
+            let _ = (move file).close()
+            return Ok(None)
+        }
+        return Ok(Some(DaemonLeaderGuard {
+            lockFile: move file,
+            endpointDir: String.from(endpointDir),
+            metaPath: daemonEndpointMetaPath(endpointDir),
+            authTokenPath: String.empty(),
+        }))
+    }
+
+    /// Publishes the live endpoint descriptor atomically after binding the listener.
+    pub fun publishEndpoint(
+        mut self,
+        transport: Text,
+        address: Text,
+        authTokenPath: Text,
+        compilerDigest: Text,
+    ) -> Result<Unit, IoError> {
+        self.authTokenPath = String.from(authTokenPath)
+        var w = JsonTextWriter.compact(384)
+        w.beginObject()
+        w.putU64("pid", processId())
+        w.putU64("protocolVersion", daemonProtocolVersion)
+        w.putString("transport", transport)
+        w.putString("address", address)
+        w.putString("authTokenPath", authTokenPath)
+        w.putString("compilerDigest", compilerDigest)
+        w.putU64("startedUnixSecs", SystemTime.now().unixSecs())
+        w.putString("endpointDir", self.endpointDir.view())
+        w.endObject()
+        let json = w.finish()
+        writeAtomic(self.metaPath.view(), json.asBytes())?
+        let _ = chmod(self.metaPath.view(), 384u32) // 0600
+        return Ok(())
+    }
+
+    pub fun release(move self) {
+        let me = move self
+        let _ = removeFile(me.metaPath.view())
+        if me.authTokenPath.len() > 0 {
+            let _ = removeFile(me.authTokenPath.view())
+        }
+        let _ = me.lockFile.unlock()
+        let _ = (move me.lockFile).close()
+    }
+}
+
+/// Checks in 0ms whether a live daemon currently holds the kernel exclusive lock on
+/// `<endpointDir>/daemon.lock`. Never guesses via stale heartbeat timeouts.
+pub fun isEndpointLockHeld(endpointDir: Text) -> Bool {
+    let lockPath = daemonLockPath(endpointDir)
+    let opts = OpenOptions {
+        read: true,
+        write: true,
+        create: false,
+        truncate: false,
+        append: false,
+        createNew: false,
+    }
+    let file = match File.openWith(lockPath.view(), opts) {
+        Ok(f) => move f
+        Err(_) => return false
+    }
+    let acquired = match file.tryLockExclusive() {
+        Ok(v) => v
+        Err(_) => {
+            let _ = (move file).close()
+            return false
+        }
+    }
+    if acquired {
+        let _ = file.unlock()
+        let _ = (move file).close()
+        return false
+    }
+    let _ = (move file).close()
+    return true
+}
+
+/// Reads the published endpoint metadata if present and valid.
+pub fun readDaemonEndpoint(endpointDir: Text) -> Option<DaemonEndpointInfo> {
+    let metaPath = daemonEndpointMetaPath(endpointDir)
+    let text = match readToString(metaPath.view()) {
+        Ok(s) => move s
+        Err(_) => return None
+    }
+    let val = match parseJson(text.view()) {
+        Ok(v) => move v
+        Err(_) => return None
+    }
+    let pid = jsonU64Field(val, "pid").unwrapOr(0)
+    let proto = jsonU64Field(val, "protocolVersion").unwrapOr(0)
+    let transport = jsonTextField(val, "transport").unwrapOr(String.empty())
+    let address = jsonTextField(val, "address").unwrapOr(String.empty())
+    if pid == 0 || proto != daemonProtocolVersion || transport.len() == 0 || address.len() == 0 {
+        return None
+    }
+    return Some(DaemonEndpointInfo {
+        pid: pid,
+        protocolVersion: proto,
+        transport: move transport,
+        address: move address,
+        authTokenPath: jsonTextField(val, "authTokenPath").unwrapOr(String.empty()),
+        compilerDigest: jsonTextField(val, "compilerDigest").unwrapOr(String.empty()),
+        startedUnixSecs: jsonU64Field(val, "startedUnixSecs").unwrapOr(0),
+        endpointDir: jsonTextField(val, "endpointDir").unwrapOr(String.from(endpointDir)),
+    })
+}
+
+// ============================================================================
+// JSON Extraction Helpers
+// ============================================================================
+
+pub fun jsonTextField(v: JsonValue, key: Text) -> Option<String> {
+    let obj = match v.asObject() {
         Some(o) => o
         None => return None
     }
@@ -231,8 +379,8 @@ pub fun jsonTextField(value: JsonValue, key: Text) -> Option<String> {
     }
 }
 
-pub fun jsonU64Field(value: JsonValue, key: Text) -> Option<U64> {
-    let obj = match value.asObject() {
+pub fun jsonU64Field(v: JsonValue, key: Text) -> Option<U64> {
+    let obj = match v.asObject() {
         Some(o) => o
         None => return None
     }
@@ -243,8 +391,8 @@ pub fun jsonU64Field(value: JsonValue, key: Text) -> Option<U64> {
     return obj.at(idx).asU64()
 }
 
-pub fun jsonI64Field(value: JsonValue, key: Text) -> Option<I64> {
-    let obj = match value.asObject() {
+pub fun jsonI64Field(v: JsonValue, key: Text) -> Option<I64> {
+    let obj = match v.asObject() {
         Some(o) => o
         None => return None
     }
@@ -255,8 +403,8 @@ pub fun jsonI64Field(value: JsonValue, key: Text) -> Option<I64> {
     return obj.at(idx).asI64()
 }
 
-pub fun jsonBoolField(value: JsonValue, key: Text) -> Option<Bool> {
-    let obj = match value.asObject() {
+pub fun jsonBoolField(v: JsonValue, key: Text) -> Option<Bool> {
+    let obj = match v.asObject() {
         Some(o) => o
         None => return None
     }
@@ -267,9 +415,9 @@ pub fun jsonBoolField(value: JsonValue, key: Text) -> Option<Bool> {
     return obj.at(idx).asBool()
 }
 
-pub fun jsonStringArrayField(value: JsonValue, key: Text) -> Vec<String> {
+pub fun jsonStringArrayField(v: JsonValue, key: Text) -> Vec<String> {
     var out = Vec::<String>.withCapacity(0)
-    let obj = match value.asObject() {
+    let obj = match v.asObject() {
         Some(o) => o
         None => return move out
     }
@@ -291,103 +439,53 @@ pub fun jsonStringArrayField(value: JsonValue, key: Text) -> Vec<String> {
     return move out
 }
 
-pub fun readDaemonLock(endpointDir: Text) -> DaemonLockInfo {
-    let lockFile = daemonLockPath(endpointDir)
-    let text = match readToString(lockFile.view()) {
-        Ok(s) => move s
-        Err(_) => return emptyLockInfo()
+example leaderLockZeroMsElectionAndTakeover {
+    let dir = match TempDir.create("zeno-d1-leader") {
+        Ok(d) => move d
+        Err(_) => {
+            expect false
+            return
+        }
     }
-    let val = match parseJson(text.view()) {
-        Ok(v) => move v
-        Err(_) => return emptyLockInfo()
+    expect !isEndpointLockHeld(dir.path())
+    var g1 = match DaemonLeaderGuard.tryAcquire(dir.path()) {
+        Ok(Some(g)) => move g
+        _ => {
+            expect false
+            return
+        }
     }
-    let pid = jsonU64Field(val, "pid").unwrapOr(0)
-    let ws = jsonTextField(val, "workspace").unwrapOr(String.empty())
-    let dig = jsonTextField(val, "compilerDigest").unwrapOr(String.empty())
-    let hb = jsonU64Field(val, "heartbeatUnixSecs").unwrapOr(0)
-    let rev = jsonU64Field(val, "revision").unwrapOr(0)
-    let reqs = jsonU64Field(val, "requestsServed").unwrapOr(0)
-    return DaemonLockInfo {
-        valid: pid > 0 && hb > 0,
-        pid: pid,
-        workspace: move ws,
-        compilerDigest: move dig,
-        heartbeatUnixSecs: hb,
-        revision: rev,
-        requestsServed: reqs,
+    expect isEndpointLockHeld(dir.path())
+    // Second contender MUST fail immediately (0ms).
+    let g2 = match DaemonLeaderGuard.tryAcquire(dir.path()) {
+        Ok(opt) => move opt
+        Err(_) => {
+            expect false
+            return
+        }
     }
+    expect g2.isNone()
+    expect g1.publishEndpoint("tcp", "127.0.0.1:43210", "", "dig123") is Ok(_)
+    let ep = readDaemonEndpoint(dir.path())
+    expect ep.isSome()
+    match ep {
+        Some(info) => {
+            expect info.pid == processId()
+            expect info.protocolVersion == daemonProtocolVersion
+            expect info.address.view() == "127.0.0.1:43210"
+        }
+        None => { expect false }
+    }
+    // Releasing guard immediately allows a new leader to take over.
+    (move g1).release()
+    expect !isEndpointLockHeld(dir.path())
+    let g3 = match DaemonLeaderGuard.tryAcquire(dir.path()) {
+        Ok(opt) => move opt
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    expect g3.isSome()
+    let _ = move g3
 }
-
-pub fun isLockAlive(info: DaemonLockInfo, expectedDigest: Text) -> Bool {
-    if !info.valid {
-        return false
-    }
-    if expectedDigest.len() > 0 && info.compilerDigest.view() != expectedDigest {
-        return false
-    }
-    let now = SystemTime.now().unixSecs()
-    if now >= info.heartbeatUnixSecs && (now - info.heartbeatUnixSecs) > 8 {
-        return false
-    }
-    return true
-}
-
-pub fun writeDaemonLock(
-    endpointDir: Text,
-    workspace: Text,
-    compilerDigest: Text,
-    revision: U64,
-    requestsServed: U64,
-    watchedCount: USize,
-    residentFiles: USize,
-    residentMods: USize,
-    prewarmRuns: U64,
-    memBudgetMb: U64,
-) {
-    let _ = createDirAll(endpointDir)
-    var w = JsonTextWriter.compact(256)
-    w.beginObject()
-    w.putU64("pid", processId())
-    w.putString("workspace", workspace)
-    w.putString("compilerDigest", compilerDigest)
-    w.putU64("heartbeatUnixSecs", SystemTime.now().unixSecs())
-    w.putU64("revision", revision)
-    w.putU64("requestsServed", requestsServed)
-    w.putU64("watchedFiles", watchedCount as U64)
-    w.putU64("residentFileSummaries", residentFiles as U64)
-    w.putU64("residentModuleSummaries", residentMods as U64)
-    w.putU64("prewarmRuns", prewarmRuns)
-    w.putU64("memBudgetMb", memBudgetMb)
-    w.endObject()
-    let lockText = w.finish()
-    let lockFile = daemonLockPath(endpointDir)
-    let _ = writeAtomic(lockFile.view(), lockText.asBytes())
-}
-
-
-// ============================================================================
-// Transport 2: Cross-Platform Atomic Mailbox Server & Client
-// ============================================================================
-
-pub fun encodeMailboxResponse(
-    reqId: Text,
-    exitCode: I32,
-    revision: U64,
-    stdoutText: Text,
-    stderrText: Text,
-    reason: Text,
-) -> String {
-    var w = JsonTextWriter.compact(256 + stdoutText.len() + stderrText.len())
-    w.beginObject()
-    w.putString("id", reqId)
-    w.putI64("status", exitCode as I64)
-    w.putU64("revision", revision)
-    w.putString("stdout", stdoutText)
-    w.putString("stderr", stderrText)
-    if reason.len() > 0 {
-        w.putString("reason", reason)
-    }
-    w.endObject()
-    return w.finish()
-}
-

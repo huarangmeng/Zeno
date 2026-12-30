@@ -93,7 +93,7 @@ def generate_scaling_project(root: Path, target_lines: int) -> tuple[Path, Path]
     return proj, active
 
 
-def verify_scaling(zeno: Path, daemon_bin: Path | None, target_lines: int) -> None:
+def verify_scaling(zeno: Path, llvm_worker_bin: Path | None, target_lines: int) -> None:
     with tempfile.TemporaryDirectory(prefix="zeno-scale-") as raw:
         tmp = Path(raw)
         proj, active = generate_scaling_project(tmp, target_lines)
@@ -104,10 +104,8 @@ def verify_scaling(zeno: Path, daemon_bin: Path | None, target_lines: int) -> No
         env = dict(os.environ)
         env["ZENO_DAEMON_DIR"] = str(daemon_dir)
         env["ZENO_CACHE_DIR"] = str(cache)
-        if daemon_bin is not None and daemon_bin.is_file():
-            env["ZENO_DAEMON_BIN"] = str(daemon_bin)
-        else:
-            env["ZENO_NO_DAEMON"] = "1"
+        if llvm_worker_bin is not None and llvm_worker_bin.is_file():
+            env["ZENO_LLVM_WORKER_BIN"] = str(llvm_worker_bin)
 
         try:
             # 1. Cold full build (S7.3 counter self-check: cold must check many functions & replan all units)
@@ -154,12 +152,11 @@ def verify_scaling(zeno: Path, daemon_bin: Path | None, target_lines: int) -> No
             # S7.2 full-budget object reuse assertion: verified clean objects reused with 0 reread!
             assert w2["verified_object_reused_bytes"] > 0, w2
             assert w2["object_bytes_reread"] == 0, w2
-            if daemon_bin is not None and daemon_bin.is_file():
-                # S8 + S10 resident L2 assertions: 0 deep-cloned hot rows, 0 decoded hot rows, only 1 unit rehashed!
-                assert w2["query_rows_cloned"] == 0, w2
-                assert w2["resident_query_hits"] > 0, w2
-                assert w2["query_hot_rows_decoded"] == 0, w2
-                assert w2["unit_hashes_recomputed"] == 1, w2
+            # S8 + S10 resident L2 assertions: 0 deep-cloned hot rows, 0 decoded hot rows, only 1 unit rehashed!
+            assert w2["query_rows_cloned"] == 0, w2
+            assert w2["resident_query_hits"] > 0, w2
+            assert w2["query_hot_rows_decoded"] == 0, w2
+            assert w2["unit_hashes_recomputed"] == 1, w2
 
             # 4. S7.2 budget=0 control: verifies object_bytes_reread > 0 and verified_object_reused_bytes == 0!
             active.write_text(active.read_text(encoding="utf-8").replace("BANNER_0003", "BANNER_0004"), encoding="utf-8")
@@ -192,19 +189,18 @@ def verify_scaling(zeno: Path, daemon_bin: Path | None, target_lines: int) -> No
                 f"obj_reused={w2['verified_object_reused_bytes']}B reread={w2['object_bytes_reread']}B"
             )
         finally:
-            if daemon_bin is not None and daemon_bin.is_file():
-                run_cmd([str(zeno), "daemon", "stop"], env, check=False)
+            run_cmd([str(zeno), "daemon", "stop"], env, check=False)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--compiler", type=Path, default=ROOT / "out/debug/zeno")
-    ap.add_argument("--daemon", type=Path, default=ROOT / "out/debug/zeno-daemon")
+    ap.add_argument("--llvm-worker", type=Path, default=ROOT / "out/debug/zeno-llvm-worker")
     ap.add_argument("--lines", type=int, default=10000)
     args = ap.parse_args()
     zeno = args.compiler.resolve()
-    daemon = args.daemon.resolve() if args.daemon and args.daemon.exists() else None
-    verify_scaling(zeno, daemon, args.lines)
+    worker = args.llvm_worker.resolve() if args.llvm_worker and args.llvm_worker.exists() else None
+    verify_scaling(zeno, worker, args.lines)
     return 0
 
 

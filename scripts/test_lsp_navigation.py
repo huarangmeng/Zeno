@@ -124,7 +124,7 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
     lsp_uri = lsp_file.as_uri()
     expected_json_text_line, _ = find_line_col(proto_text, "pub fun jsonTextField")
     expected_uri_to_path_line, _ = find_line_col(lsp_text_mod_src, "pub fun uriToPath(")
-    expected_send_null_line, _ = find_line_col(lsp_text, "fun sendNullResult(")
+    expected_send_null_line, _ = find_line_col(lsp_text, "fun sendNullResultSink(")
 
     client = LspClient(compiler, repo_root)
     try:
@@ -196,7 +196,7 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
             expected_uri_to_path_line,
         )
 
-        # 1e. References from local function declaration header `fun sendNullResult(`
+        # 1e. References from local function declaration header `fun sendNullResultSink(`
         res, dt_decl_refs = client.request(
             "textDocument/references",
             {
@@ -251,10 +251,10 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
         assert isinstance(res_sym["result"], list) and len(res_sym["result"]) >= 10, res_sym
 
         # 1h. Opening daemon.zn & protocol.zn (unmodified on disk) MUST reuse warm snapshot in < 50ms,
-        # and verify `absolutizeAgainstCwd` exact line + references!
+        # and verify `globalDaemonEndpointDir` exact line + references!
         daemon_file = (repo_root / "compiler/src/daemon.zn").resolve()
         daemon_text = daemon_file.read_text(encoding="utf-8")
-        expected_abs_line, _ = find_line_col(proto_text, "pub fun absolutizeAgainstCwd(")
+        expected_abs_line, _ = find_line_col(proto_text, "pub fun globalDaemonEndpointDir(")
         t_open2 = time.monotonic()
         client.notify(
             "textDocument/didOpen",
@@ -263,7 +263,7 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
         _ = client.wait_diagnostics(daemon_file.as_uri())
         dt_open2 = (time.monotonic() - t_open2) * 1000.0
 
-        abs_line, abs_col = find_line_col(daemon_text, "absolutizeAgainstCwd(lhs, cwd)")
+        abs_line, abs_col = find_line_col(daemon_text, "globalDaemonEndpointDir(compDig.view(), options.programPath.view())")
         res_abs_def, dt_abs_def = client.request(
             "textDocument/definition",
             {"textDocument": {"uri": daemon_file.as_uri()}, "position": {"line": abs_line, "character": abs_col + 2}},
@@ -284,7 +284,7 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
             },
         )
         abs_refs = res_abs_refs["result"]
-        assert isinstance(abs_refs, list) and len(abs_refs) >= 10, abs_refs
+        assert isinstance(abs_refs, list) and len(abs_refs) >= 3, abs_refs
         assert any(
             uri_to_path(r["uri"]).resolve() == daemon_file and r["range"]["start"]["line"] == abs_line
             for r in abs_refs

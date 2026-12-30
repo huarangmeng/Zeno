@@ -1,0 +1,1043 @@
+//! Per-Workspace MVCC immutable snapshot actors, Single-Flight deduplication,
+//! four-state workspace lifecycle, and native `std.fs.FileWatcher` event loop
+//! for `zeno-daemon` Plane 3.
+//!
+//! Replaces legacy `cachePool.zn`'s single `activeWorkspace`, 250ms full-tree
+//! `stat` polling, and exclusive `takeSlotCaches`/`returnSlotCaches` locking.
+
+use alloc.shared.Shared
+use core.mem.replace
+use std.concurrentMap.ConcurrentMap
+use std.fs.{FileWatcher, WatchEventKind, WatchId, WatchNextEventFuture, readToString}
+use std.sync.{
+    AsyncSemaphore, Atomic, AtomicBool, AtomicUsize, Mutex, MutexGuard, SemaphorePermit,
+}
+use std.task.{
+    CancellationToken, CancelledError, Either, Executor, Task, select2, sleepNanos, spawn,
+    withCancellation,
+}
+use std.time.SystemTime
+use compiler.cache.store.canonicalPathOrRaw
+use compiler.daemon.governor.MemoryWaterline
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.hir.LoadedModule
+use compiler.parse.parseSource
+use compiler.resolve.fileSummary.{
+    FileSummaryCache, emptyFileSummaryCache, extractFileSummary,
+}
+use compiler.resolve.loader.computeModulePath
+use compiler.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
+use compiler.resolve.types.pathIsDirectory
+use compiler.stableId.fingerprintText
+use compiler.summaryTypes.{FileSummary, emptyFileSummary, emptyModuleSummary}
+
+// ============================================================================
+// Four-State Workspace Lifecycle & Immutable MVCC `WorkspaceSnapshot`
+// ============================================================================
+
+@Derive(Eq, Debug)
+pub copy enum WorkspaceLifecycleState {
+    Active
+    Warm
+    Cold
+    Evicted
+}
+
+pub struct WorkspaceSnapshot {
+    pub revision: U64
+    pub commitSeq: U64
+    pub workspaceRoot: String
+    pub cacheDir: String
+    pub fileSummaries: FileSummaryCache
+    pub moduleSummaries: ModuleSummaryCache
+    pub dirtyPaths: Vec<String>
+    pub needsRescan: Bool
+    pub estimatedBytes: USize
+    pub createdUnixSecs: U64
+}
+
+pub fun estimateSummaryCachesBytes(fsCache: FileSummaryCache, msCache: ModuleSummaryCache) -> USize {
+    var total: USize = 0
+    for i in 0..fsCache.summaries.len() {
+        let fs = fsCache.summaries.at(i)
+        total += fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
+    }
+    for i in 0..msCache.summaries.len() {
+        let ms = msCache.summaries.at(i)
+        total += ms.modulePath.len() + ms.typeDecls.len() * 256 +
+            (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
+    }
+    return total
+}
+
+pub fun emptyWorkspaceSnapshot(wsRoot: Text, cacheDir: Text, rev: U64, commitSeq: U64) -> Shared<WorkspaceSnapshot> {
+    return Shared.new(WorkspaceSnapshot {
+        revision: rev,
+        commitSeq: commitSeq,
+        workspaceRoot: String.from(wsRoot),
+        cacheDir: String.from(cacheDir),
+        fileSummaries: emptyFileSummaryCache(),
+        moduleSummaries: emptyModuleSummaryCache(),
+        dirtyPaths: Vec::<String>.withCapacity(0),
+        needsRescan: false,
+        estimatedBytes: 0,
+        createdUnixSecs: SystemTime.now().unixSecs(),
+    })
+}
+
+struct TargetWriteLock {
+    targetKey: String
+    sem: AsyncSemaphore
+}
+
+struct WorkspaceActorMeta {
+    lifecycle: WorkspaceLifecycleState
+    lastUsedUnixSecs: U64
+    activeLspSessions: USize
+    watchRegistered: Bool
+    watchId: U64
+    prewarmRuns: U64
+    requestsServed: U64
+}
+
+struct SnapshotHolder {
+    current: Shared<WorkspaceSnapshot>
+}
+
+/// Per-workspace actor holding an atomically-swapped immutable `Shared<WorkspaceSnapshot>`
+/// and per-`(workspace, outputTarget)` write locks.
+///
+/// Lock discipline:
+/// - `snapshot` mutex is held ONLY for O(1) `Shared.clone()` or atomic pointer swap.
+/// - Readers never block writers and writers never invalidate readers holding `V`.
+pub struct WorkspaceActor {
+    pub workspaceRoot: String
+    snapshot: Mutex<SnapshotHolder>
+    writeLocks: Mutex<Vec<TargetWriteLock>>
+    meta: Mutex<WorkspaceActorMeta>
+}
+
+impl WorkspaceActor {
+    pub fun new(wsRoot: Text) -> Shared<WorkspaceActor> {
+        let now = SystemTime.now().unixSecs()
+        return Shared.new(WorkspaceActor {
+            workspaceRoot: String.from(wsRoot),
+            snapshot: Mutex.new(SnapshotHolder {
+                current: emptyWorkspaceSnapshot(wsRoot, "", 1u64, 0u64),
+            }),
+            writeLocks: Mutex.new(Vec::<TargetWriteLock>.withCapacity(4)),
+            meta: Mutex.new(WorkspaceActorMeta {
+                lifecycle: .Active,
+                lastUsedUnixSecs: now,
+                activeLspSessions: 0,
+                watchRegistered: false,
+                watchId: 0u64,
+                prewarmRuns: 0u64,
+                requestsServed: 0u64,
+            }),
+        })
+    }
+
+    /// O(1) lock-free-equivalent snapshot read: grabs `Shared<WorkspaceSnapshot>` and releases mutex.
+    pub fun currentSnapshot(self) -> Shared<WorkspaceSnapshot> {
+        let g = self.snapshot.lock()
+        let s = g.current.clone()
+        MutexGuard.unlock(move g)
+        return move s
+    }
+
+    pub fun currentRevision(self) -> U64 {
+        let g = self.snapshot.lock()
+        let r = g.current.revision
+        MutexGuard.unlock(move g)
+        return r
+    }
+
+    pub fun touchActive(self, countRequest: Bool) {
+        let now = SystemTime.now().unixSecs()
+        var g = self.meta.lock()
+        g.lifecycle = .Active
+        g.lastUsedUnixSecs = now
+        if countRequest {
+            g.requestsServed += 1u64
+        }
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun addLspSession(self, delta: I32) {
+        let now = SystemTime.now().unixSecs()
+        var g = self.meta.lock()
+        if delta > 0 {
+            g.activeLspSessions += delta as USize
+            g.lifecycle = .Active
+            g.lastUsedUnixSecs = now
+        } else if delta < 0 {
+            let sub = (-delta) as USize
+            if g.activeLspSessions >= sub {
+                g.activeLspSessions -= sub
+            } else {
+                g.activeLspSessions = 0
+            }
+            g.lastUsedUnixSecs = now
+        }
+        MutexGuard.unlock(move g)
+    }
+
+    /// Publishes an updated immutable snapshot if no newer summary commit or
+    /// eviction raced ahead (`baseCommitSeq >= curCommitSeq`).
+    ///
+    /// Decoupling `commitSeq` from file-watcher `revision` prevents delayed OS
+    /// `FSEvents`/`inotify` echoes of the edit we just compiled from silently
+    /// discarding fresh content-addressed `FileSummaryCache`/`ModuleSummaryCache`
+    /// updates, while preserving any bumped `revision` & `dirtyPaths` for LSP.
+    pub fun commitSummaryCaches(
+        self,
+        baseRevision: U64,
+        baseCommitSeq: U64,
+        cacheDir: Text,
+        move fsCache: FileSummaryCache,
+        move msCache: ModuleSummaryCache,
+    ) -> U64 {
+        let est = estimateSummaryCachesBytes(fsCache, msCache)
+        let now = SystemTime.now().unixSecs()
+        var g = self.snapshot.lock()
+        let curRev = g.current.revision
+        let curSeq = g.current.commitSeq
+        if baseCommitSeq < curSeq {
+            // A newer compilation commit or L1 eviction already landed: keep it.
+            MutexGuard.unlock(move g)
+            return curRev
+        }
+        var keptDirty = Vec::<String>.withCapacity(0)
+        var keptRescan = false
+        if curRev > baseRevision {
+            for i in 0..g.current.dirtyPaths.len() {
+                keptDirty.push(String.from(g.current.dirtyPaths.at(i).view()))
+            }
+            keptRescan = g.current.needsRescan
+        }
+        let nextSnap = Shared.new(WorkspaceSnapshot {
+            revision: curRev,
+            commitSeq: curSeq + 1u64,
+            workspaceRoot: String.from(self.workspaceRoot.view()),
+            cacheDir: String.from(cacheDir),
+            fileSummaries: move fsCache,
+            moduleSummaries: move msCache,
+            dirtyPaths: move keptDirty,
+            needsRescan: keptRescan,
+            estimatedBytes: est,
+            createdUnixSecs: now,
+        })
+        g.current = move nextSnap
+        MutexGuard.unlock(move g)
+        return curRev
+    }
+
+    /// Records file-watcher events or explicit `notify-change` notifications: bumps revision
+    /// atomically without blocking any active reader holding `V`.
+    pub fun recordFileChange(self, paths: Vec<String>, needsRescan: Bool) -> U64 {
+        let now = SystemTime.now().unixSecs()
+        var g = self.snapshot.lock()
+        let prev = g.current.clone()
+        let nextRev = prev.revision + 1u64
+        var dirty = Vec::<String>.withCapacity(prev.dirtyPaths.len() + paths.len())
+        for i in 0..prev.dirtyPaths.len() {
+            if dirty.len() < 256 {
+                dirty.push(String.from(prev.dirtyPaths.at(i).view()))
+            }
+        }
+        for i in 0..paths.len() {
+            if dirty.len() < 256 {
+                dirty.push(String.from(paths.at(i).view()))
+            }
+        }
+        let nextSnap = Shared.new(WorkspaceSnapshot {
+            revision: nextRev,
+            commitSeq: prev.commitSeq,
+            workspaceRoot: String.from(self.workspaceRoot.view()),
+            cacheDir: String.from(prev.cacheDir.view()),
+            fileSummaries: prev.fileSummaries.cloneCache(),
+            moduleSummaries: prev.moduleSummaries.cloneCache(),
+            dirtyPaths: move dirty,
+            needsRescan: prev.needsRescan || needsRescan,
+            estimatedBytes: prev.estimatedBytes,
+            createdUnixSecs: now,
+        })
+        g.current = move nextSnap
+        MutexGuard.unlock(move g)
+        return nextRev
+    }
+
+    /// Clears evictable L1 summary caches (Cold / Red memory pressure) while preserving
+    /// revision monotonicity and never disrupting readers still holding old `Shared` snapshots.
+    pub fun evictL1Summaries(self) {
+        var g = self.snapshot.lock()
+        let rev = g.current.revision
+        let nextSeq = g.current.commitSeq + 1u64
+        let cd = String.from(g.current.cacheDir.view())
+        g.current = emptyWorkspaceSnapshot(self.workspaceRoot.view(), cd.view(), rev, nextSeq)
+        MutexGuard.unlock(move g)
+    }
+
+    /// Acquires the per-`(workspace, targetKey)` write lock (`AsyncSemaphore(1)`) so
+    /// concurrent writes to the same output binary serialize cleanly while reads and
+    /// cross-workspace builds run in parallel.
+    pub async fun acquireTargetWriteLock(
+        self,
+        targetKey: Text,
+        move cancel: CancellationToken,
+    ) -> Result<SemaphorePermit, CancelledError> {
+        var semOpt: Option<AsyncSemaphore> = None
+        var g = self.writeLocks.lock()
+        for i in 0..g.len() {
+            if g.at(i).targetKey.view() == targetKey {
+                semOpt = Some(g.at(i).sem.share())
+                break
+            }
+        }
+        if semOpt.isNone() {
+            let fresh = AsyncSemaphore.new(1u64)
+            semOpt = Some(fresh.share())
+            g.push(TargetWriteLock {
+                targetKey: String.from(targetKey),
+                sem: move fresh,
+            })
+        }
+        MutexGuard.unlock(move g)
+        let sem = match move semOpt {
+            Some(s) => move s
+            None => return Err(CancelledError.Cancelled)
+        }
+        match await withCancellation(move cancel, sem.acquire(1u64)) {
+            Ok(Ok(permit)) => return Ok(move permit)
+            _ => return Err(CancelledError.Cancelled)
+        }
+    }
+
+    pub fun estimatedBytes(self) -> USize {
+        let g = self.snapshot.lock()
+        let b = g.current.estimatedBytes
+        MutexGuard.unlock(move g)
+        return b
+    }
+
+    pub fun summaryCounts(self) -> (USize, USize) {
+        let g = self.snapshot.lock()
+        let f = g.current.fileSummaries.summaries.len()
+        let m = g.current.moduleSummaries.summaries.len()
+        MutexGuard.unlock(move g)
+        return (f, m)
+    }
+
+    pub fun lifecycleState(self) -> WorkspaceLifecycleState {
+        let g = self.meta.lock()
+        let s = g.lifecycle
+        MutexGuard.unlock(move g)
+        return s
+    }
+}
+
+// ============================================================================
+// Single-Flight Computation Deduplication
+// ============================================================================
+
+pub struct SingleFlightOutput {
+    pub exitCode: I32
+    pub revision: U64
+    pub stdoutText: String
+    pub stderrText: String
+    pub reason: String
+}
+
+struct SingleFlightEntryState {
+    completed: Bool
+    aborted: Bool
+    result: Option<Shared<SingleFlightOutput>>
+}
+
+pub struct SingleFlightEntry {
+    pub key: String
+    pub leaderCancel: CancellationToken
+    pub doneToken: CancellationToken
+    activeCallers: AtomicUsize
+    state: Mutex<SingleFlightEntryState>
+}
+
+pub enum SingleFlightJoin {
+    Leader(Shared<SingleFlightEntry>)
+    Waiter(Shared<SingleFlightEntry>)
+}
+
+struct SingleFlightTableState {
+    inFlight: Vec<Shared<SingleFlightEntry>>
+}
+
+pub struct SingleFlightTable {
+    state: Shared<Mutex<SingleFlightTableState>>
+    pub hits: Shared<Atomic<U64>>
+    pub runs: Shared<Atomic<U64>>
+}
+
+impl SingleFlightTable {
+    pub fun new() -> SingleFlightTable {
+        return SingleFlightTable {
+            state: Shared.new(Mutex.new(SingleFlightTableState {
+                inFlight: Vec::<Shared<SingleFlightEntry>>.withCapacity(16),
+            })),
+            hits: Shared.new(Atomic::<U64>.new(0u64)),
+            runs: Shared.new(Atomic::<U64>.new(0u64)),
+        }
+    }
+
+    pub fun share(self) -> SingleFlightTable {
+        return SingleFlightTable {
+            state: self.state.clone(),
+            hits: self.hits.clone(),
+            runs: self.runs.clone(),
+        }
+    }
+
+    /// Joins or starts a Single-Flight computation for `key`.
+    /// Callers receiving `.Leader(entry)` MUST call `finishLeader(entry, output)` or
+    /// `abortLeader(entry)` when done.
+    pub fun joinOrStart(self, key: Text) -> SingleFlightJoin {
+        var g = self.state.lock()
+        for i in 0..g.inFlight.len() {
+            if g.inFlight.at(i).key.view() == key {
+                let existing = g.inFlight.at(i).clone()
+                let _ = existing.activeCallers.fetchAdd(1)
+                let _ = self.hits.fetchAdd(1u64)
+                MutexGuard.unlock(move g)
+                return .Waiter(move existing)
+            }
+        }
+        let entry = Shared.new(SingleFlightEntry {
+            key: String.from(key),
+            leaderCancel: CancellationToken.new(),
+            doneToken: CancellationToken.new(),
+            activeCallers: AtomicUsize.new(1),
+            state: Mutex.new(SingleFlightEntryState {
+                completed: false,
+                aborted: false,
+                result: None,
+            }),
+        })
+        g.inFlight.push(entry.clone())
+        let _ = self.runs.fetchAdd(1u64)
+        MutexGuard.unlock(move g)
+        return .Leader(move entry)
+    }
+
+    /// Releases a caller's claim on `entry`; cancels `leaderCancel` ONLY if ALL callers cancel.
+    pub fun releaseCaller(entry: Shared<SingleFlightEntry>) {
+        if entry.activeCallers.fetchSub(1) == 1 {
+            entry.leaderCancel.cancel()
+        }
+    }
+
+    /// Waits for a Single-Flight leader to finish, honoring `callerCancel` without
+    /// cancelling the shared leader while other callers remain interested.
+    pub async fun waitForEntry(
+        move entry: Shared<SingleFlightEntry>,
+        move callerCancel: CancellationToken,
+    ) -> Option<Shared<SingleFlightOutput>> {
+        match await select2(entry.doneToken.cancelled(), callerCancel.cancelled()) {
+            .Left(_) => {
+                let eg = entry.state.lock()
+                let out: Option<Shared<SingleFlightOutput>> = match eg.result {
+                    Some(r) => Some(r.clone())
+                    None => None
+                }
+                MutexGuard.unlock(move eg)
+                SingleFlightTable.releaseCaller(entry)
+                return move out
+            }
+            .Right(_) => {
+                SingleFlightTable.releaseCaller(entry)
+                return None
+            }
+        }
+    }
+
+    pub fun finishLeader(self, entry: Shared<SingleFlightEntry>, move output: SingleFlightOutput) {
+        let sharedOut = Shared.new(move output)
+        // Remove from inFlight map first so subsequent requests see fresh revisions cleanly.
+        var tg = self.state.lock()
+        var idx: USize = 0
+        while idx < tg.inFlight.len() {
+            if tg.inFlight.at(idx).key.view() == entry.key.view() {
+                let last = tg.inFlight.len() - 1
+                if idx != last { tg.inFlight.swap(idx, last) }
+                let _ = tg.inFlight.pop()
+                break
+            }
+            idx += 1
+        }
+        MutexGuard.unlock(move tg)
+
+        var eg = entry.state.lock()
+        eg.completed = true
+        eg.result = Some(move sharedOut)
+        MutexGuard.unlock(move eg)
+        entry.doneToken.cancel()
+    }
+
+    pub fun abortLeader(self, entry: Shared<SingleFlightEntry>) {
+        var tg = self.state.lock()
+        var idx: USize = 0
+        while idx < tg.inFlight.len() {
+            if tg.inFlight.at(idx).key.view() == entry.key.view() {
+                let last = tg.inFlight.len() - 1
+                if idx != last { tg.inFlight.swap(idx, last) }
+                let _ = tg.inFlight.pop()
+                break
+            }
+            idx += 1
+        }
+        MutexGuard.unlock(move tg)
+
+        var eg = entry.state.lock()
+        eg.aborted = true
+        MutexGuard.unlock(move eg)
+        entry.doneToken.cancel()
+    }
+}
+
+// ============================================================================
+// Multi-Workspace Registry + Native `std.fs.FileWatcher` Loop
+// ============================================================================
+
+struct KeyList {
+    items: Vec<String>
+}
+
+fun snapshotKeyList(keys: Shared<Mutex<KeyList>>) -> Vec<String> {
+    let kg = keys.lock()
+    var copy = Vec::<String>.withCapacity(kg.items.len())
+    for i in 0..kg.items.len() {
+        copy.push(String.from(kg.items.at(i).view()))
+    }
+    MutexGuard.unlock(move kg)
+    return move copy
+}
+
+struct WatchBinding {
+    watchId: WatchId
+    workspaceRoot: String
+}
+
+struct WatcherSlot {
+    watcher: Option<FileWatcher>
+    bindings: Vec<WatchBinding>
+}
+
+pub struct WorkspaceRegistryStats {
+    pub activeWorkspaces: USize
+    pub watchedWorkspaces: USize
+    pub residentFileSummaries: USize
+    pub residentModuleSummaries: USize
+    pub totalEstimatedBytes: U64
+    pub singleFlightHits: U64
+    pub singleFlightRuns: U64
+    pub watchEventsProcessed: U64
+}
+
+pub struct WorkspaceRegistry {
+    actors: Shared<ConcurrentMap<String, Shared<WorkspaceActor>>>
+    keys: Shared<Mutex<KeyList>>
+    watcherSlot: Shared<Mutex<WatcherSlot>>
+    pub singleFlight: SingleFlightTable
+    pub watchEventsProcessed: Shared<Atomic<U64>>
+    pub maxWorkspaces: USize
+    pub targetOs: U8
+}
+
+impl WorkspaceRegistry {
+    pub fun new(maxWorkspaces: USize, targetOs: U8) -> WorkspaceRegistry {
+        let cap: USize = if maxWorkspaces < 4 { 4 as USize } else { maxWorkspaces }
+        let fwOpt: Option<FileWatcher> = match FileWatcher.new() {
+            Ok(w) => Some(move w)
+            Err(_) => None
+        }
+        return WorkspaceRegistry {
+            actors: Shared.new(ConcurrentMap::<String, Shared<WorkspaceActor>>.withCapacity(cap * 2, 8)),
+            keys: Shared.new(Mutex.new(KeyList { items: Vec::<String>.withCapacity(cap) })),
+            watcherSlot: Shared.new(Mutex.new(WatcherSlot {
+                watcher: move fwOpt,
+                bindings: Vec::<WatchBinding>.withCapacity(cap),
+            })),
+            singleFlight: SingleFlightTable.new(),
+            watchEventsProcessed: Shared.new(Atomic::<U64>.new(0u64)),
+            maxWorkspaces: cap,
+            targetOs: targetOs,
+        }
+    }
+
+    pub fun share(self) -> WorkspaceRegistry {
+        return WorkspaceRegistry {
+            actors: self.actors.clone(),
+            keys: self.keys.clone(),
+            watcherSlot: self.watcherSlot.clone(),
+            singleFlight: self.singleFlight.share(),
+            watchEventsProcessed: self.watchEventsProcessed.clone(),
+            maxWorkspaces: self.maxWorkspaces,
+            targetOs: self.targetOs,
+        }
+    }
+
+    /// Looks up or creates the `WorkspaceActor` for `workspaceRoot`, registering it with
+    /// the native `FileWatcher` once when active.
+    pub fun getOrCreate(self, workspaceRoot: Text) -> Shared<WorkspaceActor> {
+        let canon = canonicalPathOrRaw(workspaceRoot)
+        match self.actors.withValue(canon.view(), |actor| { actor.clone() }) {
+            Some(existing) => {
+                existing.touchActive(false)
+                self.ensureWatched(canon.view(), existing.clone())
+                return move existing
+            }
+            None => {}
+        }
+        let fresh = WorkspaceActor.new(canon.view())
+        let _ = self.actors.insert(String.from(canon.view()), fresh.clone())
+        var kg = self.keys.lock()
+        var found = false
+        for i in 0..kg.items.len() {
+            if kg.items.at(i).view() == canon.view() {
+                found = true
+                break
+            }
+        }
+        if !found {
+            kg.items.push(String.from(canon.view()))
+        }
+        MutexGuard.unlock(move kg)
+        self.ensureWatched(canon.view(), fresh.clone())
+        return move fresh
+    }
+
+    pub fun ensureWatched(self, canonRoot: Text, actor: Shared<WorkspaceActor>) {
+        if canonRoot.len() == 0 || !pathIsDirectory(canonRoot) {
+            return
+        }
+        var mg = actor.meta.lock()
+        if mg.watchRegistered {
+            MutexGuard.unlock(move mg)
+            return
+        }
+        MutexGuard.unlock(move mg)
+
+        var wg = self.watcherSlot.lock()
+        var registeredId: Option<WatchId> = None
+        match wg.watcher {
+            Some(fw) => {
+                match fw.watch(canonRoot, true) {
+                    Ok(wid) => {
+                        registeredId = Some(wid)
+                        wg.bindings.push(WatchBinding {
+                            watchId: wid,
+                            workspaceRoot: String.from(canonRoot),
+                        })
+                    }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+        MutexGuard.unlock(move wg)
+
+        match registeredId {
+            Some(id) => {
+                var mg2 = actor.meta.lock()
+                mg2.watchRegistered = true
+                mg2.watchId = id
+                MutexGuard.unlock(move mg2)
+            }
+            None => {}
+        }
+    }
+
+    fun unwatchWorkspace(self, canonRoot: Text, watchId: WatchId) {
+        var wg = self.watcherSlot.lock()
+        match wg.watcher {
+            Some(fw) => {
+                let _ = fw.unwatch(watchId)
+            }
+            None => {}
+        }
+        var idx: USize = 0
+        while idx < wg.bindings.len() {
+            if wg.bindings.at(idx).watchId == watchId ||
+                wg.bindings.at(idx).workspaceRoot.view() == canonRoot {
+                let last = wg.bindings.len() - 1
+                if idx != last { wg.bindings.swap(idx, last) }
+                let _ = wg.bindings.pop()
+            } else {
+                idx += 1
+            }
+        }
+        MutexGuard.unlock(move wg)
+    }
+
+    /// Creates a zero-coroutine `WatchNextEventFuture` without holding `watcherSlot` lock.
+    pub fun nextWatchEventFuture(self) -> Option<WatchNextEventFuture> {
+        let wg = self.watcherSlot.lock()
+        let futOpt: Option<WatchNextEventFuture> = match wg.watcher {
+            Some(fw) => Some(fw.nextEvent())
+            None => None
+        }
+        MutexGuard.unlock(move wg)
+        return move futOpt
+    }
+
+    /// Processes a batch of raw `FileWatcher` events, bumping only the affected workspace's MVCC revision.
+    pub fun dispatchWatchEvent(self, watchId: WatchId, path: Text, kind: WatchEventKind) {
+        if path.contains("/build/") || path.contains("\\build\\") ||
+            path.contains("/.git/") || path.contains("\\.git\\") ||
+            path.contains("/.zeno/") || path.contains("\\.zeno\\") {
+            return
+        }
+        let isRelevant = kind == WatchEventKind.RescanRequired ||
+            path.endsWith(".zn") || path.endsWith("Zeno.toml") || path.endsWith("Zeno.lock")
+        if !isRelevant {
+            return
+        }
+        var targetRoot = String.empty()
+        let wg = self.watcherSlot.lock()
+        for i in 0..wg.bindings.len() {
+            if wg.bindings.at(i).watchId == watchId {
+                targetRoot = String.from(wg.bindings.at(i).workspaceRoot.view())
+                break
+            }
+        }
+        MutexGuard.unlock(move wg)
+        if targetRoot.len() == 0 {
+            return
+        }
+        let _ = self.watchEventsProcessed.fetchAdd(1u64)
+        match self.actors.withValue(targetRoot.view(), |actor| { actor.clone() }) {
+            Some(actor) => {
+                var paths = Vec::<String>.withCapacity(1)
+                if path.len() > 0 {
+                    paths.push(String.from(path))
+                }
+                let _ = actor.recordFileChange(move paths, kind == WatchEventKind.RescanRequired)
+            }
+            None => {}
+        }
+    }
+
+    /// Drives the four-state lifecycle (`Active -> Warm -> Cold -> Evicted`) and
+    /// enforces memory pressure waterlines (`Yellow` demotes Warm->Cold; `Red` evicts all L1).
+    /// Returns total estimated L1 bytes remaining.
+    pub fun enforceLifecycleAndWaterline(self, waterline: MemoryWaterline) -> U64 {
+        let now = SystemTime.now().unixSecs()
+        let keySnapshot = snapshotKeyList(self.keys.clone())
+        var evictedKeys = Vec::<String>.withCapacity(0)
+        var totalBytes: U64 = 0u64
+
+        for i in 0..keySnapshot.len() {
+            let root = keySnapshot.at(i).view()
+            match self.actors.withValue(root, |a| { a.clone() }) {
+                Some(actor) => {
+                    let gone = root.len() > 0 && !pathIsDirectory(root)
+                    var mg = actor.meta.lock()
+                    let idleSecs = if now >= mg.lastUsedUnixSecs { now - mg.lastUsedUnixSecs } else { 0u64 }
+                    let hasLsp = mg.activeLspSessions > 0
+                    let watchId = mg.watchId
+                    let wasWatched = mg.watchRegistered
+                    if gone {
+                        mg.lifecycle = .Evicted
+                        mg.watchRegistered = false
+                    } else if waterline == .Red {
+                        mg.lifecycle = if hasLsp { .Active } else { .Cold }
+                    } else if !hasLsp && idleSecs >= 300u64 {
+                        mg.lifecycle = .Cold
+                    } else if !hasLsp && idleSecs >= 30u64 {
+                        mg.lifecycle = if waterline == .Yellow { .Cold } else { .Warm }
+                    }
+                    let newState = mg.lifecycle
+                    MutexGuard.unlock(move mg)
+
+                    if newState == .Evicted {
+                        if wasWatched { self.unwatchWorkspace(root, watchId) }
+                        actor.evictL1Summaries()
+                        evictedKeys.push(String.from(root))
+                    } else if newState == .Cold || waterline == .Red {
+                        actor.evictL1Summaries()
+                    } else {
+                        totalBytes += actor.estimatedBytes() as U64
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if evictedKeys.len() > 0 {
+            for i in 0..evictedKeys.len() {
+                let _ = self.actors.remove(evictedKeys.at(i).view())
+            }
+            var kg = self.keys.lock()
+            var kept = Vec::<String>.withCapacity(kg.items.len())
+            for i in 0..kg.items.len() {
+                let k = kg.items.at(i).view()
+                var dropIt = false
+                for j in 0..evictedKeys.len() {
+                    if evictedKeys.at(j).view() == k {
+                        dropIt = true
+                        break
+                    }
+                }
+                if !dropIt { kept.push(String.from(k)) }
+            }
+            kg.items = move kept
+            MutexGuard.unlock(move kg)
+        }
+        return totalBytes
+    }
+
+    /// Drains any pending native `FileWatcher` events without blocking.
+    pub fun pollWatchEventsOnce(self) -> USize {
+        var collectedIds = Vec::<WatchId>.withCapacity(8)
+        var collectedPaths = Vec::<String>.withCapacity(8)
+        var collectedKinds = Vec::<WatchEventKind>.withCapacity(8)
+        let wg = self.watcherSlot.lock()
+        match wg.watcher {
+            Some(fw) => {
+                var guardCount: USize = 0
+                while guardCount < 128 {
+                    match fw.tryNextEvent() {
+                        Ok(Some(ev)) => {
+                            collectedIds.push(ev.watchId)
+                            collectedPaths.push(move ev.path)
+                            collectedKinds.push(ev.kind)
+                            guardCount += 1
+                        }
+                        _ => break
+                    }
+                }
+            }
+            None => {}
+        }
+        MutexGuard.unlock(move wg)
+        for i in 0..collectedIds.len() {
+            self.dispatchWatchEvent(
+                collectedIds.at(i),
+                collectedPaths.at(i).view(),
+                collectedKinds.at(i),
+            )
+        }
+        return collectedIds.len()
+    }
+
+    pub fun closeWatcher(self) {
+        var wg = self.watcherSlot.lock()
+        match replace(mut wg.watcher, None) {
+            Some(fw) => (move fw).close()
+            None => {}
+        }
+        wg.bindings.clear()
+        MutexGuard.unlock(move wg)
+    }
+
+    pub fun stats(self) -> WorkspaceRegistryStats {
+        let keySnapshot = snapshotKeyList(self.keys.clone())
+        var activeCount: USize = 0
+        var totalFs: USize = 0
+        var totalMs: USize = 0
+        var totalBytes: U64 = 0u64
+        for i in 0..keySnapshot.len() {
+            match self.actors.withValue(keySnapshot.at(i).view(), |a| { a.clone() }) {
+                Some(actor) => {
+                    activeCount += 1
+                    let (f, m) = actor.summaryCounts()
+                    totalFs += f
+                    totalMs += m
+                    totalBytes += actor.estimatedBytes() as U64
+                }
+                None => {}
+            }
+        }
+        let wg = self.watcherSlot.lock()
+        let watchedCount = wg.bindings.len()
+        MutexGuard.unlock(move wg)
+        return WorkspaceRegistryStats {
+            activeWorkspaces: activeCount,
+            watchedWorkspaces: watchedCount,
+            residentFileSummaries: totalFs,
+            residentModuleSummaries: totalMs,
+            totalEstimatedBytes: totalBytes,
+            singleFlightHits: self.singleFlight.hits.load(),
+            singleFlightRuns: self.singleFlight.runs.load(),
+            watchEventsProcessed: self.watchEventsProcessed.load(),
+        }
+    }
+}
+
+/// Zero-polling native OS `FileWatcher` async loop with 30ms event debounce.
+pub async fun runFileWatcherLoop(move registry: WorkspaceRegistry, move shutdown: CancellationToken) {
+    loop {
+        if shutdown.isCancelled() {
+            break
+        }
+        let futOpt = registry.nextWatchEventFuture()
+        match move futOpt {
+            Some(evFut) => {
+                match await select2(move evFut, shutdown.cancelled()) {
+                    .Left(Ok(ev)) => {
+                        registry.dispatchWatchEvent(ev.watchId, ev.path.view(), ev.kind)
+                        // 30ms debounce window to coalesce burst editor saves.
+                        match await select2(sleepNanos(30000000u64), shutdown.cancelled()) {
+                            .Left(_) => {
+                                let _ = registry.pollWatchEventsOnce()
+                            }
+                            .Right(_) => break
+                        }
+                    }
+                    .Left(Err(_)) => break
+                    .Right(_) => break
+                }
+            }
+            None => {
+                let _ = await shutdown.cancelled()
+                break
+            }
+        }
+    }
+}
+
+/// Extracts a standalone `FileSummary` for a single changed `.zn` file during
+/// low-priority background prewarm (only when Green & foreground idle).
+pub fun prewarmFileSummaryForPath(workspaceRoot: Text, fullPath: Text, targetOs: U8) -> Option<FileSummary> {
+    if !fullPath.endsWith(".zn") {
+        return None
+    }
+    let srcPrefix = pathJoin(workspaceRoot, "src")
+    var relPath = String.empty()
+    if fullPath.startsWith(srcPrefix.view()) && fullPath.len() > srcPrefix.len() + 1 {
+        relPath = String.from(fullPath.dropFirst(srcPrefix.len() + 1))
+    } else {
+        return None
+    }
+    let source = match readToString(fullPath) {
+        Ok(text) => move text
+        Err(_) => return None
+    }
+    let hash = fingerprintText(source.view())
+    let parsed = parseSource(0, source.view())
+    let modPath = computeModulePath("prewarm", relPath.view())
+    let loaded = LoadedModule {
+        id: 0,
+        fileId: 0,
+        packageName: String.empty(),
+        modulePath: move modPath,
+        filePath: String.from(fullPath),
+        displayPath: String.from(fullPath),
+        sourceText: move source,
+        sourceHash: move hash,
+        builtin: false,
+        hosted: true,
+        isTest: false,
+        parsed: true,
+        osExcluded: false,
+        fileSummaryReused: false,
+        moduleSummaryReused: false,
+        fromPreloadedArtifact: false,
+        installedPackage: false,
+        templateUnavailable: false,
+        ast: move parsed.file,
+        arena: move parsed.arena,
+        importedModules: Vec::<USize>.withCapacity(0),
+        fileSummary: emptyFileSummary(),
+        hasModuleSummary: false,
+        moduleSummary: emptyModuleSummary(),
+    }
+    let summary = extractFileSummary(loaded, targetOs)
+    if !summary.valid {
+        return None
+    }
+    return Some(move summary)
+}
+
+async fun singleFlightTestCaller(move sf: SingleFlightTable, move computeCounter: Shared<Atomic<U64>>) -> I32 {
+    match sf.joinOrStart("wsA:rev1:check") {
+        .Leader(entry) => {
+            let _ = computeCounter.fetchAdd(1u64)
+            await sleepNanos(25000000u64)
+            sf.finishLeader(entry.clone(), SingleFlightOutput {
+                exitCode: 0,
+                revision: 1u64,
+                stdoutText: String.from("ok"),
+                stderrText: String.empty(),
+                reason: String.empty(),
+            })
+            return 0
+        }
+        .Waiter(entry) => {
+            let res = await SingleFlightTable.waitForEntry(entry.clone(), CancellationToken.new())
+            match res {
+                Some(out) => return out.exitCode
+                None => return 9
+            }
+        }
+    }
+}
+
+async fun runSingleFlightDeduplicationTest() -> Bool {
+    let sf = SingleFlightTable.new()
+    let computes = Shared.new(Atomic::<U64>.new(0u64))
+    var tasks = Vec::<Option<Task<I32>>>.withCapacity(8)
+    for _ in 0..8 {
+        let t = spawn(singleFlightTestCaller(sf.share(), computes.clone()))
+        tasks.push(Some(move t))
+    }
+    var allZero = true
+    for i in 0..tasks.len() {
+        match tasks.replaceAt(i, None) {
+            Some(rawTask) => {
+                var t = move rawTask
+                match await t {
+                    Ok(code) => { if code != 0 { allZero = false } }
+                    Err(_) => { allZero = false }
+                }
+            }
+            None => {}
+        }
+    }
+    return allZero && computes.load() == 1u64 && sf.runs.load() == 1u64 && sf.hits.load() == 7u64
+}
+
+example workspaceMvccAndSingleFlightDeduplication {
+    let actor = WorkspaceActor.new("/tmp/demo-ws")
+    let snapV1 = actor.currentSnapshot()
+    expect snapV1.revision == 1u64
+    var changed = Vec::<String>.withCapacity(1)
+    changed.push(String.from("/tmp/demo-ws/src/main.zn"))
+    let rev2 = actor.recordFileChange(move changed, false)
+    expect rev2 == 2u64
+    // Old reader holding snapV1 STILL sees immutable revision 1 while new readers see 2!
+    expect snapV1.revision == 1u64
+    expect actor.currentSnapshot().revision == 2u64
+    // Delayed FileWatcher echo MUST NOT drop a commit whose commitSeq is still fresh,
+    // and MUST preserve the bumped revision + dirtyPaths for LSP observers.
+    var fs = emptyFileSummaryCache()
+    fs.cacheDir = String.from("/tmp/demo-cache")
+    let committedRev = actor.commitSummaryCaches(
+        snapV1.revision,
+        snapV1.commitSeq,
+        "/tmp/demo-cache",
+        move fs,
+        emptyModuleSummaryCache(),
+    )
+    expect committedRev == 2u64
+    let afterCommit = actor.currentSnapshot()
+    expect afterCommit.revision == 2u64 && afterCommit.commitSeq == 1u64 && afterCommit.dirtyPaths.len() == 1
+
+    let exec = match Executor.withWorkerCount(4) {
+        Ok(e) => move e
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    expect exec.run(runSingleFlightDeduplicationTest()) == Ok(true)
+}

@@ -6,10 +6,15 @@ use core.json.writeJsonString
 use core.traits.Ordering
 use std.env
 use std.fs.{createDirAll, readToString, writeText}
-use std.io.{File, OpenOptions, eprintln, println}
+use std.io.{eprintln, println}
 use std.path.PathBuf
-use compiler.backend.inprocBridge.{InprocBackendBridge, cloneInprocBridgeOpt}
+use compiler.backend.workerPool.{
+    BackendWorkerPools, resolveLlvmWorkerPath, shouldUseJitWorker, shouldUseLlvmWorker,
+}
+use compiler.daemon.execCtx.{DaemonExecCtx, cloneDaemonExecCtxOpt}
+use compiler.daemon.frame.{DaemonOutputSink, cloneOutputSinkOpt}
 use compiler.driver.queryResident.{ResidentQueryPool, cloneResidentQueryPoolOpt}
+use compiler.scheduler.BuildScheduler
 use compiler.diag.{
     Diagnostic, DiagnosticEdit, DiagnosticLabel, DiagnosticSuggestion, FileTable, diagnosticToJson,
     diagnosticToText, hasErrorDiagnostic, sortDiagnostics,
@@ -259,9 +264,9 @@ pub struct CliOptions {
     pub linker: String
     pub extraLinkArgs: Vec<String>
     pub daemon: DaemonConfig
+    pub daemonCompilerDigest: String
     pub inDaemon: Bool
-    pub stderrLogPath: String
-    pub inprocBridge: Option<InprocBackendBridge>
+    pub daemonCtx: Option<DaemonExecCtx>
     pub residentQueryPool: Option<ResidentQueryPool>
     pub verifySolver: String
     pub verifyAuditTrust: Bool
@@ -359,9 +364,9 @@ pub fun defaultCliOptions() -> CliOptions {
         linker: String.empty(),
         extraLinkArgs: Vec::<String>.withCapacity(0),
         daemon: defaultDaemonConfig(),
+        daemonCompilerDigest: String.empty(),
         inDaemon: false,
-        stderrLogPath: String.empty(),
-        inprocBridge: None,
+        daemonCtx: None,
         residentQueryPool: None,
         verifySolver: String.empty(),
         verifyAuditTrust: false,
@@ -465,9 +470,9 @@ pub fun cloneCliOptions(o: CliOptions) -> CliOptions {
         linker: String.from(o.linker.view()),
         extraLinkArgs: move clonedLinkArgs,
         daemon: o.daemon,
+        daemonCompilerDigest: String.from(o.daemonCompilerDigest.view()),
         inDaemon: o.inDaemon,
-        stderrLogPath: String.from(o.stderrLogPath.view()),
-        inprocBridge: cloneInprocBridgeOpt(o.inprocBridge),
+        daemonCtx: cloneDaemonExecCtxOpt(o.daemonCtx),
         residentQueryPool: cloneResidentQueryPoolOpt(o.residentQueryPool),
         verifySolver: String.from(o.verifySolver.view()),
         verifyAuditTrust: o.verifyAuditTrust,
@@ -493,24 +498,81 @@ pub fun isReleaseProfile(options: CliOptions) -> Bool {
     return options.profile == BuildProfile.Release
 }
 
-/// Emits a diagnostic/observability line to stderr, or appends it to the
-/// per-request mailbox stderr log when running inside `zenod`.
+/// Emits a diagnostic/observability line to stderr, or streams it live over the
+/// multiplexed daemon connection when running inside `zeno-daemon`.
 pub fun emitToolStderr(options: CliOptions, line: Text) {
-    if options.stderrLogPath.len() == 0 {
-        eprintln(line)
-        return
+    match options.daemonCtx {
+        Some(ctx) => {
+            match ctx.outputSink {
+                Some(sink) => {
+                    sink.emitStderrLine(line)
+                    return
+                }
+                None => {}
+            }
+        }
+        None => {}
     }
-    match File.openWith(options.stderrLogPath.view(), OpenOptions.append()) {
-        Ok(fileVal) => {
-            var f = move fileVal
-            var buf = String.withCapacity(line.len() + 1)
-            buf.push(line)
-            buf.pushChar('\n')
-            let _ = f.writeAll(buf.asBytes())
+    eprintln(line)
+}
+
+pub fun optionsOutputSink(options: CliOptions) -> Option<DaemonOutputSink> {
+    match options.daemonCtx {
+        Some(ctx) => return cloneOutputSinkOpt(ctx.outputSink)
+        None => return None
+    }
+}
+
+pub fun optionsWorkerPools(options: CliOptions) -> Option<BackendWorkerPools> {
+    match options.daemonCtx {
+        Some(ctx) => {
+            match ctx.workerPools {
+                Some(p) => return Some(p.share())
+                None => return None
+            }
         }
-        Err(_) => {
-            eprintln(line)
+        None => return None
+    }
+}
+
+pub fun optionsLlvmWorkerPath(options: CliOptions) -> String {
+    match options.daemonCtx {
+        Some(ctx) => {
+            match ctx.workerPools {
+                Some(p) => {
+                    if p.workerPath.len() > 0 {
+                        return String.from(p.workerPath.view())
+                    }
+                }
+                None => {}
+            }
         }
+        None => {}
+    }
+    return resolveLlvmWorkerPath(options.programPath.view())
+}
+
+pub fun optionsShouldUseLlvmWorker(options: CliOptions, triple: Text) -> Bool {
+    let wp = optionsLlvmWorkerPath(options)
+    return shouldUseLlvmWorker(triple, options.compile, wp.view())
+}
+
+pub fun optionsShouldUseJitWorker(options: CliOptions, triple: Text) -> Bool {
+    let wp = optionsLlvmWorkerPath(options)
+    return shouldUseJitWorker(isReleaseProfile(options), triple, wp.view())
+}
+
+pub fun resolveBuildScheduler(options: CliOptions) -> BuildScheduler {
+    match options.daemonCtx {
+        Some(ctx) => return ctx.scheduler.share()
+        None => return BuildScheduler.new(options.jobs)
+    }
+}
+
+pub fun optionsIsCancelled(options: CliOptions) -> Bool {
+    match options.daemonCtx {
+        Some(ctx) => return ctx.isCancelled()
+        None => return false
     }
 }
 
@@ -553,7 +615,8 @@ pub fun printUsage() {
     eprintln("  clean [path] [--deps|--global|--all]")
     eprintln("                                    Remove build outputs and caches")
     eprintln("  cache <status|prune|stats> [path] Inspect, prune, or show telemetry for caches")
-    eprintln("  daemon <status|stop> [workspace]  Inspect or stop the background compiler daemon")
+    eprintln("  daemon <status|stop|gc|serve|stdio> [workspace]")
+    eprintln("                                    Inspect, stop, GC, or run the compiler daemon")
     eprintln("")
     eprintln("code intelligence & ide:")
     eprintln("  query <outline|search|callers|impls|context|preview> [options]")
@@ -662,7 +725,7 @@ pub fun printCommandUsage(command: Text) {
         eprintln("  --cache-dir <dir>         Isolated cache root directory")
         eprintln("  --json                    Emit structured JSON output")
     } else if command == "daemon" {
-        eprintln("usage: zeno daemon <status|stop> [workspace] [--cache-dir <dir>]")
+        eprintln("usage: zeno daemon <status|stop|gc|serve|stdio> [workspace] [--cache-dir <dir>]")
     } else if command == "lsp" {
         eprintln("usage: zeno lsp [workspace] [--cache-dir <dir>] [--jobs 1..32]")
     } else if command == "query" {

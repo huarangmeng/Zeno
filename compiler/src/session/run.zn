@@ -45,16 +45,16 @@ use compiler.backend.linkConfig.{
     clangTargetTriple, executableOutputPath, isWindowsTriple, resolveClangPath,
     resolveFastLinkerArg, resolveRuntimeArtifact,
 }
-use compiler.backend.workerClient.{
-    WorkerIrJob, compileIrBatchViaWorker, emptyBackendWorkerSession, resolveBackendWorkerPath,
-    runJitRequestResidentOrSession, shouldUseJitForTest, shutdownBackendWorker,
+use compiler.backend.workerPool.{
+    WorkerIrJob, compileIrBatchViaPool, runJitViaPool,
 }
 use compiler.stableId.{fastDigestBytes, hash256ToHex, shortFingerprintText}
 use compiler.driver.compileConfig.usesThinLto
 use compiler.cli.options.{
     CliOptions, DiagnosticFormat, appendDiagnostics, cloneCliOptions, cloneFileTable, defaultOutputPath,
     defaultOutputPathIn, emitToolStderr, ensureParentDirectory, formatPublicApi, isReleaseProfile,
-    readTextFile, reportDiagnostics, reportDiagnosticsCaptured, usageError,
+    optionsLlvmWorkerPath, optionsOutputSink, optionsShouldUseJitWorker, optionsWorkerPools,
+    readTextFile, reportDiagnostics, reportDiagnosticsCaptured, resolveBuildScheduler, usageError,
 }
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
 use compiler.hir.{
@@ -123,7 +123,7 @@ pub fun runSourceCommand(command: Text, options: CliOptions) -> I32 {
         options.statsJsonPath.view(),
         telemetry,
     )
-    emitTelemetryStderr(telemetry, options.timings, options.stderrLogPath.view())
+    emitTelemetryStderr(telemetry, options.timings, optionsOutputSink(options))
     return exitCode
 }
 
@@ -265,7 +265,7 @@ pub fun runResidentSourceCommand(
         options.statsJsonPath.view(),
         telemetry,
     )
-    emitTelemetryStderr(telemetry, options.timings, options.stderrLogPath.view())
+    emitTelemetryStderr(telemetry, options.timings, optionsOutputSink(options))
     return exitCode
 }
 
@@ -397,7 +397,10 @@ fun runSourceCommandInner(
     var preRuntimeDigest = String.empty()
     var freshColdBuild = false
     var snapshotInputs = Vec::<String>.withCapacity(0)
-    var stage = SourceStage.new(16 * 1024 * 1024)
+    var stage = match options.daemonCtx {
+        Some(ctx) => SourceStage.withScheduler(16 * 1024 * 1024, ctx.scheduler.share())
+        None => SourceStage.new(16 * 1024 * 1024)
+    }
     stage.jobs = options.jobs
     var checkStartKey = String.empty()
     var checkSnapshotInputs = Vec::<String>.withCapacity(0)
@@ -568,7 +571,7 @@ fun runSourceCommandInner(
     } else {
         cloneManifest(request.manifest)
     }
-    let scheduler = if stage.pool.hasPool { stage.pool.share() } else { BuildScheduler.new(options.jobs) }
+    let scheduler = if stage.pool.hasPool { stage.pool.share() } else { resolveBuildScheduler(options) }
     let needPkgObjects = canUseSeparatePackageObjects(command, options, effectiveManifest)
     var upstream = prepareUpstreamPackageArtifactsWithDigests(
         scheduler.share(),
@@ -1944,9 +1947,6 @@ fun runTestHarnessJit(
         failureMessages.push(String.empty())
         failureDetails.push(String.empty())
     }
-    // Reuse resident `--jit-mailbox` worker across runs; only lazily spawn a
-    // one-shot `--jit-serve` pipe fallback inside `runJitRequestResidentOrSession`.
-    var session = emptyBackendWorkerSession()
     let runStart = Instant.now()
     var rangeStart: USize = 0
     while rangeStart < totalCount {
@@ -1957,18 +1957,14 @@ fun runTestHarnessJit(
         var endArg = String.from("--zeno-test-end=")
         endArg.push(usizeToText(totalCount).view())
         jitArgs.push(move endArg)
-        let res = runJitRequestResidentOrSession(
+        let res = runJitViaPool(
             workerPath,
-            options.inprocBridge,
-            mut session,
+            optionsWorkerPools(options),
             irPath,
             runtimeLibPath,
             jitArgs,
         )
         if !res.ok {
-            if session.active {
-                shutdownBackendWorker(mut session)
-            }
             diagnostics.push(makeError(
                 .CodegenVerificationFailed,
                 if res.error.len() > 0 { res.error.view() } else { "JIT test execution failed" },
@@ -2095,9 +2091,6 @@ fun runTestHarnessJit(
             let _ = failureDetails.replaceAt(failedIndex, move detail)
             rangeStart = failedIndex + 1
         }
-    }
-    if session.active {
-        shutdownBackendWorker(mut session)
     }
     for i in 0..totalCount {
         if statuses.at(i) == testStatusPending {
@@ -2356,8 +2349,8 @@ fun runTestCommand(
         "probe",
     )
     telemetry.cacheBytesRead += probe.bytesRead
-    if shouldUseJitForTest(options, testTriple) {
-        let workerPath = resolveBackendWorkerPath(options)
+    if optionsShouldUseJitWorker(options, testTriple) {
+        let workerPath = optionsLlvmWorkerPath(options)
         let clangPath = resolveClangPath(options)
         let runtimeStatic = resolveRuntimeArtifact(
             .Hosted,
@@ -2398,7 +2391,7 @@ fun runTestCommand(
                 // execute that exact `.o` via fork-isolated ORC LLJIT, and persist a linked
                 // native harness + `.tests` + build receipt for zero-compile repeat `test-hit`!
                 var compiledSingleObj = false
-                if workerPath.len() > 0 || options.inprocBridge.isSome() {
+                if workerPath.len() > 0 {
                     var jobs = Vec::<WorkerIrJob>.withCapacity(1)
                     jobs.push(WorkerIrJob {
                         unitId: 0,
@@ -2409,9 +2402,9 @@ fun runTestCommand(
                         emitBitcode: false,
                         removeIr: false,
                     })
-                    let batch = compileIrBatchViaWorker(
+                    let batch = compileIrBatchViaPool(
                         workerPath.view(),
-                        options.inprocBridge,
+                        optionsWorkerPools(options),
                         move jobs,
                         testTriple,
                         options.compile,

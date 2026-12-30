@@ -184,8 +184,8 @@ def pack(args):
         "-o",
         str(dest),
     ]
-    if args.daemon:
-        argv += ["--daemon", str(args.daemon.resolve())]
+    if args.llvm_worker:
+        argv += ["--llvm-worker", str(args.llvm_worker.resolve())]
     if args.bundle_llvm:
         argv.append("--bundle-llvm")
     if args.bundle_lld:
@@ -286,8 +286,8 @@ def main():
     p.add_argument("--stdlib", type=Path, default=Path(__file__).resolve().parents[1] / "lib/zeno")
     p.add_argument("--dest", type=Path, required=True)
     p.add_argument("--target", choices=sorted(set(HOSTS.values())), default=None)
-    p.add_argument("--daemon", type=Path, default=None, help="optional zeno-daemon binary for Full SDK")
-    p.add_argument("--bundle-llvm", action="store_true", help="bundle libLLVM next to daemon/lld with relative rpath")
+    p.add_argument("--llvm-worker", type=Path, default=None, help="optional zeno-llvm-worker binary for Full SDK")
+    p.add_argument("--bundle-llvm", action="store_true", help="bundle libLLVM next to llvm-worker/lld with relative rpath")
     p.add_argument("--bundle-lld", action="store_true", help="bundle host lld driver into libexec/ with relative rpath")
     p.add_argument("--lld", type=Path, default=None, help="explicit lld binary path when bundling lld")
     p.add_argument("--split-target", type=Path, default=None, help="also emit a standalone installable target sysroot dir")

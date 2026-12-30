@@ -1,246 +1,203 @@
-//! Unified daemon server runtime: background file watcher thread, request execution engine,
-//! stdio NDJSON transport, and atomic filesystem mailbox server.
+//! Unified pure-Zeno concurrent control plane for `zeno-daemon` (Planes 1–4).
+//!
+//! Architecture (zero legacy filesystem mailbox, zero `libLLVM` linkage):
+//! - Plane 1 (Transport & Multiplexing): POSIX UDS (`0600`) / Windows Loopback TCP + 32B cookie,
+//!   10-byte LE multiplexed binary frames (`streamId`), 0ms kernel exclusive `File.tryLockExclusive`
+//!   leader election, instant non-blocking control plane (`PING`/`CANCEL`/`CONTROL`), and
+//!   connection-scoped cascading `CancellationToken.child()`.
+//! - Plane 2 (Declarative CapabilitySpec): every command routes by `(AccessMode, PriorityLane,
+//!   ResourceClass, singleFlightEligible)`.
+//! - Plane 3 (Per-Workspace MVCC & Native Watch): `WorkspaceRegistry` (`ConcurrentMap<WorkspaceActor>`),
+//!   immutable `Shared<WorkspaceSnapshot>`, Single-Flight computation deduplication, per-target
+//!   write locks, and zero-polling native `std.fs.FileWatcher` with 30ms debounce.
+//! - Plane 4 (Resource & Isolation): single process-wide `DaemonScheduler` (`Executor` + 3-tier
+//!   `AsyncSemaphore` Priority Lanes), single-ledger `MemoryGovernor` (real OS `processMemoryInfo`
+//!   RSS + Yellow/Red reclamation + `releaseUnusedMemory`), and lazily-started supervised isolated
+//!   `BackendWorkerPools` (`zeno-llvm-worker` SHM ring + `zeno-jit-worker` single-threaded pool).
 
+use alloc.deque.VecDeque
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use alloc.shared.Shared
 use core.mem.replace
 use std.buffered.BufReader
-use std.fs.{
-    createDir,
-    createDirAll,
-    metadata,
-    readDir,
-    readToString,
-    removeDirAll,
-    removeFile,
-    rename,
-    writeAtomic,
-}
+use std.fs.readToString
 use std.io.{eprint, print, println, stdin}
-use std.process.{Command, processId}
-use std.sync.{AtomicBool, Mutex, MutexGuard}
-use std.thread.Thread
-use std.time.{Duration, Instant, SystemTime, sleep}
-use compiler.backend.inprocBridge.{InprocBackendBridge, cloneInprocBridgeOpt}
-use compiler.driver.queryResident.{ResidentQueryPool, cloneResidentQueryPoolOpt}
+use std.process.processId
+use std.signal.ShutdownSignal
+use std.sync.{Atomic, AtomicBool, AtomicUsize, Channel, Mutex, MutexGuard, SemaphorePermit}
+use std.task.{
+    CancellationToken, Either, Task, offload, select2, sleepNanos, spawn, withCancellation,
+}
+use std.time.SystemTime
+use compiler.backend.workerPool.{BackendWorkerPools, resolveLlvmWorkerPath}
+use compiler.cache.store.{cachedToolContentDigestReadOnly, canonicalPathOrRaw}
 use compiler.cli.contextCmd.editorContextCaptured
 use compiler.cli.discoveryCmd.runDiscoveryCaptured
+use compiler.cli.lspCmd.{createLspEngineState, dispatchLspMessage}
+use compiler.cli.lspEngine.{LspEngineState, invalidateSnapshotsForPath}
 use compiler.cli.options.{CliOptions, DiagnosticFormat, cloneCliOptions}
 use compiler.cli.parseArgs.parseCommandArgs
 use compiler.cli.previewCmd.runPreviewCaptured
 use compiler.cli.relationsCmd.runRelationsCaptured
-use compiler.daemon.cachePool.{
-    WorkspaceCachePool,
-    collectWorkspaceWatchSnapshot,
-    enforcePoolBudget,
-    newWorkspaceCachePool,
-    poolTotalEstimatedBytes,
-    poolTotalFileSummaries,
-    poolTotalModuleSummaries,
-    prewarmFileSummaryForPath,
-    returnSlotCaches,
-    scanWorkspaceChanges,
-    takeSlotCaches,
-    WatchedFileMeta,
+use compiler.daemon.capability.{AccessMode, CapabilitySpec, PriorityLane, ResourceClass, lookupCapability}
+use compiler.daemon.execCtx.DaemonExecCtx
+use compiler.daemon.frame.{
+    ConnWriter, DaemonFrame, DaemonListener, DaemonOutputSink, DaemonReadHalf, DaemonStream,
+    daemonProtocolVersion, flagEndStream, flagError, frameCancel, frameControl, frameHello,
+    frameHelloAck, frameLspMsg, framePing, framePong, frameReq, frameResp, frameStderr,
+    frameStdout, runConnWriterLoop,
+}
+use compiler.daemon.governor.{
+    DaemonScheduler, MemoryGovernor, MemoryTelemetry, MemoryWaterline,
 }
 use compiler.daemon.protocol.{
-    daemonInboxDir,
-    daemonLeaderDir,
-    daemonLockPath,
-    daemonOutboxDir,
-    encodeMailboxResponse,
-    globalDaemonEndpointDir,
-    isLockAlive,
-    jsonBoolField,
-    jsonStringArrayField,
-    jsonTextField,
-    jsonU64Field,
-    readDaemonLock,
-    resolveCompilerDigestForDaemon,
-    writeDaemonLock,
+    DaemonLeaderGuard, constantTimeTokenEq, createAuthTokenFile, globalDaemonEndpointDir,
+    jsonBoolField, jsonStringArrayField, jsonTextField, jsonU64Field, resolveUnixSocketPath,
 }
-use compiler.driver.buildState.projectRootForOptions
+use compiler.daemon.workspace.{
+    SingleFlightEntry, SingleFlightJoin, SingleFlightOutput, SingleFlightTable, WorkspaceActor,
+    WorkspaceRegistry, prewarmFileSummaryForPath, runFileWatcherLoop,
+}
+use compiler.driver.buildState.{projectRootForOptions, resolveCacheLayoutForOptions}
 use compiler.driver.compileConfig.releaseCompileConfig
-use compiler.driver.dependencyGraph.pathJoin
+use compiler.driver.queryResident.ResidentQueryPool
 use compiler.hir.SourceOverlay
-use compiler.resolve.fileSummary.cloneFileSummary
-use compiler.resolve.loader.sortStrings
 use compiler.resolve.osFilter.targetOsFromTriple
 use compiler.resolve.types.pathIsDirectory
 use compiler.session.run.runResidentSourceCommand
-use compiler.summaryTypes.FileSummary
+use compiler.stableId.Digest256
 
 // ============================================================================
-// Shared Background Watcher State
+// DaemonHub: Shared Process-Wide Control Plane State (Zero `libLLVM`)
 // ============================================================================
 
-struct DaemonWatchState {
-    activeWorkspace: String
-    revision: U64
-    lastActivitySecs: U64
-    watchedFiles: Vec<WatchedFileMeta>
-    dirtyPaths: Vec<String>
-    prewarmedSummaries: Vec<FileSummary>
-    prewarmRuns: U64
-    requestsServed: U64
-    activeWorkspaces: USize
-    residentFiles: USize
-    residentMods: USize
-}
-
-struct DaemonControl {
-    workspaceRoot: String
-    endpointDir: String
-    compilerDigest: String
-    inprocLlvm: Bool
-    targetOs: U8
-    idleSecs: U64
-    memBudgetMb: U64
-    useMailboxLock: Bool
-    foregroundBusy: AtomicBool
-    stopRequested: AtomicBool
-    state: Mutex<DaemonWatchState>
-}
-
-fun switchWatchedWorkspace(ctrl: Shared<DaemonControl>, wsRoot: Text) {
-    if wsRoot.len() == 0 || !pathIsDirectory(wsRoot) {
-        return
+pub fun resolveCompilerDigestForDaemon(options: CliOptions) -> String {
+    let layout = resolveCacheLayoutForOptions(options)
+    if options.programPath.len() > 0 {
+        return cachedToolContentDigestReadOnly(layout.queryRoot.view(), options.programPath.view())
     }
-    var g = ctrl.state.lock()
-    if g.activeWorkspace.view() != wsRoot {
-        g.activeWorkspace = String.from(wsRoot)
-        g.watchedFiles = collectWorkspaceWatchSnapshot(wsRoot)
-        g.dirtyPaths.clear()
-        g.prewarmedSummaries.clear()
-    }
-    MutexGuard.unlock(move g)
+    return String.from("zeno-0.3.0")
 }
 
-fun readRevision(ctrl: Shared<DaemonControl>) -> U64 {
-    let g = ctrl.state.lock()
-    let r = g.revision
-    MutexGuard.unlock(move g)
-    return r
+pub struct DaemonHub {
+    pub compilerDigest: String
+    pub endpointDir: String
+    pub baseOptions: CliOptions
+    pub scheduler: DaemonScheduler
+    pub governor: MemoryGovernor
+    pub workspaces: WorkspaceRegistry
+    pub workerPools: BackendWorkerPools
+    pub shutdown: CancellationToken
+    pub authToken: String
+    pub idleSecs: U64
+    pub startedUnixSecs: U64
+    pub lastActivityUnixSecs: Shared<Atomic<U64>>
+    pub activeConnections: Shared<AtomicUsize>
+    pub activeStreams: Shared<AtomicUsize>
+    pub activeLspSessions: Shared<AtomicUsize>
+    pub requestsServed: Shared<Atomic<U64>>
 }
 
-fun bumpRevision(ctrl: Shared<DaemonControl>) -> U64 {
-    var g = ctrl.state.lock()
-    g.revision += 1
-    let r = g.revision
-    MutexGuard.unlock(move g)
-    return r
-}
-
-fun touchActivity(ctrl: Shared<DaemonControl>) {
-    var g = ctrl.state.lock()
-    g.lastActivitySecs = SystemTime.now().unixSecs()
-    MutexGuard.unlock(move g)
-}
-
-fun watchDaemonBackground(ctrl: Shared<DaemonControl>) -> USize {
-    var lastHeartbeat = SystemTime.now().unixSecs()
-    loop {
-        if ctrl.stopRequested.load() {
-            break
+impl DaemonHub {
+    pub fun new(
+        options: CliOptions,
+        compilerDigestOverride: Text,
+        authToken: Text,
+    ) -> Result<Shared<DaemonHub>, String> {
+        let sched = DaemonScheduler.new(options.jobs)?
+        let maxMemMb = if options.daemon.maxMemMb >= 128u64 { options.daemon.maxMemMb } else { 1024u64 }
+        let l2BudgetMb = if maxMemMb >= 256u64 { maxMemMb / 4u64 } else { 64u64 }
+        let l2Pool = ResidentQueryPool.new((l2BudgetMb as USize) * 1024 * 1024)
+        let gov = MemoryGovernor.new(maxMemMb, l2Pool)
+        let compDig = if compilerDigestOverride.len() > 0 {
+            String.from(compilerDigestOverride)
+        } else {
+            resolveCompilerDigestForDaemon(options)
         }
+        let epDir = globalDaemonEndpointDir(compDig.view(), options.programPath.view())
+        let workerPath = resolveLlvmWorkerPath(options.programPath.view())
+        let pools = BackendWorkerPools.new(workerPath.view(), sched.hostCores)
+        let workspaces = WorkspaceRegistry.new(16, targetOsFromTriple(""))
         let now = SystemTime.now().unixSecs()
-        let gAct = ctrl.state.lock()
-        let lastAct = gAct.lastActivitySecs
-        let curWs = String.from(gAct.activeWorkspace.view())
-        MutexGuard.unlock(move gAct)
-        let idleFor = if now >= lastAct { now - lastAct } else { 0 }
-        if ctrl.idleSecs > 0 && idleFor >= ctrl.idleSecs && !ctrl.foregroundBusy.load() {
-            ctrl.stopRequested.store(true)
-            break
-        }
-        // Exit immediately if our mailbox endpoint directory was deleted (e.g. temp test dir).
-        if !ctrl.foregroundBusy.load() && ctrl.useMailboxLock && !pathIsDirectory(ctrl.endpointDir.view()) {
-            ctrl.stopRequested.store(true)
-            break
-        }
-
-        // Poll active workspace files only when recently active (< 60s idle) and dir exists.
-        if !ctrl.foregroundBusy.load() && idleFor < 60 && curWs.len() > 0 && pathIsDirectory(curWs.view()) {
-            var guard = ctrl.state.lock()
-            var prev = replace(mut guard.watchedFiles, Vec::<WatchedFileMeta>.withCapacity(0))
-            let changed = scanWorkspaceChanges(curWs.view(), mut prev)
-            guard.watchedFiles = move prev
-            if changed.len() > 0 {
-                guard.revision += 1
-                for i in 0..changed.len() {
-                    if guard.dirtyPaths.len() < 256 {
-                        guard.dirtyPaths.push(String.from(changed.at(i).view()))
-                    }
-                }
-            }
-            MutexGuard.unlock(move guard)
-
-            // Low-priority speculative prewarm: extract FileSummary + ItemTree for
-            // changed `.zn` files, yielding immediately if a foreground request starts.
-            if changed.len() > 0 {
-                var warmed = Vec::<FileSummary>.withCapacity(changed.len())
-                for ci in 0..changed.len() {
-                    if ctrl.foregroundBusy.load() || ctrl.stopRequested.load() {
-                        break
-                    }
-                    let path = changed.at(ci).view()
-                    match prewarmFileSummaryForPath(curWs.view(), path, ctrl.targetOs) {
-                        Some(fs) => warmed.push(move fs)
-                        None => {}
-                    }
-                }
-                if warmed.len() > 0 {
-                    var g2 = ctrl.state.lock()
-                    g2.prewarmRuns += 1
-                    for wi in 0..warmed.len() {
-                        if g2.prewarmedSummaries.len() < 128 {
-                            g2.prewarmedSummaries.push(cloneFileSummary(warmed.at(wi), 0))
-                        }
-                    }
-                    MutexGuard.unlock(move g2)
-                }
-            }
-        }
-
-        // Periodic heartbeat into daemon.lock (every 1s)
-        if ctrl.useMailboxLock && (now >= lastHeartbeat + 1 || now < lastHeartbeat) {
-            if !pathIsDirectory(ctrl.endpointDir.view()) {
-                ctrl.stopRequested.store(true)
-                break
-            }
-            lastHeartbeat = now
-            let g3 = ctrl.state.lock()
-            let curRev = g3.revision
-            let wc = g3.watchedFiles.len()
-            let rf = g3.residentFiles
-            let rm = g3.residentMods
-            let pr = g3.prewarmRuns
-            let rs = g3.requestsServed
-            let activeWs = String.from(g3.activeWorkspace.view())
-            MutexGuard.unlock(move g3)
-            writeDaemonLock(
-                ctrl.endpointDir.view(),
-                activeWs.view(),
-                ctrl.compilerDigest.view(),
-                curRev,
-                rs,
-                wc,
-                rf,
-                rm,
-                pr,
-                ctrl.memBudgetMb,
-            )
-        }
-
-        // Adaptive watcher backoff: 250ms active -> 1000ms warm/idle (low CPU wakeups).
-        let watchSleepMs: U64 = if idleFor < 15 { 250 } else { 1000 }
-        let _ = sleep(Duration.fromMillis(watchSleepMs))
+        return Ok(Shared.new(DaemonHub {
+            compilerDigest: move compDig,
+            endpointDir: move epDir,
+            baseOptions: cloneCliOptions(options),
+            scheduler: move sched,
+            governor: move gov,
+            workspaces: move workspaces,
+            workerPools: move pools,
+            shutdown: CancellationToken.new(),
+            authToken: String.from(authToken),
+            idleSecs: options.daemon.idleSecs,
+            startedUnixSecs: now,
+            lastActivityUnixSecs: Shared.new(Atomic::<U64>.new(now)),
+            activeConnections: Shared.new(AtomicUsize.new(0)),
+            activeStreams: Shared.new(AtomicUsize.new(0)),
+            activeLspSessions: Shared.new(AtomicUsize.new(0)),
+            requestsServed: Shared.new(Atomic::<U64>.new(0u64)),
+        }))
     }
-    return 0
+
+    pub fun touchActivity(self) {
+        self.lastActivityUnixSecs.store(SystemTime.now().unixSecs())
+    }
+
+    pub fun buildStatusJson(self) -> String {
+        self.governor.setWorkerRssBytes(self.workerPools.totalRssBytes())
+        let _ = self.governor.sampleAndEnforce()
+        let mem = self.governor.telemetry()
+        let wsStats = self.workspaces.stats()
+        let (crashRec, recycles) = self.workerPools.llvm.statsCounts()
+        let wlText: Text = match mem.waterline {
+            .Green => "green"
+            .Yellow => "yellow"
+            .Red => "red"
+        }
+        var w = JsonTextWriter.compact(768)
+        w.beginObject()
+        w.putString("status", "running")
+        w.putU64("pid", processId())
+        w.putU64("protocolVersion", daemonProtocolVersion)
+        w.putString("endpoint", self.endpointDir.view())
+        w.putBool("inprocLlvm", false)
+        w.putString("llvmWorkerBinary", self.workerPools.workerPath.view())
+        w.putU64("activeLlvmWorkers", self.workerPools.activeLlvmWorkers() as U64)
+        w.putU64("activeJitWorkers", self.workerPools.activeJitWorkers() as U64)
+        w.putU64("llvmCrashRecoveries", crashRec)
+        w.putU64("llvmRecyclesCompleted", recycles)
+        w.putU64("hostCores", self.scheduler.hostCores as U64)
+        w.putU64("activeConnections", self.activeConnections.load() as U64)
+        w.putU64("activeStreams", self.activeStreams.load() as U64)
+        w.putU64("activeLspSessions", self.activeLspSessions.load() as U64)
+        w.putU64("activeForeground", self.scheduler.activeForegroundCount() as U64)
+        w.putU64("activeHeavy", self.scheduler.activeHeavyCount() as U64)
+        w.putU64("requestsServed", self.requestsServed.load())
+        w.putU64("activeWorkspaces", wsStats.activeWorkspaces as U64)
+        w.putU64("watchedWorkspaces", wsStats.watchedWorkspaces as U64)
+        w.putU64("residentFileSummaries", wsStats.residentFileSummaries as U64)
+        w.putU64("residentModuleSummaries", wsStats.residentModuleSummaries as U64)
+        w.putU64("singleFlightHits", wsStats.singleFlightHits)
+        w.putU64("singleFlightRuns", wsStats.singleFlightRuns)
+        w.putU64("watchEventsProcessed", wsStats.watchEventsProcessed)
+        w.putString("waterline", wlText)
+        w.putU64("memBudgetMb", mem.maxMemBytes / (1024u64 * 1024u64))
+        w.putU64("daemonRssBytes", mem.daemonRssBytes)
+        w.putU64("daemonPeakRssBytes", mem.daemonPeakRssBytes)
+        w.putU64("workerRssBytes", mem.workerRssBytes)
+        w.putU64("totalRssBytes", mem.totalRssBytes)
+        w.putU64("l1EstimatedBytes", wsStats.totalEstimatedBytes)
+        w.putU64("l2EstimatedBytes", mem.l2EstimatedBytes)
+        w.putU64("byteLeaseLimitBytes", mem.byteLeaseLimitBytes)
+        w.putU64("byteLeaseInUseBytes", mem.byteLeaseInUseBytes)
+        w.putU64("gcRuns", mem.gcRuns)
+        w.endObject()
+        return w.finish()
+    }
 }
 
 // ============================================================================
-// Request Execution Engine (shared by Stdio & Mailbox transports)
+// Request Normalization & Single-Flight Key Derivation
 // ============================================================================
 
 struct DaemonExecResult {
@@ -252,161 +209,39 @@ struct DaemonExecResult {
     shutdown: Bool
 }
 
-fun applyCliArgsToOptions(command: Text, rawArgs: Vec<String>, base: CliOptions) -> CliOptions {
-    let parsed = parseCommandArgs(command, rawArgs, 0)
-    var opts = if parsed.ok {
-        move parsed.options
-    } else {
-        cloneCliOptions(base)
-    }
-    if opts.programPath.len() == 0 {
-        opts.programPath = String.from(base.programPath.view())
-    }
-    if !opts.hasInput && base.hasInput {
-        opts.input = String.from(base.input.view())
-        opts.hasInput = true
-    }
-    if opts.cacheDir.len() == 0 && base.cacheDir.len() > 0 {
-        opts.cacheDir = String.from(base.cacheDir.view())
-    }
-    if opts.jobs == 0 && base.jobs > 0 {
-        opts.jobs = base.jobs
-    }
-    if !opts.hasClang && base.hasClang {
-        opts.clangPath = String.from(base.clangPath.view())
-        opts.hasClang = true
-    }
-    opts.inDaemon = true
-    opts.inprocBridge = cloneInprocBridgeOpt(base.inprocBridge)
-    opts.residentQueryPool = cloneResidentQueryPoolOpt(base.residentQueryPool)
-    if command == "test" {
-        opts.testCommand = true
-    }
-    return move opts
-}
-
-fun buildStatusJson(ctrl: Shared<DaemonControl>, pool: WorkspaceCachePool) -> String {
-    let g = ctrl.state.lock()
-    let rev = g.revision
-    let watchedCount = g.watchedFiles.len()
-    let dirtyCount = g.dirtyPaths.len()
-    let prewarmRuns = g.prewarmRuns
-    let reqs = g.requestsServed
-    let activeWs = String.from(g.activeWorkspace.view())
-    MutexGuard.unlock(move g)
-    var w = JsonTextWriter.compact(320)
-    w.beginObject()
-    w.putString("status", "running")
-    w.putU64("pid", processId())
-    w.putString("workspace", activeWs.view())
-    w.putString("endpoint", ctrl.endpointDir.view())
-    w.putBool("inprocLlvm", ctrl.inprocLlvm)
-    w.putU64("activeWorkspaces", pool.slots.len() as U64)
-    w.putU64("revision", rev)
-    w.putU64("requestsServed", reqs)
-    w.putU64("watchedFiles", watchedCount as U64)
-    w.putU64("dirtyFiles", dirtyCount as U64)
-    w.putU64("prewarmRuns", prewarmRuns)
-    w.putU64("residentFileSummaries", poolTotalFileSummaries(pool) as U64)
-    w.putU64("residentModuleSummaries", poolTotalModuleSummaries(pool) as U64)
-    w.putU64("estimatedCacheBytes", poolTotalEstimatedBytes(pool) as U64)
-    w.putU64("memBudgetMb", ctrl.memBudgetMb)
-    w.endObject()
-    return w.finish()
-}
-
-fun executeDaemonRequest(
-    base: CliOptions,
+fun applyRequestToCliOptions(
+    method: Text,
     value: JsonValue,
-    ctrl: Shared<DaemonControl>,
-    mut pool: WorkspaceCachePool,
-    captureOutput: Bool,
-    stderrLogPath: Text,
-) -> DaemonExecResult {
-    touchActivity(ctrl.clone())
-    let method = jsonTextField(value, "method").unwrapOr(String.empty())
-    let m = method.view()
-
-    if m == "status" {
-        let jsonOut = buildStatusJson(ctrl.clone(), pool)
-        var out = String.from(jsonOut.view())
-        out.pushChar('\n')
-        return DaemonExecResult {
-            exitCode: 0,
-            revision: readRevision(ctrl.clone()),
-            stdoutText: move out,
-            stderrText: String.empty(),
-            reason: String.empty(),
-            shutdown: false,
-        }
-    }
-
-    if m == "shutdown" {
-        ctrl.stopRequested.store(true)
-        return DaemonExecResult {
-            exitCode: 0,
-            revision: readRevision(ctrl.clone()),
-            stdoutText: String.from("{{\"status\":\"stopping\"}}\n"),
-            stderrText: String.empty(),
-            reason: String.empty(),
-            shutdown: true,
-        }
-    }
-
-    if m == "notify-change" {
-        let paths = jsonStringArrayField(value, "paths")
-        let newRev = bumpRevision(ctrl.clone())
-        var g = ctrl.state.lock()
-        let curWs = String.from(g.activeWorkspace.view())
-        for pi in 0..paths.len() {
-            if g.dirtyPaths.len() < 256 {
-                g.dirtyPaths.push(String.from(paths.at(pi).view()))
-            }
-        }
-        MutexGuard.unlock(move g)
-        var warmedCount: U64 = 0
-        if pool.slots.len() > 0 {
-            let lastIdx = pool.slots.len() - 1
-            for pi in 0..paths.len() {
-                match prewarmFileSummaryForPath(curWs.view(), paths.at(pi).view(), ctrl.targetOs) {
-                    Some(fs) => {
-                        if pool.slots.at(lastIdx).fileSummaries.active {
-                            var s = pool.slots.atMut(lastIdx)
-                            s.fileSummaries.remember(fs)
-                        }
-                        warmedCount += 1
-                    }
-                    None => {}
-                }
-            }
-        }
-        var w = JsonTextWriter.compact(128)
-        w.beginObject()
-        w.putString("status", "ok")
-        w.putU64("revision", newRev)
-        w.putU64("notifiedPaths", paths.len() as U64)
-        w.putU64("prewarmed", warmedCount)
-        w.endObject()
-        var out = w.finish()
-        out.pushChar('\n')
-        return DaemonExecResult {
-            exitCode: 0,
-            revision: newRev,
-            stdoutText: move out,
-            stderrText: String.empty(),
-            reason: String.empty(),
-            shutdown: false,
-        }
-    }
-
-    // Foreground compilation / query request: pause speculative prewarm immediately.
-    ctrl.foregroundBusy.store(true)
-
+    base: CliOptions,
+    move execCtx: DaemonExecCtx,
+) -> (CliOptions, Vec<SourceOverlay>) {
     let rawArgs = jsonStringArrayField(value, "args")
     var options = if rawArgs.len() > 0 {
-        applyCliArgsToOptions(m, rawArgs, base)
+        let parsed = parseCommandArgs(method, rawArgs, 0)
+        if parsed.ok {
+            move parsed.options
+        } else {
+            cloneCliOptions(base)
+        }
     } else {
         cloneCliOptions(base)
+    }
+    if options.programPath.len() == 0 {
+        options.programPath = String.from(base.programPath.view())
+    }
+    if !options.hasInput && base.hasInput {
+        options.input = String.from(base.input.view())
+        options.hasInput = true
+    }
+    if options.cacheDir.len() == 0 && base.cacheDir.len() > 0 {
+        options.cacheDir = String.from(base.cacheDir.view())
+    }
+    if options.jobs == 0 && base.jobs > 0 {
+        options.jobs = base.jobs
+    }
+    if !options.hasClang && base.hasClang {
+        options.clangPath = String.from(base.clangPath.view())
+        options.hasClang = true
     }
     match jsonTextField(value, "input") {
         Some(inp) => {
@@ -416,6 +251,17 @@ fun executeDaemonRequest(
             }
         }
         None => {}
+    }
+    if !options.hasInput {
+        match jsonTextField(value, "workspace") {
+            Some(ws) => {
+                if ws.len() > 0 {
+                    options.input = move ws
+                    options.hasInput = true
+                }
+            }
+            None => {}
+        }
     }
     match jsonTextField(value, "output") {
         Some(outp) => {
@@ -444,15 +290,11 @@ fun executeDaemonRequest(
         options.compile = releaseCompileConfig()
     }
     match jsonTextField(value, "statsJson") {
-        Some(sj) => {
-            if sj.len() > 0 { options.statsJsonPath = move sj }
-        }
+        Some(sj) => { if sj.len() > 0 { options.statsJsonPath = move sj } }
         None => {}
     }
     match jsonTextField(value, "objectRetainBudget") {
-        Some(ob) => {
-            if ob.len() > 0 { options.objectRetainBudgetOverride = move ob }
-        }
+        Some(ob) => { if ob.len() > 0 { options.objectRetainBudgetOverride = move ob } }
         None => {}
     }
     match jsonTextField(value, "clang") {
@@ -478,12 +320,6 @@ fun executeDaemonRequest(
         }
         None => {}
     }
-    options.inDaemon = true
-    options.inprocBridge = cloneInprocBridgeOpt(base.inprocBridge)
-    options.residentQueryPool = cloneResidentQueryPoolOpt(base.residentQueryPool)
-    if captureOutput && stderrLogPath.len() > 0 {
-        options.stderrLogPath = String.from(stderrLogPath)
-    }
     match jsonTextField(value, "filter") {
         Some(flt) => {
             if flt.len() > 0 {
@@ -508,25 +344,68 @@ fun executeDaemonRequest(
         }
         None => {}
     }
+    if method == "test" {
+        options.testCommand = true
+    }
+    options.inDaemon = true
+    options.residentQueryPool = Some(execCtx.queryPool.share())
+    options.daemonCtx = Some(move execCtx)
+    return (move options, move overlays)
+}
 
-    let reqWsRoot = projectRootForOptions(options)
-    switchWatchedWorkspace(ctrl.clone(), reqWsRoot.view())
-    var slotKey = String.from(reqWsRoot.view())
-    slotKey.pushChar('|')
-    slotKey.push(options.cacheDir.view())
+fun buildSingleFlightKey(
+    wsRoot: Text,
+    revision: U64,
+    method: Text,
+    options: CliOptions,
+    rawJson: Text,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_SF_V1")
+    d.updateField(wsRoot)
+    d.updateU64(revision)
+    d.updateField(method)
+    d.updateField(options.input.view())
+    d.updateField(options.cacheDir.view())
+    d.updateBool(options.profile == .Release)
+    d.updateField(rawJson)
+    return d.finishHex()
+}
 
-    var g = ctrl.state.lock()
-    let drained = replace(mut g.prewarmedSummaries, Vec::<FileSummary>.withCapacity(0))
-    g.dirtyPaths.clear()
-    g.requestsServed += 1
-    MutexGuard.unlock(move g)
-
-    var (wsFileCache, wsModCache) = takeSlotCaches(mut pool, slotKey.view(), reqWsRoot.view())
-    if wsFileCache.active {
-        for di in 0..drained.len() {
-            wsFileCache.remember(drained.at(di))
+/// Executes one blocking compilation or semantic query against a workspace actor's
+/// MVCC snapshot (`Shared<WorkspaceSnapshot>`) with zero cross-request workspace locks.
+fun executeRequestBlocking(
+    method: String,
+    reqJson: String,
+    baseOptions: CliOptions,
+    move execCtx: DaemonExecCtx,
+    actor: Shared<WorkspaceActor>,
+    captureOutput: Bool,
+) -> DaemonExecResult {
+    let value = match parseJson(reqJson.view()) {
+        Ok(v) => move v
+        Err(_) => {
+            return DaemonExecResult {
+                exitCode: 2,
+                revision: actor.currentRevision(),
+                stdoutText: String.empty(),
+                stderrText: String.from("error: invalid JSON request\n"),
+                reason: String.from("invalid JSON"),
+                shutdown: false,
+            }
         }
     }
+    let m = method.view()
+    let (rawOpts, overlays) = applyRequestToCliOptions(m, value, baseOptions, move execCtx)
+    var options = move rawOpts
+    let hasOverlays = overlays.len() > 0 || options.hasOverlay
+
+    // Grab immutable MVCC snapshot O(1) — never empties or locks the workspace actor!
+    let snap = actor.currentSnapshot()
+    let baseRev = snap.revision
+    let baseCommitSeq = snap.commitSeq
+    var wsFileCache = snap.fileSummaries.cloneCache()
+    var wsModCache = snap.moduleSummaries.cloneCache()
 
     var outStdout = String.empty()
     var outStderr = String.empty()
@@ -534,9 +413,6 @@ fun executeDaemonRequest(
     var reason = String.empty()
 
     if m == "check" || m == "build" || m == "test" || m == "api" {
-        if m == "test" {
-            options.testCommand = true
-        }
         code = runResidentSourceCommand(
             m,
             options,
@@ -625,18 +501,12 @@ fun executeDaemonRequest(
         reason = String.from("unknown daemon method")
     }
 
-    returnSlotCaches(mut pool, slotKey.view(), reqWsRoot.view(), move wsFileCache, move wsModCache)
-    let rf = poolTotalFileSummaries(pool)
-    let rm = poolTotalModuleSummaries(pool)
-    let aw = pool.slots.len()
-    var g2 = ctrl.state.lock()
-    g2.activeWorkspaces = aw
-    g2.residentFiles = rf
-    g2.residentMods = rm
-    g2.lastActivitySecs = SystemTime.now().unixSecs()
-    let finalRev = g2.revision
-    MutexGuard.unlock(move g2)
-    ctrl.foregroundBusy.store(false)
+    // Commit updated summaries atomically (only for non-overlay requests whose commitSeq is still fresh).
+    let finalRev = if !hasOverlays && code == 0 && (wsFileCache.summaries.len() > 0 || wsModCache.summaries.len() > 0) {
+        actor.commitSummaryCaches(baseRev, baseCommitSeq, options.cacheDir.view(), move wsFileCache, move wsModCache)
+    } else {
+        actor.currentRevision()
+    }
 
     return DaemonExecResult {
         exitCode: code,
@@ -649,8 +519,979 @@ fun executeDaemonRequest(
 }
 
 // ============================================================================
-// Transport 1: Stdio NDJSON Server (`zeno daemon stdio <workspace>`)
+// Control Plane Direct Handler (Zero Queueing, Never Blocked by Compilation)
 // ============================================================================
+
+fun handleControlFrameDirect(hub: Shared<DaemonHub>, streamId: U32, reqJson: Text, writer: ConnWriter) {
+    let val = match parseJson(reqJson) {
+        Ok(v) => move v
+        Err(_) => {
+            let _ = writer.sendBlocking(DaemonFrame.fromText(
+                streamId,
+                frameResp,
+                flagEndStream | flagError,
+                "{{\"ok\":false,\"exitCode\":2,\"reason\":\"invalid control JSON\"}}",
+            ))
+            return
+        }
+    }
+    let method = jsonTextField(val, "method").unwrapOr(String.empty())
+    let m = method.view()
+    if m == "status" {
+        let statusBody = hub.buildStatusJson()
+        var out = String.from(statusBody.view())
+        out.pushChar('\n')
+        let _ = writer.sendBlocking(DaemonFrame.fromText(streamId, frameStdout, 0u8, out.view()))
+        let _ = writer.sendBlocking(DaemonFrame.fromText(
+            streamId,
+            frameResp,
+            flagEndStream,
+            "{{\"ok\":true,\"exitCode\":0,\"revision\":0}}",
+        ))
+        return
+    }
+    if m == "shutdown" {
+        let _ = writer.sendBlocking(DaemonFrame.fromText(
+            streamId,
+            frameStdout,
+            0u8,
+            "{{\"status\":\"stopping\"}}\n",
+        ))
+        let _ = writer.sendBlocking(DaemonFrame.fromText(
+            streamId,
+            frameResp,
+            flagEndStream,
+            "{{\"ok\":true,\"exitCode\":0,\"revision\":0,\"shutdown\":true}}",
+        ))
+        hub.shutdown.cancel()
+        return
+    }
+    if m == "gc" {
+        let _ = hub.workspaces.enforceLifecycleAndWaterline(.Red)
+        hub.workerPools.drainAndRecycleLlvm()
+        let tel = hub.governor.forceGc()
+        var w = JsonTextWriter.compact(256)
+        w.beginObject()
+        w.putString("status", "ok")
+        w.putU64("daemonRssBytes", tel.daemonRssBytes)
+        w.putU64("workerRssBytes", tel.workerRssBytes)
+        w.putU64("l2EstimatedBytes", tel.l2EstimatedBytes)
+        w.putU64("gcRuns", tel.gcRuns)
+        w.endObject()
+        var out = w.finish()
+        out.pushChar('\n')
+        let _ = writer.sendBlocking(DaemonFrame.fromText(streamId, frameStdout, 0u8, out.view()))
+        let _ = writer.sendBlocking(DaemonFrame.fromText(
+            streamId,
+            frameResp,
+            flagEndStream,
+            "{{\"ok\":true,\"exitCode\":0,\"revision\":0}}",
+        ))
+        return
+    }
+    if m == "notify-change" {
+        let ws = jsonTextField(val, "workspace").unwrapOr(String.from(hub.baseOptions.input.view()))
+        let paths = jsonStringArrayField(val, "paths")
+        let actor = hub.workspaces.getOrCreate(ws.view())
+        let newRev = actor.recordFileChange(move paths, false)
+        var w = JsonTextWriter.compact(128)
+        w.beginObject()
+        w.putString("status", "ok")
+        w.putU64("revision", newRev)
+        w.endObject()
+        var out = w.finish()
+        out.pushChar('\n')
+        let _ = writer.sendBlocking(DaemonFrame.fromText(streamId, frameStdout, 0u8, out.view()))
+        let _ = writer.sendBlocking(DaemonFrame.fromText(
+            streamId,
+            frameResp,
+            flagEndStream,
+            "{{\"ok\":true,\"exitCode\":0}}",
+        ))
+        return
+    }
+    let _ = writer.sendBlocking(DaemonFrame.fromText(
+        streamId,
+        frameResp,
+        flagEndStream | flagError,
+        "{{\"ok\":false,\"exitCode\":2,\"reason\":\"unknown control method\"}}",
+    ))
+}
+
+// ============================================================================
+// Concurrent Async Stream Execution (CapabilitySpec + MVCC + Single-Flight)
+// ============================================================================
+
+fun sendFinalRespFrame(
+    writer: ConnWriter,
+    streamId: U32,
+    exitCode: I32,
+    revision: U64,
+    reason: Text,
+    singleFlightHit: Bool,
+) {
+    var w = JsonTextWriter.compact(160)
+    w.beginObject()
+    w.putBool("ok", exitCode == 0)
+    w.putI64("exitCode", exitCode as I64)
+    w.putU64("revision", revision)
+    w.putBool("singleFlightHit", singleFlightHit)
+    if reason.len() > 0 {
+        w.putString("reason", reason)
+    }
+    w.endObject()
+    let flags = if exitCode == 0 { flagEndStream } else { flagEndStream | flagError }
+    let _ = writer.sendBlocking(DaemonFrame.fromText(streamId, frameResp, flags, w.finish().view()))
+}
+
+fun resolveWorkspaceRootFromRequest(method: Text, val: JsonValue, base: CliOptions) -> (String, String) {
+    let rawArgs = jsonStringArrayField(val, "args")
+    var opts = if rawArgs.len() > 0 {
+        let parsed = parseCommandArgs(method, rawArgs, 0)
+        if parsed.ok { move parsed.options } else { cloneCliOptions(base) }
+    } else {
+        cloneCliOptions(base)
+    }
+    match jsonTextField(val, "input") {
+        Some(inp) => {
+            if inp.len() > 0 {
+                opts.input = move inp
+                opts.hasInput = true
+            }
+        }
+        None => {}
+    }
+    match jsonTextField(val, "output") {
+        Some(outp) => {
+            if outp.len() > 0 {
+                opts.output = move outp
+                opts.hasOutput = true
+            }
+        }
+        None => {}
+    }
+    match jsonTextField(val, "cacheDir") {
+        Some(cd) => { if cd.len() > 0 && opts.cacheDir.len() == 0 { opts.cacheDir = move cd } }
+        None => {}
+    }
+    var root = String.empty()
+    match jsonTextField(val, "workspace") {
+        Some(ws) => {
+            if ws.len() > 0 {
+                root = canonicalPathOrRaw(ws.view())
+            }
+        }
+        None => {}
+    }
+    if root.len() == 0 {
+        root = projectRootForOptions(opts)
+    }
+    var targetKey = String.from(method)
+    targetKey.pushChar('|')
+    targetKey.push(opts.output.view())
+    targetKey.pushChar('|')
+    targetKey.push(opts.cacheDir.view())
+    return (move root, move targetKey)
+}
+
+async fun runConcurrentStreamRequest(
+    move hub: Shared<DaemonHub>,
+    streamId: U32,
+    move reqJson: String,
+    move writer: ConnWriter,
+    move streamCancel: CancellationToken,
+    move streamsTable: Shared<Mutex<ActiveStreamTable>>,
+) {
+    let _ = hub.activeStreams.fetchAdd(1)
+    hub.touchActivity()
+
+    let valOpt: Option<JsonValue> = match parseJson(reqJson.view()) {
+        Ok(v) => Some(move v)
+        Err(_) => None
+    }
+    let val = match move valOpt {
+        Some(v) => move v
+        None => {
+            sendFinalRespFrame(writer, streamId, 2, 0u64, "invalid JSON", false)
+            removeActiveStream(streamsTable, streamId)
+            let _ = hub.activeStreams.fetchSub(1)
+            return
+        }
+    }
+    let method = jsonTextField(val, "method").unwrapOr(String.empty())
+    let rawArgs = jsonStringArrayField(val, "args")
+    var hasOverlay = jsonTextField(val, "path").isSome() && jsonTextField(val, "text").isSome()
+    if !hasOverlay {
+        for ai in 0..rawArgs.len() {
+            let a = rawArgs.at(ai).view()
+            if a == "--overlay" || a.startsWith("--overlay=") {
+                hasOverlay = true
+                break
+            }
+        }
+    }
+
+    let spec = match lookupCapability(method.view(), rawArgs, hasOverlay) {
+        Some(s) => s
+        None => {
+            sendFinalRespFrame(writer, streamId, 2, 0u64, "unknown daemon method", false)
+            removeActiveStream(streamsTable, streamId)
+            let _ = hub.activeStreams.fetchSub(1)
+            return
+        }
+    }
+
+    if spec.accessMode == .GlobalControl {
+        handleControlFrameDirect(hub, streamId, reqJson.view(), writer)
+        removeActiveStream(streamsTable, streamId)
+        let _ = hub.activeStreams.fetchSub(1)
+        return
+    }
+
+    let _ = hub.requestsServed.fetchAdd(1u64)
+    let (wsRoot, targetKey) = resolveWorkspaceRootFromRequest(method.view(), val, hub.baseOptions)
+    let actor = hub.workspaces.getOrCreate(wsRoot.view())
+    actor.touchActive(true)
+    let curRev = actor.currentRevision()
+
+    // Check Single-Flight deduplication for eligible read-only requests!
+    var sfLeaderEntry: Option<Shared<SingleFlightEntry>> = None
+    if spec.singleFlightEligible {
+        // Compute deterministic Single-Flight key on `(wsRoot, curRev, method, reqJson)`.
+        var sfD = Digest256.new()
+        sfD.updateField("ZENO_SF_V1")
+        sfD.updateField(wsRoot.view())
+        sfD.updateU64(curRev)
+        sfD.updateField(method.view())
+        sfD.updateField(reqJson.view())
+        let sfKey = sfD.finishHex()
+        match hub.workspaces.singleFlight.joinOrStart(sfKey.view()) {
+            .Waiter(entry) => {
+                match await SingleFlightTable.waitForEntry(entry.clone(), streamCancel.clone()) {
+                    Some(sharedOut) => {
+                        if sharedOut.stdoutText.len() > 0 {
+                            let _ = writer.sendBlocking(DaemonFrame.fromText(
+                                streamId, frameStdout, 0u8, sharedOut.stdoutText.view(),
+                            ))
+                        }
+                        if sharedOut.stderrText.len() > 0 {
+                            let _ = writer.sendBlocking(DaemonFrame.fromText(
+                                streamId, frameStderr, 0u8, sharedOut.stderrText.view(),
+                            ))
+                        }
+                        sendFinalRespFrame(
+                            writer, streamId, sharedOut.exitCode, sharedOut.revision,
+                            sharedOut.reason.view(), true,
+                        )
+                    }
+                    None => {
+                        sendFinalRespFrame(writer, streamId, 130, curRev, "cancelled", false)
+                    }
+                }
+                removeActiveStream(streamsTable, streamId)
+                let _ = hub.activeStreams.fetchSub(1)
+                return
+            }
+            .Leader(entry) => {
+                sfLeaderEntry = Some(move entry)
+            }
+        }
+    }
+
+    // Acquire priority-lane admission permit (L0 interactive NEVER starved by L1 heavy!).
+    let waterline = hub.governor.waterline()
+    let admitPermit = match await hub.scheduler.admitAsync(
+        spec.lane,
+        spec.resourceClass,
+        waterline,
+        streamCancel.clone(),
+    ) {
+        Ok(p) => move p
+        Err(_) => {
+            match move sfLeaderEntry {
+                Some(e) => hub.workspaces.singleFlight.abortLeader(move e)
+                None => {}
+            }
+            sendFinalRespFrame(writer, streamId, 130, curRev, "cancelled", false)
+            removeActiveStream(streamsTable, streamId)
+            let _ = hub.activeStreams.fetchSub(1)
+            return
+        }
+    }
+
+    // For workspace writes, acquire per-(workspace, targetKey) write lock (other workspaces
+    // and read-only queries continue running in parallel!).
+    var writePermitOpt: Option<SemaphorePermit> = None
+    if spec.accessMode == .WorkspaceWrite {
+        match await actor.acquireTargetWriteLock(targetKey.view(), streamCancel.clone()) {
+            Ok(wp) => { writePermitOpt = Some(move wp) }
+            Err(_) => {
+                let _ = move admitPermit
+                sendFinalRespFrame(writer, streamId, 130, curRev, "cancelled", false)
+                removeActiveStream(streamsTable, streamId)
+                let _ = hub.activeStreams.fetchSub(1)
+                return
+            }
+        }
+    }
+
+    let effCancel = match sfLeaderEntry {
+        Some(refEntry) => refEntry.leaderCancel.clone()
+        None => streamCancel.clone()
+    }
+    let reqSched = hub.scheduler.requestBuildScheduler(
+        hub.baseOptions.jobs,
+        admitPermit.workerQuota,
+        effCancel.clone(),
+    )
+    let sink = DaemonOutputSink.new(streamId, writer.share())
+    let execCtx = DaemonExecCtx {
+        scheduler: move reqSched,
+        outputSink: Some(move sink),
+        queryPool: hub.governor.queryPool(),
+        workerPools: Some(hub.workerPools.share()),
+        cancel: move effCancel,
+    }
+    let methodCopy = String.from(method.view())
+    let reqJsonCopy = String.from(reqJson.view())
+    let baseCopy = cloneCliOptions(hub.baseOptions)
+    let actorCopy = actor.clone()
+    let execTask = offload(|| [
+        move methodCopy, move reqJsonCopy, move baseCopy, move execCtx, move actorCopy
+    ] {
+        executeRequestBlocking(methodCopy, reqJsonCopy, baseCopy, execCtx.share(), actorCopy, true)
+    })
+
+    let res = match await execTask {
+        Ok(r) => move r
+        Err(_) => DaemonExecResult {
+            exitCode: 2,
+            revision: actor.currentRevision(),
+            stdoutText: String.empty(),
+            stderrText: String.from("error: daemon worker execution failed\n"),
+            reason: String.from("worker task failed"),
+            shutdown: false,
+        }
+    }
+
+    // Complete Single-Flight leader BEFORE sending our own response so waiters wake immediately!
+    match move sfLeaderEntry {
+        Some(entry) => {
+            hub.workspaces.singleFlight.finishLeader(move entry, SingleFlightOutput {
+                exitCode: res.exitCode,
+                revision: res.revision,
+                stdoutText: String.from(res.stdoutText.view()),
+                stderrText: String.from(res.stderrText.view()),
+                reason: String.from(res.reason.view()),
+            })
+        }
+        None => {}
+    }
+
+    if !streamCancel.isCancelled() {
+        if res.stdoutText.len() > 0 {
+            let _ = writer.sendBlocking(DaemonFrame.fromText(streamId, frameStdout, 0u8, res.stdoutText.view()))
+        }
+        if res.stderrText.len() > 0 {
+            let _ = writer.sendBlocking(DaemonFrame.fromText(streamId, frameStderr, 0u8, res.stderrText.view()))
+        }
+        sendFinalRespFrame(writer, streamId, res.exitCode, res.revision, res.reason.view(), false)
+    }
+
+    let _ = move writePermitOpt
+    let _ = move admitPermit
+    hub.touchActivity()
+    removeActiveStream(streamsTable, streamId)
+    let _ = hub.activeStreams.fetchSub(1)
+}
+
+// ============================================================================
+// Unified Stateful LSP Session Stream inside `zeno-daemon`
+// ============================================================================
+
+struct LspStreamItem {
+    body: String
+    cancelled: Bool
+}
+
+fun runLspStreamWorkerBlocking(
+    hub: Shared<DaemonHub>,
+    streamId: U32,
+    workspace: String,
+    inbox: Channel<LspStreamItem>,
+    writer: ConnWriter,
+    streamCancel: CancellationToken,
+) -> I32 {
+    let actor = hub.workspaces.getOrCreate(workspace.view())
+    actor.addLspSession(1)
+    let _ = hub.activeLspSessions.fetchAdd(1)
+
+    let snap = actor.currentSnapshot()
+    let reqSched = hub.scheduler.requestBuildScheduler(
+        hub.baseOptions.jobs,
+        if hub.scheduler.hostCores >= 4 { hub.scheduler.hostCores / 2 } else { 2 },
+        streamCancel.clone(),
+    )
+    let sink = DaemonOutputSink.new(streamId, writer.share())
+    var lspOpts = cloneCliOptions(hub.baseOptions)
+    lspOpts.inDaemon = true
+    lspOpts.residentQueryPool = Some(hub.governor.queryPool())
+    lspOpts.daemonCtx = Some(DaemonExecCtx {
+        scheduler: move reqSched,
+        outputSink: Some(sink.share()),
+        queryPool: hub.governor.queryPool(),
+        workerPools: Some(hub.workerPools.share()),
+        cancel: streamCancel.clone(),
+    })
+
+    var state = createLspEngineState(
+        workspace.view(),
+        lspOpts,
+        snap.fileSummaries.cloneCache(),
+        snap.moduleSummaries.cloneCache(),
+        snap.revision,
+        Some(move sink),
+    )
+
+    var exitCode: I32 = 0
+    loop {
+        if streamCancel.isCancelled() {
+            break
+        }
+        match inbox.recv() {
+            Ok(item) => {
+                hub.touchActivity()
+                // Sync with native FileWatcher / CLI commits on this workspace!
+                let liveSnap = actor.currentSnapshot()
+                if liveSnap.revision > state.knownWorkspaceRevision {
+                    for di in 0..liveSnap.dirtyPaths.len() {
+                        invalidateSnapshotsForPath(mut state, liveSnap.dirtyPaths.at(di).view())
+                    }
+                    state.knownWorkspaceRevision = liveSnap.revision
+                    state.overlayRevision += 1
+                }
+                let (shouldExit, code) = dispatchLspMessage(mut state, item.body.view(), item.cancelled)
+                if shouldExit {
+                    exitCode = code
+                    break
+                }
+            }
+            Err(_) => break
+        }
+    }
+
+    // Share learned summaries back into WorkspaceActor for CLI / other LSP clients!
+    if state.memo.summaries.len() > 0 || state.modMemo.summaries.len() > 0 {
+        let curSnap = actor.currentSnapshot()
+        let _ = actor.commitSummaryCaches(
+            state.knownWorkspaceRevision,
+            curSnap.commitSeq,
+            lspOpts.cacheDir.view(),
+            move state.memo,
+            move state.modMemo,
+        )
+    }
+    actor.addLspSession(-1)
+    let _ = hub.activeLspSessions.fetchSub(1)
+    sendFinalRespFrame(writer, streamId, exitCode, actor.currentRevision(), "", false)
+    return exitCode
+}
+
+async fun runDaemonLspStream(
+    move hub: Shared<DaemonHub>,
+    streamId: U32,
+    move workspace: String,
+    move inbox: Channel<LspStreamItem>,
+    move writer: ConnWriter,
+    move streamCancel: CancellationToken,
+    move streamsTable: Shared<Mutex<ActiveStreamTable>>,
+) {
+    let _ = hub.activeStreams.fetchAdd(1)
+    let hubCopy = hub.clone()
+    let wsOwned = move workspace
+    let inboxOwned = move inbox
+    let writerOwned = move writer
+    let cancelOwned = move streamCancel
+    let task = offload(|| [
+        move hubCopy, streamId, move wsOwned, move inboxOwned, move writerOwned, move cancelOwned
+    ] {
+        runLspStreamWorkerBlocking(hubCopy, streamId, wsOwned, inboxOwned, writerOwned, cancelOwned)
+    })
+    let _ = await task
+    removeActiveStream(streamsTable, streamId)
+    let _ = hub.activeStreams.fetchSub(1)
+}
+
+// ============================================================================
+// Per-Connection Multiplexed Reader & Lifecycle
+// ============================================================================
+
+struct ActiveStreamEntry {
+    streamId: U32
+    cancel: CancellationToken
+    lspInbox: Option<Channel<LspStreamItem>>
+}
+
+struct ActiveStreamTable {
+    entries: Vec<ActiveStreamEntry>
+}
+
+fun registerActiveStream(
+    table: Shared<Mutex<ActiveStreamTable>>,
+    streamId: U32,
+    move cancel: CancellationToken,
+    move lspInbox: Option<Channel<LspStreamItem>>,
+) {
+    var g = table.lock()
+    g.entries.push(ActiveStreamEntry {
+        streamId: streamId,
+        cancel: move cancel,
+        lspInbox: move lspInbox,
+    })
+    MutexGuard.unlock(move g)
+}
+
+fun cancelActiveStream(table: Shared<Mutex<ActiveStreamTable>>, streamId: U32) {
+    var g = table.lock()
+    for i in 0..g.entries.len() {
+        if g.entries.at(i).streamId == streamId {
+            g.entries.at(i).cancel.cancel()
+            match g.entries.at(i).lspInbox {
+                Some(ch) => ch.close()
+                None => {}
+            }
+            break
+        }
+    }
+    MutexGuard.unlock(move g)
+}
+
+fun removeActiveStream(table: Shared<Mutex<ActiveStreamTable>>, streamId: U32) {
+    var g = table.lock()
+    var idx: USize = 0
+    while idx < g.entries.len() {
+        if g.entries.at(idx).streamId == streamId {
+            let last = g.entries.len() - 1
+            if idx != last { g.entries.swap(idx, last) }
+            let _ = g.entries.pop()
+            break
+        }
+        idx += 1
+    }
+    MutexGuard.unlock(move g)
+}
+
+fun closeAllLspInboxes(table: Shared<Mutex<ActiveStreamTable>>) {
+    var g = table.lock()
+    for i in 0..g.entries.len() {
+        g.entries.at(i).cancel.cancel()
+        match g.entries.at(i).lspInbox {
+            Some(ch) => ch.close()
+            None => {}
+        }
+    }
+    g.entries.clear()
+    MutexGuard.unlock(move g)
+}
+
+fun routeLspMessageToStream(table: Shared<Mutex<ActiveStreamTable>>, streamId: U32, move body: String) {
+    var chOpt: Option<Channel<LspStreamItem>> = None
+    let g = table.lock()
+    for i in 0..g.entries.len() {
+        if g.entries.at(i).streamId == streamId {
+            match g.entries.at(i).lspInbox {
+                Some(ch) => { chOpt = Some(ch.share()) }
+                None => {}
+            }
+            break
+        }
+    }
+    MutexGuard.unlock(move g)
+    match move chOpt {
+        Some(ch) => {
+            let _ = ch.send(LspStreamItem { body: move body, cancelled: false })
+        }
+        None => {}
+    }
+}
+
+struct TrackedTask {
+    done: Shared<AtomicBool>
+    task: Option<Task<Unit>>
+}
+
+fun pruneFinishedTasks(mut tasks: Vec<TrackedTask>) {
+    var i: USize = 0
+    while i < tasks.len() {
+        if tasks.at(i).done.load() {
+            let last = tasks.len() - 1
+            if i != last {
+                tasks.swap(i, last)
+            }
+            let _ = tasks.pop()
+        } else {
+            i += 1
+        }
+    }
+}
+
+async fun runTrackedStreamRequest(
+    move hub: Shared<DaemonHub>,
+    streamId: U32,
+    move reqJson: String,
+    move writer: ConnWriter,
+    move streamCancel: CancellationToken,
+    move streamsTable: Shared<Mutex<ActiveStreamTable>>,
+    move doneFlag: Shared<AtomicBool>,
+) {
+    await runConcurrentStreamRequest(
+        move hub, streamId, move reqJson, move writer, move streamCancel, move streamsTable,
+    )
+    doneFlag.store(true)
+}
+
+async fun runTrackedLspStream(
+    move hub: Shared<DaemonHub>,
+    streamId: U32,
+    move workspace: String,
+    move inbox: Channel<LspStreamItem>,
+    move writer: ConnWriter,
+    move streamCancel: CancellationToken,
+    move streamsTable: Shared<Mutex<ActiveStreamTable>>,
+    move doneFlag: Shared<AtomicBool>,
+) {
+    await runDaemonLspStream(
+        move hub, streamId, move workspace, move inbox, move writer, move streamCancel, move streamsTable,
+    )
+    doneFlag.store(true)
+}
+
+async fun runTrackedClientConnection(
+    move hub: Shared<DaemonHub>,
+    move stream: DaemonStream,
+    move doneFlag: Shared<AtomicBool>,
+) {
+    await handleClientConnection(move hub, move stream)
+    doneFlag.store(true)
+}
+
+async fun handleClientConnection(move hub: Shared<DaemonHub>, move stream: DaemonStream) {
+    let _ = hub.activeConnections.fetchAdd(1)
+    let (rawRead, rawWrite) = (move stream).intoSplit()
+    var readHalf = move rawRead
+    var writeHalf = move rawWrite
+    let (writer, rx) = ConnWriter.new()
+    let writerTask = spawn(runConnWriterLoop(move writeHalf, move rx))
+    let connCancel = hub.shutdown.child()
+    let streamsTable = Shared.new(Mutex.new(ActiveStreamTable {
+        entries: Vec::<ActiveStreamEntry>.withCapacity(8),
+    }))
+    var streamTasks = Vec::<TrackedTask>.withCapacity(8)
+
+    // Step 1: HELLO handshake + constant-time auth token validation when TCP auth is configured.
+    var handshakeOk = false
+    match await select2(readHalf.readFrameAsync(), connCancel.cancelled()) {
+        .Left(Ok(frame)) => {
+            if frame.frameType == frameHello {
+                match parseJson(frame.payloadText().view()) {
+                    Ok(v) => {
+                        let proto = jsonU64Field(v, "protocolVersion").unwrapOr(0u64)
+                        let tok = jsonTextField(v, "authToken").unwrapOr(String.empty())
+                        let tokenOk = hub.authToken.len() == 0 ||
+                            constantTimeTokenEq(hub.authToken.view(), tok.view())
+                        if proto == daemonProtocolVersion && tokenOk {
+                            handshakeOk = true
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if !handshakeOk {
+        let _ = writer.sendBlocking(DaemonFrame.fromText(
+            0u32,
+            frameHelloAck,
+            flagEndStream | flagError,
+            "{{\"ok\":false,\"error\":\"protocol version or auth token mismatch\"}}",
+        ))
+        writer.close()
+        let _ = await writerTask
+        let _ = hub.activeConnections.fetchSub(1)
+        return
+    }
+
+    var ackW = JsonTextWriter.compact(128)
+    ackW.beginObject()
+    ackW.putBool("ok", true)
+    ackW.putU64("daemonPid", processId())
+    ackW.putU64("protocolVersion", daemonProtocolVersion)
+    ackW.endObject()
+    let _ = writer.sendBlocking(DaemonFrame.fromText(0u32, frameHelloAck, 0u8, ackW.finish().view()))
+
+    // Step 2: Multiplexed frame dispatch loop (connection EOF immediately cascades `connCancel`).
+    loop {
+        match await select2(readHalf.readFrameAsync(), connCancel.cancelled()) {
+            .Left(Ok(frame)) => {
+                let sid = frame.streamId
+                let ft = frame.frameType
+                if ft == framePing {
+                    let _ = writer.sendBlocking(DaemonFrame.fromBytes(
+                        sid, framePong, 0u8, frame.payload.view(),
+                    ))
+                } else if ft == frameCancel {
+                    cancelActiveStream(streamsTable.clone(), sid)
+                } else if ft == frameControl {
+                    handleControlFrameDirect(hub.clone(), sid, frame.payloadText().view(), writer.share())
+                } else if ft == frameLspMsg {
+                    routeLspMessageToStream(streamsTable.clone(), sid, frame.payloadText())
+                } else if ft == frameReq {
+                    let text = frame.payloadText()
+                    var isLsp = false
+                    var lspWs = String.from(".")
+                    match parseJson(text.view()) {
+                        Ok(v) => {
+                            let m = jsonTextField(v, "method").unwrapOr(String.empty())
+                            if m.view() == "lsp" {
+                                isLsp = true
+                                lspWs = jsonTextField(v, "workspace").unwrapOr(String.from("."))
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let streamCancel = connCancel.child()
+                    pruneFinishedTasks(mut streamTasks)
+                    if isLsp {
+                        let lspChan = Channel::<LspStreamItem>.withCapacity(128)
+                        registerActiveStream(
+                            streamsTable.clone(),
+                            sid,
+                            streamCancel.clone(),
+                            Some(lspChan.share()),
+                        )
+                        let doneFlag = Shared.new(AtomicBool.new(false))
+                        let t = spawn(runTrackedLspStream(
+                            hub.clone(),
+                            sid,
+                            move lspWs,
+                            move lspChan,
+                            writer.share(),
+                            move streamCancel,
+                            streamsTable.clone(),
+                            doneFlag.clone(),
+                        ))
+                        streamTasks.push(TrackedTask { done: move doneFlag, task: Some(move t) })
+                    } else {
+                        registerActiveStream(streamsTable.clone(), sid, streamCancel.clone(), None)
+                        let doneFlag = Shared.new(AtomicBool.new(false))
+                        let t = spawn(runTrackedStreamRequest(
+                            hub.clone(),
+                            sid,
+                            move text,
+                            writer.share(),
+                            move streamCancel,
+                            streamsTable.clone(),
+                            doneFlag.clone(),
+                        ))
+                        streamTasks.push(TrackedTask { done: move doneFlag, task: Some(move t) })
+                    }
+                }
+            }
+            _ => {
+                // Connection EOF, error, or daemon shutdown -> cascade cancel ALL active streams!
+                break
+            }
+        }
+    }
+
+    connCancel.cancel()
+    closeAllLspInboxes(streamsTable)
+    for slot in (move streamTasks).intoIter() {
+        match move slot.task {
+            Some(rawT) => {
+                var t = move rawT
+                let _ = await t
+            }
+            None => {}
+        }
+    }
+    writer.close()
+    let _ = await writerTask
+    let _ = hub.activeConnections.fetchSub(1)
+}
+
+// ============================================================================
+// Background Governance Tasks (ShutdownSignal + 2s Real-RSS & Idle Loop)
+// ============================================================================
+
+async fun runShutdownSignalTask(move shutdown: CancellationToken) {
+    match ShutdownSignal.subscribe() {
+        Ok(sig) => {
+            match await select2(sig.wait(), shutdown.cancelled()) {
+                .Left(_) => shutdown.cancel()
+                .Right(_) => {}
+            }
+            let _ = (move sig).unsubscribe()
+        }
+        Err(_) => {
+            let _ = await shutdown.cancelled()
+        }
+    }
+}
+
+async fun runGovernorAndIdleLoop(move hub: Shared<DaemonHub>) {
+    loop {
+        match await select2(sleepNanos(2000000000u64), hub.shutdown.cancelled()) {
+            .Right(_) => break
+            .Left(_) => {}
+        }
+        // Drain any remaining watcher events & enforce RSS waterlines.
+        let _ = hub.workspaces.pollWatchEventsOnce()
+        hub.governor.setWorkerRssBytes(hub.workerPools.totalRssBytes())
+        let wl = hub.governor.sampleAndEnforce()
+        let l1Bytes = hub.workspaces.enforceLifecycleAndWaterline(wl)
+        hub.governor.setL1EstimatedBytes(l1Bytes)
+        if wl == .Red || hub.governor.takeWorkerRecycleRequest() {
+            hub.workerPools.drainAndRecycleLlvm()
+        }
+        // Reap idle isolated workers (> 60s) to return 100% of libLLVM RSS to OS.
+        hub.workerPools.pruneIdle(60u64)
+
+        // Check daemon idle auto-shutdown (never exits while streams or LSP sessions are live).
+        let now = SystemTime.now().unixSecs()
+        let lastAct = hub.lastActivityUnixSecs.load()
+        let idleFor = if now >= lastAct { now - lastAct } else { 0u64 }
+        let busy = hub.activeStreams.load() > 0 || hub.activeLspSessions.load() > 0 ||
+            hub.scheduler.activeForegroundCount() > 0
+        if !busy && !pathIsDirectory(hub.endpointDir.view()) {
+            hub.shutdown.cancel()
+            break
+        }
+        if !busy && hub.idleSecs > 0u64 && idleFor >= hub.idleSecs {
+            hub.shutdown.cancel()
+            break
+        }
+    }
+}
+
+async fun runDaemonAcceptLoop(move hub: Shared<DaemonHub>, move listener: DaemonListener) {
+    let watchTask = spawn(runFileWatcherLoop(hub.workspaces.share(), hub.shutdown.clone()))
+    let sigTask = spawn(runShutdownSignalTask(hub.shutdown.clone()))
+    let govTask = spawn(runGovernorAndIdleLoop(hub.clone()))
+    var connTasks = Vec::<TrackedTask>.withCapacity(32)
+
+    loop {
+        if hub.shutdown.isCancelled() {
+            break
+        }
+        pruneFinishedTasks(mut connTasks)
+        match await select2(listener.acceptAsync(), hub.shutdown.cancelled()) {
+            .Left(Ok(stream)) => {
+                let doneFlag = Shared.new(AtomicBool.new(false))
+                let t = spawn(runTrackedClientConnection(hub.clone(), move stream, doneFlag.clone()))
+                connTasks.push(TrackedTask { done: move doneFlag, task: Some(move t) })
+            }
+            .Left(Err(_)) => {
+                if hub.shutdown.isCancelled() {
+                    break
+                }
+                let _ = await select2(sleepNanos(25000000u64), hub.shutdown.cancelled())
+            }
+            .Right(_) => break
+        }
+    }
+
+    hub.shutdown.cancel()
+    hub.workspaces.closeWatcher()
+    for slot in (move connTasks).intoIter() {
+        match move slot.task {
+            Some(rawT) => {
+                var t = move rawT
+                let _ = await t
+            }
+            None => {}
+        }
+    }
+    let _ = await watchTask
+    let _ = await sigTask
+    let _ = await govTask
+    hub.workerPools.shutdownAll()
+    (move listener).cleanup()
+}
+
+// ============================================================================
+// Public Server Entrypoints: `zeno daemon serve` & `zeno daemon stdio`
+// ============================================================================
+
+/// Runs the global single-instance pure-Zeno `zeno-daemon` server (zero `libLLVM`).
+pub fun runDaemonServer(options: CliOptions, compilerDigestOverride: Text) -> I32 {
+    let compDig = if compilerDigestOverride.len() > 0 {
+        String.from(compilerDigestOverride)
+    } else {
+        resolveCompilerDigestForDaemon(options)
+    }
+    let epDir = globalDaemonEndpointDir(compDig.view(), options.programPath.view())
+
+    // 0ms OS-kernel exclusive file-lock leader election!
+    var leader = match DaemonLeaderGuard.tryAcquire(epDir.view()) {
+        Ok(Some(g)) => move g
+        Ok(None) => return 0 // Another live daemon already holds leadership.
+        Err(_) => return 2
+    }
+
+    let sockPath = resolveUnixSocketPath(epDir.view())
+    let listener = match DaemonListener.bindAuto(sockPath.view()) {
+        Ok(l) => move l
+        Err(_) => {
+            (move leader).release()
+            return 2
+        }
+    }
+    let transport = String.from(listener.transportName())
+    let address = String.from(listener.address())
+    var authTokenPath = String.empty()
+    var authToken = String.empty()
+    if transport.view() == "tcp" {
+        match createAuthTokenFile(epDir.view()) {
+            Ok((tp, tok)) => {
+                authTokenPath = move tp
+                authToken = move tok
+            }
+            Err(_) => {
+                (move listener).cleanup()
+                (move leader).release()
+                return 2
+            }
+        }
+    }
+
+    let hub = match DaemonHub.new(options, compDig.view(), authToken.view()) {
+        Ok(h) => move h
+        Err(_) => {
+            (move listener).cleanup()
+            (move leader).release()
+            return 2
+        }
+    }
+
+    if leader.publishEndpoint(
+        transport.view(),
+        address.view(),
+        authTokenPath.view(),
+        compDig.view(),
+    ) is Err(_) {
+        hub.workerPools.shutdownAll()
+        (move listener).cleanup()
+        (move leader).release()
+        return 2
+    }
+
+    let exec = hub.scheduler.executor()
+    let _ = exec.run(runDaemonAcceptLoop(hub.clone(), move listener))
+    (move leader).release()
+    return 0
+}
 
 fun writeStdioDone(id: U64, status: I32, revision: U64, reason: Text) {
     var w = JsonTextWriter.compact(128)
@@ -666,60 +1507,25 @@ fun writeStdioDone(id: U64, status: I32, revision: U64, reason: Text) {
     println(w.finish().view())
 }
 
+/// Interactive NDJSON `stdio` transport running directly on the unified `DaemonHub`.
 pub fun runDaemonStdio(options: CliOptions) -> I32 {
-    return runUnifiedDaemonStdio(options, None)
-}
-
-pub fun runUnifiedDaemonStdio(
-    options: CliOptions,
-    bridge: Option<InprocBackendBridge>,
-) -> I32 {
     let wsRoot = projectRootForOptions(options)
     var base = cloneCliOptions(options)
-    base.inprocBridge = cloneInprocBridgeOpt(bridge)
-    let queryBudgetMb = if base.daemon.maxMemMb >= 256 { base.daemon.maxMemMb / 4 } else { 64 }
-    let residentQPool = ResidentQueryPool.new((queryBudgetMb as USize) * 1024 * 1024)
-    base.residentQueryPool = Some(residentQPool.share())
     if !base.hasInput {
         base.input = String.from(wsRoot.view())
         base.hasInput = true
     }
-    let compDig = resolveCompilerDigestForDaemon(base)
-    let epDir = globalDaemonEndpointDir(compDig.view(), base.programPath.view())
-    let initialSnap = collectWorkspaceWatchSnapshot(wsRoot.view())
-    let ctrl = Shared.new(DaemonControl {
-        workspaceRoot: String.from(wsRoot.view()),
-        endpointDir: move epDir,
-        compilerDigest: move compDig,
-        inprocLlvm: bridge.isSome(),
-        targetOs: targetOsFromTriple(""),
-        idleSecs: base.daemon.idleSecs,
-        memBudgetMb: base.daemon.maxMemMb,
-        useMailboxLock: false,
-        foregroundBusy: AtomicBool.new(false),
-        stopRequested: AtomicBool.new(false),
-        state: Mutex.new(DaemonWatchState {
-            activeWorkspace: String.from(wsRoot.view()),
-            revision: 1,
-            lastActivitySecs: SystemTime.now().unixSecs(),
-            watchedFiles: move initialSnap,
-            dirtyPaths: Vec::<String>.withCapacity(0),
-            prewarmedSummaries: Vec::<FileSummary>.withCapacity(0),
-            prewarmRuns: 0,
-            requestsServed: 0,
-            activeWorkspaces: 0,
-            residentFiles: 0,
-            residentMods: 0,
-        }),
-    })
-    let bgCtrl = ctrl.clone()
-    let watcher = Thread.spawn(|| [move bgCtrl] { watchDaemonBackground(bgCtrl) })
+    let hub = match DaemonHub.new(base, "", "") {
+        Ok(h) => move h
+        Err(_) => return 2
+    }
+    let defaultActor = hub.workspaces.getOrCreate(wsRoot.view())
+    let _ = defaultActor
 
-    var pool = newWorkspaceCachePool(base.daemon.maxMemMb)
     var reader = BufReader.new(stdin())
-    var status: I32 = 0
+    var exitCode: I32 = 0
     loop {
-        if ctrl.stopRequested.load() {
+        if hub.shutdown.isCancelled() {
             break
         }
         var line = String.empty()
@@ -727,8 +1533,8 @@ pub fun runUnifiedDaemonStdio(
             Ok(false) => break
             Ok(true) => {}
             Err(_) => {
-                writeStdioDone(0, 2, readRevision(ctrl.clone()), "invalid or oversized frame")
-                status = 2
+                writeStdioDone(0u64, 2, 0u64, "invalid or oversized frame")
+                exitCode = 2
                 break
             }
         }
@@ -736,248 +1542,86 @@ pub fun runUnifiedDaemonStdio(
         if trimmed.len() == 0 {
             continue
         }
-        match parseJson(trimmed) {
-            Ok(val) => {
-                let reqId = jsonU64Field(val, "id").unwrapOr(jsonU64Field(val, "version").unwrapOr(0))
-                let res = executeDaemonRequest(base, val, ctrl.clone(), mut pool, false, "")
-                if res.stdoutText.len() > 0 {
-                    print(res.stdoutText.view())
-                }
-                if res.stderrText.len() > 0 {
-                    eprint(res.stderrText.view())
-                }
-                writeStdioDone(reqId, res.exitCode, res.revision, res.reason.view())
-                if res.shutdown {
-                    break
-                }
-            }
+        let val = match parseJson(trimmed) {
+            Ok(v) => move v
             Err(_) => {
-                writeStdioDone(0, 2, readRevision(ctrl.clone()), "invalid JSON")
-            }
-        }
-    }
-    ctrl.stopRequested.store(true)
-    match move watcher {
-        Ok(handle) => {
-            let _ = handle.join()
-        }
-        Err(_) => {}
-    }
-    return status
-}
-
-
-pub fun runDaemonMailboxServer(options: CliOptions) -> I32 {
-    return runUnifiedDaemonServer(options, None, "")
-}
-
-pub fun runUnifiedDaemonServer(
-    options: CliOptions,
-    bridge: Option<InprocBackendBridge>,
-    compilerDigestOverride: Text,
-) -> I32 {
-    let wsRoot = if options.hasInput && options.input.len() > 0 {
-        projectRootForOptions(options)
-    } else {
-        String.empty()
-    }
-    var base = cloneCliOptions(options)
-    base.inprocBridge = cloneInprocBridgeOpt(bridge)
-    let queryBudgetMb = if base.daemon.maxMemMb >= 256 { base.daemon.maxMemMb / 4 } else { 64 }
-    let residentQPool = ResidentQueryPool.new((queryBudgetMb as USize) * 1024 * 1024)
-    base.residentQueryPool = Some(residentQPool.share())
-    let compDig = if compilerDigestOverride.len() > 0 {
-        String.from(compilerDigestOverride)
-    } else {
-        resolveCompilerDigestForDaemon(base)
-    }
-    let epDir = globalDaemonEndpointDir(compDig.view(), base.programPath.view())
-    let inboxDir = daemonInboxDir(epDir.view())
-    let outboxDir = daemonOutboxDir(epDir.view())
-    if createDirAll(inboxDir.view()) is Err(_) || createDirAll(outboxDir.view()) is Err(_) {
-        return 2
-    }
-    // Atomic leader election via `leader.d` directory creation so concurrent
-    // cold-start clients never leave two overlapping daemons on the same endpoint.
-    let leaderDir = daemonLeaderDir(epDir.view())
-    var acquiredLeader = createDir(leaderDir.view()).isOk()
-    if !acquiredLeader {
-        let existingLock = readDaemonLock(epDir.view())
-        if isLockAlive(existingLock, compDig.view()) {
-            return 0
-        }
-        var stale = false
-        match metadata(leaderDir.view()) {
-            Ok(info) => {
-                let now = SystemTime.now().unixSecs()
-                if now >= info.modifiedUnixSecs && (now - info.modifiedUnixSecs) > 3 {
-                    stale = true
-                }
-            }
-            Err(_) => {
-                stale = true
-            }
-        }
-        if stale {
-            let _ = removeDirAll(leaderDir.view())
-            acquiredLeader = createDir(leaderDir.view()).isOk()
-        }
-        if !acquiredLeader {
-            return 0
-        }
-    }
-    let initialSnap = if wsRoot.len() > 0 {
-        collectWorkspaceWatchSnapshot(wsRoot.view())
-    } else {
-        Vec::<WatchedFileMeta>.withCapacity(0)
-    }
-    let initialCount = initialSnap.len()
-    let ctrl = Shared.new(DaemonControl {
-        workspaceRoot: String.from(wsRoot.view()),
-        endpointDir: String.from(epDir.view()),
-        compilerDigest: String.from(compDig.view()),
-        inprocLlvm: bridge.isSome(),
-        targetOs: targetOsFromTriple(""),
-        idleSecs: base.daemon.idleSecs,
-        memBudgetMb: base.daemon.maxMemMb,
-        useMailboxLock: true,
-        foregroundBusy: AtomicBool.new(false),
-        stopRequested: AtomicBool.new(false),
-        state: Mutex.new(DaemonWatchState {
-            activeWorkspace: String.from(wsRoot.view()),
-            revision: 1,
-            lastActivitySecs: SystemTime.now().unixSecs(),
-            watchedFiles: move initialSnap,
-            dirtyPaths: Vec::<String>.withCapacity(0),
-            prewarmedSummaries: Vec::<FileSummary>.withCapacity(0),
-            prewarmRuns: 0,
-            requestsServed: 0,
-            activeWorkspaces: 0,
-            residentFiles: 0,
-            residentMods: 0,
-        }),
-    })
-    writeDaemonLock(
-        epDir.view(),
-        wsRoot.view(),
-        compDig.view(),
-        1,
-        0,
-        initialCount,
-        0,
-        0,
-        0,
-        base.daemon.maxMemMb,
-    )
-
-    let bgCtrl = ctrl.clone()
-    let watcher = Thread.spawn(|| [move bgCtrl] { watchDaemonBackground(bgCtrl) })
-    var pool = newWorkspaceCachePool(base.daemon.maxMemMb)
-    var lastReqInstant = Instant.now()
-    var lastShrinkSecs = SystemTime.now().unixSecs()
-
-    loop {
-        if ctrl.stopRequested.load() {
-            break
-        }
-        let nowSecs = SystemTime.now().unixSecs()
-        if nowSecs >= lastShrinkSecs + 10 || nowSecs < lastShrinkSecs {
-            lastShrinkSecs = nowSecs
-            enforcePoolBudget(mut pool, nowSecs)
-            if lastReqInstant.elapsed().asMillis() >= 60000 {
-                residentQPool.shrinkToBytes(0)
-            }
-        }
-        var reqFiles = Vec::<String>.withCapacity(4)
-        match readDir(inboxDir.view()) {
-            Ok(entries) => {
-                for ei in 0..entries.len() {
-                    let name = entries.at(ei).name.view()
-                    if name.endsWith(".req") {
-                        reqFiles.push(String.from(name))
-                    }
-                }
-            }
-            Err(_) => {
-                if !pathIsDirectory(inboxDir.view()) {
-                    break
-                }
-            }
-        }
-        if reqFiles.len() == 0 {
-            // Adaptive poll backoff: 1ms hot (<2s), 8ms warm (<15s), 30ms idle.
-            let idleMs = lastReqInstant.elapsed().asMillis()
-            let sleepMs: U64 = if idleMs < 2000 { 1 } else if idleMs < 15000 { 8 } else { 30 }
-            let _ = sleep(Duration.fromMillis(sleepMs))
-            continue
-        }
-        sortStrings(mut reqFiles)
-        for ri in 0..reqFiles.len() {
-            let fileName = reqFiles.at(ri).view()
-            let reqPath = pathJoin(inboxDir.view(), fileName)
-            let reqId = fileName.slice(0, fileName.len() - 4)
-            var busyName = String.from(reqId)
-            busyName.push(".busy.")
-            busyName.pushFormat(processId())
-            let busyPath = pathJoin(inboxDir.view(), busyName.view())
-            if rename(reqPath.view(), busyPath.view()) is Err(_) {
+                writeStdioDone(0u64, 2, 0u64, "invalid JSON")
                 continue
             }
-            let rawText = match readToString(busyPath.view()) {
-                Ok(t) => move t
-                Err(_) => {
-                    let _ = removeFile(busyPath.view())
-                    continue
-                }
-            }
-            let _ = removeFile(busyPath.view())
-            var errLogName = String.from(reqId)
-            errLogName.push(".err")
-            let errLogPath = pathJoin(outboxDir.view(), errLogName.view())
-            let _ = removeFile(errLogPath.view())
-            var res = DaemonExecResult {
-                exitCode: 2,
-                revision: readRevision(ctrl.clone()),
-                stdoutText: String.empty(),
-                stderrText: String.empty(),
-                reason: String.from("invalid JSON request"),
-                shutdown: false,
-            }
-            match parseJson(rawText.view()) {
-                Ok(val) => {
-                    res = executeDaemonRequest(base, val, ctrl.clone(), mut pool, true, errLogPath.view())
-                }
-                Err(_) => {}
-            }
-            lastReqInstant = Instant.now()
-            let respText = encodeMailboxResponse(
-                reqId,
-                res.exitCode,
-                res.revision,
-                res.stdoutText.view(),
-                res.stderrText.view(),
-                res.reason.view(),
-            )
-            var resName = String.from(reqId)
-            resName.push(".res")
-            let resPath = pathJoin(outboxDir.view(), resName.view())
-            let _ = writeAtomic(resPath.view(), respText.asBytes())
-            if res.shutdown {
-                ctrl.stopRequested.store(true)
-                break
-            }
+        }
+        let reqId = jsonU64Field(val, "id").unwrapOr(jsonU64Field(val, "version").unwrapOr(0u64))
+        let method = jsonTextField(val, "method").unwrapOr(String.empty())
+        let m = method.view()
+        if m == "status" {
+            let st = hub.buildStatusJson()
+            println(st.view())
+            writeStdioDone(reqId, 0, hub.workspaces.getOrCreate(wsRoot.view()).currentRevision(), "")
+            continue
+        }
+        if m == "shutdown" {
+            hub.shutdown.cancel()
+            println("{{\"status\":\"stopping\"}}")
+            writeStdioDone(reqId, 0, hub.workspaces.getOrCreate(wsRoot.view()).currentRevision(), "")
+            break
+        }
+        if m == "gc" {
+            let _ = hub.workspaces.enforceLifecycleAndWaterline(.Red)
+            hub.workerPools.drainAndRecycleLlvm()
+            let _ = hub.governor.forceGc()
+            println("{{\"status\":\"ok\"}}")
+            writeStdioDone(reqId, 0, hub.workspaces.getOrCreate(wsRoot.view()).currentRevision(), "")
+            continue
+        }
+        if m == "notify-change" {
+            let ws = jsonTextField(val, "workspace").unwrapOr(String.from(wsRoot.view()))
+            let paths = jsonStringArrayField(val, "paths")
+            let actor = hub.workspaces.getOrCreate(ws.view())
+            let newRev = actor.recordFileChange(move paths, false)
+            var rw = JsonTextWriter.compact(96)
+            rw.beginObject()
+            rw.putString("status", "ok")
+            rw.putU64("revision", newRev)
+            rw.endObject()
+            println(rw.finish().view())
+            writeStdioDone(reqId, 0, newRev, "")
+            continue
+        }
+        let (reqWs, _) = resolveWorkspaceRootFromRequest(m, val, hub.baseOptions)
+        let actor = hub.workspaces.getOrCreate(reqWs.view())
+        let reqCancel = hub.shutdown.child()
+        let reqSched = hub.scheduler.requestBuildScheduler(
+            hub.baseOptions.jobs,
+            hub.scheduler.hostCores,
+            reqCancel.clone(),
+        )
+        let execCtx = DaemonExecCtx {
+            scheduler: move reqSched,
+            outputSink: None,
+            queryPool: hub.governor.queryPool(),
+            workerPools: Some(hub.workerPools.share()),
+            cancel: move reqCancel,
+        }
+        let res = executeRequestBlocking(
+            String.from(m),
+            String.from(trimmed),
+            cloneCliOptions(hub.baseOptions),
+            move execCtx,
+            actor,
+            false,
+        )
+        if res.stdoutText.len() > 0 {
+            print(res.stdoutText.view())
+        }
+        if res.stderrText.len() > 0 {
+            eprint(res.stderrText.view())
+        }
+        writeStdioDone(reqId, res.exitCode, res.revision, res.reason.view())
+        if res.shutdown {
+            break
         }
     }
-
-    ctrl.stopRequested.store(true)
-    match move watcher {
-        Ok(handle) => {
-            let _ = handle.join()
-        }
-        Err(_) => {}
-    }
-    let _ = removeFile(daemonLockPath(epDir.view()).view())
-    let _ = removeDirAll(leaderDir.view())
-    return 0
+    hub.shutdown.cancel()
+    hub.workspaces.closeWatcher()
+    hub.workerPools.shutdownAll()
+    return exitCode
 }
-

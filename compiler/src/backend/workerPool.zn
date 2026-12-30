@@ -1,0 +1,2025 @@
+//! Supervised isolated native execution worker pools (`LlvmWorkerPool` & `JitWorkerPool`)
+//! communicating with `zeno-llvm-worker` over 10-byte multiplexed frames + `SharedMemory`
+//! zero-copy rings.
+//!
+//! Architecture invariants:
+//! - Pure Zeno (zero `trust`, zero `libLLVM` linkage inside `compiler/` and `zeno-daemon`).
+//! - Lazy start: 0 worker processes until the first codegen or JIT request arrives.
+//! - Crash isolation: a `SIGSEGV`/`SIGKILL` in `zeno-llvm-worker` triggers socket EOF,
+//!   aborts in-flight tickets cleanly, kills the worker process group, and retries once
+//!   on a fresh worker without affecting the master daemon, LSP sessions, or other workspaces.
+//! - Crash-safe SHM hygiene: daemon calls `SharedMemory.unlink()` immediately after worker
+//!   `HELLO_ACK`, guaranteeing zero `/dev/shm` leaks even on `SIGKILL`.
+//! - RSS drain-and-recycle & idle teardown: tracks real worker `rssBytes` and cleanly recycles
+//!   fragmented or >60s idle workers.
+//! - `JitWorkerPool` runs 1..4 strictly single-threaded `--jit-worker` processes so `fork()`
+//!   is 100% POSIX-safe while supporting parallel multi-workspace / multi-shard test execution.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use alloc.shared.Shared
+use core.mem.replace
+use std.env
+use std.fs.{FileKind, chmod, metadata, readBytes, removeFile, writeAtomic}
+use std.io.IoError
+use std.net.Shutdown
+use std.os.{SharedMemory, availableParallelism}
+use std.path.PathBuf
+use std.process.{Child, Command, processId}
+use std.sync.{
+    AsyncSemaphore, Atomic, AtomicBool, AtomicU32, AtomicUsize, Channel, Condvar, Mutex,
+    MutexGuard,
+}
+use std.thread.{Thread, ThreadHandle}
+use std.time.{Duration, Instant, SystemTime, sleep}
+use compiler.cache.store.syncLocalObjectToRemoteCache
+use compiler.daemon.frame.{
+    DaemonFrame, DaemonListener, DaemonReadHalf, DaemonStream, DaemonWriteHalf, decodeFrameHeader,
+    encodeFrame, flagEndStream, frameHeaderBytes, frameHello, frameHelloAck, frameReq, frameResp,
+    subMutBytes,
+}
+use compiler.daemon.protocol.{
+    createAuthTokenFile, daemonBaseDir, jsonBoolField, jsonI64Field, jsonTextField, jsonU64Field,
+}
+use compiler.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.stableId.Digest256
+use compiler.targetSpec.TargetSpec
+use compiler.toolchain.{installedBundledLlvmWorker, installedRoot}
+use compiler.zmirWire.{ZMirWireBatch, encodeZMirWireBatch}
+
+pub const defaultShmRingSlots: USize = 8
+pub const defaultShmRingSlotBytes: USize = 2 * 1024 * 1024
+pub const defaultWorkerIdleSecs: U64 = 60u64
+
+static WORKER_SOCK_SEQ: AtomicUsize = AtomicUsize.new(1)
+
+// ============================================================================
+// Worker Binary Discovery & Routing Policy
+// ============================================================================
+
+pub fun resolveLlvmWorkerPath(programPath: Text) -> String {
+    match env.var("ZENO_LLVM_WORKER_BIN") {
+        Some(path) => {
+            if path.len() > 0 {
+                match metadata(path.view()) {
+                    Ok(info) => {
+                        if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                            return move path
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        None => {}
+    }
+    let sdk = installedRoot(programPath)
+    if sdk.len() > 0 {
+        let bundled = installedBundledLlvmWorker(sdk.view())
+        if bundled.len() > 0 {
+            return move bundled
+        }
+    }
+    if programPath.len() > 0 {
+        let pb = PathBuf.from(programPath)
+        match pb.parent() {
+            Some(parent) => {
+                let dir = parent.asText()
+                if dir.len() > 0 {
+                    let sibling = pathJoin(dir, "zeno-llvm-worker")
+                    match metadata(sibling.view()) {
+                        Ok(info) => {
+                            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                                return move sibling
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let libexecCand = PathBuf.from(dir).join("../libexec/zeno-llvm-worker").normalize()
+                    match metadata(libexecCand.asText()) {
+                        Ok(info) => {
+                            if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                                return String.from(libexecCand.asText())
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    return String.empty()
+}
+
+pub fun shouldUseLlvmWorker(
+    triple: Text,
+    compile: CompileConfig,
+    workerPath: Text,
+) -> Bool {
+    if TargetSpec.parse(triple).isWindows() {
+        return false
+    }
+    if workerPath.len() == 0 {
+        return false
+    }
+    match env.var("ZENO_DEBUG_BACKEND") {
+        Some(v) => { if v.view() == "clang" { return false } }
+        None => {}
+    }
+    match env.var("ZENO_PGO_GENERATE") {
+        Some(v) => { if v.len() > 0 { return false } }
+        None => {}
+    }
+    match env.var("ZENO_PGO_USE") {
+        Some(v) => { if v.len() > 0 { return false } }
+        None => {}
+    }
+    if usesThinLto(compile, triple) {
+        var allowRelease = false
+        match env.var("ZENO_INPROC_RELEASE") {
+            Some(v) => { if v.view() == "1" { allowRelease = true } }
+            None => {}
+        }
+        match env.var("ZENO_NO_CLANG") {
+            Some(v) => { if v.view() == "1" { allowRelease = true } }
+            None => {}
+        }
+        if !allowRelease {
+            return false
+        }
+    }
+    return true
+}
+
+pub fun shouldUseJitWorker(
+    isRelease: Bool,
+    triple: Text,
+    workerPath: Text,
+) -> Bool {
+    if isRelease || TargetSpec.parse(triple).isWindows() {
+        return false
+    }
+    if workerPath.len() == 0 {
+        return false
+    }
+    match env.var("ZENO_DEBUG_TEST_BIN") {
+        Some(v) => { if v.view() == "1" { return false } }
+        None => {}
+    }
+    return true
+}
+
+pub fun workerOptLevelName(opt: OptimizationLevel) -> Text {
+    match opt {
+        .O0 => return "O0"
+        .O1 => return "O1"
+        .O2 => return "O2"
+        .O3 => return "O3"
+        .Os => return "Os"
+        .Oz => return "Oz"
+    }
+    return "O0"
+}
+
+// ============================================================================
+// Job / Result Data Types
+// ============================================================================
+
+pub struct MemIrJob {
+    pub unitId: U64
+    pub irBytes: Shared<Buffer>
+    pub ssaBatch: Option<ZMirWireBatch>
+    pub outPath: String
+    pub cacheDir: String
+    pub objectKey: String
+    pub triple: String
+    pub optLevel: String
+    pub thinLto: Bool
+    pub pic: Bool
+    pub emitBitcode: Bool
+}
+
+pub struct MemIrResult {
+    pub unitId: U64
+    pub ok: Bool
+    pub bytesWritten: USize
+    pub cacheWritten: USize
+    pub compileNanos: U64
+    pub error: String
+}
+
+pub struct WorkerIrJob {
+    pub unitId: USize
+    pub irPath: String
+    pub outPath: String
+    pub cacheDir: String
+    pub objectKey: String
+    pub emitBitcode: Bool
+    pub removeIr: Bool
+}
+
+pub struct WorkerUnitTiming {
+    pub unitId: USize
+    pub ok: Bool
+    pub compileMicros: U64
+    pub cacheWritten: USize
+    pub error: String
+}
+
+pub struct WorkerBatchOutcome {
+    pub ok: Bool
+    pub wallNs: U64
+    pub cacheWritten: USize
+    pub error: String
+    pub units: Vec<WorkerUnitTiming>
+}
+
+pub struct WorkerJitOutcome {
+    pub ok: Bool
+    pub exitCode: I32
+    pub hasSignal: Bool
+    pub signal: I32
+    pub totalNs: U64
+    pub stdoutText: String
+    pub stderrText: String
+    pub error: String
+}
+
+// ============================================================================
+// Isolated Multi-Threaded `zeno-llvm-worker` Connection (SHM Ring + Multiplexed Frames)
+// ============================================================================
+
+struct PendingWorkerSlot {
+    streamId: U32
+    done: Bool
+    crashed: Bool
+    respJson: String
+}
+
+struct PendingWorkerTable {
+    entries: Vec<PendingWorkerSlot>
+    closed: Bool
+}
+
+struct ChildSlot {
+    child: Option<Child>
+}
+
+struct ReaderSlot {
+    handle: Option<ThreadHandle<USize>>
+}
+
+struct LlvmWorkerInstance {
+    id: U64
+    childPid: U64
+    child: Mutex<ChildSlot>
+    writer: Mutex<DaemonWriteHalf>
+    ringShm: Mutex<SharedMemory>
+    ringSlots: USize
+    ringSlotBytes: USize
+    freeSlots: Channel<USize>
+    pending: Shared<Mutex<PendingWorkerTable>>
+    pendingCv: Shared<Condvar>
+    nextStreamId: AtomicU32
+    inFlight: AtomicUsize
+    draining: AtomicBool
+    dead: Shared<AtomicBool>
+    lastRssBytes: Shared<Atomic<U64>>
+    lastUsedUnixSecs: Atomic<U64>
+    readerThread: Mutex<ReaderSlot>
+    sockPath: String
+    authTokenPath: String
+}
+
+fun makeWorkerSocketPath(seq: USize) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_LLVM_WORKER_SOCK_V1")
+    d.updateU64(processId())
+    d.updateU64(seq as U64)
+    let hex = d.finishHex()
+    var out = String.from("/tmp/znlw-")
+    out.push(hex.view().slice(0, 14))
+    out.push(".sock")
+    return move out
+}
+
+struct ReadHalfBox {
+    rh: Option<DaemonReadHalf>
+}
+
+fun runLlvmWorkerReaderLoop(
+    rhBox: Shared<Mutex<ReadHalfBox>>,
+    pending: Shared<Mutex<PendingWorkerTable>>,
+    pendingCv: Shared<Condvar>,
+    deadFlag: Shared<AtomicBool>,
+    rssAtom: Shared<Atomic<U64>>,
+) -> USize {
+    var rg = rhBox.lock()
+    let rhOpt = replace(mut rg.rh, None)
+    MutexGuard.unlock(move rg)
+    var readHalf = match move rhOpt {
+        Some(r) => move r
+        None => return 0
+    }
+    loop {
+        match readHalf.readFrameBlocking() {
+            Ok(frame) => {
+                if frame.frameType == frameResp {
+                    let text = frame.payloadText()
+                    match parseJson(text.view()) {
+                        Ok(val) => {
+                            let rss = jsonU64Field(val, "workerRssBytes").unwrapOr(0u64)
+                            if rss > 0u64 {
+                                rssAtom.store(rss)
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    let sid = frame.streamId
+                    var g = pending.lock()
+                    for i in 0..g.entries.len() {
+                        if g.entries.at(i).streamId == sid {
+                            let _ = g.entries.replaceAt(i, PendingWorkerSlot {
+                                streamId: sid,
+                                done: true,
+                                crashed: false,
+                                respJson: move text,
+                            })
+                            break
+                        }
+                    }
+                    let _ = pendingCv.notifyAll()
+                    MutexGuard.unlock(move g)
+                }
+            }
+            Err(_) => {
+                deadFlag.store(true)
+                var g = pending.lock()
+                g.closed = true
+                for i in 0..g.entries.len() {
+                    if !g.entries.at(i).done {
+                        let esid = g.entries.at(i).streamId
+                        let _ = g.entries.replaceAt(i, PendingWorkerSlot {
+                            streamId: esid,
+                            done: true,
+                            crashed: true,
+                            respJson: String.empty(),
+                        })
+                    }
+                }
+                let _ = pendingCv.notifyAll()
+                MutexGuard.unlock(move g)
+                break
+            }
+        }
+    }
+    return 0
+}
+
+fun spawnLlvmWorkerInstance(
+    workerPath: Text,
+    instanceId: U64,
+    threads: USize,
+) -> Result<Shared<LlvmWorkerInstance>, String> {
+    let seq = WORKER_SOCK_SEQ.fetchAdd(1)
+    let sockPath = makeWorkerSocketPath(seq)
+    let listener = match DaemonListener.bindAuto(sockPath.view()) {
+        Ok(l) => move l
+        Err(_) => return Err(String.from("failed to bind internal llvm-worker listener"))
+    }
+    let transport = String.from(listener.transportName())
+    let address = String.from(listener.address())
+    let actualSockPath = if transport.view() == "unix" {
+        String.from(address.view())
+    } else {
+        String.empty()
+    }
+
+    var authToken = String.empty()
+    var authTokenPath = String.empty()
+    if transport.view() == "tcp" {
+        let baseDir = daemonBaseDir()
+        match createAuthTokenFile(baseDir.view()) {
+            Ok((tp, tok)) => {
+                authTokenPath = move tp
+                authToken = move tok
+            }
+            Err(_) => {
+                (move listener).cleanup()
+                return Err(String.from("failed to create llvm-worker auth token"))
+            }
+        }
+    }
+
+    let ringSlots = defaultShmRingSlots
+    let ringSlotBytes = defaultShmRingSlotBytes
+    let totalShmBytes = ringSlots * ringSlotBytes
+    var ringShm = match SharedMemory.createUnique("znlw", totalShmBytes) {
+        Ok(s) => move s
+        Err(_) => {
+            if authTokenPath.len() > 0 { let _ = removeFile(authTokenPath.view()) }
+            (move listener).cleanup()
+            return Err(String.from("failed to create llvm-worker SharedMemory ring"))
+        }
+    }
+    let shmName = String.from(ringShm.name())
+
+    var cmd = Command.new(workerPath)
+    cmd.arg("--llvm-worker")
+    cmd.arg("--connect-transport")
+    cmd.arg(transport.view())
+    cmd.arg("--connect-addr")
+    cmd.arg(address.view())
+    if authTokenPath.len() > 0 {
+        cmd.arg("--auth-token")
+        cmd.arg(authTokenPath.view())
+    }
+    var thArg = String.withCapacity(16)
+    let effThreads: USize = if threads == 0 { 1 as USize } else { threads }
+    thArg.pushFormat(effThreads)
+    cmd.arg("--threads")
+    cmd.arg(thArg.view())
+    cmd.newProcessGroup()
+
+    var child = match cmd.spawnDetached() {
+        Ok(c) => move c
+        Err(_) => {
+            let _ = ringShm.unlink()
+            if authTokenPath.len() > 0 { let _ = removeFile(authTokenPath.view()) }
+            (move listener).cleanup()
+            return Err(String.from("failed to spawn zeno-llvm-worker"))
+        }
+    }
+    let childPid = child.id()
+
+    // Accept worker connection (bounded wait via acceptBlocking; listener closed right after).
+    var stream = match listener.acceptBlocking() {
+        Ok(s) => move s
+        Err(_) => {
+            let _ = child.killGroup()
+            let _ = child.wait()
+            let _ = ringShm.unlink()
+            if authTokenPath.len() > 0 { let _ = removeFile(authTokenPath.view()) }
+            (move listener).cleanup()
+            return Err(String.from("zeno-llvm-worker did not connect"))
+        }
+    }
+    (move listener).cleanup()
+
+    // Send HELLO with SHM ring coordinates + auth token.
+    var hw = JsonTextWriter.compact(256)
+    hw.beginObject()
+    hw.putString("authToken", authToken.view())
+    hw.putString("shmName", shmName.view())
+    hw.putU64("ringSlots", ringSlots as U64)
+    hw.putU64("ringSlotBytes", ringSlotBytes as U64)
+    hw.putU64("parentPid", processId())
+    hw.endObject()
+    if stream.writeFrameBlocking(DaemonFrame.fromText(0u32, frameHello, 0u8, hw.finish().view())) is Err(_) {
+        let _ = (move stream).close()
+        let _ = child.killGroup()
+        let _ = child.wait()
+        let _ = ringShm.unlink()
+        if authTokenPath.len() > 0 { let _ = removeFile(authTokenPath.view()) }
+        return Err(String.from("failed to send HELLO to zeno-llvm-worker"))
+    }
+    let ackFrame = match stream.readFrameBlocking() {
+        Ok(f) => move f
+        Err(_) => {
+            let _ = (move stream).close()
+            let _ = child.killGroup()
+            let _ = child.wait()
+            let _ = ringShm.unlink()
+            if authTokenPath.len() > 0 { let _ = removeFile(authTokenPath.view()) }
+            return Err(String.from("zeno-llvm-worker closed before HELLO_ACK"))
+        }
+    }
+    // Crash-safe SHM hygiene: unlink immediately after worker has mapped it!
+    let _ = ringShm.unlink()
+    if authTokenPath.len() > 0 {
+        let _ = removeFile(authTokenPath.view())
+    }
+
+    var initialRss: U64 = 0u64
+    var ackOk = false
+    if ackFrame.frameType == frameHelloAck {
+        match parseJson(ackFrame.payloadText().view()) {
+            Ok(v) => {
+                ackOk = jsonBoolField(v, "ok").unwrapOr(false)
+                initialRss = jsonU64Field(v, "workerRssBytes").unwrapOr(0u64)
+            }
+            Err(_) => {}
+        }
+    }
+    if !ackOk {
+        let _ = (move stream).close()
+        let _ = child.killGroup()
+        let _ = child.wait()
+        return Err(String.from("zeno-llvm-worker rejected HELLO handshake"))
+    }
+
+    let (rawRead, writeHalf) = (move stream).intoSplit()
+    let rhBox = Shared.new(Mutex.new(ReadHalfBox { rh: Some(move rawRead) }))
+    let freeSlots = Channel::<USize>.withCapacity(ringSlots)
+    for si in 0..ringSlots {
+        let _ = freeSlots.send(si)
+    }
+    let pending = Shared.new(Mutex.new(PendingWorkerTable {
+        entries: Vec::<PendingWorkerSlot>.withCapacity(16),
+        closed: false,
+    }))
+    let pendingCv = match Condvar.new() {
+        Ok(cv) => Shared.new(move cv)
+        Err(_) => {
+            let _ = child.killGroup()
+            let _ = child.wait()
+            return Err(String.from("failed to create llvm-worker Condvar"))
+        }
+    }
+    let deadAtom = Shared.new(AtomicBool.new(false))
+    let rssAtom = Shared.new(Atomic::<U64>.new(initialRss))
+
+    let readerPending = pending.clone()
+    let readerCv = pendingCv.clone()
+    let readerDead = deadAtom.clone()
+    let readerRss = rssAtom.clone()
+    let readerHandleOpt: Option<ThreadHandle<USize>> = match Thread.spawn(|| [
+        move rhBox, move readerPending, move readerCv, move readerDead, move readerRss
+    ] {
+        runLlvmWorkerReaderLoop(rhBox, readerPending, readerCv, readerDead, readerRss)
+    }) {
+        Ok(h) => Some(move h)
+        Err(_) => None
+    }
+
+    let inst = Shared.new(LlvmWorkerInstance {
+        id: instanceId,
+        childPid: childPid,
+        child: Mutex.new(ChildSlot { child: Some(move child) }),
+        writer: Mutex.new(move writeHalf),
+        ringShm: Mutex.new(move ringShm),
+        ringSlots: ringSlots,
+        ringSlotBytes: ringSlotBytes,
+        freeSlots: move freeSlots,
+        pending: move pending,
+        pendingCv: move pendingCv,
+        nextStreamId: AtomicU32.new(1u32),
+        inFlight: AtomicUsize.new(0),
+        draining: AtomicBool.new(false),
+        dead: move deadAtom,
+        lastRssBytes: move rssAtom,
+        lastUsedUnixSecs: Atomic::<U64>.new(SystemTime.now().unixSecs()),
+        readerThread: Mutex.new(ReaderSlot { handle: move readerHandleOpt }),
+        sockPath: move actualSockPath,
+        authTokenPath: String.empty(),
+    })
+    return Ok(move inst)
+}
+
+fun isWorkerDead(inst: Shared<LlvmWorkerInstance>) -> Bool {
+    if inst.dead.load() {
+        return true
+    }
+    let g = inst.pending.lock()
+    let closed = g.closed
+    MutexGuard.unlock(move g)
+    if closed {
+        inst.dead.store(true)
+        return true
+    }
+    return false
+}
+
+fun shutdownWorkerInstance(inst: Shared<LlvmWorkerInstance>, forceKill: Bool) {
+    inst.draining.store(true)
+    if !forceKill && !isWorkerDead(inst.clone()) {
+        var w = JsonTextWriter.compact(64)
+        w.beginObject()
+        w.putString("method", "shutdown")
+        w.endObject()
+        var wg = inst.writer.lock()
+        let _ = wg.writeFrameBlocking(DaemonFrame.fromText(0u32, frameReq, flagEndStream, w.finish().view()))
+        let _ = wg.shutdown(.Both)
+        MutexGuard.unlock(move wg)
+    } else {
+        var wg = inst.writer.lock()
+        let _ = wg.shutdown(.Both)
+        MutexGuard.unlock(move wg)
+    }
+    var cg = inst.child.lock()
+    match replace(mut cg.child, None) {
+        Some(childVal) => {
+            var c = move childVal
+            if forceKill {
+                let _ = c.killGroup()
+            } else {
+                let _ = c.terminateGroup()
+            }
+            let _ = c.wait()
+        }
+        None => {}
+    }
+    MutexGuard.unlock(move cg)
+    var tg = inst.readerThread.lock()
+    match replace(mut tg.handle, None) {
+        Some(h) => { let _ = h.join() }
+        None => {}
+    }
+    MutexGuard.unlock(move tg)
+    inst.dead.store(true)
+    if inst.sockPath.len() > 0 {
+        let _ = removeFile(inst.sockPath.view())
+    }
+}
+
+fun copyIntoShmRange(mut shm: SharedMemory, offset: USize, src: Bytes) {
+    if src.len() == 0 {
+        return
+    }
+    var dst = subMutBytes(shm.asMutBytes(), offset, src.len())
+    dst.copyFromSlice(src)
+}
+
+/// Compiles a single in-memory IR or ZMirWire CGU on `inst` via zero-copy `SharedMemory`.
+/// Returns `(MemIrResult, workerCrashed)`.
+fun executeOnWorkerInstance(
+    inst: Shared<LlvmWorkerInstance>,
+    job: MemIrJob,
+) -> (MemIrResult, Bool) {
+    if isWorkerDead(inst.clone()) {
+        return (MemIrResult {
+            unitId: job.unitId,
+            ok: false,
+            bytesWritten: 0,
+            cacheWritten: 0,
+            compileNanos: 0,
+            error: String.from("zeno-llvm-worker exited unexpectedly"),
+        }, true)
+    }
+
+    // Decide whether to send ZMW1 binary wire (for Debug O0 when SSA batch is eligible) or text IR.
+    var payloadKind: Text = "ir"
+    var zmirWireBuf = Buffer.empty()
+    var useZmir = false
+    match job.ssaBatch {
+        Some(batch) => {
+            if !job.emitBitcode && !job.thinLto && job.optLevel.view() == "O0" {
+                zmirWireBuf = encodeZMirWireBatch(batch)
+                if zmirWireBuf.len() > 0 {
+                    payloadKind = "zmir"
+                    useZmir = true
+                }
+            }
+        }
+        None => {}
+    }
+    let payloadSlice: Bytes = if useZmir { zmirWireBuf.view() } else { job.irBytes.view() }
+    let payloadLen = payloadSlice.len()
+
+    let _ = inst.inFlight.fetchAdd(1)
+    inst.lastUsedUnixSecs.store(SystemTime.now().unixSecs())
+
+    // Acquire either a shared ring slot OR an ephemeral named SHM segment for oversized payloads.
+    var leasedRingSlot: Option<USize> = None
+    var bigShmOpt: Option<SharedMemory> = None
+    var bigShmName = String.empty()
+
+    if payloadLen <= inst.ringSlotBytes {
+        match inst.freeSlots.recv() {
+            Ok(slotIdx) => {
+                leasedRingSlot = Some(slotIdx)
+                let baseOff = slotIdx * inst.ringSlotBytes
+                var shmGuard = inst.ringShm.lock()
+                if payloadLen > 0 {
+                    copyIntoShmRange(mut shmGuard.value, baseOff, payloadSlice)
+                }
+                MutexGuard.unlock(move shmGuard)
+            }
+            Err(_) => {
+                let _ = inst.inFlight.fetchSub(1)
+                return (MemIrResult {
+                    unitId: job.unitId,
+                    ok: false,
+                    bytesWritten: 0,
+                    cacheWritten: 0,
+                    compileNanos: 0,
+                    error: String.from("llvm-worker SHM slot channel closed"),
+                }, true)
+            }
+        }
+    } else {
+        match SharedMemory.createUnique("znbg", payloadLen) {
+            Ok(rawBig) => {
+                var big = move rawBig
+                copyIntoShmRange(mut big, 0, payloadSlice)
+                bigShmName = String.from(big.name())
+                bigShmOpt = Some(move big)
+            }
+            Err(_) => {
+                let _ = inst.inFlight.fetchSub(1)
+                return (MemIrResult {
+                    unitId: job.unitId,
+                    ok: false,
+                    bytesWritten: 0,
+                    cacheWritten: 0,
+                    compileNanos: 0,
+                    error: String.from("failed to allocate oversized SharedMemory segment"),
+                }, false)
+            }
+        }
+    }
+
+    let sid = inst.nextStreamId.fetchAdd(1u32)
+    // Register pending slot BEFORE writing the frame so fast responses never race.
+    var pg = inst.pending.lock()
+    if pg.closed {
+        MutexGuard.unlock(move pg)
+        match leasedRingSlot { Some(s) => { let _ = inst.freeSlots.send(s) }, None => {} }
+        let _ = move bigShmOpt
+        let _ = inst.inFlight.fetchSub(1)
+        return (MemIrResult {
+            unitId: job.unitId,
+            ok: false,
+            bytesWritten: 0,
+            cacheWritten: 0,
+            compileNanos: 0,
+            error: String.from("zeno-llvm-worker closed"),
+        }, true)
+    }
+    pg.entries.push(PendingWorkerSlot {
+        streamId: sid,
+        done: false,
+        crashed: false,
+        respJson: String.empty(),
+    })
+    MutexGuard.unlock(move pg)
+
+    var w = JsonTextWriter.compact(320)
+    w.beginObject()
+    match leasedRingSlot {
+        Some(slotIdx) => {
+            w.putString("method", "compile_shm")
+            w.putU64("slotIndex", slotIdx as U64)
+        }
+        None => {
+            w.putString("method", "compile_shm_named")
+            w.putString("shmName", bigShmName.view())
+        }
+    }
+    w.putString("kind", payloadKind)
+    w.putU64("payloadLen", payloadLen as U64)
+    w.putU64("unitId", job.unitId)
+    w.putString("outPath", job.outPath.view())
+    w.putString("cacheDir", job.cacheDir.view())
+    w.putString("objectKey", job.objectKey.view())
+    w.putString("triple", job.triple.view())
+    w.putString("optLevel", job.optLevel.view())
+    w.putBool("thinLto", job.thinLto)
+    w.putBool("pic", job.pic)
+    w.putBool("emitBitcode", job.emitBitcode)
+    w.endObject()
+    let reqFrame = DaemonFrame.fromText(sid, frameReq, flagEndStream, w.finish().view())
+
+    var writeOk = false
+    var wg = inst.writer.lock()
+    if wg.writeFrameBlocking(move reqFrame) is Ok(_) {
+        writeOk = true
+    }
+    MutexGuard.unlock(move wg)
+
+    if !writeOk {
+        inst.dead.store(true)
+        var pg2 = inst.pending.lock()
+        var idx: USize = 0
+        while idx < pg2.entries.len() {
+            if pg2.entries.at(idx).streamId == sid {
+                let last = pg2.entries.len() - 1
+                if idx != last { pg2.entries.swap(idx, last) }
+                let _ = pg2.entries.pop()
+                break
+            }
+            idx += 1
+        }
+        MutexGuard.unlock(move pg2)
+        match leasedRingSlot { Some(s) => { let _ = inst.freeSlots.send(s) }, None => {} }
+        let _ = move bigShmOpt
+        let _ = inst.inFlight.fetchSub(1)
+        return (MemIrResult {
+            unitId: job.unitId,
+            ok: false,
+            bytesWritten: 0,
+            cacheWritten: 0,
+            compileNanos: 0,
+            error: String.from("zeno-llvm-worker write failed"),
+        }, true)
+    }
+
+    // Wait for response frame matching `sid`.
+    var crashed = false
+    var respText = String.empty()
+    var pg3 = inst.pending.lock()
+    loop {
+        var foundIdx: Option<USize> = None
+        for i in 0..pg3.entries.len() {
+            if pg3.entries.at(i).streamId == sid {
+                foundIdx = Some(i)
+                break
+            }
+        }
+        match foundIdx {
+            Some(i) => {
+                if pg3.entries.at(i).done {
+                    let doneSlot = pg3.entries.replaceAt(i, PendingWorkerSlot {
+                        streamId: 0u32,
+                        done: true,
+                        crashed: false,
+                        respJson: String.empty(),
+                    })
+                    crashed = doneSlot.crashed
+                    respText = move doneSlot.respJson
+                    let last = pg3.entries.len() - 1
+                    if i != last { pg3.entries.swap(i, last) }
+                    let _ = pg3.entries.pop()
+                    break
+                }
+            }
+            None => {
+                crashed = true
+                break
+            }
+        }
+        if pg3.closed {
+            crashed = true
+            break
+        }
+        let _ = inst.pendingCv.wait(mut pg3)
+    }
+    MutexGuard.unlock(move pg3)
+
+    match leasedRingSlot {
+        Some(s) => { let _ = inst.freeSlots.send(s) }
+        None => {}
+    }
+    match move bigShmOpt {
+        Some(s) => { let _ = (move s).close() }
+        None => {}
+    }
+    let _ = inst.inFlight.fetchSub(1)
+    inst.lastUsedUnixSecs.store(SystemTime.now().unixSecs())
+
+    if crashed {
+        return (MemIrResult {
+            unitId: job.unitId,
+            ok: false,
+            bytesWritten: 0,
+            cacheWritten: 0,
+            compileNanos: 0,
+            error: String.from("zeno-llvm-worker crashed during compilation"),
+        }, true)
+    }
+
+    match parseJson(respText.view()) {
+        Ok(val) => {
+            let rss = jsonU64Field(val, "workerRssBytes").unwrapOr(0u64)
+            if rss > 0u64 {
+                inst.lastRssBytes.store(rss)
+            }
+            let ok = jsonBoolField(val, "ok").unwrapOr(false)
+            let bytesWritten = jsonU64Field(val, "bytesWritten").unwrapOr(0u64) as USize
+            let cacheWritten = jsonU64Field(val, "cacheWritten").unwrapOr(0u64) as USize
+            let compileNs = jsonU64Field(val, "compileNs").unwrapOr(0u64)
+            let errStr = jsonTextField(val, "error").unwrapOr(String.empty())
+            return (MemIrResult {
+                unitId: job.unitId,
+                ok: ok,
+                bytesWritten: bytesWritten,
+                cacheWritten: cacheWritten,
+                compileNanos: compileNs,
+                error: move errStr,
+            }, false)
+        }
+        Err(_) => {
+            return (MemIrResult {
+                unitId: job.unitId,
+                ok: false,
+                bytesWritten: 0,
+                cacheWritten: 0,
+                compileNanos: 0,
+                error: String.from("invalid JSON response from zeno-llvm-worker"),
+            }, false)
+        }
+    }
+}
+
+// ============================================================================
+// Supervised `LlvmWorkerPool` (1..2 Lazy Workers + Crash Self-Heal + RSS Recycle)
+// ============================================================================
+
+struct LlvmWorkerPoolState {
+    workers: Vec<Shared<LlvmWorkerInstance>>
+    draining: Vec<Shared<LlvmWorkerInstance>>
+    nextInstanceId: U64
+    rrCursor: USize
+    crashRecoveries: U64
+    recyclesCompleted: U64
+}
+
+pub struct LlvmWorkerPool {
+    workerPath: String
+    maxWorkers: USize
+    threadsPerWorker: USize
+    state: Shared<Mutex<LlvmWorkerPoolState>>
+}
+
+impl LlvmWorkerPool {
+    pub fun new(workerPath: Text, hostCores: USize) -> LlvmWorkerPool {
+        let maxW: USize = if hostCores >= 8 { 2 } else { 1 }
+        var threads = hostCores
+        if threads < 2 { threads = 2 }
+        if threads > 16 { threads = 16 }
+        return LlvmWorkerPool {
+            workerPath: String.from(workerPath),
+            maxWorkers: maxW,
+            threadsPerWorker: threads,
+            state: Shared.new(Mutex.new(LlvmWorkerPoolState {
+                workers: Vec::<Shared<LlvmWorkerInstance>>.withCapacity(maxW),
+                draining: Vec::<Shared<LlvmWorkerInstance>>.withCapacity(2),
+                nextInstanceId: 1u64,
+                rrCursor: 0,
+                crashRecoveries: 0u64,
+                recyclesCompleted: 0u64,
+            })),
+        }
+    }
+
+    pub fun share(self) -> LlvmWorkerPool {
+        return LlvmWorkerPool {
+            workerPath: String.from(self.workerPath.view()),
+            maxWorkers: self.maxWorkers,
+            threadsPerWorker: self.threadsPerWorker,
+            state: self.state.clone(),
+        }
+    }
+
+    pub fun workerBinaryPath(self) -> Text from self {
+        return self.workerPath.view()
+    }
+
+    pub fun activeWorkerCount(self) -> USize {
+        var g = self.state.lock()
+        var live: USize = 0
+        for i in 0..g.workers.len() {
+            if !isWorkerDead(g.workers.at(i).clone()) {
+                live += 1
+            }
+        }
+        MutexGuard.unlock(move g)
+        return live
+    }
+
+    pub fun totalRssBytes(self) -> U64 {
+        let g = self.state.lock()
+        var total: U64 = 0u64
+        for i in 0..g.workers.len() {
+            if !g.workers.at(i).dead.load() {
+                total += g.workers.at(i).lastRssBytes.load()
+            }
+        }
+        for i in 0..g.draining.len() {
+            if !g.draining.at(i).dead.load() {
+                total += g.draining.at(i).lastRssBytes.load()
+            }
+        }
+        MutexGuard.unlock(move g)
+        return total
+    }
+
+    pub fun statsCounts(self) -> (U64, U64) {
+        let g = self.state.lock()
+        let c = g.crashRecoveries
+        let r = g.recyclesCompleted
+        MutexGuard.unlock(move g)
+        return (c, r)
+    }
+
+    fun pickOrSpawnWorker(self) -> Result<Shared<LlvmWorkerInstance>, String> {
+        var deadToCleanup = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(2)
+        var g = self.state.lock()
+        // Prune dead workers first.
+        var alive = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g.workers.len())
+        for i in 0..g.workers.len() {
+            let w = g.workers.at(i).clone()
+            if isWorkerDead(w.clone()) || w.draining.load() {
+                deadToCleanup.push(move w)
+            } else {
+                alive.push(move w)
+            }
+        }
+        g.workers = move alive
+
+        // Pick least-loaded alive worker, or spawn lazily if pool is empty or saturated.
+        var chosen: Option<Shared<LlvmWorkerInstance>> = None
+        if g.workers.len() > 0 {
+            var bestIdx: USize = 0
+            var bestLoad = g.workers.at(0).inFlight.load()
+            for i in 1..g.workers.len() {
+                let load = g.workers.at(i).inFlight.load()
+                if load < bestLoad {
+                    bestLoad = load
+                    bestIdx = i
+                }
+            }
+            if bestLoad < defaultShmRingSlots || g.workers.len() >= self.maxWorkers {
+                chosen = Some(g.workers.at(bestIdx).clone())
+            }
+        }
+        let needSpawn = chosen.isNone()
+        let spawnId = if needSpawn {
+            let id = g.nextInstanceId
+            g.nextInstanceId += 1u64
+            id
+        } else {
+            0u64
+        }
+        MutexGuard.unlock(move g)
+
+        for d in (move deadToCleanup).intoIter() {
+            shutdownWorkerInstance(move d, true)
+        }
+
+        match move chosen {
+            Some(w) => return Ok(move w)
+            None => {}
+        }
+
+        let fresh = spawnLlvmWorkerInstance(self.workerPath.view(), spawnId, self.threadsPerWorker)?
+        var g2 = self.state.lock()
+        g2.workers.push(fresh.clone())
+        MutexGuard.unlock(move g2)
+        return Ok(move fresh)
+    }
+
+    /// Compiles a single `MemIrJob` preserving its optional `ZMirWireBatch` on attempt 0
+    /// and falling back to text IR on crash recovery attempt 1.
+    pub fun compileMemIrJobOwned(self, move job: MemIrJob) -> MemIrResult {
+        let backupIr = job.irBytes.clone()
+        let unitId = job.unitId
+        let outPath = String.from(job.outPath.view())
+        let cacheDir = String.from(job.cacheDir.view())
+        let objectKey = String.from(job.objectKey.view())
+        let triple = String.from(job.triple.view())
+        let optLevel = String.from(job.optLevel.view())
+        let thinLto = job.thinLto
+        let pic = job.pic
+        let emitBitcode = job.emitBitcode
+
+        let w0 = match self.pickOrSpawnWorker() {
+            Ok(w) => move w
+            Err(msg) => {
+                return MemIrResult {
+                    unitId: unitId,
+                    ok: false,
+                    bytesWritten: 0,
+                    cacheWritten: 0,
+                    compileNanos: 0,
+                    error: move msg,
+                }
+            }
+        }
+        let (res0, crashed0) = executeOnWorkerInstance(w0.clone(), move job)
+        if !crashed0 {
+            return move res0
+        }
+        // Crash recovery: evict crashed worker, kill its process group, retry once with text IR.
+        var g = self.state.lock()
+        g.crashRecoveries += 1u64
+        var kept = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g.workers.len())
+        for i in 0..g.workers.len() {
+            if g.workers.at(i).id != w0.id {
+                kept.push(g.workers.at(i).clone())
+            }
+        }
+        g.workers = move kept
+        MutexGuard.unlock(move g)
+        shutdownWorkerInstance(move w0, true)
+
+        let w1 = match self.pickOrSpawnWorker() {
+            Ok(w) => move w
+            Err(msg) => {
+                return MemIrResult {
+                    unitId: unitId,
+                    ok: false,
+                    bytesWritten: 0,
+                    cacheWritten: 0,
+                    compileNanos: 0,
+                    error: move msg,
+                }
+            }
+        }
+        let retryJob = MemIrJob {
+            unitId: unitId,
+            irBytes: move backupIr,
+            ssaBatch: None,
+            outPath: move outPath,
+            cacheDir: move cacheDir,
+            objectKey: move objectKey,
+            triple: move triple,
+            optLevel: move optLevel,
+            thinLto: thinLto,
+            pic: pic,
+            emitBitcode: emitBitcode,
+        }
+        let (res1, crashed1) = executeOnWorkerInstance(w1.clone(), move retryJob)
+        if crashed1 {
+            var g2 = self.state.lock()
+            var kept2 = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g2.workers.len())
+            for i in 0..g2.workers.len() {
+                if g2.workers.at(i).id != w1.id {
+                    kept2.push(g2.workers.at(i).clone())
+                }
+            }
+            g2.workers = move kept2
+            MutexGuard.unlock(move g2)
+            shutdownWorkerInstance(move w1, true)
+        }
+        return move res1
+    }
+
+    /// Marks active workers draining so in-flight CGUs complete cleanly while new
+    /// requests spawn fresh workers; immediately reaps workers with 0 in-flight jobs.
+    pub fun drainAndRecycle(self) {
+        var toShutdown = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(4)
+        var g = self.state.lock()
+        let active = replace(mut g.workers, Vec::<Shared<LlvmWorkerInstance>>.withCapacity(self.maxWorkers))
+        for w in (move active).intoIter() {
+            w.draining.store(true)
+            if w.inFlight.load() == 0 {
+                toShutdown.push(move w)
+                g.recyclesCompleted += 1u64
+            } else {
+                g.draining.push(move w)
+            }
+        }
+        var stillDraining = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g.draining.len())
+        let prevDraining = replace(mut g.draining, Vec::<Shared<LlvmWorkerInstance>>.withCapacity(0))
+        for w in (move prevDraining).intoIter() {
+            if w.inFlight.load() == 0 || isWorkerDead(w.clone()) {
+                toShutdown.push(move w)
+                g.recyclesCompleted += 1u64
+            } else {
+                stillDraining.push(move w)
+            }
+        }
+        g.draining = move stillDraining
+        MutexGuard.unlock(move g)
+
+        for w in (move toShutdown).intoIter() {
+            shutdownWorkerInstance(move w, false)
+        }
+    }
+
+    /// Reaps draining workers whose in-flight jobs finished AND shuts down workers
+    /// idle longer than `idleSecs` to return 100% of `libLLVM` RSS to the OS.
+    pub fun pruneIdle(self, idleSecs: U64) {
+        let now = SystemTime.now().unixSecs()
+        var toShutdown = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(4)
+        var g = self.state.lock()
+        var keptActive = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g.workers.len())
+        let active = replace(mut g.workers, Vec::<Shared<LlvmWorkerInstance>>.withCapacity(0))
+        for w in (move active).intoIter() {
+            let last = w.lastUsedUnixSecs.load()
+            let idleFor = if now >= last { now - last } else { 0u64 }
+            if isWorkerDead(w.clone()) || (w.inFlight.load() == 0 && idleSecs > 0u64 && idleFor >= idleSecs) {
+                toShutdown.push(move w)
+            } else {
+                keptActive.push(move w)
+            }
+        }
+        g.workers = move keptActive
+
+        var keptDraining = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g.draining.len())
+        let draining = replace(mut g.draining, Vec::<Shared<LlvmWorkerInstance>>.withCapacity(0))
+        for w in (move draining).intoIter() {
+            if w.inFlight.load() == 0 || isWorkerDead(w.clone()) {
+                toShutdown.push(move w)
+                g.recyclesCompleted += 1u64
+            } else {
+                keptDraining.push(move w)
+            }
+        }
+        g.draining = move keptDraining
+        MutexGuard.unlock(move g)
+
+        for w in (move toShutdown).intoIter() {
+            shutdownWorkerInstance(move w, false)
+        }
+    }
+
+    pub fun shutdownAll(self) {
+        var toShutdown = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(4)
+        var g = self.state.lock()
+        let active = replace(mut g.workers, Vec::<Shared<LlvmWorkerInstance>>.withCapacity(0))
+        for w in (move active).intoIter() { toShutdown.push(move w) }
+        let draining = replace(mut g.draining, Vec::<Shared<LlvmWorkerInstance>>.withCapacity(0))
+        for w in (move draining).intoIter() { toShutdown.push(move w) }
+        MutexGuard.unlock(move g)
+        for w in (move toShutdown).intoIter() {
+            shutdownWorkerInstance(move w, false)
+        }
+    }
+}
+
+// ============================================================================
+// Streaming Multi-Producer Submission Handle over `LlvmWorkerPool`
+// ============================================================================
+
+struct MemIrSinkState {
+    results: Vec<Option<MemIrResult>>
+    remaining: USize
+    aborted: Bool
+}
+
+struct MemIrBatchSink {
+    state: Mutex<MemIrSinkState>
+    cond: Condvar
+}
+
+struct StreamHandlesSlot {
+    handles: Vec<ThreadHandle<USize>>
+}
+
+pub struct MemIrStream {
+    pool: LlvmWorkerPool
+    sink: Shared<MemIrBatchSink>
+    jobs: Channel<(USize, MemIrJob)>
+    workers: Shared<Mutex<StreamHandlesSlot>>
+}
+
+impl MemIrStream {
+    pub fun share(self) -> MemIrStream {
+        return MemIrStream {
+            pool: self.pool.share(),
+            sink: self.sink.clone(),
+            jobs: self.jobs.share(),
+            workers: self.workers.clone(),
+        }
+    }
+}
+
+fun runMemIrStreamDispatcher(
+    pool: LlvmWorkerPool,
+    jobs: Channel<(USize, MemIrJob)>,
+    sink: Shared<MemIrBatchSink>,
+) -> USize {
+    loop {
+        match jobs.recv() {
+            Ok((slot, job)) => {
+                let res = pool.compileMemIrJobOwned(move job)
+                var sg = sink.state.lock()
+                if slot < sg.results.len() {
+                    let _ = sg.results.replaceAt(slot, Some(move res))
+                }
+                if sg.remaining > 0 {
+                    sg.remaining -= 1
+                }
+                if sg.remaining == 0 {
+                    let _ = sink.cond.notifyAll()
+                }
+                MutexGuard.unlock(move sg)
+            }
+            Err(_) => break
+        }
+    }
+    return 0
+}
+
+pub fun openMemIrStream(
+    pool: LlvmWorkerPool,
+    totalCount: USize,
+    concurrency: USize,
+) -> Option<MemIrStream> {
+    let cv = match Condvar.new() {
+        Ok(c) => move c
+        Err(_) => return None
+    }
+    var slots = Vec::<Option<MemIrResult>>.withCapacity(totalCount)
+    for _ in 0..totalCount {
+        slots.push(None)
+    }
+    let sink = Shared.new(MemIrBatchSink {
+        state: Mutex.new(MemIrSinkState {
+            results: move slots,
+            remaining: totalCount,
+            aborted: false,
+        }),
+        cond: move cv,
+    })
+    let jobs = Channel::<(USize, MemIrJob)>.withLimits(
+        if totalCount < 4 { 4 } else if totalCount > 32 { 32 } else { totalCount },
+        64u64 * 1024u64 * 1024u64,
+    )
+    var dispCount = concurrency
+    if dispCount == 0 { dispCount = 1 }
+    if dispCount > defaultShmRingSlots { dispCount = defaultShmRingSlots }
+    if totalCount > 0 && dispCount > totalCount { dispCount = totalCount }
+    var handles = Vec::<ThreadHandle<USize>>.withCapacity(dispCount)
+    for _ in 0..dispCount {
+        let p = pool.share()
+        let q = jobs.share()
+        let s = sink.clone()
+        match Thread.spawn(|| [move p, move q, move s] {
+            runMemIrStreamDispatcher(p, q, s)
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {}
+        }
+    }
+    return Some(MemIrStream {
+        pool: pool.share(),
+        sink: move sink,
+        jobs: move jobs,
+        workers: Shared.new(Mutex.new(StreamHandlesSlot { handles: move handles })),
+    })
+}
+
+pub fun submitMemIrItem(stream: MemIrStream, slot: USize, move job: MemIrJob) -> Bool {
+    let weight = (job.irBytes.len() + 4096) as U64
+    return stream.jobs.sendWeighted((slot, move job), weight) is Ok(_)
+}
+
+pub fun cancelMemIrSlots(stream: MemIrStream, skippedCount: USize) {
+    if skippedCount == 0 {
+        return
+    }
+    var sg = stream.sink.state.lock()
+    if sg.remaining > skippedCount {
+        sg.remaining -= skippedCount
+    } else {
+        sg.remaining = 0
+        let _ = stream.sink.cond.notifyAll()
+    }
+    MutexGuard.unlock(move sg)
+}
+
+pub fun waitMemIrStream(stream: MemIrStream) -> Option<Vec<Option<MemIrResult>>> {
+    stream.jobs.close()
+    var wg = stream.workers.lock()
+    let handles = replace(mut wg.handles, Vec::<ThreadHandle<USize>>.withCapacity(0))
+    MutexGuard.unlock(move wg)
+    for h in (move handles).intoIter() {
+        let _ = h.join()
+    }
+    var sg = stream.sink.state.lock()
+    while sg.remaining > 0 && !sg.aborted {
+        let _ = stream.sink.cond.wait(mut sg)
+    }
+    if sg.aborted && sg.remaining > 0 {
+        MutexGuard.unlock(move sg)
+        return None
+    }
+    let out = replace(mut sg.results, Vec::<Option<MemIrResult>>.withCapacity(0))
+    MutexGuard.unlock(move sg)
+    return Some(move out)
+}
+
+pub fun callMemIrBatch(
+    pool: LlvmWorkerPool,
+    move jobs: Vec<MemIrJob>,
+    workers: USize,
+) -> Option<Vec<MemIrResult>> {
+    let count = jobs.len()
+    if count == 0 {
+        return Some(Vec::<MemIrResult>.withCapacity(0))
+    }
+    if count == 1 || workers <= 1 {
+        var out = Vec::<MemIrResult>.withCapacity(count)
+        for j in (move jobs).intoIter() {
+            out.push(pool.compileMemIrJobOwned(move j))
+        }
+        return Some(move out)
+    }
+    let stream = match openMemIrStream(pool.share(), count, workers) {
+        Some(s) => move s
+        None => return None
+    }
+    var slot: USize = 0
+    for j in (move jobs).intoIter() {
+        if !submitMemIrItem(stream, slot, move j) {
+            return None
+        }
+        slot += 1
+    }
+    match waitMemIrStream(stream) {
+        Some(optList) => {
+            var out = Vec::<MemIrResult>.withCapacity(optList.len())
+            for item in (move optList).intoIter() {
+                match move item {
+                    Some(r) => out.push(move r)
+                    None => {}
+                }
+            }
+            return Some(move out)
+        }
+        None => return None
+    }
+}
+
+// ============================================================================
+// Supervised `JitWorkerPool` (1..4 Strictly Single-Threaded `--jit-worker` Processes)
+// ============================================================================
+
+struct JitWorkerProcess {
+    child: Child
+    readBuf: Buffer
+    lastUsedUnixSecs: U64
+    lastRssBytes: U64
+}
+
+fun readExactFromChildStdout(mut proc: JitWorkerProcess, count: USize) -> Result<Buffer, IoError> {
+    while proc.readBuf.len() < count {
+        var chunk = Buffer.withCapacity(4096)
+        for _ in 0..4096 { chunk.push(0u8) }
+        var slice = chunk.viewMut()
+        let n = match proc.child.readStdout(mut slice) {
+            Ok(v) => v
+            Err(_) => return Err(IoError.Other)
+        }
+        if n == 0 {
+            return Err(IoError.UnexpectedEof)
+        }
+        proc.readBuf.extendFromSlice(chunk.view().slice(0, n))
+    }
+    var out = Buffer.withCapacity(count)
+    out.extendFromSlice(proc.readBuf.view().slice(0, count))
+    var rem = Buffer.withCapacity(proc.readBuf.len() - count)
+    if proc.readBuf.len() > count {
+        rem.extendFromSlice(proc.readBuf.view().slice(count, proc.readBuf.len()))
+    }
+    proc.readBuf = move rem
+    return Ok(move out)
+}
+
+fun readFrameFromJitChild(mut proc: JitWorkerProcess) -> Result<DaemonFrame, IoError> {
+    let hdr = readExactFromChildStdout(mut proc, frameHeaderBytes)?
+    let (plen, sid, ftype, flags) = decodeFrameHeader(hdr.view())?
+    let payload = if plen > 0 {
+        readExactFromChildStdout(mut proc, plen)?
+    } else {
+        Buffer.empty()
+    }
+    return Ok(DaemonFrame {
+        streamId: sid,
+        frameType: ftype,
+        flags: flags,
+        payload: move payload,
+    })
+}
+
+fun writeFrameToJitChild(mut proc: JitWorkerProcess, frame: DaemonFrame) -> Result<Unit, IoError> {
+    let wire = encodeFrame(frame)?
+    match proc.child.writeStdinAll(wire.view()) {
+        Ok(_) => return Ok(())
+        Err(_) => return Err(IoError.BrokenPipe)
+    }
+}
+
+fun spawnJitWorkerProcess(workerPath: Text) -> Option<JitWorkerProcess> {
+    if workerPath.len() == 0 {
+        return None
+    }
+    var cmd = Command.new(workerPath)
+    cmd.arg("--jit-worker")
+    cmd.newProcessGroup()
+    match cmd.spawn() {
+        Ok(child) => {
+            return Some(JitWorkerProcess {
+                child: move child,
+                readBuf: Buffer.withCapacity(4096),
+                lastUsedUnixSecs: SystemTime.now().unixSecs(),
+                lastRssBytes: 0u64,
+            })
+        }
+        Err(_) => return None
+    }
+}
+
+fun shutdownJitWorkerProcess(mut proc: JitWorkerProcess, forceKill: Bool) {
+    if !forceKill {
+        let _ = writeFrameToJitChild(
+            mut proc,
+            DaemonFrame.fromText(0u32, frameReq, flagEndStream, "{{\"method\":\"shutdown\"}}"),
+        )
+    }
+    let _ = proc.child.closeStdin()
+    if forceKill {
+        let _ = proc.child.killGroup()
+    }
+    let _ = proc.child.wait()
+}
+
+struct JitPoolState {
+    idle: Vec<JitWorkerProcess>
+    liveCount: USize
+    totalRssBytes: U64
+}
+
+/// Manages 1..4 lazily-spawned strictly single-threaded `zeno-llvm-worker --jit-worker`
+/// processes for true parallel multi-workspace / multi-shard fork-isolated MCJIT/ORC.
+pub struct JitWorkerPool {
+    workerPath: String
+    maxWorkers: USize
+    slots: AsyncSemaphore
+    state: Shared<Mutex<JitPoolState>>
+}
+
+impl JitWorkerPool {
+    pub fun new(workerPath: Text, hostCores: USize) -> JitWorkerPool {
+        var maxW = hostCores / 2
+        if maxW < 1 { maxW = 1 }
+        if maxW > 4 { maxW = 4 }
+        return JitWorkerPool {
+            workerPath: String.from(workerPath),
+            maxWorkers: maxW,
+            slots: AsyncSemaphore.new(maxW as U64),
+            state: Shared.new(Mutex.new(JitPoolState {
+                idle: Vec::<JitWorkerProcess>.withCapacity(maxW),
+                liveCount: 0,
+                totalRssBytes: 0u64,
+            })),
+        }
+    }
+
+    pub fun share(self) -> JitWorkerPool {
+        return JitWorkerPool {
+            workerPath: String.from(self.workerPath.view()),
+            maxWorkers: self.maxWorkers,
+            slots: self.slots.share(),
+            state: self.state.clone(),
+        }
+    }
+
+    pub fun activeWorkerCount(self) -> USize {
+        let g = self.state.lock()
+        let c = g.liveCount
+        MutexGuard.unlock(move g)
+        return c
+    }
+
+    pub fun totalRssBytes(self) -> U64 {
+        let g = self.state.lock()
+        let r = g.totalRssBytes
+        MutexGuard.unlock(move g)
+        return r
+    }
+
+    pub fun runJit(
+        self,
+        irPath: Text,
+        runtimeLib: Text,
+        args: Vec<String>,
+    ) -> WorkerJitOutcome {
+        let permit = match self.slots.acquireBlocking(1u64) {
+            Ok(p) => move p
+            Err(_) => {
+                return WorkerJitOutcome {
+                    ok: false,
+                    exitCode: 2,
+                    hasSignal: false,
+                    signal: 0,
+                    totalNs: 0,
+                    stdoutText: String.empty(),
+                    stderrText: String.empty(),
+                    error: String.from("JitWorkerPool closed"),
+                }
+            }
+        }
+
+        // Pop an idle JIT worker or lazily spawn a fresh single-threaded process.
+        var g = self.state.lock()
+        var procOpt = g.idle.pop()
+        if procOpt.isNone() {
+            g.liveCount += 1
+        }
+        MutexGuard.unlock(move g)
+
+        if procOpt.isNone() {
+            match spawnJitWorkerProcess(self.workerPath.view()) {
+                Some(p) => { procOpt = Some(move p) }
+                None => {
+                    var g2 = self.state.lock()
+                    if g2.liveCount > 0 { g2.liveCount -= 1 }
+                    MutexGuard.unlock(move g2)
+                    let _ = move permit
+                    return WorkerJitOutcome {
+                        ok: false,
+                        exitCode: 2,
+                        hasSignal: false,
+                        signal: 0,
+                        totalNs: 0,
+                        stdoutText: String.empty(),
+                        stderrText: String.empty(),
+                        error: String.from("failed to spawn zeno-llvm-worker --jit-worker"),
+                    }
+                }
+            }
+        }
+        var proc = match move procOpt {
+            Some(p) => move p
+            None => {
+                let _ = move permit
+                return WorkerJitOutcome {
+                    ok: false,
+                    exitCode: 2,
+                    hasSignal: false,
+                    signal: 0,
+                    totalNs: 0,
+                    stdoutText: String.empty(),
+                    stderrText: String.empty(),
+                    error: String.from("failed to spawn zeno-llvm-worker --jit-worker"),
+                }
+            }
+        }
+
+        var w = JsonTextWriter.compact(256)
+        w.beginObject()
+        w.putString("method", "jit_run")
+        w.putString("irPath", irPath)
+        w.putString("runtimeLib", runtimeLib)
+        w.field("args")
+        w.beginArray()
+        for i in 0..args.len() {
+            w.string(args.at(i).view())
+        }
+        w.endArray()
+        w.endObject()
+        let reqPayload = w.finish()
+
+        var respFrameOpt: Option<DaemonFrame> = None
+        if writeFrameToJitChild(
+            mut proc,
+            DaemonFrame.fromText(1u32, frameReq, flagEndStream, reqPayload.view()),
+        ) is Ok(_) {
+            match readFrameFromJitChild(mut proc) {
+                Ok(f) => { respFrameOpt = Some(move f) }
+                Err(_) => {}
+            }
+        }
+
+        // If the recycled worker had died, respawn ONCE transparently.
+        if respFrameOpt.isNone() {
+            shutdownJitWorkerProcess(mut proc, true)
+            match spawnJitWorkerProcess(self.workerPath.view()) {
+                Some(fresh) => {
+                    proc = move fresh
+                    if writeFrameToJitChild(
+                        mut proc,
+                        DaemonFrame.fromText(1u32, frameReq, flagEndStream, reqPayload.view()),
+                    ) is Ok(_) {
+                        match readFrameFromJitChild(mut proc) {
+                            Ok(f) => { respFrameOpt = Some(move f) }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                None => {
+                    var gErr = self.state.lock()
+                    if gErr.liveCount > 0 { gErr.liveCount -= 1 }
+                    MutexGuard.unlock(move gErr)
+                    let _ = move permit
+                    return WorkerJitOutcome {
+                        ok: false,
+                        exitCode: 2,
+                        hasSignal: false,
+                        signal: 0,
+                        totalNs: 0,
+                        stdoutText: String.empty(),
+                        stderrText: String.empty(),
+                        error: String.from("JIT worker crashed and respawn failed"),
+                    }
+                }
+            }
+        }
+
+        var outcome = WorkerJitOutcome {
+            ok: false,
+            exitCode: 2,
+            hasSignal: false,
+            signal: 0,
+            totalNs: 0,
+            stdoutText: String.empty(),
+            stderrText: String.empty(),
+            error: String.from("JIT worker closed unexpectedly"),
+        }
+        var keepAlive = false
+        match move respFrameOpt {
+            Some(frame) => {
+                match parseJson(frame.payloadText().view()) {
+                    Ok(resp) => {
+                        keepAlive = true
+                        proc.lastUsedUnixSecs = SystemTime.now().unixSecs()
+                        let rss = jsonU64Field(resp, "workerRssBytes").unwrapOr(0u64)
+                        if rss > 0u64 { proc.lastRssBytes = rss }
+                        let ok = jsonBoolField(resp, "ok").unwrapOr(false)
+                        let code = I32.truncate(jsonI64Field(resp, "exitCode").unwrapOr(2))
+                        let sig = I32.truncate(jsonI64Field(resp, "signal").unwrapOr(0))
+                        outcome = WorkerJitOutcome {
+                            ok: ok,
+                            exitCode: code,
+                            hasSignal: sig != 0,
+                            signal: sig,
+                            totalNs: jsonU64Field(resp, "totalNs").unwrapOr(0u64),
+                            stdoutText: jsonTextField(resp, "stdout").unwrapOr(String.empty()),
+                            stderrText: jsonTextField(resp, "stderr").unwrapOr(String.empty()),
+                            error: jsonTextField(resp, "error").unwrapOr(String.empty()),
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+
+        if keepAlive {
+            var gRet = self.state.lock()
+            gRet.idle.push(move proc)
+            var sumRss: U64 = 0u64
+            for i in 0..gRet.idle.len() { sumRss += gRet.idle.at(i).lastRssBytes }
+            gRet.totalRssBytes = sumRss
+            MutexGuard.unlock(move gRet)
+        } else {
+            shutdownJitWorkerProcess(mut proc, true)
+            var gDrop = self.state.lock()
+            if gDrop.liveCount > 0 { gDrop.liveCount -= 1 }
+            MutexGuard.unlock(move gDrop)
+        }
+
+        let _ = move permit
+        return move outcome
+    }
+
+    pub fun pruneIdle(self, idleSecs: U64) {
+        let now = SystemTime.now().unixSecs()
+        var toKill = Vec::<JitWorkerProcess>.withCapacity(4)
+        var g = self.state.lock()
+        let prev = replace(mut g.idle, Vec::<JitWorkerProcess>.withCapacity(self.maxWorkers))
+        var sumRss: U64 = 0u64
+        for p in (move prev).intoIter() {
+            let idleFor = if now >= p.lastUsedUnixSecs { now - p.lastUsedUnixSecs } else { 0u64 }
+            if idleSecs > 0u64 && idleFor >= idleSecs {
+                toKill.push(move p)
+                if g.liveCount > 0 { g.liveCount -= 1 }
+            } else {
+                sumRss += p.lastRssBytes
+                g.idle.push(move p)
+            }
+        }
+        g.totalRssBytes = sumRss
+        MutexGuard.unlock(move g)
+        for p in (move toKill).intoIter() {
+            var mp = move p
+            shutdownJitWorkerProcess(mut mp, false)
+        }
+    }
+
+    pub fun shutdownAll(self) {
+        var toKill = Vec::<JitWorkerProcess>.withCapacity(4)
+        var g = self.state.lock()
+        let prev = replace(mut g.idle, Vec::<JitWorkerProcess>.withCapacity(0))
+        for p in (move prev).intoIter() {
+            toKill.push(move p)
+        }
+        g.liveCount = 0
+        g.totalRssBytes = 0u64
+        MutexGuard.unlock(move g)
+        for p in (move toKill).intoIter() {
+            var mp = move p
+            shutdownJitWorkerProcess(mut mp, false)
+        }
+    }
+}
+
+// ============================================================================
+// Unified `BackendWorkerPools` Handle & High-Level Compiler Entry Points
+// ============================================================================
+
+pub struct BackendWorkerPools {
+    pub workerPath: String
+    pub llvm: LlvmWorkerPool
+    pub jit: JitWorkerPool
+}
+
+impl BackendWorkerPools {
+    pub fun new(workerPath: Text, hostCores: USize) -> BackendWorkerPools {
+        return BackendWorkerPools {
+            workerPath: String.from(workerPath),
+            llvm: LlvmWorkerPool.new(workerPath, hostCores),
+            jit: JitWorkerPool.new(workerPath, hostCores),
+        }
+    }
+
+    pub fun share(self) -> BackendWorkerPools {
+        return BackendWorkerPools {
+            workerPath: String.from(self.workerPath.view()),
+            llvm: self.llvm.share(),
+            jit: self.jit.share(),
+        }
+    }
+
+    pub fun hasWorkerBinary(self) -> Bool {
+        return self.workerPath.len() > 0
+    }
+
+    pub fun totalRssBytes(self) -> U64 {
+        return self.llvm.totalRssBytes() + self.jit.totalRssBytes()
+    }
+
+    pub fun activeLlvmWorkers(self) -> USize {
+        return self.llvm.activeWorkerCount()
+    }
+
+    pub fun activeJitWorkers(self) -> USize {
+        return self.jit.activeWorkerCount()
+    }
+
+    pub fun pruneIdle(self, idleSecs: U64) {
+        self.llvm.pruneIdle(idleSecs)
+        self.jit.pruneIdle(idleSecs)
+    }
+
+    pub fun drainAndRecycleLlvm(self) {
+        self.llvm.drainAndRecycle()
+    }
+
+    pub fun shutdownAll(self) {
+        self.llvm.shutdownAll()
+        self.jit.shutdownAll()
+    }
+}
+
+pub fun cloneWorkerPoolsOpt(opt: Option<BackendWorkerPools>) -> Option<BackendWorkerPools> {
+    match opt {
+        Some(p) => return Some(p.share())
+        None => return None
+    }
+}
+
+/// Compiles a batch of `.ll` IR files via the daemon's supervised `LlvmWorkerPool`
+/// (or a clean ephemeral `LlvmWorkerPool` in standalone no-daemon mode) over `SharedMemory`.
+pub fun compileIrBatchViaPool(
+    workerPath: Text,
+    poolsOpt: Option<BackendWorkerPools>,
+    jobs: Vec<WorkerIrJob>,
+    triple: Text,
+    compile: CompileConfig,
+    pic: Bool,
+    workers: USize,
+) -> WorkerBatchOutcome {
+    let start = Instant.now()
+    if jobs.len() == 0 {
+        return WorkerBatchOutcome {
+            ok: true,
+            wallNs: 0,
+            cacheWritten: 0,
+            error: String.empty(),
+            units: Vec::<WorkerUnitTiming>.withCapacity(0),
+        }
+    }
+    let thinLto = usesThinLto(compile, triple)
+    let optName = workerOptLevelName(compile.optimization)
+
+    var memJobs = Vec::<MemIrJob>.withCapacity(jobs.len())
+    for i in 0..jobs.len() {
+        let j = jobs.at(i)
+        let raw = match readBytes(j.irPath.view()) {
+            Ok(b) => move b
+            Err(_) => {
+                return WorkerBatchOutcome {
+                    ok: false,
+                    wallNs: start.elapsed().nanos,
+                    cacheWritten: 0,
+                    error: String.from("cannot read input IR file for llvm-worker"),
+                    units: Vec::<WorkerUnitTiming>.withCapacity(0),
+                }
+            }
+        }
+        if j.removeIr {
+            let _ = removeFile(j.irPath.view())
+        }
+        memJobs.push(MemIrJob {
+            unitId: j.unitId as U64,
+            irBytes: Shared.new(move raw),
+            ssaBatch: None,
+            outPath: String.from(j.outPath.view()),
+            cacheDir: String.from(j.cacheDir.view()),
+            objectKey: String.from(j.objectKey.view()),
+            triple: String.from(triple),
+            optLevel: String.from(optName),
+            thinLto: thinLto,
+            pic: pic,
+            emitBitcode: j.emitBitcode,
+        })
+    }
+
+    var ownedEphemeral: Option<LlvmWorkerPool> = None
+    var poolRefOpt: Option<LlvmWorkerPool> = None
+    match poolsOpt {
+        Some(p) => { poolRefOpt = Some(p.llvm.share()) }
+        None => {
+            let eph = LlvmWorkerPool.new(workerPath, if workers == 0 { availableParallelism() } else { workers })
+            poolRefOpt = Some(eph.share())
+            ownedEphemeral = Some(move eph)
+        }
+    }
+    let poolRef = match move poolRefOpt {
+        Some(r) => move r
+        None => {
+            return WorkerBatchOutcome {
+                ok: false,
+                wallNs: start.elapsed().nanos,
+                cacheWritten: 0,
+                error: String.from("internal error creating LlvmWorkerPool"),
+                units: Vec::<WorkerUnitTiming>.withCapacity(0),
+            }
+        }
+    }
+
+    let resultsOpt = callMemIrBatch(poolRef, move memJobs, workers)
+    match move ownedEphemeral {
+        Some(eph) => eph.shutdownAll()
+        None => {}
+    }
+
+    let results = match move resultsOpt {
+        Some(r) => move r
+        None => {
+            return WorkerBatchOutcome {
+                ok: false,
+                wallNs: start.elapsed().nanos,
+                cacheWritten: 0,
+                error: String.from("zeno-llvm-worker batch failed"),
+                units: Vec::<WorkerUnitTiming>.withCapacity(0),
+            }
+        }
+    }
+    var allOk = true
+    var firstErr = String.empty()
+    var totalCacheWritten: USize = 0
+    var unitTimings = Vec::<WorkerUnitTiming>.withCapacity(results.len())
+    for i in 0..results.len() {
+        let r = results.at(i)
+        totalCacheWritten += r.cacheWritten
+        if !r.ok && allOk {
+            allOk = false
+            firstErr = String.from(r.error.view())
+        }
+        unitTimings.push(WorkerUnitTiming {
+            unitId: r.unitId as USize,
+            ok: r.ok,
+            compileMicros: r.compileNanos / 1000u64,
+            cacheWritten: r.cacheWritten,
+            error: String.from(r.error.view()),
+        })
+    }
+    if allOk {
+        for ji in 0..jobs.len() {
+            let j = jobs.at(ji)
+            if j.cacheDir.len() > 0 && j.objectKey.len() == 64 {
+                syncLocalObjectToRemoteCache(j.cacheDir.view(), j.objectKey.view())
+            }
+        }
+    }
+    return WorkerBatchOutcome {
+        ok: allOk,
+        wallNs: start.elapsed().nanos,
+        cacheWritten: totalCacheWritten,
+        error: move firstErr,
+        units: move unitTimings,
+    }
+}
+
+/// Runs a fork-isolated MCJIT/ORC test invocation via the daemon's `JitWorkerPool`
+/// (or a clean ephemeral single-threaded `--jit-worker` in standalone mode).
+pub fun runJitViaPool(
+    workerPath: Text,
+    poolsOpt: Option<BackendWorkerPools>,
+    irPath: Text,
+    runtimeLib: Text,
+    args: Vec<String>,
+) -> WorkerJitOutcome {
+    match poolsOpt {
+        Some(p) => return p.jit.runJit(irPath, runtimeLib, args)
+        None => {
+            let eph = JitWorkerPool.new(workerPath, 1)
+            let out = eph.runJit(irPath, runtimeLib, args)
+            eph.shutdownAll()
+            return move out
+        }
+    }
+}
+
+example workerPoolOptLevelNames {
+    expect workerOptLevelName(.O0) == "O0"
+    expect workerOptLevelName(.O2) == "O2"
+    expect workerOptLevelName(.Oz) == "Oz"
+}

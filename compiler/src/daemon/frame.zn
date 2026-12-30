@@ -1,0 +1,830 @@
+//! Multiplexed 10-byte framed binary protocol and cross-platform socket transport
+//! for `zeno-daemon` and isolated worker processes (`zeno-llvm-worker`, `zeno-jit-worker`).
+//!
+//! Wire format (little-endian, 10-byte fixed header):
+//!   | payloadLen: U32 LE (4B) | streamId: U32 LE (4B) | frameType: U8 (1B) | flags: U8 (1B) | payload (N B) |
+//!
+//! Transport selection:
+//! - POSIX (macOS / Linux): `std.net.UnixListener` / `UnixStream` (`0600` socket)
+//! - Windows (or UDS unavailable): loopback `std.net.TcpListener` / `TcpStream` (`127.0.0.1:0`,
+//!   `TCP_NODELAY`) authenticated with a 32-byte random cookie on `HELLO`.
+
+use core.mem.replace
+use core.net.{Ipv4Addr, SocketAddr}
+use std.fs.{chmod, removeFile}
+use std.io.IoError
+use std.net.{
+    Shutdown, TcpListener, TcpReadHalf, TcpStream, TcpWriteHalf, UnixListener, UnixReadHalf,
+    UnixStream, UnixWriteHalf,
+}
+use std.sync.Channel
+use std.time.Duration
+
+pub const frameHeaderBytes: USize = 10
+pub const maxFramePayloadBytes: USize = 64 * 1024 * 1024
+pub const daemonProtocolVersion: U64 = 7u64
+
+pub const frameHello: U8 = 1u8
+pub const frameHelloAck: U8 = 2u8
+pub const frameReq: U8 = 3u8
+pub const frameResp: U8 = 4u8
+pub const frameStdout: U8 = 5u8
+pub const frameStderr: U8 = 6u8
+pub const frameEvent: U8 = 7u8
+pub const frameCancel: U8 = 8u8
+pub const framePing: U8 = 9u8
+pub const framePong: U8 = 10u8
+pub const frameControl: U8 = 11u8
+pub const frameLspMsg: U8 = 12u8
+
+pub const flagEndStream: U8 = 1u8
+pub const flagError: U8 = 2u8
+
+/// Safely carves out a mutable subslice `[start, start + count)` from `whole` via `splitAt`.
+pub fun subMutBytes(move whole: MutBytes, start: USize, count: USize) -> MutBytes from whole {
+    let (_, tail) = (move whole).splitAt(start)
+    let (sub, _) = (move tail).splitAt(count)
+    return move sub
+}
+
+pub struct DaemonFrame {
+    pub streamId: U32
+    pub frameType: U8
+    pub flags: U8
+    pub payload: Buffer
+}
+
+impl DaemonFrame {
+    pub fun fromBytes(streamId: U32, frameType: U8, flags: U8, data: Bytes) -> DaemonFrame {
+        var buf = Buffer.withCapacity(data.len())
+        if data.len() > 0 {
+            buf.extendFromSlice(data)
+        }
+        return DaemonFrame {
+            streamId: streamId,
+            frameType: frameType,
+            flags: flags,
+            payload: move buf,
+        }
+    }
+
+    pub fun fromText(streamId: U32, frameType: U8, flags: U8, text: Text) -> DaemonFrame {
+        return DaemonFrame.fromBytes(streamId, frameType, flags, text.asBytes())
+    }
+
+    pub fun empty(streamId: U32, frameType: U8, flags: U8) -> DaemonFrame {
+        return DaemonFrame {
+            streamId: streamId,
+            frameType: frameType,
+            flags: flags,
+            payload: Buffer.empty(),
+        }
+    }
+
+    pub fun payloadText(self) -> String {
+        var copy = Buffer.withCapacity(self.payload.len())
+        if self.payload.len() > 0 {
+            copy.extendFromSlice(self.payload.view())
+        }
+        match String.fromUtf8(move copy) {
+            Ok(s) => return move s
+            Err(_) => return String.empty()
+        }
+    }
+
+    pub fun wireWeight(self) -> U64 {
+        return (frameHeaderBytes + self.payload.len()) as U64
+    }
+}
+
+pub fun pushU32Le(mut dst: Buffer, v: U32) {
+    dst.push(U8.truncate((v & 255u32) as U64))
+    dst.push(U8.truncate(((v >> 8u32) & 255u32) as U64))
+    dst.push(U8.truncate(((v >> 16u32) & 255u32) as U64))
+    dst.push(U8.truncate(((v >> 24u32) & 255u32) as U64))
+}
+
+pub fun readU32Le(src: Bytes, offset: USize) -> U32 {
+    let b0 = src.at(offset) as U32
+    let b1 = src.at(offset + 1) as U32
+    let b2 = src.at(offset + 2) as U32
+    let b3 = src.at(offset + 3) as U32
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Encodes a single `DaemonFrame` into a contiguous wire buffer (`10 + payload.len()` bytes).
+pub fun encodeFrame(frame: DaemonFrame) -> Result<Buffer, IoError> {
+    let plen = frame.payload.len()
+    if plen > maxFramePayloadBytes {
+        return Err(IoError.InvalidInput)
+    }
+    var out = Buffer.withCapacity(frameHeaderBytes + plen)
+    pushU32Le(mut out, U32.truncate(plen as U64))
+    pushU32Le(mut out, frame.streamId)
+    out.push(frame.frameType)
+    out.push(frame.flags)
+    if plen > 0 {
+        out.extendFromSlice(frame.payload.view())
+    }
+    return Ok(move out)
+}
+
+/// Decodes a 10-byte frame header into `(payloadLen, streamId, frameType, flags)`.
+pub fun decodeFrameHeader(hdr: Bytes) -> Result<(USize, U32, U8, U8), IoError> {
+    if hdr.len() < frameHeaderBytes {
+        return Err(IoError.UnexpectedEof)
+    }
+    let plen = readU32Le(hdr, 0) as USize
+    if plen > maxFramePayloadBytes {
+        return Err(IoError.InvalidInput)
+    }
+    let sid = readU32Le(hdr, 4)
+    let ftype = hdr.at(8)
+    let flags = hdr.at(9)
+    return Ok((plen, sid, ftype, flags))
+}
+
+// ============================================================================
+// Cross-platform Transport Abstraction (POSIX UDS + Windows Loopback TCP)
+// ============================================================================
+
+@Derive(Eq, Debug)
+pub copy enum TransportKind {
+    Unix
+    Tcp
+}
+
+pub struct DaemonListener {
+    unix: Option<UnixListener>
+    tcp: Option<TcpListener>
+    addr: String
+}
+
+pub struct DaemonStream {
+    unix: Option<UnixStream>
+    tcp: Option<TcpStream>
+}
+
+pub struct DaemonReadHalf {
+    unix: Option<UnixReadHalf>
+    tcp: Option<TcpReadHalf>
+}
+
+pub struct DaemonWriteHalf {
+    unix: Option<UnixWriteHalf>
+    tcp: Option<TcpWriteHalf>
+}
+
+impl DaemonListener {
+    /// Binds a Unix domain socket on POSIX (setting `0600` permissions) or falls back
+    /// automatically to `127.0.0.1:0` loopback TCP on Windows / unsupported environments.
+    pub fun bindAuto(preferredUnixPath: Text) -> Result<DaemonListener, IoError> {
+        if preferredUnixPath.len() > 0 && preferredUnixPath.len() <= 100 {
+            let _ = removeFile(preferredUnixPath)
+            match UnixListener.bindBlocking(preferredUnixPath) {
+                Ok(listener) => {
+                    let _ = chmod(preferredUnixPath, 384u32) // 0600
+                    return Ok(DaemonListener {
+                        unix: Some(move listener),
+                        tcp: None,
+                        addr: String.from(preferredUnixPath),
+                    })
+                }
+                Err(IoError.Unsupported) => {}
+                Err(e) => return Err(e)
+            }
+        }
+        return DaemonListener.bindLoopbackTcp()
+    }
+
+    pub fun bindLoopbackTcp() -> Result<DaemonListener, IoError> {
+        let bindAddr = SocketAddr.v4(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8), 0u16)
+        let listener = TcpListener.bindBlocking(bindAddr)?
+        let actual = listener.localAddr()?
+        var addrText = String.from("127.0.0.1:")
+        addrText.pushFormat(actual.port())
+        return Ok(DaemonListener {
+            unix: None,
+            tcp: Some(move listener),
+            addr: move addrText,
+        })
+    }
+
+    pub fun transportKind(self) -> TransportKind {
+        if self.unix.isSome() {
+            return .Unix
+        }
+        return .Tcp
+    }
+
+    pub fun transportName(self) -> Text {
+        if self.unix.isSome() {
+            return "unix"
+        }
+        return "tcp"
+    }
+
+    pub fun address(self) -> Text from self {
+        return self.addr.view()
+    }
+
+    pub async fun acceptAsync(self) -> Result<DaemonStream, IoError> {
+        match self.unix {
+            Some(listener) => {
+                let s = await listener.accept()?
+                return Ok(DaemonStream { unix: Some(move s), tcp: None })
+            }
+            None => {}
+        }
+        match self.tcp {
+            Some(listener) => {
+                let (s, _) = await listener.accept()?
+                let _ = s.setNodelay(true)
+                return Ok(DaemonStream { unix: None, tcp: Some(move s) })
+            }
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun acceptBlocking(self) -> Result<DaemonStream, IoError> {
+        match self.unix {
+            Some(listener) => {
+                let s = listener.acceptBlocking()?
+                return Ok(DaemonStream { unix: Some(move s), tcp: None })
+            }
+            None => {}
+        }
+        match self.tcp {
+            Some(listener) => {
+                let (s, _) = listener.acceptBlocking()?
+                let _ = s.setNodelay(true)
+                return Ok(DaemonStream { unix: None, tcp: Some(move s) })
+            }
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun cleanup(move self) {
+        var me = move self
+        match replace(mut me.unix, None) {
+            Some(listener) => {
+                let _ = (move listener).close()
+                if me.addr.len() > 0 {
+                    let _ = removeFile(me.addr.view())
+                }
+            }
+            None => {}
+        }
+        match replace(mut me.tcp, None) {
+            Some(listener) => {
+                let _ = (move listener).close()
+            }
+            None => {}
+        }
+    }
+}
+
+fun parseLoopbackPort(addr: Text) -> Option<U16> {
+    var colon: USize = addr.len()
+    for i in 0..addr.len() {
+        if addr.byteAt(i) == b':' {
+            colon = i
+        }
+    }
+    if colon + 1 >= addr.len() {
+        return None
+    }
+    var acc: U64 = 0
+    for i in (colon + 1)..addr.len() {
+        let b = addr.byteAt(i)
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        acc = acc * 10u64 + ((b - b'0') as U64)
+        if acc > 65535u64 {
+            return None
+        }
+    }
+    if acc == 0u64 {
+        return None
+    }
+    return Some(U16.truncate(acc))
+}
+
+impl DaemonStream {
+    pub fun connectBlocking(transport: Text, address: Text) -> Result<DaemonStream, IoError> {
+        if transport == "unix" {
+            let s = UnixStream.connectBlocking(address)?
+            return Ok(DaemonStream { unix: Some(move s), tcp: None })
+        }
+        let port = match parseLoopbackPort(address) {
+            Some(p) => p
+            None => return Err(IoError.InvalidInput)
+        }
+        let sockAddr = SocketAddr.v4(Ipv4Addr.new(127u8, 0u8, 0u8, 1u8), port)
+        let s = TcpStream.connectBlockingTimeout(sockAddr, Duration.fromMillis(2000u64))?
+        let _ = s.setNodelay(true)
+        return Ok(DaemonStream { unix: None, tcp: Some(move s) })
+    }
+
+    pub fun intoSplit(move self) -> (DaemonReadHalf, DaemonWriteHalf) {
+        var me = move self
+        match replace(mut me.unix, None) {
+            Some(s) => {
+                let (r, w) = (move s).intoSplit()
+                return (
+                    DaemonReadHalf { unix: Some(move r), tcp: None },
+                    DaemonWriteHalf { unix: Some(move w), tcp: None },
+                )
+            }
+            None => {}
+        }
+        match replace(mut me.tcp, None) {
+            Some(s) => {
+                let (r, w) = (move s).intoSplit()
+                return (
+                    DaemonReadHalf { unix: None, tcp: Some(move r) },
+                    DaemonWriteHalf { unix: None, tcp: Some(move w) },
+                )
+            }
+            None => {
+                return (
+                    DaemonReadHalf { unix: None, tcp: None },
+                    DaemonWriteHalf { unix: None, tcp: None },
+                )
+            }
+        }
+    }
+
+    pub fun setReadTimeout(self, timeout: Option<Duration>) -> Result<Unit, IoError> {
+        match self.unix {
+            Some(s) => return s.setReadTimeout(timeout)
+            None => {}
+        }
+        match self.tcp {
+            Some(s) => return s.setReadTimeout(timeout)
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun writeFrameBlocking(mut self, frame: DaemonFrame) -> Result<Unit, IoError> {
+        let encoded = encodeFrame(frame)?
+        match replace(mut self.unix, None) {
+            Some(raw) => {
+                var s = move raw
+                let res = s.writeAllBlocking(encoded.view())
+                self.unix = Some(move s)
+                return res
+            }
+            None => {}
+        }
+        match replace(mut self.tcp, None) {
+            Some(raw) => {
+                var s = move raw
+                let res = s.writeAllBlocking(encoded.view())
+                self.tcp = Some(move s)
+                return res
+            }
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun readExactBlocking(mut self, count: USize) -> Result<Buffer, IoError> {
+        var out = Buffer.withCapacity(count)
+        for _ in 0..count {
+            out.push(0u8)
+        }
+        var off: USize = 0
+        while off < count {
+            var slice = subMutBytes(out.viewMut(), off, count - off)
+            var n: USize = 0
+            match replace(mut self.unix, None) {
+                Some(raw) => {
+                    var s = move raw
+                    let r = s.readBlocking(mut slice)
+                    self.unix = Some(move s)
+                    n = r?
+                }
+                None => {
+                    match replace(mut self.tcp, None) {
+                        Some(raw) => {
+                            var s = move raw
+                            let r = s.readBlocking(mut slice)
+                            self.tcp = Some(move s)
+                            n = r?
+                        }
+                        None => return Err(IoError.Closed)
+                    }
+                }
+            }
+            if n == 0 {
+                return Err(IoError.UnexpectedEof)
+            }
+            off += n
+        }
+        return Ok(move out)
+    }
+
+    pub fun readFrameBlocking(mut self) -> Result<DaemonFrame, IoError> {
+        let hdr = self.readExactBlocking(frameHeaderBytes)?
+        let (plen, sid, ftype, flags) = decodeFrameHeader(hdr.view())?
+        let payload = if plen > 0 {
+            self.readExactBlocking(plen)?
+        } else {
+            Buffer.empty()
+        }
+        return Ok(DaemonFrame {
+            streamId: sid,
+            frameType: ftype,
+            flags: flags,
+            payload: move payload,
+        })
+    }
+
+    pub fun shutdown(self, how: Shutdown) -> Result<Unit, IoError> {
+        match self.unix {
+            Some(s) => return s.shutdown(how)
+            None => {}
+        }
+        match self.tcp {
+            Some(s) => return s.shutdown(how)
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun close(move self) -> Result<Unit, IoError> {
+        var me = move self
+        match replace(mut me.unix, None) {
+            Some(s) => return (move s).close()
+            None => {}
+        }
+        match replace(mut me.tcp, None) {
+            Some(s) => return (move s).close()
+            None => return Ok(())
+        }
+    }
+}
+
+impl DaemonReadHalf {
+    pub async fun readExactAsync(mut self, count: USize) -> Result<Buffer, IoError> {
+        if count == 0 {
+            return Ok(Buffer.empty())
+        }
+        match replace(mut self.unix, None) {
+            Some(raw) => {
+                var r = move raw
+                var buf = Buffer.withCapacity(count)
+                let (res, filled) = await r.readExact(move buf, count)
+                self.unix = Some(move r)
+                match res {
+                    Ok(_) => return Ok(move filled)
+                    Err(e) => return Err(e)
+                }
+            }
+            None => {}
+        }
+        match replace(mut self.tcp, None) {
+            Some(raw) => {
+                var r = move raw
+                var buf = Buffer.withCapacity(count)
+                let (res, filled) = await r.readExact(move buf, count)
+                self.tcp = Some(move r)
+                match res {
+                    Ok(_) => return Ok(move filled)
+                    Err(e) => return Err(e)
+                }
+            }
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub async fun readFrameAsync(mut self) -> Result<DaemonFrame, IoError> {
+        let hdr = await self.readExactAsync(frameHeaderBytes)?
+        let (plen, sid, ftype, flags) = decodeFrameHeader(hdr.view())?
+        let payload = if plen > 0 {
+            await self.readExactAsync(plen)?
+        } else {
+            Buffer.empty()
+        }
+        return Ok(DaemonFrame {
+            streamId: sid,
+            frameType: ftype,
+            flags: flags,
+            payload: move payload,
+        })
+    }
+
+    pub fun readExactBlocking(mut self, count: USize) -> Result<Buffer, IoError> {
+        var out = Buffer.withCapacity(count)
+        for _ in 0..count {
+            out.push(0u8)
+        }
+        var off: USize = 0
+        while off < count {
+            var slice = subMutBytes(out.viewMut(), off, count - off)
+            var n: USize = 0
+            match replace(mut self.unix, None) {
+                Some(raw) => {
+                    var r = move raw
+                    let res = r.readBlocking(mut slice)
+                    self.unix = Some(move r)
+                    n = res?
+                }
+                None => {
+                    match replace(mut self.tcp, None) {
+                        Some(raw) => {
+                            var r = move raw
+                            let res = r.readBlocking(mut slice)
+                            self.tcp = Some(move r)
+                            n = res?
+                        }
+                        None => return Err(IoError.Closed)
+                    }
+                }
+            }
+            if n == 0 {
+                return Err(IoError.UnexpectedEof)
+            }
+            off += n
+        }
+        return Ok(move out)
+    }
+
+    pub fun readFrameBlocking(mut self) -> Result<DaemonFrame, IoError> {
+        let hdr = self.readExactBlocking(frameHeaderBytes)?
+        let (plen, sid, ftype, flags) = decodeFrameHeader(hdr.view())?
+        let payload = if plen > 0 {
+            self.readExactBlocking(plen)?
+        } else {
+            Buffer.empty()
+        }
+        return Ok(DaemonFrame {
+            streamId: sid,
+            frameType: ftype,
+            flags: flags,
+            payload: move payload,
+        })
+    }
+}
+
+impl DaemonWriteHalf {
+    pub async fun writeFrameAsync(mut self, move frame: DaemonFrame) -> Result<Unit, IoError> {
+        if self.unix.isSome() {
+            let encoded = encodeFrame(frame)?
+            match replace(mut self.unix, None) {
+                Some(raw) => {
+                    var w = move raw
+                    let (res, _) = await w.writeAll(move encoded)
+                    self.unix = Some(move w)
+                    return res
+                }
+                None => return Err(IoError.Closed)
+            }
+        }
+        let encoded = encodeFrame(frame)?
+        match replace(mut self.tcp, None) {
+            Some(raw) => {
+                var w = move raw
+                let (res, _) = await w.writeAll(move encoded)
+                self.tcp = Some(move w)
+                return res
+            }
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun writeFrameBlocking(mut self, frame: DaemonFrame) -> Result<Unit, IoError> {
+        let encoded = encodeFrame(frame)?
+        match replace(mut self.unix, None) {
+            Some(raw) => {
+                var w = move raw
+                let res = w.writeAllBlocking(encoded.view())
+                self.unix = Some(move w)
+                return res
+            }
+            None => {}
+        }
+        match replace(mut self.tcp, None) {
+            Some(raw) => {
+                var w = move raw
+                let res = w.writeAllBlocking(encoded.view())
+                self.tcp = Some(move w)
+                return res
+            }
+            None => return Err(IoError.Closed)
+        }
+    }
+
+    pub fun shutdown(self, how: Shutdown) -> Result<Unit, IoError> {
+        match self.unix {
+            Some(w) => return w.shutdown(how)
+            None => {}
+        }
+        match self.tcp {
+            Some(w) => return w.shutdown(how)
+            None => return Err(IoError.Closed)
+        }
+    }
+}
+
+// ============================================================================
+// Multiplexed Connection Writer & Live Streaming Output Sink
+// ============================================================================
+
+pub const defaultConnWriteMaxFrames: USize = 256
+pub const defaultConnWriteMaxBytes: U64 = 16u64 * 1024u64 * 1024u64
+
+/// Thread-safe, backpressured multiplexed frame writer shared across all active
+/// request streams on a single client connection.
+pub struct ConnWriter {
+    tx: Channel<DaemonFrame>
+}
+
+impl ConnWriter {
+    pub fun new() -> (ConnWriter, Channel<DaemonFrame>) {
+        let ch = Channel::<DaemonFrame>.withLimits(
+            defaultConnWriteMaxFrames,
+            defaultConnWriteMaxBytes,
+        )
+        return (ConnWriter { tx: ch.share() }, move ch)
+    }
+
+    pub fun share(self) -> ConnWriter {
+        return ConnWriter { tx: self.tx.share() }
+    }
+
+    pub fun sendBlocking(self, move frame: DaemonFrame) -> Bool {
+        let w = frame.wireWeight()
+        return self.tx.sendWeighted(move frame, w) is Ok(_)
+    }
+
+    pub fun trySend(self, move frame: DaemonFrame) -> Bool {
+        let w = frame.wireWeight()
+        return self.tx.trySendWeighted(move frame, w) is Ok(_)
+    }
+
+    pub async fun sendAsync(self, move frame: DaemonFrame) -> Bool {
+        let w = frame.wireWeight()
+        return await self.tx.sendWeightedAsync(move frame, w) is Ok(_)
+    }
+
+    pub fun close(self) {
+        self.tx.close()
+    }
+}
+
+/// Live streaming sink attached to a request's `CliOptions` / `DaemonExecCtx` so
+/// compiler diagnostics, timings, and progress stream directly over multiplexed
+/// `FRAME_STDOUT` / `FRAME_STDERR` / `FRAME_EVENT` frames with zero `.err` polling.
+pub struct DaemonOutputSink {
+    pub streamId: U32
+    writer: ConnWriter
+}
+
+impl DaemonOutputSink {
+    pub fun new(streamId: U32, writer: ConnWriter) -> DaemonOutputSink {
+        return DaemonOutputSink {
+            streamId: streamId,
+            writer: writer.share(),
+        }
+    }
+
+    pub fun share(self) -> DaemonOutputSink {
+        return DaemonOutputSink {
+            streamId: self.streamId,
+            writer: self.writer.share(),
+        }
+    }
+
+    pub fun emitStdout(self, text: Text) {
+        if text.len() == 0 {
+            return
+        }
+        let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameStdout, 0u8, text))
+    }
+
+    pub fun emitStderr(self, text: Text) {
+        if text.len() == 0 {
+            return
+        }
+        let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameStderr, 0u8, text))
+    }
+
+    pub fun emitStderrLine(self, line: Text) {
+        var buf = String.withCapacity(line.len() + 1)
+        buf.push(line)
+        buf.pushChar('\n')
+        let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameStderr, 0u8, buf.view()))
+    }
+
+    pub fun emitEvent(self, jsonText: Text) {
+        let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameEvent, 0u8, jsonText))
+    }
+
+    pub fun emitLspMessage(self, jsonRpcBody: Text) {
+        let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameLspMsg, 0u8, jsonRpcBody))
+    }
+}
+
+pub fun cloneOutputSinkOpt(sink: Option<DaemonOutputSink>) -> Option<DaemonOutputSink> {
+    match sink {
+        Some(s) => return Some(s.share())
+        None => return None
+    }
+}
+
+/// Runs the dedicated per-connection async writer loop draining `rx` onto `writeHalf`.
+pub async fun runConnWriterLoop(move writeHalf: DaemonWriteHalf, move rx: Channel<DaemonFrame>) {
+    var wh = move writeHalf
+    loop {
+        match await rx.recvAsync() {
+            Ok(frame) => {
+                if await wh.writeFrameAsync(move frame) is Err(_) {
+                    break
+                }
+            }
+            Err(_) => break
+        }
+    }
+    rx.close()
+    let _ = wh.shutdown(.Write)
+}
+
+example frameEncodeDecodeAndLoopbackRoundTrip {
+    let f = DaemonFrame.fromText(42u32, frameReq, flagEndStream, "{{\"method\":\"status\"}}")
+    let wire = match encodeFrame(move f) {
+        Ok(b) => move b
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    expect wire.len() == frameHeaderBytes + 19
+    let (plen, sid, ftype, flags) = match decodeFrameHeader(wire.view()) {
+        Ok(h) => h
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    expect plen == 19
+    expect sid == 42u32
+    expect ftype == frameReq
+    expect flags == flagEndStream
+
+    // Oversized header must be rejected before allocation.
+    var badHdr = Buffer.withCapacity(10)
+    pushU32Le(mut badHdr, U32.truncate((maxFramePayloadBytes + 1) as U64))
+    pushU32Le(mut badHdr, 1u32)
+    badHdr.push(frameReq)
+    badHdr.push(0u8)
+    expect decodeFrameHeader(badHdr.view()) is Err(IoError.InvalidInput)
+
+    // Loopback TCP multiplexed round-trip (works on Darwin, Linux, and Windows).
+    let listener = match DaemonListener.bindLoopbackTcp() {
+        Ok(l) => move l
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    let addr = String.from(listener.address())
+    var client = match DaemonStream.connectBlocking("tcp", addr.view()) {
+        Ok(s) => move s
+        Err(_) => {
+            (move listener).cleanup()
+            expect false
+            return
+        }
+    }
+    var server = match listener.acceptBlocking() {
+        Ok(s) => move s
+        Err(_) => {
+            let _ = (move client).close()
+            (move listener).cleanup()
+            expect false
+            return
+        }
+    }
+    expect client.writeFrameBlocking(DaemonFrame.fromText(7u32, framePing, 0u8, "hi")) is Ok(_)
+    expect client.writeFrameBlocking(DaemonFrame.fromText(9u32, frameReq, flagEndStream, "req")) is Ok(_)
+    let r1 = match server.readFrameBlocking() {
+        Ok(fr) => move fr
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    let r2 = match server.readFrameBlocking() {
+        Ok(fr) => move fr
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+    expect r1.streamId == 7u32 && r1.frameType == framePing && r1.payloadText().view() == "hi"
+    expect r2.streamId == 9u32 && r2.frameType == frameReq && r2.payloadText().view() == "req"
+    let _ = (move server).close()
+    let _ = (move client).close()
+    (move listener).cleanup()
+}

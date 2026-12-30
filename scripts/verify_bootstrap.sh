@@ -913,7 +913,7 @@ if [[ "$CROSS_OS_MODE" != "none" ]]; then
             fi
             echo "==> check lib/zeno/std ($triple)"
             ZENO_HOST_TRIPLE="$triple" ZENO_CACHE_DIR="$t_cache" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" check lib/zeno/std
-            ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
+            ZENO_HOST_TRIPLE="$triple" ZENO_DAEMON_DIR="$t_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
             rm -rf "$t_cache" "$t_daemon" 2>/dev/null || true
         ) >"$LOGS_DIR/cross_$triple.log" 2>&1 &
         CROSS_PIDS+=($!)

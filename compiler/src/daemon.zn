@@ -1,258 +1,128 @@
-//! Resident compilation daemon client & CLI command (`zeno daemon`).
+//! Thin multiplexed UDS/TCP client, auto-starter, LSP proxy, and `zeno daemon`
+//! CLI subcommands (`serve`, `stdio`, `status`, `stop`, `gc`).
 //!
-//! Layered submodules:
-//! - `compiler.daemon.protocol`: endpoint discovery, lockfile metadata, JSON helpers, mailbox codec
-//! - `compiler.daemon.cachePool`: workspace file watcher, speculative prewarm, bounded LRU cache pool
-//! - `compiler.daemon.server`: background watcher thread, request execution engine, stdio & mailbox servers
-//! - `compiler.daemon` (this module): thin CLI mailbox client, auto-start, `daemon` subcommand & tests
+//! Zero legacy filesystem mailbox (`inbox/` / `outbox/` / `leader.d` / `.err` polling).
 
 use alloc.json.{JsonTextWriter, parseJson}
+use alloc.shared.Shared
+use core.mem.replace
+use std.buffered.BufReader
 use std.env
-use std.fs.{
-    createDirAll,
-    exists,
-    metadata,
-    readToString,
-    removeFile,
-    writeAtomic,
-    writeText,
-}
-use std.io.{eprint, print, println}
+use std.fs.{exists, readToString}
+use std.io.{eprint, eprintln, print, println, stdin}
+use std.net.Shutdown
 use std.process.{Command, processId}
-use std.sync.AtomicUsize
-use std.temp.TempDir
-use std.time.{Duration, Instant, sleep, wallUnixNanos}
-use compiler.backend.workerClient.resolveBackendWorkerPath
+use std.signal.ShutdownSignal
+use std.sync.{AtomicBool, Mutex, MutexGuard}
+use std.thread.Thread
+use std.time.{Duration, Instant, sleep}
+use compiler.cache.store.canonicalPathOrRaw
+use compiler.cli.lspCmd.{readLspMessage, runLspCommandLocal, writeLspStdoutFrame}
 use compiler.cli.options.{CliOptions, cloneCliOptions, parseUsizeDigitsOption, usageError}
-use compiler.daemon.cachePool.{
-    collectWorkspaceWatchSnapshot,
-    enforceMemoryBudget,
-    newResidentWorkspaceCache,
-    scanWorkspaceChanges,
+use compiler.daemon.frame.{
+    DaemonFrame, DaemonStream, DaemonWriteHalf, daemonProtocolVersion, flagEndStream, frameCancel,
+    frameControl, frameHello, frameHelloAck, frameLspMsg, frameReq, frameResp, frameStderr,
+    frameStdout,
 }
 use compiler.daemon.protocol.{
-    absolutizeAgainstCwd,
-    absolutizePreservingSymlinks,
-    daemonEndpointDir,
-    daemonInboxDir,
-    daemonLockPath,
-    daemonOutboxDir,
-    encodeMailboxResponse,
-    envVarOrEmpty,
-    globalDaemonEndpointDir,
-    isLockAlive,
-    jsonI64Field,
-    jsonTextField,
-    jsonU64Field,
-    readDaemonLock,
-    resolveCompilerDigestForDaemon,
+    DaemonEndpointInfo, globalDaemonEndpointDir, isEndpointLockHeld, jsonBoolField, jsonI64Field,
+    jsonTextField, readDaemonEndpoint,
 }
-use compiler.daemon.server.{runDaemonMailboxServer, runDaemonStdio}
+use compiler.daemon.server.{resolveCompilerDigestForDaemon, runDaemonServer, runDaemonStdio}
 use compiler.driver.buildState.projectRootForOptions
-use compiler.driver.dependencyGraph.pathJoin
-use compiler.resolve.types.pathIsDirectory
+use compiler.session.snapshot.isSingleSourceFile
 
-static DAEMON_REQ_SEQ: AtomicUsize = AtomicUsize.new(1)
+// ============================================================================
+// Client Connection, Handshake & 0ms Auto-Start
+// ============================================================================
 
-fun makeUniqueReqId() -> String {
-    let seq = DAEMON_REQ_SEQ.fetchAdd(1)
-    var out = String.withCapacity(48)
-    out.pushFormat(processId())
-    out.push("_")
-    out.pushFormat(seq)
-    out.push("_")
-    let nanos = match wallUnixNanos() {
-        Ok(n) => n
-        Err(_) => Instant.now().elapsed().nanos
+fun connectAndHandshake(ep: DaemonEndpointInfo, clientKind: Text) -> Option<DaemonStream> {
+    var stream = match DaemonStream.connectBlocking(ep.transport.view(), ep.address.view()) {
+        Ok(s) => move s
+        Err(_) => return None
     }
-    out.pushFormat(nanos)
-    return move out
-}
-
-struct MailboxClientReply {
-    ok: Bool
-    exitCode: I32
-    revision: U64
-    stdoutText: String
-    stderrText: String
-}
-
-fun drainStreamedStderr(errPath: Text, mut offset: USize) {
-    if !exists(errPath) {
-        return
+    var authToken = String.empty()
+    if ep.authTokenPath.len() > 0 {
+        match readToString(ep.authTokenPath.view()) {
+            Ok(t) => { authToken = String.from(t.view().trim()) }
+            Err(_) => {
+                let _ = (move stream).close()
+                return None
+            }
+        }
     }
-    match readToString(errPath) {
-        Ok(text) => {
-            if text.len() > offset {
-                eprint(text.view().dropFirst(offset))
-                offset = text.len()
+    var w = JsonTextWriter.compact(192)
+    w.beginObject()
+    w.putU64("protocolVersion", daemonProtocolVersion)
+    w.putString("authToken", authToken.view())
+    w.putU64("clientPid", processId())
+    w.putString("clientKind", clientKind)
+    w.endObject()
+    if stream.writeFrameBlocking(DaemonFrame.fromText(0u32, frameHello, 0u8, w.finish().view())) is Err(_) {
+        let _ = (move stream).close()
+        return None
+    }
+    let ack = match stream.readFrameBlocking() {
+        Ok(f) => move f
+        Err(_) => {
+            let _ = (move stream).close()
+            return None
+        }
+    }
+    if ack.frameType != frameHelloAck {
+        let _ = (move stream).close()
+        return None
+    }
+    match parseJson(ack.payloadText().view()) {
+        Ok(v) => {
+            if jsonBoolField(v, "ok").unwrapOr(false) {
+                return Some(move stream)
             }
         }
         Err(_) => {}
     }
+    let _ = (move stream).close()
+    return None
 }
 
-fun sendMailboxRequest(
-    endpointDir: Text,
-    requestJson: Text,
-    timeoutMs: U64,
-    streamStderr: Bool,
-) -> MailboxClientReply {
-    let inboxDir = daemonInboxDir(endpointDir)
-    let outboxDir = daemonOutboxDir(endpointDir)
-    if !pathIsDirectory(inboxDir.view()) || !pathIsDirectory(outboxDir.view()) {
-        return MailboxClientReply {
-            ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
-        }
+fun tryConnectExistingDaemon(epDir: Text, clientKind: Text) -> Option<DaemonStream> {
+    let ep = match readDaemonEndpoint(epDir) {
+        Some(e) => move e
+        None => return None
     }
-    let reqId = makeUniqueReqId()
-    var reqName = String.from(reqId.view())
-    reqName.push(".req")
-    let reqPath = pathJoin(inboxDir.view(), reqName.view())
-    var resName = String.from(reqId.view())
-    resName.push(".res")
-    let resPath = pathJoin(outboxDir.view(), resName.view())
-    var errName = String.from(reqId.view())
-    errName.push(".err")
-    let errPath = pathJoin(outboxDir.view(), errName.view())
-    if writeAtomic(reqPath.view(), requestJson.asBytes()) is Err(_) {
-        return MailboxClientReply {
-            ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
-        }
-    }
-    var errOffset: USize = 0
-    let start = Instant.now()
-    loop {
-        if streamStderr {
-            drainStreamedStderr(errPath.view(), mut errOffset)
-        }
-        if exists(resPath.view()) {
-            match readToString(resPath.view()) {
-                Ok(text) => {
-                    if streamStderr {
-                        drainStreamedStderr(errPath.view(), mut errOffset)
-                    }
-                    let _ = removeFile(errPath.view())
-                    let _ = removeFile(resPath.view())
-                    match parseJson(text.view()) {
-                        Ok(val) => {
-                            let code = I32.truncate(jsonI64Field(val, "status").unwrapOr(2))
-                            let rev = jsonU64Field(val, "revision").unwrapOr(0)
-                            let outStr = jsonTextField(val, "stdout").unwrapOr(String.empty())
-                            let errStr = jsonTextField(val, "stderr").unwrapOr(String.empty())
-                            return MailboxClientReply {
-                                ok: true,
-                                exitCode: code,
-                                revision: rev,
-                                stdoutText: move outStr,
-                                stderrText: move errStr,
-                            }
-                        }
-                        Err(_) => {
-                            return MailboxClientReply {
-                                ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
-                            }
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-        let elapsedMs = start.elapsed().asMillis()
-        if elapsedMs >= timeoutMs {
-            let _ = removeFile(reqPath.view())
-            let _ = removeFile(errPath.view())
-            return MailboxClientReply {
-                ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
-            }
-        }
-        // Fast fail-open if the daemon died mid-request so the caller retries cleanly.
-        if elapsedMs > 2000 && (elapsedMs % 500) < 12 {
-            let lockNow = readDaemonLock(endpointDir)
-            if !isLockAlive(lockNow, "") {
-                let _ = removeFile(reqPath.view())
-                let _ = removeFile(errPath.view())
-                return MailboxClientReply {
-                    ok: false, exitCode: 2, revision: 0, stdoutText: String.empty(), stderrText: String.empty(),
-                }
-            }
-        }
-        let clientSleepMs: U64 = if elapsedMs < 50 { 1 } else if elapsedMs < 500 { 2 } else { 5 }
-        let _ = sleep(Duration.fromMillis(clientSleepMs))
-    }
+    return connectAndHandshake(ep, clientKind)
 }
 
-fun isSiblingDaemonFresh(daemonBin: Text, compilerBin: Text) -> Bool {
-    if envVarOrEmpty("ZENO_DAEMON_BIN").len() > 0 || compilerBin.len() == 0 {
-        return true
-    }
-    match metadata(daemonBin) {
-        Ok(dInfo) => {
-            match metadata(compilerBin) {
-                Ok(cInfo) => {
-                    return dInfo.modifiedUnixSecs + 2 >= cInfo.modifiedUnixSecs
-                }
-                Err(_) => return true
-            }
-        }
-        Err(_) => return false
-    }
-}
-
-fun spawnBackgroundDaemon(options: CliOptions, wsRoot: Text, compDig: Text) -> Bool {
-    let daemonBin = resolveBackendWorkerPath(options)
-    if daemonBin.len() > 0 && daemonBin.view().endsWith("zeno-daemon") &&
-        isSiblingDaemonFresh(daemonBin.view(), options.programPath.view()) {
-        var cmd = Command.new(daemonBin.view())
-        cmd.arg("serve")
-        if wsRoot.len() > 0 {
-            cmd.arg(wsRoot)
-        }
-        var digArg = String.from("--compiler-digest=")
-        digArg.push(compDig)
-        cmd.arg(digArg.view())
-        if options.programPath.len() > 0 {
-            let absBin = absolutizePreservingSymlinks(options.programPath.view())
-            var binArg = String.from("--compiler-bin=")
-            binArg.push(absBin.view())
-            cmd.arg(binArg.view())
-        }
-        if options.jobs > 0 {
-            var jobsArg = String.from("--jobs=")
-            jobsArg.pushFormat(options.jobs)
-            cmd.arg(jobsArg.view())
-        }
-        var idleArg = String.from("--idle-secs=")
-        idleArg.pushFormat(options.daemon.idleSecs)
-        cmd.arg(idleArg.view())
-        var memArg = String.from("--max-mem-mb=")
-        memArg.pushFormat(options.daemon.maxMemMb)
-        cmd.arg(memArg.view())
-        match cmd.spawnDetached() {
-            Ok(child) => {
-                let _ = move child
-                return true
-            }
-            Err(_) => {}
-        }
-    }
+fun spawnDaemonDetached(options: CliOptions, compDig: Text) -> Bool {
     if options.programPath.len() == 0 {
         return false
     }
     var cmd = Command.new(options.programPath.view())
     cmd.arg("daemon")
-    cmd.arg("start")
-    if wsRoot.len() > 0 {
-        cmd.arg(wsRoot)
+    cmd.arg("serve")
+    var digArg = String.from("--compiler-digest=")
+    digArg.push(compDig)
+    cmd.arg(digArg.view())
+    var idleArg = String.from("--idle-secs=")
+    idleArg.pushFormat(options.daemon.idleSecs)
+    cmd.arg(idleArg.view())
+    var memArg = String.from("--max-mem-mb=")
+    var maxMb = options.daemon.maxMemMb
+    match env.var("ZENO_DAEMON_MAX_MEM_MB") {
+        Some(v) => {
+            match parseUsizeDigitsOption(v.view()) {
+                Some(n) => { if n >= 128 { maxMb = n as U64 } }
+                None => {}
+            }
+        }
+        None => {}
     }
-    if options.jobs > 0 {
-        var jobsArg = String.from("--jobs=")
-        jobsArg.pushFormat(options.jobs)
-        cmd.arg(jobsArg.view())
-    }
+    memArg.pushFormat(maxMb)
+    cmd.arg(memArg.view())
+    cmd.newProcessGroup()
     match cmd.spawnDetached() {
         Ok(child) => {
-            // Dropping `Child` calls `procAbandon`, detaching the daemon cleanly.
+            // Detach cleanly; daemon holds its own OS kernel exclusive lock.
             let _ = move child
             return true
         }
@@ -260,423 +130,532 @@ fun spawnBackgroundDaemon(options: CliOptions, wsRoot: Text, compDig: Text) -> B
     }
 }
 
-fun ensureDaemonRunning(options: CliOptions, wsRoot: Text, compDig: Text, epDir: Text) -> Bool {
-    let info = readDaemonLock(epDir)
-    if isLockAlive(info, compDig) {
-        return true
+fun connectOrAutoStartDaemon(options: CliOptions, clientKind: Text) -> Option<DaemonStream> {
+    let compDig = resolveCompilerDigestForDaemon(options)
+    let epDir = globalDaemonEndpointDir(compDig.view(), options.programPath.view())
+
+    // Fast path: already running -> 1 connect syscall (~50us).
+    match tryConnectExistingDaemon(epDir.view(), clientKind) {
+        Some(s) => return Some(move s)
+        None => {}
     }
-    if !spawnBackgroundDaemon(options, wsRoot, compDig) {
-        return false
-    }
-    let start = Instant.now()
-    while start.elapsed().asMillis() < 3000 {
-        let next = readDaemonLock(epDir)
-        if isLockAlive(next, compDig) {
-            return true
+
+    // 0ms kernel lock check: if unlocked, spawn pure-Zeno `zeno daemon serve` immediately!
+    if !isEndpointLockHeld(epDir.view()) {
+        if !spawnDaemonDetached(options, compDig.view()) {
+            return None
         }
-        let _ = sleep(Duration.fromMillis(10))
+    }
+
+    let start = Instant.now()
+    var sleepMs: U64 = 5u64
+    while start.elapsed().asMillis() < 4000u64 {
+        match tryConnectExistingDaemon(epDir.view(), clientKind) {
+            Some(s) => return Some(move s)
+            None => {}
+        }
+        let _ = sleep(Duration.fromMillis(sleepMs))
+        if sleepMs < 25u64 {
+            sleepMs += 5u64
+        }
+    }
+    return None
+}
+
+// ============================================================================
+// CLI Thin Client Dispatch (`tryDispatchViaDaemon`)
+// ============================================================================
+
+fun daemonDisabledByEnv() -> Bool {
+    match env.var("ZENO_NO_DAEMON") {
+        Some(v) => { if v.view() == "1" { return true } }
+        None => {}
+    }
+    match env.var("ZENO_DAEMON_NESTED") {
+        Some(v) => { if v.view() == "1" { return true } }
+        None => {}
     }
     return false
 }
 
-fun isPathFlagName(arg: Text) -> Bool {
-    return arg == "-o" || arg == "--output" || arg == "--manifest" ||
-        arg == "--cache-dir" || arg == "--ir-manifest" || arg == "--report-json" ||
-        arg == "--edits"
+fun shouldBypassDaemonForRequest(method: Text, options: CliOptions) -> Bool {
+    if daemonDisabledByEnv() || options.inDaemon {
+        return true
+    }
+    // Single standalone `.zn` files without a project manifest run directly for zero overhead.
+    if options.hasInput && isSingleSourceFile(options.input.view()) &&
+        (method == "check" || method == "build" || method == "test") {
+        return true
+    }
+    return false
 }
 
-fun isOptionalDirFlagName(arg: Text) -> Bool {
-    return arg == "--against" || arg == "--task-base"
-}
-
-fun absolutizeOverlayArg(val: Text, cwd: Text) -> String {
-    match val.find("=") {
+fun canonicalizeOverlayArg(spec: Text) -> String {
+    match spec.find("=") {
         Some(eq) => {
-            let lhs = val.slice(0, eq)
-            let absLhs = absolutizeAgainstCwd(lhs, cwd)
-            var out = String.from(if exists(absLhs.view()) { absLhs.view() } else { lhs })
+            let rawLhs = spec.slice(0, eq)
+            let rawRhs = spec.dropFirst(eq + 1)
+            let lhs = if exists(rawLhs) { canonicalPathOrRaw(rawLhs) } else { String.from(rawLhs) }
+            let rhs = if exists(rawRhs) { canonicalPathOrRaw(rawRhs) } else { String.from(rawRhs) }
+            var out = String.withCapacity(lhs.len() + rhs.len() + 1)
+            out.push(lhs.view())
             out.pushChar('=')
-            let absRhs = absolutizeAgainstCwd(val.dropFirst(eq + 1), cwd)
-            out.push(absRhs.view())
+            out.push(rhs.view())
             return move out
         }
-        None => return absolutizeAgainstCwd(val, cwd),
+        None => return if exists(spec) { canonicalPathOrRaw(spec) } else { String.from(spec) }
     }
 }
 
-fun absolutizeFlagPrefix(arg: Text, prefix: Text, cwd: Text) -> Option<String> {
+fun canonicalizeAtArg(spec: Text) -> String {
+    // Preserve optional Windows drive letter `C:` before splitting `<file>:<line>:<col>` / `<file>:<byte>`.
+    // Only canonicalize when the file part exists relative to client CWD; package-relative paths
+    // (e.g. `src/protocol.zn:120`) must stay verbatim for package-root resolution in contextCmd.
+    let searchStart: USize = if spec.len() >= 2 && spec.byteAt(1) == b':' { 2 } else { 0 }
+    let tail = spec.dropFirst(searchStart)
+    match tail.find(":") {
+        Some(relColon) => {
+            let splitAt = searchStart + relColon
+            let rawFile = spec.slice(0, splitAt)
+            if !exists(rawFile) {
+                return String.from(spec)
+            }
+            let filePart = canonicalPathOrRaw(rawFile)
+            let suffix = spec.dropFirst(splitAt)
+            var out = String.withCapacity(filePart.len() + suffix.len())
+            out.push(filePart.view())
+            out.push(suffix)
+            return move out
+        }
+        None => return if exists(spec) { canonicalPathOrRaw(spec) } else { String.from(spec) }
+    }
+}
+
+fun canonicalizeEqFlagArg(arg: Text, prefix: Text) -> Option<String> {
     if !arg.startsWith(prefix) {
         return None
     }
     let val = arg.dropFirst(prefix.len())
-    let absVal = absolutizeAgainstCwd(val, cwd)
-    var out = String.from(prefix)
-    out.push(absVal.view())
+    let canon = if prefix == "--overlay=" {
+        canonicalizeOverlayArg(val)
+    } else if prefix == "--at=" {
+        canonicalizeAtArg(val)
+    } else {
+        canonicalPathOrRaw(val)
+    }
+    var out = String.withCapacity(prefix.len() + canon.len())
+    out.push(prefix)
+    out.push(canon.view())
     return Some(move out)
 }
 
-/// Dispatches CLI commands (`check`, `build`, `test`, `api`) through the
-/// always-on per-workspace `zenod` daemon (auto-starting it transparently).
-/// Returns `None` only when already running inside `zenod` or if the daemon
-/// cannot be started in the current environment.
-pub fun tryDispatchViaDaemon(
-    command: Text,
+fun buildCliRequestPayload(
+    method: Text,
     options: CliOptions,
     rawArgs: Vec<String>,
-) -> Option<I32> {
-    if options.inDaemon || envVarOrEmpty("ZENO_DAEMON_NESTED").view() == "1" {
-        return None
-    }
-    if command != "check" && command != "build" && command != "test" && command != "api" &&
-        command != "outline" && command != "search" && command != "callers" && command != "impls" &&
-        command != "context" && command != "preview" && command != "diff" {
-        return None
-    }
-    // Standalone single `.zn` files have no package workspace to watch; run them
-    // directly (still using `zeno-daemon` for backend compilation) so parallel
-    // single-file runs do not serialize on a shared parent-directory daemon.
-    if options.hasInput && options.input.view().endsWith(".zn") && !options.hasManifest {
-        return None
-    }
+) -> String {
     let wsRoot = projectRootForOptions(options)
-    if !pathIsDirectory(wsRoot.view()) {
-        return None
-    }
-    let cwd = match env.currentDir() {
-        Ok(dir) => String.from(dir.asText())
-        Err(_) => String.empty()
-    }
-    let compDig = resolveCompilerDigestForDaemon(options)
-    let epDir = globalDaemonEndpointDir(compDig.view(), options.programPath.view())
-    if !ensureDaemonRunning(options, wsRoot.view(), compDig.view(), epDir.view()) {
-        return None
-    }
-    var w = JsonTextWriter.compact(384)
+    var w = JsonTextWriter.compact(512)
     w.beginObject()
-    w.putString("method", command)
-    let statsJsonEnv = envVarOrEmpty("ZENO_STATS_JSON")
-    if statsJsonEnv.len() > 0 {
-        let absSj = absolutizeAgainstCwd(statsJsonEnv.view(), cwd.view())
-        w.putString("statsJson", absSj.view())
+    w.putString("method", method)
+    w.putString("workspace", wsRoot.view())
+    if options.hasInput {
+        w.putString("input", canonicalPathOrRaw(options.input.view()).view())
     }
-    let objBudgetEnv = envVarOrEmpty("ZENO_OBJECT_RETAIN_BUDGET_BYTES")
-    if objBudgetEnv.len() > 0 {
-        w.putString("objectRetainBudget", objBudgetEnv.view())
+    if options.hasOutput {
+        w.putString("output", canonicalPathOrRaw(options.output.view()).view())
     }
-    let clangEnv = envVarOrEmpty("ZENO_LLVM_CLANG")
-    if clangEnv.len() > 0 {
-        w.putString("clang", clangEnv.view())
+    if options.cacheDir.len() > 0 {
+        w.putString("cacheDir", canonicalPathOrRaw(options.cacheDir.view()).view())
     }
-    let linkerEnv = envVarOrEmpty("ZENO_LINKER")
-    if linkerEnv.len() > 0 {
-        w.putString("linker", linkerEnv.view())
+    if options.hasClang {
+        w.putString("clang", options.clangPath.view())
     }
-    let cacheEnv = envVarOrEmpty("ZENO_CACHE_DIR")
-    if cacheEnv.len() > 0 && options.cacheDir.len() == 0 {
-        let absCache = absolutizeAgainstCwd(cacheEnv.view(), cwd.view())
-        w.putString("cacheDir", absCache.view())
+    if options.linker.len() > 0 {
+        w.putString("linker", options.linker.view())
+    }
+    if options.statsJsonPath.len() > 0 {
+        w.putString("statsJson", canonicalPathOrRaw(options.statsJsonPath.view()).view())
+    } else {
+        match env.var("ZENO_STATS_JSON") {
+            Some(sj) => {
+                if sj.len() > 0 {
+                    w.putString("statsJson", canonicalPathOrRaw(sj.view()).view())
+                }
+            }
+            None => {}
+        }
+    }
+    if options.objectRetainBudgetOverride.len() > 0 {
+        w.putString("objectRetainBudget", options.objectRetainBudgetOverride.view())
+    } else {
+        match env.var("ZENO_OBJECT_RETAIN_BUDGET_BYTES") {
+            Some(ob) => { if ob.len() > 0 { w.putString("objectRetainBudget", ob.view()) } }
+            None => {}
+        }
+    }
+    // Forward CLI flags verbatim (excluding argv[0] & subcommand prefix), canonicalizing all
+    // client-CWD-relative path arguments so the long-lived daemon resolves identical paths.
+    var startArg: USize = 2
+    if rawArgs.len() >= 3 && rawArgs.at(1).view() == "query" {
+        startArg = 3
     }
     w.field("args")
     w.beginArray()
-    var i: USize = if rawArgs.len() > 2 && rawArgs.at(1).view() == "query" { 3 } else { 2 }
-    var seenPositional = false
-    while i < rawArgs.len() {
-        let arg = rawArgs.at(i).view()
-        if isPathFlagName(arg) && i + 1 < rawArgs.len() {
-            w.string(arg)
-            let absNext = absolutizeAgainstCwd(rawArgs.at(i + 1).view(), cwd.view())
-            w.string(absNext.view())
-            i += 2
-            continue
+    var ai = startArg
+    while ai < rawArgs.len() {
+        let a = rawArgs.at(ai).view()
+        if (a == "-o" || a == "--output" || a == "--cache-dir" || a == "--manifest" ||
+            a == "--ir-manifest" || a == "--report-json" || a == "--edits" ||
+            a == "--task-base" || a == "--base" || a == "--emit-ledger" ||
+            a == "--check-ledger") && ai + 1 < rawArgs.len() {
+            w.string(a)
+            ai += 1
+            w.string(canonicalPathOrRaw(rawArgs.at(ai).view()).view())
+        } else if a == "--overlay" && ai + 1 < rawArgs.len() {
+            w.string(a)
+            ai += 1
+            w.string(canonicalizeOverlayArg(rawArgs.at(ai).view()).view())
+        } else if a == "--at" && ai + 1 < rawArgs.len() {
+            w.string(a)
+            ai += 1
+            w.string(canonicalizeAtArg(rawArgs.at(ai).view()).view())
+        } else if a.startsWith("--overlay=") {
+            w.string(canonicalizeEqFlagArg(a, "--overlay=").unwrapOr(String.from(a)).view())
+        } else if a.startsWith("--at=") {
+            w.string(canonicalizeEqFlagArg(a, "--at=").unwrapOr(String.from(a)).view())
+        } else if a.startsWith("--output=") {
+            w.string(canonicalizeEqFlagArg(a, "--output=").unwrapOr(String.from(a)).view())
+        } else if a.startsWith("--cache-dir=") {
+            w.string(canonicalizeEqFlagArg(a, "--cache-dir=").unwrapOr(String.from(a)).view())
+        } else if a.startsWith("--manifest=") {
+            w.string(canonicalizeEqFlagArg(a, "--manifest=").unwrapOr(String.from(a)).view())
+        } else if a.startsWith("--edits=") {
+            w.string(canonicalizeEqFlagArg(a, "--edits=").unwrapOr(String.from(a)).view())
+        } else if a.startsWith("--task-base=") {
+            w.string(canonicalizeEqFlagArg(a, "--task-base=").unwrapOr(String.from(a)).view())
+        } else if !a.startsWith("-") && ai == startArg && options.hasInput {
+            w.string(canonicalPathOrRaw(a).view())
+        } else {
+            w.string(a)
         }
-        if isOptionalDirFlagName(arg) && i + 1 < rawArgs.len() {
-            w.string(arg)
-            let nextVal = rawArgs.at(i + 1).view()
-            let candidateAbs = absolutizeAgainstCwd(nextVal, cwd.view())
-            if pathIsDirectory(candidateAbs.view()) {
-                w.string(candidateAbs.view())
-            } else {
-                w.string(nextVal)
-            }
-            i += 2
-            continue
-        }
-        if arg == "--overlay" && i + 1 < rawArgs.len() {
-            w.string(arg)
-            let absOv = absolutizeOverlayArg(rawArgs.at(i + 1).view(), cwd.view())
-            w.string(absOv.view())
-            i += 2
-            continue
-        }
-        if arg.startsWith("--overlay=") {
-            var ovFlag = String.from("--overlay=")
-            let absOv = absolutizeOverlayArg(arg.dropFirst(10), cwd.view())
-            ovFlag.push(absOv.view())
-            w.string(ovFlag.view())
-            i += 1
-            continue
-        }
-        if arg.startsWith("--against=") {
-            let val = arg.dropFirst(10)
-            let candidateAbs = absolutizeAgainstCwd(val, cwd.view())
-            if pathIsDirectory(candidateAbs.view()) {
-                var f = String.from("--against=")
-                f.push(candidateAbs.view())
-                w.string(f.view())
-            } else {
-                w.string(arg)
-            }
-            i += 1
-            continue
-        }
-        if arg.startsWith("--task-base=") {
-            let val = arg.dropFirst(12)
-            let candidateAbs = absolutizeAgainstCwd(val, cwd.view())
-            if pathIsDirectory(candidateAbs.view()) {
-                var f = String.from("--task-base=")
-                f.push(candidateAbs.view())
-                w.string(f.view())
-            } else {
-                w.string(arg)
-            }
-            i += 1
-            continue
-        }
-        match absolutizeFlagPrefix(arg, "--edits=", cwd.view()) {
-            Some(v) => {
-                w.string(v.view())
-                i += 1
-                continue
-            }
-            None => {}
-        }
-        match absolutizeFlagPrefix(arg, "--output=", cwd.view()) {
-            Some(v) => {
-                w.string(v.view())
-                i += 1
-                continue
-            }
-            None => {}
-        }
-        match absolutizeFlagPrefix(arg, "--manifest=", cwd.view()) {
-            Some(v) => {
-                w.string(v.view())
-                i += 1
-                continue
-            }
-            None => {}
-        }
-        match absolutizeFlagPrefix(arg, "--cache-dir=", cwd.view()) {
-            Some(v) => {
-                w.string(v.view())
-                i += 1
-                continue
-            }
-            None => {}
-        }
-        match absolutizeFlagPrefix(arg, "--ir-manifest=", cwd.view()) {
-            Some(v) => {
-                w.string(v.view())
-                i += 1
-                continue
-            }
-            None => {}
-        }
-        match absolutizeFlagPrefix(arg, "--report-json=", cwd.view()) {
-            Some(v) => {
-                w.string(v.view())
-                i += 1
-                continue
-            }
-            None => {}
-        }
-        if !arg.startsWith("-") && !seenPositional {
-            seenPositional = true
-            let absInput = absolutizeAgainstCwd(arg, cwd.view())
-            w.string(absInput.view())
-            i += 1
-            continue
-        }
-        w.string(arg)
-        i += 1
+        ai += 1
     }
     w.endArray()
     w.endObject()
-    let reqJson = w.finish()
-    var reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000, true)
-    if !reply.ok {
-        // Automatic single crash-recovery retry: restart daemon and re-send once.
-        if ensureDaemonRunning(options, wsRoot.view(), compDig.view(), epDir.view()) {
-            reply = sendMailboxRequest(epDir.view(), reqJson.view(), 300000, true)
+    return w.finish()
+}
+
+struct ClientWriteBox {
+    wh: Option<DaemonWriteHalf>
+}
+
+fun runCliCancelWatcherLoop(
+    whBox: Shared<Mutex<ClientWriteBox>>,
+    doneFlag: Shared<AtomicBool>,
+) -> USize {
+    var g = whBox.lock()
+    let whOpt = replace(mut g.wh, None)
+    MutexGuard.unlock(move g)
+    var wh = match move whOpt {
+        Some(w) => move w
+        None => return 0
+    }
+    match ShutdownSignal.subscribe() {
+        Ok(sig) => {
+            while !doneFlag.load() {
+                if sig.waitTimeout(50000000u64) is Ok(Some(_)) {
+                    let _ = wh.writeFrameBlocking(DaemonFrame.empty(1u32, frameCancel, 0u8))
+                    let _ = wh.shutdown(.Both)
+                    break
+                }
+            }
+            let _ = (move sig).unsubscribe()
+        }
+        Err(_) => {}
+    }
+    return 0
+}
+
+fun runLspStdinForwardLoop(whBox: Shared<Mutex<ClientWriteBox>>) -> USize {
+    var g = whBox.lock()
+    let whOpt = replace(mut g.wh, None)
+    MutexGuard.unlock(move g)
+    var wh = match move whOpt {
+        Some(w) => move w
+        None => return 0
+    }
+    var reader = BufReader.new(stdin())
+    loop {
+        match readLspMessage(mut reader) {
+            Some(body) => {
+                var isExit = false
+                match parseJson(body.view()) {
+                    Ok(v) => {
+                        let m = jsonTextField(v, "method").unwrapOr(String.empty())
+                        if m.view() == "exit" { isExit = true }
+                    }
+                    Err(_) => {}
+                }
+                if wh.writeFrameBlocking(
+                    DaemonFrame.fromText(1u32, frameLspMsg, 0u8, body.view()),
+                ) is Err(_) {
+                    break
+                }
+                if isExit {
+                    break
+                }
+            }
+            None => {
+                let _ = wh.writeFrameBlocking(DaemonFrame.empty(1u32, frameCancel, 0u8))
+                let _ = wh.shutdown(.Write)
+                break
+            }
         }
     }
-    if !reply.ok {
+    return 0
+}
+
+/// Dispatches a CLI command through the unified concurrent `zeno-daemon` over
+/// multiplexed UDS/TCP frames with real-time `STDOUT`/`STDERR` streaming and
+/// `Ctrl+C` (`ShutdownSignal`) -> `FRAME_CANCEL` forwarding.
+pub fun tryDispatchViaDaemon(
+    method: Text,
+    options: CliOptions,
+    rawArgs: Vec<String>,
+) -> Option<I32> {
+    if shouldBypassDaemonForRequest(method, options) {
         return None
     }
-    if reply.stdoutText.len() > 0 {
-        print(reply.stdoutText.view())
+    let stream = match connectOrAutoStartDaemon(options, "cli") {
+        Some(s) => move s
+        None => return None
     }
-    if reply.stderrText.len() > 0 {
-        eprint(reply.stderrText.view())
+    let (rawRead, rawWrite) = (move stream).intoSplit()
+    var readHalf = move rawRead
+    var writeHalf = move rawWrite
+    let reqPayload = buildCliRequestPayload(method, options, rawArgs)
+    let streamId: U32 = 1u32
+    if writeHalf.writeFrameBlocking(
+        DaemonFrame.fromText(streamId, frameReq, flagEndStream, reqPayload.view()),
+    ) is Err(_) {
+        return None
     }
-    return Some(reply.exitCode)
+
+    // Spawn lightweight signal watcher so Ctrl+C sends FRAME_CANCEL immediately.
+    let doneFlag = Shared.new(AtomicBool.new(false))
+    let doneCopy = doneFlag.clone()
+    let whBox = Shared.new(Mutex.new(ClientWriteBox { wh: Some(move writeHalf) }))
+    let cancelWatcher = Thread.spawn(|| [move whBox, move doneCopy] {
+        runCliCancelWatcherLoop(whBox, doneCopy)
+    })
+
+    var exitCode: Option<I32> = None
+    loop {
+        match readHalf.readFrameBlocking() {
+            Ok(frame) => {
+                if frame.streamId != streamId {
+                    continue
+                }
+                if frame.frameType == frameStdout {
+                    print(frame.payloadText().view())
+                } else if frame.frameType == frameStderr {
+                    eprint(frame.payloadText().view())
+                } else if frame.frameType == frameResp {
+                    match parseJson(frame.payloadText().view()) {
+                        Ok(v) => {
+                            exitCode = Some(I32.truncate(jsonI64Field(v, "exitCode").unwrapOr(2)))
+                        }
+                        Err(_) => {
+                            exitCode = Some(2)
+                        }
+                    }
+                    break
+                }
+            }
+            Err(_) => break
+        }
+    }
+
+    doneFlag.store(true)
+    match move cancelWatcher {
+        Ok(h) => { let _ = h.join() }
+        Err(_) => {}
+    }
+    return exitCode
 }
 
 // ============================================================================
-// `zeno daemon <start|status|stop|stdio> [workspace]` CLI Subcommand
+// Thin `zeno lsp` Adapter <-> Unified `zeno-daemon` Multiplexed LSP Session
 // ============================================================================
 
-pub fun runDaemonCommand(options: CliOptions) -> I32 {
-    var action = String.from("start")
-    var workspace = String.from(".")
-    if options.hasInput {
-        let first = options.input.view()
-        if first == "start" || first == "status" || first == "stop" || first == "stdio" {
-            action = String.from(first)
-            if options.hasSecondaryInput {
-                workspace = String.from(options.secondaryInput.view())
+/// Runs `zeno lsp [workspace]` as a thin `Content-Length` JSON-RPC 2.0 proxy over
+/// `zeno-daemon`'s multiplexed UDS/TCP session (sharing MVCC snapshots, `FileWatcher`,
+/// and `ResidentQueryPool` with CLI and AI tools). Falls back to the shared local engine
+/// ONLY when `ZENO_NO_DAEMON=1` / `ZENO_DAEMON_NESTED=1` or daemon cannot be reached.
+pub fun runLspViaDaemonOrLocal(options: CliOptions) -> I32 {
+    if daemonDisabledByEnv() {
+        return runLspCommandLocal(options)
+    }
+    let stream = match connectOrAutoStartDaemon(options, "lsp") {
+        Some(s) => move s
+        None => return runLspCommandLocal(options)
+    }
+    let ws = if options.hasInput {
+        canonicalPathOrRaw(options.input.view())
+    } else {
+        canonicalPathOrRaw(".")
+    }
+    let (rawRead, rawWrite) = (move stream).intoSplit()
+    var readHalf = move rawRead
+    var writeHalf = move rawWrite
+    let streamId: U32 = 1u32
+    var openW = JsonTextWriter.compact(256)
+    openW.beginObject()
+    openW.putString("method", "lsp")
+    openW.putString("workspace", ws.view())
+    openW.endObject()
+    if writeHalf.writeFrameBlocking(
+        DaemonFrame.fromText(streamId, frameReq, 0u8, openW.finish().view()),
+    ) is Err(_) {
+        return runLspCommandLocal(options)
+    }
+
+    // Dedicated stdin Content-Length reader forwarding raw JSON-RPC bodies as FRAME_LSP_MSG.
+    let whBox = Shared.new(Mutex.new(ClientWriteBox { wh: Some(move writeHalf) }))
+    let readerThread = Thread.spawn(|| [move whBox] {
+        runLspStdinForwardLoop(whBox)
+    })
+
+    var exitCode: I32 = 0
+    loop {
+        match readHalf.readFrameBlocking() {
+            Ok(frame) => {
+                if frame.streamId != streamId {
+                    continue
+                }
+                if frame.frameType == frameLspMsg {
+                    writeLspStdoutFrame(frame.payloadText().view())
+                } else if frame.frameType == frameResp {
+                    match parseJson(frame.payloadText().view()) {
+                        Ok(v) => {
+                            exitCode = I32.truncate(jsonI64Field(v, "exitCode").unwrapOr(0))
+                        }
+                        Err(_) => {}
+                    }
+                    break
+                }
             }
-        } else {
-            workspace = String.from(first)
+            Err(_) => break
         }
     }
 
-    var wsOpts = cloneCliOptions(options)
-    wsOpts.input = String.from(workspace.view())
-    wsOpts.hasInput = true
-    let idleEnv = envVarOrEmpty("ZENO_DAEMON_IDLE_SECS")
-    if idleEnv.len() > 0 {
-        match parseUsizeDigitsOption(idleEnv.view()) {
-            Some(secs) => { wsOpts.daemon.idleSecs = secs as U64 }
-            None => {}
+    match move readerThread {
+        Ok(h) => { let _ = h.join() }
+        Err(_) => {}
+    }
+    return exitCode
+}
+
+// ============================================================================
+// `zeno daemon <serve|stdio|status|stop|gc>` CLI Subcommand
+// ============================================================================
+
+fun runControlClientCommand(options: CliOptions, controlMethod: Text) -> I32 {
+    let compDig = resolveCompilerDigestForDaemon(options)
+    let epDir = globalDaemonEndpointDir(compDig.view(), options.programPath.view())
+    var stream = match tryConnectExistingDaemon(epDir.view(), "cli") {
+        Some(s) => move s
+        None => {
+            if controlMethod == "status" {
+                println("{{\"status\":\"stopped\"}}")
+                return 1
+            }
+            if controlMethod == "shutdown" {
+                println("{{\"status\":\"stopped\"}}")
+                return 0
+            }
+            eprintln("error: zeno-daemon is not running")
+            return 1
         }
     }
-    let memEnv = envVarOrEmpty("ZENO_DAEMON_MAX_MEM_MB")
-    if memEnv.len() > 0 {
-        match parseUsizeDigitsOption(memEnv.view()) {
-            Some(mb) => { wsOpts.daemon.maxMemMb = mb as U64 }
-            None => {}
-        }
-    }
-    let wsRoot = projectRootForOptions(wsOpts)
-    let compDig = resolveCompilerDigestForDaemon(wsOpts)
-    let epDir = globalDaemonEndpointDir(compDig.view(), wsOpts.programPath.view())
-
-    if action.view() == "stdio" {
-        return runDaemonStdio(wsOpts)
-    }
-
-    if action.view() == "start" {
-        return runDaemonMailboxServer(wsOpts)
-    }
-
-    if action.view() == "status" {
-        let info = readDaemonLock(epDir.view())
-        if !isLockAlive(info, compDig.view()) {
+    var w = JsonTextWriter.compact(96)
+    w.beginObject()
+    w.putString("method", controlMethod)
+    w.endObject()
+    if stream.writeFrameBlocking(
+        DaemonFrame.fromText(1u32, frameControl, flagEndStream, w.finish().view()),
+    ) is Err(_) {
+        let _ = (move stream).close()
+        if controlMethod == "status" {
             println("{{\"status\":\"stopped\"}}")
             return 1
         }
-        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"status\"}}", 3000, false)
-        if reply.ok {
-            print(reply.stdoutText.view())
-            return reply.exitCode
-        }
-        println("{{\"status\":\"unresponsive\"}}")
         return 1
     }
-
-    if action.view() == "stop" {
-        let info = readDaemonLock(epDir.view())
-        if !isLockAlive(info, compDig.view()) {
-            let _ = removeFile(daemonLockPath(epDir.view()).view())
-            println("{{\"status\":\"stopped\"}}")
-            return 0
-        }
-        let reply = sendMailboxRequest(epDir.view(), "{{\"method\":\"shutdown\"}}", 3000, false)
-        if reply.ok {
-            print(reply.stdoutText.view())
-        } else {
-            println("{{\"status\":\"stopped\"}}")
-        }
-        let start = Instant.now()
-        while start.elapsed().asMillis() < 1000 && exists(daemonLockPath(epDir.view()).view()) {
-            let _ = sleep(Duration.fromMillis(15))
-        }
-        return 0
-    }
-
-    return usageError("daemon action must be start, status, stop, or stdio")
-}
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
-
-example daemonEndpointDeterminismAndIsolation {
-    let a1 = daemonEndpointDir("compiler", "digest-aaa", "")
-    let a2 = daemonEndpointDir("compiler", "digest-aaa", "")
-    let b1 = daemonEndpointDir("compiler", "digest-bbb", "")
-    let c1 = daemonEndpointDir("examples", "digest-aaa", "")
-    expect a1.view() == a2.view()
-    expect a1.view() != b1.view()
-    expect a1.view() != c1.view()
-}
-
-example daemonFileChangeDetectionAndRevision {
-    let tmp = match TempDir.create("zenod-watch") {
-        Ok(t) => move t
-        Err(_) => {
-            expect false
-            return
+    var exitCode: I32 = 0
+    loop {
+        match stream.readFrameBlocking() {
+            Ok(frame) => {
+                if frame.frameType == frameStdout {
+                    print(frame.payloadText().view())
+                } else if frame.frameType == frameStderr {
+                    eprint(frame.payloadText().view())
+                } else if frame.frameType == frameResp {
+                    match parseJson(frame.payloadText().view()) {
+                        Ok(v) => {
+                            exitCode = I32.truncate(jsonI64Field(v, "exitCode").unwrapOr(0))
+                        }
+                        Err(_) => { exitCode = 1 }
+                    }
+                    break
+                }
+            }
+            Err(_) => break
         }
     }
-    let root = tmp.path()
-    let srcDir = pathJoin(root, "src")
-    expect createDirAll(srcDir.view()).isOk()
-    let mainFile = pathJoin(srcDir.view(), "main.zn")
-    expect writeText(mainFile.view(), "pub fun main() -> I32 {{ return 1 }}\n").isOk()
-
-    var snap = collectWorkspaceWatchSnapshot(root)
-    expect snap.len() == 1
-    // Unchanged scan reports 0 changes
-    let diff0 = scanWorkspaceChanges(root, mut snap)
-    expect diff0.len() == 0
-
-    // Adding a new file reports exactly 1 change
-    let utilFile = pathJoin(srcDir.view(), "util.zn")
-    expect writeText(utilFile.view(), "pub fun add(a: I32, b: I32) -> I32 {{ return a + b }}\n").isOk()
-    let diff1 = scanWorkspaceChanges(root, mut snap)
-    expect diff1.len() == 1
-    expect snap.len() == 2
-
-    // Modifying size reports 1 change
-    expect writeText(utilFile.view(), "pub fun add(a: I32, b: I32) -> I32 {{ return a + b + 100 }}\n").isOk()
-    let diff2 = scanWorkspaceChanges(root, mut snap)
-    expect diff2.len() == 1
-
-    // Deleting a file reports 1 change
-    expect removeFile(utilFile.view()).isOk()
-    let diff3 = scanWorkspaceChanges(root, mut snap)
-    expect diff3.len() == 1
-    expect snap.len() == 1
-}
-
-example daemonMemoryBudgetAndMailboxCodec {
-    var cache = newResidentWorkspaceCache(".", 64)
-    expect cache.memBudgetBytes == 64 * 1024 * 1024
-    enforceMemoryBudget(mut cache)
-    expect cache.estimatedBytes == 0
-
-    let frame = encodeMailboxResponse("req-1", 0, 7, "build/debug/app\n", "", "")
-    match parseJson(frame.view()) {
-        Ok(val) => {
-            expect jsonTextField(val, "id").unwrapOr(String.empty()).view() == "req-1"
-            expect jsonI64Field(val, "status").unwrapOr(-1) == 0
-            expect jsonU64Field(val, "revision").unwrapOr(0) == 7
-            expect jsonTextField(val, "stdout").unwrapOr(String.empty()).view() == "build/debug/app\n"
-        }
-        Err(_) => {
-            expect false
+    let _ = (move stream).close()
+    // For `stop`, wait briefly until the kernel lock actually releases (0ms..2s) so callers
+    // running `daemon stop && daemon status` deterministically observe "stopped".
+    if controlMethod == "shutdown" {
+        let waitStart = Instant.now()
+        while waitStart.elapsed().asMillis() < 2000u64 && isEndpointLockHeld(epDir.view()) {
+            let _ = sleep(Duration.fromMillis(10u64))
         }
     }
+    return exitCode
+}
+
+pub fun runDaemonCommand(options: CliOptions) -> I32 {
+    let sub: Text = if options.hasInput {
+        options.input.view()
+    } else {
+        "status"
+    }
+    var subOpts = cloneCliOptions(options)
+    if options.hasSecondaryInput {
+        subOpts.input = String.from(options.secondaryInput.view())
+        subOpts.hasInput = true
+        subOpts.secondaryInput = String.empty()
+        subOpts.hasSecondaryInput = false
+    } else {
+        subOpts.input = String.empty()
+        subOpts.hasInput = false
+    }
+    if sub == "serve" {
+        return runDaemonServer(subOpts, options.daemonCompilerDigest.view())
+    }
+    if sub == "stdio" {
+        return runDaemonStdio(subOpts)
+    }
+    if sub == "status" {
+        return runControlClientCommand(subOpts, "status")
+    }
+    if sub == "stop" {
+        return runControlClientCommand(subOpts, "shutdown")
+    }
+    if sub == "gc" {
+        return runControlClientCommand(subOpts, "gc")
+    }
+    return usageError("usage: zeno daemon <status|stop|gc|serve|stdio> [workspace]")
 }

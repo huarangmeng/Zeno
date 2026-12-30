@@ -1,0 +1,865 @@
+//! `zeno-llvm-worker`: Isolated native execution worker for `libLLVM-23` AOT codegen
+//! and strictly single-threaded fork-isolated MCJIT/ORC test execution.
+//!
+//! Architecture invariants:
+//! - Master `zeno-daemon` has ZERO `libLLVM` linkage; all `libLLVM` FFI and memory
+//!   fragmentation live exclusively inside this supervised child binary.
+//! - `--llvm-worker`: connects back to master over UDS/TCP 10B multiplexed frames +
+//!   maps the master's `SharedMemory` zero-copy ring (read-only), then runs a persistent
+//!   multi-threaded `LlvmWorkerContext` pool reporting real OS RSS (`processMemoryInfo`)
+//!   on every response. Monitors `parentPid` via `std.process.isAlive` so orphans exit cleanly.
+//! - `--jit-worker`: strictly 1 OS thread (zero background threads, 100% POSIX `fork()`-safe),
+//!   speaks 10B binary `DaemonFrame` over stdin/stdout pipes for parallel `JitWorkerPool` shards.
+//! - `--probe`: emits JSON capabilities and default target triple.
+//! - `--self-test-zmir`: validates Group A/B/C + corrupt-wire `ZMirWire` direct lowering.
+//! - `--jit-run <ir.ll|obj.o>`: one-shot fork-isolated MCJIT/ORC execution.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use alloc.shared.Shared
+use std.env
+use std.fs.{readBytes, readToString, writeAtomic}
+use std.io.{IoError, eprint, eprintln, print, println, stdin, writeStdoutBytes}
+use std.net.Shutdown
+use std.os.{SharedMemory, availableParallelism, processMemoryInfo}
+use std.process.{isAlive, processId}
+use std.sync.{AtomicBool, Channel, Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
+use std.time.{Duration, sleep}
+use compiler.cache.store.writeObjectBlob
+use compiler.daemon.frame.{
+    DaemonFrame, DaemonStream, DaemonWriteHalf, decodeFrameHeader, encodeFrame, flagEndStream,
+    flagError, frameHeaderBytes, frameHello, frameHelloAck, frameReq, frameResp, subMutBytes,
+}
+use compiler.daemon.protocol.{
+    constantTimeTokenEq, jsonBoolField, jsonStringArrayField, jsonTextField, jsonU64Field,
+}
+use compiler.hir.HirTrustLevel
+use compiler.intern.StringInterner
+use compiler.mir.{MirSwitchTarget, encodeBinaryOp}
+use compiler.session.run.parseUsizeDigits
+use compiler.ssaMir.{
+    SsaBlock, SsaBlockParam, SsaEdgeArgs, SsaInst, SsaMirFunction, SsaOp, SsaStackSlot,
+    SsaTermKind, SsaValueType, noSsaValue,
+}
+use compiler.zmirWire.{
+    ZMirWireBatch, ZMirWireLayout, backendModeDebugLlvmFallback, encodeZMirWireBatch,
+}
+use zenoLlvmWorker.llvmC.{
+    LlvmCompileOutcome, LlvmWorkerContext, compileIrBufferToBytes, compileIrBufferToBytesCached,
+    defaultTargetTripleText, disposeLlvmWorkerContext, emptyLlvmWorkerContext,
+    initNativeLlvmTargets, jitRunIrBufferIsolated, jitRunObjBufferIsolated,
+}
+use zenoLlvmWorker.zmirLower.{compileSsaBatchToObject, compileZMirWireToObject}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fun currentWorkerRssBytes() -> U64 {
+    match processMemoryInfo() {
+        Ok(stats) => return stats.rssBytes
+        Err(_) => return 0u64
+    }
+}
+
+fun lossyUtf8(bytes: Bytes) -> String {
+    var copy = Buffer.withCapacity(bytes.len())
+    if bytes.len() > 0 {
+        copy.extendFromSlice(bytes)
+    }
+    match String.fromUtf8(move copy) {
+        Ok(s) => return move s
+        Err(_) => {
+            var clean = Buffer.withCapacity(bytes.len())
+            for i in 0..bytes.len() {
+                let b = bytes.at(i)
+                if b < 128u8 {
+                    clean.push(b)
+                } else {
+                    clean.push(b'?')
+                }
+            }
+            return String.fromUtf8(move clean).unwrapOr(String.empty())
+        }
+    }
+}
+
+fun writeStdoutAllBytes(data: Bytes) -> Result<Unit, IoError> {
+    var remaining = data
+    while !remaining.isEmpty() {
+        match writeStdoutBytes(remaining) {
+            Ok(_) => return Ok(())
+            Err((.Interrupted, written)) => {
+                if written > remaining.len() {
+                    return Err(IoError.Other)
+                }
+                remaining = remaining.dropFirst(written)
+            }
+            Err((e, _)) => return Err(e)
+        }
+    }
+    return Ok(())
+}
+
+fun readExactFromStdin(count: USize) -> Result<Buffer, IoError> {
+    var out = Buffer.withCapacity(count)
+    for _ in 0..count {
+        out.push(0u8)
+    }
+    var sin = stdin()
+    var off: USize = 0
+    while off < count {
+        var slice = subMutBytes(out.viewMut(), off, count - off)
+        match sin.readBlocking(mut slice) {
+            Ok(0) => return Err(IoError.UnexpectedEof)
+            Ok(n) => { off += n }
+            Err(.Interrupted) => continue
+            Err(e) => return Err(e)
+        }
+    }
+    return Ok(move out)
+}
+
+fun readFrameFromStdin() -> Result<DaemonFrame, IoError> {
+    let hdr = readExactFromStdin(frameHeaderBytes)?
+    let (plen, sid, ftype, flags) = decodeFrameHeader(hdr.view())?
+    let payload = if plen > 0 {
+        readExactFromStdin(plen)?
+    } else {
+        Buffer.empty()
+    }
+    return Ok(DaemonFrame {
+        streamId: sid,
+        frameType: ftype,
+        flags: flags,
+        payload: move payload,
+    })
+}
+
+fun writeFrameToStdout(frame: DaemonFrame) -> Result<Unit, IoError> {
+    let wire = encodeFrame(frame)?
+    return writeStdoutAllBytes(wire.view())
+}
+
+// ============================================================================
+// Mode 1: `--llvm-worker` (Multi-Threaded SHM Zero-Copy AOT Compile Worker)
+// ============================================================================
+
+struct ShmCompileTask {
+    streamId: U32
+    isNamedShm: Bool
+    slotIndex: USize
+    shmName: String
+    payloadLen: USize
+    kind: String
+    unitId: U64
+    outPath: String
+    cacheDir: String
+    objectKey: String
+    triple: String
+    optLevel: String
+    thinLto: Bool
+    pic: Bool
+    emitBitcode: Bool
+}
+
+fun sendCompileResp(
+    writer: Shared<Mutex<DaemonWriteHalf>>,
+    streamId: U32,
+    unitId: U64,
+    ok: Bool,
+    bytesWritten: USize,
+    cacheWritten: USize,
+    compileNs: U64,
+    errText: Text,
+) {
+    var w = JsonTextWriter.compact(256)
+    w.beginObject()
+    w.putBool("ok", ok)
+    w.putU64("unitId", unitId)
+    w.putU64("bytesWritten", bytesWritten as U64)
+    w.putU64("cacheWritten", cacheWritten as U64)
+    w.putU64("compileNs", compileNs)
+    w.putU64("workerRssBytes", currentWorkerRssBytes())
+    if errText.len() > 0 {
+        w.putString("error", errText)
+    }
+    w.endObject()
+    let flags = if ok { flagEndStream } else { flagEndStream | flagError }
+    let frame = DaemonFrame.fromText(streamId, frameResp, flags, w.finish().view())
+    var wg = writer.lock()
+    let _ = wg.writeFrameBlocking(move frame)
+    MutexGuard.unlock(move wg)
+}
+
+fun runLlvmWorkerThreadLoop(
+    tasks: Channel<ShmCompileTask>,
+    ringShm: Shared<Mutex<SharedMemory>>,
+    ringSlots: USize,
+    ringSlotBytes: USize,
+    writer: Shared<Mutex<DaemonWriteHalf>>,
+) -> USize {
+    var wc = emptyLlvmWorkerContext()
+    loop {
+        let task = match tasks.recv() {
+            Ok(t) => move t
+            Err(_) => break
+        }
+        var payloadBuf = Buffer.withCapacity(task.payloadLen)
+        var readErr = String.empty()
+
+        if task.isNamedShm {
+            match SharedMemory.openReadOnly(task.shmName.view(), task.payloadLen) {
+                Ok(rawShm) => {
+                    let _ = SharedMemory.unlinkName(task.shmName.view())
+                    if task.payloadLen > 0 {
+                        payloadBuf.extendFromSlice(rawShm.asBytes().slice(0, task.payloadLen))
+                    }
+                    let _ = (move rawShm).close()
+                }
+                Err(_) => {
+                    readErr = String.from("failed to open ephemeral SharedMemory segment")
+                }
+            }
+        } else {
+            if task.slotIndex >= ringSlots || task.payloadLen > ringSlotBytes {
+                readErr = String.from("invalid SHM ring slot or payload length")
+            } else {
+                let baseOff = task.slotIndex * ringSlotBytes
+                let sg = ringShm.lock()
+                if task.payloadLen > 0 {
+                    payloadBuf.extendFromSlice(sg.asBytes().slice(baseOff, baseOff + task.payloadLen))
+                }
+                MutexGuard.unlock(move sg)
+            }
+        }
+
+        if readErr.len() > 0 {
+            sendCompileResp(writer.clone(), task.streamId, task.unitId, false, 0, 0, 0u64, readErr.view())
+            continue
+        }
+
+        let out = if task.kind.view() == "zmir" {
+            compileZMirWireToObject(move payloadBuf, task.pic)
+        } else {
+            compileIrBufferToBytesCached(
+                mut wc,
+                payloadBuf.view(),
+                task.triple.view(),
+                task.optLevel.view(),
+                task.thinLto,
+                task.pic,
+                task.emitBitcode,
+            )
+        }
+
+        if !out.ok {
+            sendCompileResp(
+                writer.clone(),
+                task.streamId,
+                task.unitId,
+                false,
+                0,
+                0,
+                out.compileNanos,
+                out.error.view(),
+            )
+            continue
+        }
+
+        var cacheWritten: USize = 0
+        if task.cacheDir.len() > 0 && task.objectKey.len() == 64 {
+            cacheWritten = writeObjectBlob(
+                task.cacheDir.view(),
+                task.objectKey.view(),
+                out.outputBytes.view(),
+            )
+        }
+        var bytesWritten: USize = 0
+        if task.outPath.len() > 0 {
+            match writeAtomic(task.outPath.view(), out.outputBytes.view()) {
+                Ok(_) => { bytesWritten = out.outputBytes.len() }
+                Err(_) => {
+                    sendCompileResp(
+                        writer.clone(),
+                        task.streamId,
+                        task.unitId,
+                        false,
+                        0,
+                        cacheWritten,
+                        out.compileNanos,
+                        "cannot write output object file",
+                    )
+                    continue
+                }
+            }
+        }
+        sendCompileResp(
+            writer.clone(),
+            task.streamId,
+            task.unitId,
+            true,
+            bytesWritten,
+            cacheWritten,
+            out.compileNanos,
+            "",
+        )
+    }
+    disposeLlvmWorkerContext(mut wc)
+    return 0
+}
+
+fun runParentOrphanWatchLoop(
+    parentPid: U64,
+    stopWatch: Shared<AtomicBool>,
+    writerForWatch: Shared<Mutex<DaemonWriteHalf>>,
+) -> USize {
+    if parentPid == 0u64 {
+        return 0
+    }
+    while !stopWatch.load() {
+        let _ = sleep(Duration.fromMillis(500u64))
+        if stopWatch.load() {
+            break
+        }
+        if !isAlive(parentPid) {
+            var wg = writerForWatch.lock()
+            let _ = wg.shutdown(.Both)
+            MutexGuard.unlock(move wg)
+            break
+        }
+    }
+    return 0
+}
+
+fun runLlvmWorkerMode(args: Vec<String>) -> I32 {
+    var transport = String.empty()
+    var addr = String.empty()
+    var authTokenPath = String.empty()
+    var threadCount: USize = availableParallelism()
+    var i: USize = 2
+    while i < args.len() {
+        let a = args.at(i).view()
+        if a == "--connect-transport" && i + 1 < args.len() {
+            i += 1
+            transport = String.from(args.at(i).view())
+        } else if a == "--connect-addr" && i + 1 < args.len() {
+            i += 1
+            addr = String.from(args.at(i).view())
+        } else if a == "--auth-token" && i + 1 < args.len() {
+            i += 1
+            authTokenPath = String.from(args.at(i).view())
+        } else if a == "--threads" && i + 1 < args.len() {
+            i += 1
+            threadCount = parseUsizeDigits(args.at(i).view()).unwrapOr(threadCount)
+        }
+        i += 1
+    }
+    if transport.len() == 0 || addr.len() == 0 {
+        eprintln("error: --llvm-worker requires --connect-transport and --connect-addr")
+        return 2
+    }
+    if threadCount < 1 { threadCount = 1 }
+    if threadCount > 16 { threadCount = 16 }
+
+    var expectedToken = String.empty()
+    if authTokenPath.len() > 0 {
+        match readToString(authTokenPath.view()) {
+            Ok(t) => { expectedToken = String.from(t.view().trim()) }
+            Err(_) => {
+                eprintln("error: cannot read --auth-token file")
+                return 2
+            }
+        }
+    }
+
+    var stream = match DaemonStream.connectBlocking(transport.view(), addr.view()) {
+        Ok(s) => move s
+        Err(_) => {
+            eprintln("error: failed to connect to master zeno-daemon")
+            return 2
+        }
+    }
+
+    let helloFrame = match stream.readFrameBlocking() {
+        Ok(f) => move f
+        Err(_) => {
+            let _ = (move stream).close()
+            return 2
+        }
+    }
+    if helloFrame.frameType != frameHello {
+        let _ = (move stream).close()
+        return 2
+    }
+    let helloVal = match parseJson(helloFrame.payloadText().view()) {
+        Ok(v) => move v
+        Err(_) => {
+            let _ = (move stream).close()
+            return 2
+        }
+    }
+    if expectedToken.len() > 0 {
+        let gotTok = jsonTextField(helloVal, "authToken").unwrapOr(String.empty())
+        if !constantTimeTokenEq(expectedToken.view(), gotTok.view()) {
+            let _ = stream.writeFrameBlocking(DaemonFrame.fromText(
+                0u32, frameHelloAck, flagError, "{{\"ok\":false,\"error\":\"auth mismatch\"}}",
+            ))
+            let _ = (move stream).close()
+            return 2
+        }
+    }
+
+    let shmName = jsonTextField(helloVal, "shmName").unwrapOr(String.empty())
+    let ringSlots = jsonU64Field(helloVal, "ringSlots").unwrapOr(0u64) as USize
+    let ringSlotBytes = jsonU64Field(helloVal, "ringSlotBytes").unwrapOr(0u64) as USize
+    let parentPid = jsonU64Field(helloVal, "parentPid").unwrapOr(0u64)
+    if shmName.len() == 0 || ringSlots == 0 || ringSlotBytes == 0 {
+        let _ = stream.writeFrameBlocking(DaemonFrame.fromText(
+            0u32, frameHelloAck, flagError, "{{\"ok\":false,\"error\":\"invalid SHM config\"}}",
+        ))
+        let _ = (move stream).close()
+        return 2
+    }
+    let totalShmBytes = ringSlots * ringSlotBytes
+    let ringShm = match SharedMemory.openReadOnly(shmName.view(), totalShmBytes) {
+        Ok(s) => Shared.new(Mutex.new(move s))
+        Err(_) => {
+            let _ = stream.writeFrameBlocking(DaemonFrame.fromText(
+                0u32, frameHelloAck, flagError, "{{\"ok\":false,\"error\":\"cannot map SharedMemory ring\"}}",
+            ))
+            let _ = (move stream).close()
+            return 2
+        }
+    }
+
+    var ackW = JsonTextWriter.compact(128)
+    ackW.beginObject()
+    ackW.putBool("ok", true)
+    ackW.putU64("pid", processId())
+    ackW.putU64("workerRssBytes", currentWorkerRssBytes())
+    ackW.endObject()
+    if stream.writeFrameBlocking(DaemonFrame.fromText(0u32, frameHelloAck, 0u8, ackW.finish().view())) is Err(_) {
+        let _ = (move stream).close()
+        return 2
+    }
+
+    let (rawRead, rawWrite) = (move stream).intoSplit()
+    var readHalf = move rawRead
+    let writer = Shared.new(Mutex.new(move rawWrite))
+    let tasks = Channel::<ShmCompileTask>.withCapacity(ringSlots * 4)
+
+    var workers = Vec::<ThreadHandle<USize>>.withCapacity(threadCount)
+    for _ in 0..threadCount {
+        let q = tasks.share()
+        let shmCopy = ringShm.clone()
+        let wCopy = writer.clone()
+        match Thread.spawn(|| [move q, move shmCopy, ringSlots, ringSlotBytes, move wCopy] {
+            runLlvmWorkerThreadLoop(q, shmCopy, ringSlots, ringSlotBytes, wCopy)
+        }) {
+            Ok(h) => workers.push(move h)
+            Err(_) => {}
+        }
+    }
+
+    // Parent liveness guard: if master daemon dies abruptly (SIGKILL), shut down socket so we never leak an orphan.
+    let stopWatch = Shared.new(AtomicBool.new(false))
+    let stopWatchCopy = stopWatch.clone()
+    let writerForWatch = writer.clone()
+    let orphanWatcher = Thread.spawn(|| [parentPid, move stopWatchCopy, move writerForWatch] {
+        runParentOrphanWatchLoop(parentPid, stopWatchCopy, writerForWatch)
+    })
+
+    loop {
+        match readHalf.readFrameBlocking() {
+            Ok(frame) => {
+                if frame.frameType != frameReq {
+                    continue
+                }
+                let text = frame.payloadText()
+                let val = match parseJson(text.view()) {
+                    Ok(v) => move v
+                    Err(_) => {
+                        sendCompileResp(writer.clone(), frame.streamId, 0u64, false, 0, 0, 0u64, "invalid JSON")
+                        continue
+                    }
+                }
+                let method = jsonTextField(val, "method").unwrapOr(String.empty())
+                if method.view() == "shutdown" {
+                    break
+                }
+                let isNamed = method.view() == "compile_shm_named"
+                if !isNamed && method.view() != "compile_shm" {
+                    sendCompileResp(writer.clone(), frame.streamId, 0u64, false, 0, 0, 0u64, "unknown method")
+                    continue
+                }
+                let task = ShmCompileTask {
+                    streamId: frame.streamId,
+                    isNamedShm: isNamed,
+                    slotIndex: jsonU64Field(val, "slotIndex").unwrapOr(0u64) as USize,
+                    shmName: jsonTextField(val, "shmName").unwrapOr(String.empty()),
+                    payloadLen: jsonU64Field(val, "payloadLen").unwrapOr(0u64) as USize,
+                    kind: jsonTextField(val, "kind").unwrapOr(String.from("ir")),
+                    unitId: jsonU64Field(val, "unitId").unwrapOr(0u64),
+                    outPath: jsonTextField(val, "outPath").unwrapOr(String.empty()),
+                    cacheDir: jsonTextField(val, "cacheDir").unwrapOr(String.empty()),
+                    objectKey: jsonTextField(val, "objectKey").unwrapOr(String.empty()),
+                    triple: jsonTextField(val, "triple").unwrapOr(String.empty()),
+                    optLevel: jsonTextField(val, "optLevel").unwrapOr(String.from("O0")),
+                    thinLto: jsonBoolField(val, "thinLto").unwrapOr(false),
+                    pic: jsonBoolField(val, "pic").unwrapOr(true),
+                    emitBitcode: jsonBoolField(val, "emitBitcode").unwrapOr(false),
+                }
+                if tasks.send(move task) is Err(_) {
+                    break
+                }
+            }
+            Err(_) => break
+        }
+    }
+
+    stopWatch.store(true)
+    tasks.close()
+    for h in (move workers).intoIter() {
+        let _ = h.join()
+    }
+    var wgEnd = writer.lock()
+    let _ = wgEnd.shutdown(.Both)
+    MutexGuard.unlock(move wgEnd)
+    match move orphanWatcher {
+        Ok(h) => { let _ = h.join() }
+        Err(_) => {}
+    }
+    return 0
+}
+
+// ============================================================================
+// Mode 2: `--jit-worker` (Strictly Single-Threaded, Fork-Safe MCJIT/ORC Runner)
+// ============================================================================
+
+fun runJitWorkerMode() -> I32 {
+    loop {
+        let frame = match readFrameFromStdin() {
+            Ok(f) => move f
+            Err(_) => break
+        }
+        if frame.frameType != frameReq {
+            continue
+        }
+        let val = match parseJson(frame.payloadText().view()) {
+            Ok(v) => move v
+            Err(_) => {
+                let _ = writeFrameToStdout(DaemonFrame.fromText(
+                    frame.streamId,
+                    frameResp,
+                    flagEndStream | flagError,
+                    "{{\"ok\":false,\"exitCode\":2,\"signal\":0,\"error\":\"invalid JSON\"}}",
+                ))
+                continue
+            }
+        }
+        let method = jsonTextField(val, "method").unwrapOr(String.empty())
+        if method.view() == "shutdown" {
+            break
+        }
+        if method.view() != "jit_run" {
+            let _ = writeFrameToStdout(DaemonFrame.fromText(
+                frame.streamId,
+                frameResp,
+                flagEndStream | flagError,
+                "{{\"ok\":false,\"exitCode\":2,\"signal\":0,\"error\":\"unknown jit-worker method\"}}",
+            ))
+            continue
+        }
+        let irPath = jsonTextField(val, "irPath").unwrapOr(String.empty())
+        let rtLib = jsonTextField(val, "runtimeLib").unwrapOr(String.empty())
+        let jitArgs = jsonStringArrayField(val, "args")
+
+        let bytesRes = readBytes(irPath.view())
+        var w = JsonTextWriter.compact(512)
+        w.beginObject()
+        match move bytesRes {
+            Ok(rawBytes) => {
+                let res = if irPath.view().endsWith(".o") {
+                    jitRunObjBufferIsolated(rawBytes.view(), rtLib.view(), jitArgs)
+                } else {
+                    jitRunIrBufferIsolated(rawBytes.view(), rtLib.view(), jitArgs)
+                }
+                w.putBool("ok", res.ok)
+                w.putI64("exitCode", res.exitCode as I64)
+                w.putI64("signal", res.signal as I64)
+                w.putU64("totalNs", res.totalNanos)
+                w.putString("stdout", lossyUtf8(res.stdoutBytes.view()).view())
+                w.putString("stderr", lossyUtf8(res.stderrBytes.view()).view())
+                if res.error.len() > 0 {
+                    w.putString("error", res.error.view())
+                }
+                w.putU64("workerRssBytes", currentWorkerRssBytes())
+            }
+            Err(_) => {
+                w.putBool("ok", false)
+                w.putI64("exitCode", 2)
+                w.putI64("signal", 0)
+                w.putU64("totalNs", 0u64)
+                w.putString("stdout", "")
+                w.putString("stderr", "")
+                w.putString("error", "cannot read input IR/object file")
+                w.putU64("workerRssBytes", currentWorkerRssBytes())
+            }
+        }
+        w.endObject()
+        if writeFrameToStdout(DaemonFrame.fromText(
+            frame.streamId, frameResp, flagEndStream, w.finish().view(),
+        )) is Err(_) {
+            break
+        }
+    }
+    return 0
+}
+
+// ============================================================================
+// Mode 3: `--self-test-zmir` (Direct ZMW1 -> LLVM-C Builder Self-Test)
+// ============================================================================
+
+fun runSelfTestZmir() -> I32 {
+    var valTypes = Vec::<SsaValueType>.withCapacity(7)
+    valTypes.push(.I32)
+    valTypes.push(.I32)
+    valTypes.push(.Bool)
+    valTypes.push(.I32)
+    valTypes.push(.I32)
+    valTypes.push(.I32)
+
+    var bParams = Vec::<SsaBlockParam>.withCapacity(3)
+    bParams.push(SsaBlockParam { value: 0, ty: .I32, sourceLocal: 1 })
+    bParams.push(SsaBlockParam { value: 1, ty: .I32, sourceLocal: 2 })
+    bParams.push(SsaBlockParam { value: 5, ty: .I32, sourceLocal: 0 })
+
+    var insts = Vec::<SsaInst>.withCapacity(3)
+    insts.push(SsaInst {
+        result: 2, ty: .Bool, op: .Binary, subOp: encodeBinaryOp(.Greater),
+        lhs: 0, rhs: 1, auxU32: 0, auxU64: 0, spanId: 0,
+    })
+    insts.push(SsaInst {
+        result: 3, ty: .I32, op: .Binary, subOp: encodeBinaryOp(.Subtract),
+        lhs: 0, rhs: 1, auxU32: 0, auxU64: 0, spanId: 0,
+    })
+    insts.push(SsaInst {
+        result: 4, ty: .I32, op: .Binary, subOp: encodeBinaryOp(.Subtract),
+        lhs: 1, rhs: 0, auxU32: 0, auxU64: 0, spanId: 0,
+    })
+
+    var switches = Vec::<MirSwitchTarget>.withCapacity(1)
+    switches.push(MirSwitchTarget { value: 1, target: 1 })
+
+    var edgeArgs = Vec::<SsaEdgeArgs>.withCapacity(2)
+    edgeArgs.push(SsaEdgeArgs { targetBlock: 3, argStart: 0, argLen: 1 })
+    edgeArgs.push(SsaEdgeArgs { targetBlock: 3, argStart: 1, argLen: 1 })
+
+    var argVals = Vec::<U32>.withCapacity(2)
+    argVals.push(3)
+    argVals.push(4)
+
+    var blocks = Vec::<SsaBlock>.withCapacity(4)
+    blocks.push(SsaBlock {
+        id: 0, isCleanup: false, paramStart: 0, paramLen: 2, instStart: 0, instLen: 1,
+        termKind: .BranchInt, termOperand: 2, termResult: noSsaValue, termNext: 2,
+        termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 1, edgeArgStart: 0, edgeArgLen: 0,
+    })
+    blocks.push(SsaBlock {
+        id: 1, isCleanup: false, paramStart: 0, paramLen: 0, instStart: 1, instLen: 1,
+        termKind: .Jump, termOperand: noSsaValue, termResult: noSsaValue, termNext: 3,
+        termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 0, edgeArgStart: 0, edgeArgLen: 1,
+    })
+    blocks.push(SsaBlock {
+        id: 2, isCleanup: false, paramStart: 0, paramLen: 0, instStart: 2, instLen: 1,
+        termKind: .Jump, termOperand: noSsaValue, termResult: noSsaValue, termNext: 3,
+        termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 0, edgeArgStart: 1, edgeArgLen: 1,
+    })
+    blocks.push(SsaBlock {
+        id: 3, isCleanup: false, paramStart: 2, paramLen: 1, instStart: 0, instLen: 0,
+        termKind: .Return, termOperand: 5, termResult: noSsaValue, termNext: 0,
+        termCleanup: 0, termPayload: 0, termArgStart: 0, termArgLen: 0, edgeArgStart: 0, edgeArgLen: 0,
+    })
+
+    var funcs = Vec::<SsaMirFunction>.withCapacity(1)
+    funcs.push(SsaMirFunction {
+        defId: String.from("test::absDiff"),
+        instanceId: String.from("test::absDiff"),
+        llvmSymbol: String.from("zeno_test_abs_diff"),
+        returnType: .I32,
+        paramCount: 2,
+        returnsSret: false,
+        effects: 0,
+        trustLevel: HirTrustLevel.Safe,
+        entryBlock: 0,
+        stackSlots: Vec::<SsaStackSlot>.withCapacity(0),
+        valueTypes: move valTypes,
+        blockParams: move bParams,
+        insts: move insts,
+        blocks: move blocks,
+        edgeArgs: move edgeArgs,
+        argValues: move argVals,
+        switchTargets: move switches,
+        callTargets: Vec::<String>.withCapacity(0),
+        strings: StringInterner.withCapacity(0, 0),
+    })
+    let batch = ZMirWireBatch {
+        targetTriple: defaultTargetTripleText(),
+        backendMode: backendModeDebugLlvmFallback,
+        optLevel: 0,
+        unitId: 0,
+        unitCount: 1,
+        typeLayouts: Vec::<ZMirWireLayout>.withCapacity(0),
+        externSymbols: Vec::<String>.withCapacity(0),
+        functions: move funcs,
+    }
+    let wire = encodeZMirWireBatch(batch)
+    let wireLen = wire.len()
+    var textIr = String.from("define i32 @zeno_test_abs_diff(i32 %0, i32 %1) {{\n")
+    textIr.push("bb0:\n")
+    textIr.push("  %t = icmp sgt i32 %0, %1\n")
+    textIr.push("  br i1 %t, label %bb1, label %bb2\n")
+    textIr.push("bb1:\n")
+    textIr.push("  %t1 = sub i32 %0, %1\n")
+    textIr.push("  br label %bb3\n")
+    textIr.push("bb2:\n")
+    textIr.push("  %t2 = sub i32 %1, %0\n")
+    textIr.push("  br label %bb3\n")
+    textIr.push("bb3:\n")
+    textIr.push("  %phi = phi i32 [ %t1, %bb1 ], [ %t2, %bb2 ]\n")
+    textIr.push("  ret i32 %phi\n")
+    textIr.push("}}\n")
+    let outA = compileIrBufferToBytes(textIr.asBytes(), batch.targetTriple.view(), "O0", false, true, false)
+    if !outA.ok || outA.outputBytes.len() == 0 {
+        eprintln(outA.error.view())
+        return 1
+    }
+    let outB = compileZMirWireToObject(move wire, true)
+    if !outB.ok || outB.outputBytes.len() == 0 {
+        eprintln(outB.error.view())
+        return 1
+    }
+    let outC = compileSsaBatchToObject(batch, true)
+    if !outC.ok || outC.outputBytes.len() == 0 {
+        eprintln(outC.error.view())
+        return 1
+    }
+    var badWire = Buffer.withCapacity(4)
+    badWire.extendFromSlice("BAD!".asBytes())
+    let badOut = compileZMirWireToObject(move badWire, true)
+    if badOut.ok {
+        eprintln("corrupt ZMirWire payload unexpectedly succeeded")
+        return 1
+    }
+    var w = JsonTextWriter.compact(320)
+    w.beginObject()
+    w.putBool("ok", true)
+    w.putU64("wireBytes", wireLen as U64)
+    w.putU64("objectBytes", outB.outputBytes.len() as U64)
+    w.putU64("compileNs", outB.compileNanos)
+    w.putU64("groupAObjectBytes", outA.outputBytes.len() as U64)
+    w.putU64("groupACompileNs", outA.compileNanos)
+    w.putU64("groupBObjectBytes", outB.outputBytes.len() as U64)
+    w.putU64("groupBCompileNs", outB.compileNanos)
+    w.putU64("groupCObjectBytes", outC.outputBytes.len() as U64)
+    w.putU64("groupCCompileNs", outC.compileNanos)
+    w.endObject()
+    println(w.finish().view())
+    return 0
+}
+
+// ============================================================================
+// Main Entrypoint
+// ============================================================================
+
+pub fun main() -> I32 {
+    initNativeLlvmTargets()
+    let args = match env.tryArgs() {
+        Ok(a) => move a
+        Err(_) => return 2
+    }
+    if args.len() < 2 {
+        eprintln("usage: zeno-llvm-worker [--llvm-worker ... | --jit-worker | --probe | --self-test-zmir | --jit-run <ir.ll|obj.o>]")
+        return 2
+    }
+    let mode = args.at(1).view()
+    if mode == "--llvm-worker" {
+        return runLlvmWorkerMode(args)
+    }
+    if mode == "--jit-worker" {
+        return runJitWorkerMode()
+    }
+    if mode == "--probe" {
+        let triple = defaultTargetTripleText()
+        var w = JsonTextWriter.compact(224)
+        w.beginObject()
+        w.putBool("ok", true)
+        w.putString("engine", "libllvm-worker")
+        w.putString("defaultTriple", triple.view())
+        w.field("capabilities")
+        w.beginArray()
+        w.string("llvm-fast")
+        w.string("llvm-opt")
+        w.string("llvm-jit")
+        w.string("zmir-direct")
+        w.string("shm-zero-copy")
+        w.endArray()
+        w.endObject()
+        println(w.finish().view())
+        return 0
+    }
+    if mode == "--self-test-zmir" {
+        return runSelfTestZmir()
+    }
+    if mode == "--jit-run" {
+        if args.len() < 3 {
+            eprintln("error: --jit-run requires an IR/object file path")
+            return 2
+        }
+        let irPath = args.at(2).view()
+        var rtLib = String.empty()
+        var jitArgs = Vec::<String>.withCapacity(4)
+        var afterSep = false
+        var i: USize = 3
+        while i < args.len() {
+            let a = args.at(i).view()
+            if afterSep {
+                jitArgs.push(String.from(a))
+            } else if a == "--" {
+                afterSep = true
+            } else if a == "--runtime-lib" && i + 1 < args.len() {
+                i += 1
+                rtLib = String.from(args.at(i).view())
+            } else {
+                jitArgs.push(String.from(a))
+            }
+            i += 1
+        }
+        let irBytes = match readBytes(irPath) {
+            Ok(b) => move b
+            Err(_) => {
+                eprintln("error: cannot read IR/object file")
+                return 2
+            }
+        }
+        let res = if irPath.endsWith(".o") {
+            jitRunObjBufferIsolated(irBytes.view(), rtLib.view(), jitArgs)
+        } else {
+            jitRunIrBufferIsolated(irBytes.view(), rtLib.view(), jitArgs)
+        }
+        if !res.ok {
+            eprintln(res.error.view())
+            return 2
+        }
+        if res.stdoutBytes.len() > 0 {
+            print(lossyUtf8(res.stdoutBytes.view()).view())
+        }
+        if res.stderrBytes.len() > 0 {
+            eprint(lossyUtf8(res.stderrBytes.view()).view())
+        }
+        return res.exitCode
+    }
+    eprintln("error: unknown mode")
+    return 2
+}

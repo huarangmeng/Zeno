@@ -227,8 +227,8 @@ def classify_paths(
             continue
         has_non_doc = True
 
-        if path in DEV_ONLY_SCRIPTS or path.startswith("packages/daemon/") or path in {
-            "scripts/build_daemon.sh",
+        if path in DEV_ONLY_SCRIPTS or path.startswith("packages/llvm-worker/") or path in {
+            "scripts/build_llvm_worker.sh",
             "scripts/test_daemon.py",
         }:
             continue

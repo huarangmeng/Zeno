@@ -390,7 +390,11 @@ impl LlvmEmitter {
         }
     }
 
-    fun emitAsyncPrologue(mut self, mirFn: MirFunction) {
+    fun emitAsyncPrologue(
+        mut self,
+        mirFn: MirFunction,
+        asyncCopyLocals: Vec<(MirLocalId, USize)>,
+    ) {
         self.declareCoroIntrinsics()
         let ctrlAlign = self.asyncControlAlign(self.state.returnType)
         let allocAlign = self.asyncAllocationAlign(self.state.returnType)
@@ -450,6 +454,33 @@ impl LlvmEmitter {
         beginLine.push(frameMem.view())
         beginLine.push(")")
         self.emitLine(beginLine.view())
+        // Copy owned/Copy indirect aggregate parameters from caller's stack pointer `%argN`
+        // directly into the coroutine-frame `%local.M` BEFORE initial suspend so spawned
+        // tasks never hold dangling pointers into a popped or reused caller stack slot.
+        for ci in 0..asyncCopyLocals.len() {
+            let (locId, pIdx) = asyncCopyLocals.at(ci)
+            let locTy = mirFn.local(locId).typeId()
+            let sz = self.typeSize(locTy)
+            if sz > 0 {
+                let al = self.typeAlign(locTy)
+                self.declareIfMissing(
+                    "llvm.memcpy.p0.p0.i64",
+                    "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
+                )
+                var cpLine = String.from("  call void @llvm.memcpy.p0.p0.i64(ptr align ")
+                cpLine.pushFormat(al)
+                cpLine.push(" %local.")
+                cpLine.pushFormat(locId)
+                cpLine.push(", ptr align ")
+                cpLine.pushFormat(al)
+                cpLine.push(" %arg")
+                cpLine.pushFormat(pIdx)
+                cpLine.push(", i64 ")
+                cpLine.pushFormat(sz)
+                cpLine.push(", i1 false)")
+                self.emitLine(cpLine.view())
+            }
+        }
         self.emitLine("  store i64 0, ptr %zeno.promise, align 8")
         let doneSlot = self.newValue()
         var doneLine = String.from("  ")
@@ -1050,6 +1081,11 @@ impl LlvmEmitter {
             wroteParam = true
         }
         var paramIndex: USize = 0
+        var asyncCopyLocals = Vec::<(MirLocalId, USize)>.withCapacity(4)
+        var isAsyncCopyLocal = Vec::<Bool>.withCapacity(mirFn.locals.len())
+        for _ in 0..mirFn.locals.len() {
+            isAsyncCopyLocal.push(false)
+        }
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
             if local.kind == MirLocalKind.Parameter {
@@ -1066,7 +1102,16 @@ impl LlvmEmitter {
                 }
                 let localTy = local.typeId()
                 let mode = self.paramAbiMode(access, localTy, directC)
-                self.state.pointerParams.replaceAt(i, mode != .Direct)
+                let copyIntoCoroFrame = isAsync && mode != .Direct &&
+                    (access == HirAccessMode.Move ||
+                        (access == HirAccessMode.Read && !local.borrowPosition && self.isCopyHirType(localTy)))
+                if copyIntoCoroFrame {
+                    self.state.pointerParams.replaceAt(i, false)
+                    let _ = isAsyncCopyLocal.replaceAt(i, true)
+                    asyncCopyLocals.push((local.id, paramIndex))
+                } else {
+                    self.state.pointerParams.replaceAt(i, mode != .Direct)
+                }
                 if wroteParam {
                     header.push(", ")
                 }
@@ -1205,7 +1250,7 @@ impl LlvmEmitter {
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
             if local.kind == MirLocalKind.Parameter {
-                if !self.localPointerParam(local.id) {
+                if !self.localPointerParam(local.id) && !isAsyncCopyLocal.at(i) {
                     if i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
                         // Unused direct parameter: no stack slot needed.
                     } else if self.localSsaKind(local.id) == ssaParam {
@@ -1280,7 +1325,7 @@ impl LlvmEmitter {
 
         self.setDebugLocation(span)
         if isAsync {
-            self.emitAsyncPrologue(mirFn)
+            self.emitAsyncPrologue(mirFn, asyncCopyLocals)
         }
         self.emitBlockBody(mirFnId, entryId, true)
         var reachableBlocks = Vec::<Bool>.withCapacity(0)

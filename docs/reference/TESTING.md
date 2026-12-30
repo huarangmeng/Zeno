@@ -127,7 +127,7 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 
 - **双不动点门禁**（[verify_bootstrap.sh](../../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../../scripts/test_build_pipeline.py)；随后用引擎和当前运行时构建独立 CLI，并以该 CLI 执行测试与规格。通过后发布独立 CLI 为 `out/bootstrap/zeno`，附带 `out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。`--single-generation` 仅用种子编译当前源码一代并跳过双不动点复编，供 CI 快速验证使用。
 - **常驻服务与后端专项回归**：
-  - `scripts/build_daemon.sh` + `scripts/test_daemon.py`：构建统一纯 Zeno 常驻服务 `zeno-daemon`（`packages/daemon`），一站式验收单实例多工作区 LRU 缓存池、进程内 `libLLVM-23` 批量编译、`ZMirWire` 直接降级、Debug 包级动态库拆分与极速链接器、独占 fork 隔离 MCJIT 测试执行、Debug 多态泛型 IR 缩减与四模式运行等价、实时 stderr 流式回传、快照失效及 `daemon stdio` 内存覆盖层会话。
+  - `scripts/build_llvm_worker.sh` + `scripts/test_daemon.py`：构建隔离的 `zeno-llvm-worker`（`packages/llvm-worker/`），一站式验收纯 Zeno 多路复用常驻主控 `zeno daemon serve`（零 `libLLVM` 驻留）、0ms 内核锁选主、多工作区并发与 L0 零队头阻塞、Single-Flight 去重、`SharedMemory` 零拷贝 `libLLVM-23` 批量编译与 `SIGKILL` 崩溃自愈、`ZMirWire` 直接降级、Debug 包级动态库拆分与极速链接器、并行单线程 fork 隔离 `JitWorkerPool` 与 `test-hit` 故障矩阵、Debug 多态泛型 IR 缩减与四模式等价、实时 `FRAME_STDERR` 流式回传与 `SIGINT` 取消、统一 `zeno lsp` 共享快照以及 `daemon stdio` 覆盖层会话。
 
 ## 单元测试框架
 

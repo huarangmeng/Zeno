@@ -2,13 +2,13 @@
 
 Zeno 编译器是一个用 Zeno 编写的原生程序。理解它要区分两件事：**前端、中端和后端决定源码如何成为可执行文件；构建驱动决定这一次有哪些步骤需要执行。** 冷构建和热构建共用同一套语义规则。本文说明当前主线实现；具体语言规则、命令行和磁盘格式分别以[语言规范](SPEC.md)、[CLI 契约](CLI_CONTRACT.md)、[编译与缓存](COMPILATION.md)和[编译包格式](COMPILED_PACKAGES.md)为准。
 
-统一执行模型、常驻查询与常驻控制面整体重写（D0–D5，涵盖标准库能力下沉、MVCC 并发工作区、统一资源/RSS 治理与隔离执行 Worker 进程池）的目标设计见[编译架构优化方案](COMPILER_ARCHITECTURE_PLAN.md)。
+统一执行模型、常驻查询与常驻控制面整体重写（D0–D5，涵盖标准库能力下沉、MVCC 并发工作区、统一资源/RSS 治理与隔离执行 Worker 进程池）的设计与验收记录见[编译架构优化方案](COMPILER_ARCHITECTURE_PLAN.md)。
 
 ## 一次普通 Debug 构建
 
 ```mermaid
 flowchart TD
-    Input["源码、清单、锁文件、目标和工具链"] --> Daemon["统一常驻服务 zeno-daemon（单实例多工作区 LRU 缓存池与代次）"]
+    Input["源码、清单、锁文件、目标和工具链"] --> Daemon["纯 Zeno 常驻主控服务 zeno daemon serve（UDS/TCP 多路复用、MVCC 快照与 Single-Flight）"]
     Daemon --> Probe{"构建快照和输出是否有效？"}
     Probe -->|"有效"| Done["返回已有产物"]
     Probe -->|"输入未变，仅需修复输出"| Relink["尝试用已验证对象重新链接"]
@@ -16,9 +16,9 @@ flowchart TD
     Relink -->|"无法恢复"| Packages
     Packages --> Front["根包前端：ItemTree / 摘要恢复，全量增量检查声明与函数体，形成 HIR"]
     Front --> Plan["计算可达项、规划代码生成单元、Debug 多态泛型去重 (polyGeneric)"]
-    Plan -->|"脏单元"| Back["物化/复用 BodyMir → MIR/SSA → LLVM IR / ZMirWire → 进程内 libLLVM (zeno-daemon)"]
+    Plan -->|"脏单元"| Back["物化/复用 BodyMir → MIR/SSA → LLVM IR / ZMirWire → SHM 零拷贝隔离 zeno-llvm-worker (libLLVM-23)"]
     Plan -->|"干净单元"| Objects["复用已验证对象"]
-    Back --> Link["极速链接器 (mold/wild/lld/ld) 按稳定序链接根包、上游 dylib 与运行时（Debug test 默认走 MCJIT 免链接）"]
+    Back --> Link["极速链接器 (mold/wild/lld/ld) 按稳定序链接根包、上游 dylib 与运行时（Debug test 默认走并行隔离 MCJIT 免链接）"]
     Objects --> Link
     Packages -->|"上游 dylib / 对象就绪"| Link
 ```
@@ -33,7 +33,7 @@ flowchart TD
 | HIR（类型化的高层表示） | 引用对应哪个声明、表达式具有什么类型，以及所有权、借用、返回来源、效果与契约检查所得的事实 | 语义分析采用扁平栈与无堆热路径确定泛型实例和可达项。过滤测试按可达闭包懒检查，`check`/`build`/`--release` 全量增量检查。 |
 | MIR / SSA MIR / `ZMirWire` | 显式控制流、赋值、调用、分支与清理边；支持按函数持久化 `BodyMir`（`ZBM1`）、原生块参数 SSA MIR（`ssaMir.zn`）与紧凑二进制 `ZMirWire`（`ZMW1`） | 中端验证控制流、静态化 DropFlag、执行 Debug 多态泛型去重（`polyGeneric.zn`）；后端按目标布局和 ABI 发射 LLVM IR 或直降二进制 `ZMirWire`。 |
 
-Debug 始终自动启用 `-O0`、多态泛型代码共享、统一纯 Zeno 常驻服务 `zeno-daemon`（单实例多工作区 LRU 前端缓存 + 进程内 `libLLVM-23` 多线程编译，缺失或 Windows/ThinLTO 时自动回退 `clang`）、多包动态库拆分缓存（单文件自动静态）与独占 fork 隔离 MCJIT 测试执行。Release 预设为全平台（macOS / Linux / Windows）统一的 `-O3` + ThinLTO（Linux/Windows 自动选用 `lld`）、完整单态化用户泛型并严格链接 `libzeno-runtime.bc`。编译器拥有的 `CompileConfig` 支持 `-O0/-O1/-O2/-O3/-Os/-Oz` 与 `-flto=thin`/`-fno-lto` 独立覆盖，并纳入后端参数与缓存键。Zeno 的借用、效果、析构规则和布局在进入后端前已完全确定；`compiler/` 与 `zeno` CLI 本体保持零 `trust`，仅独立常驻包 `packages/daemon/` 通过 `trust extern "C"` 调用 `libLLVM` C API。
+Debug 始终自动启用 `-O0`、多态泛型代码共享、纯 Zeno 多路复用常驻服务 `zeno daemon serve`（零 `libLLVM` 链接，按需懒拉起受监管的隔离 `zeno-llvm-worker` 进行 `SharedMemory` 零拷贝 `libLLVM-23` 多线程编译，缺失或 Windows/ThinLTO 时自动回退 `clang`）、多包动态库拆分缓存（单文件自动静态）与并行单线程 fork 隔离 `JitWorkerPool` 测试执行。Release 预设为全平台（macOS / Linux / Windows）统一的 `-O3` + ThinLTO（Linux/Windows 自动选用 `lld`）、完整单态化用户泛型并严格链接 `libzeno-runtime.bc`。编译器拥有的 `CompileConfig` 支持 `-O0/-O1/-O2/-O3/-Os/-Oz` 与 `-flto=thin`/`-fno-lto` 独立覆盖，并纳入后端参数与缓存键。Zeno 的借用、效果、析构规则和布局在进入后端前已完全确定；`compiler/` 与 `zeno` CLI 本体保持零 `trust`、零 `libLLVM` 动态依赖，仅隔离执行子进程包 `packages/llvm-worker/` 通过 `trust extern "C"` 调用 `libLLVM` C API。
 
 ## 四种可复用的结果
 
@@ -48,7 +48,7 @@ Debug 始终自动启用 `-O0`、多态泛型代码共享、统一纯 Zeno 常�
 
 ## 调度、常驻服务与确定性
 
-常规 CLI 请求默认透明连接统一常驻服务 `zeno-daemon`（[daemon.zn](../../compiler/src/daemon.zn) + [packages/daemon](../../packages/daemon/src/main.zn)），在单实例多工作区 LRU 缓存池（默认上限 6 个热工作区、1024 MiB 内存预算）中维护 `FileSummaryCache` / 原地增量 `ModuleSummaryCache` / 有界 L2 热查询分片池（[queryResident.zn](../../compiler/src/driver/queryResident.zn)）、后台自适应文件监听与单调 `revision`，并通过纯 Zeno `Condvar` 进程内通道（[inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn)）零二次 IPC 直调 `libLLVM-23` 流式编译 CGU，同时按需托管 fork 隔离 ORC/MCJIT 子进程（单次 `.o` 代码生成并持久化原生 test harness 以支持 `test-hit` 零重编复跑）；根包、上游包与检查入口统一经由 [packageAnalysis.zn](../../compiler/src/driver/packageAnalysis.zn) 共享语义分析与单次安全回退，配合增量反锥效果求解（[effects.zn](../../compiler/src/sema/effects.zn)）与优化后 MIR 结构校验（[verify.zn](../../compiler/src/lowerMir/verify.zn)）。CI 与单文件请求走进程内统一调度器（`scheduler.zn`）直连路径。
+常规 CLI 请求与 `zeno lsp` 默认透明连接纯 Zeno 多路复用常驻主控服务 `zeno daemon serve`（[daemon.zn](../../compiler/src/daemon.zn) + `daemon/{frame,protocol,capability,governor,workspace,execCtx,server}.zn`，零 `libLLVM` 依赖）：经 POSIX UDS（`0600`）/ Windows 环回 TCP（32B 随机令牌鉴权）10B 多路复用帧协议与 0ms 内核文件排他锁选主接入，在 `WorkspaceRegistry` 中为各工作区维护 Per-Workspace MVCC 不可变 `Shared<WorkspaceSnapshot>`、`FileSummaryCache` / 原地增量 `ModuleSummaryCache`、Single-Flight 计算去重、全局有界 L2 热查询分片池（[queryResident.zn](../../compiler/src/driver/queryResident.zn)）、原生 `std.fs.FileWatcher` 零轮询监听与 `MemoryGovernor` 真实 OS RSS 三级水位治理（含 `AsyncSemaphore` 字节租约背压与 `std.os.releaseUnusedMemory`）；仅在需要代码生成/JIT 时经 [workerPool.zn](../../compiler/src/backend/workerPool.zn) 懒拉起并监管隔离的 [zeno-llvm-worker](../../packages/llvm-worker/src/main.zn)（`SharedMemory` 零拷贝 8×2MiB 环直连 `libLLVM-23`、崩溃自愈与 RSS 轮换）和并行单线程 fork 隔离 `JitWorkerPool`（单次 `.o` 代码生成并持久化原生 test harness 以支持 `test-hit` 零重编复跑）；根包、上游包与检查入口统一经由 [packageAnalysis.zn](../../compiler/src/driver/packageAnalysis.zn) 共享语义分析与单次安全回退，配合增量反锥效果求解（[effects.zn](../../compiler/src/sema/effects.zn)）与优化后 MIR 结构校验（[verify.zn](../../compiler/src/lowerMir/verify.zn)）。单文件与嵌套调用直连共享调度器（`scheduler.zn`）。
 
 上游的“接口就绪”和“对象就绪”是两个时点；下游只在真正要链接时等待所需对象。根包后端按单元流式发射 LLVM IR，交给常驻后端 Worker 批量并行编译或有界队列中的 `clang` 工作者，发射和编译可以重叠。
 
@@ -62,8 +62,8 @@ Debug 始终自动启用 `-O0`、多态泛型代码共享、统一纯 Zeno 常�
 |---|---|
 | `check` / `api` | 取得语义结果和公开接口；前者默认启用快照复用并在适用时比对 `Zeno.api`，后者输出或按请求更新接口。均不链接程序。 |
 | `build` | 按请求停在 LLVM IR、对象或最终二进制等产物；显式单单元输出与常规多单元可执行构建走不同后端路径。 |
-| `test` | 选择示例并编译测试入口（harness），然后执行；Debug 宿主模式默认由 `zeno-daemon` 在 fork 隔离的 MCJIT 子进程中免链接直接运行。测试快照命中可免重新编译，但仍要运行测试程序。 |
-| `daemon` | 启动、查询状态、停止或以 stdio NDJSON 模式运行统一常驻编译服务 `zeno-daemon`。 |
+| `test` | 选择示例并编译测试入口（harness），然后执行；Debug 宿主模式默认由常驻服务的并行 `JitWorkerPool` 在单线程 fork 隔离 MCJIT 子进程中免链接直接运行。测试快照命中可免重新编译，但仍要运行测试程序。 |
+| `daemon` | 查询状态、停止、主动 GC、前台服务（`serve`）或以 `stdio` NDJSON 模式运行纯 Zeno 常驻编译控制面。 |
 | `context` / `preview` | 只读复用解析和语义事实，分别查询上下文或检查候选编辑；请求执行受影响测试时在隔离位置运行，不发布候选到生产缓存。 |
 
-**从代码读起：** [CLI 分派](../../compiler/src/main.zn) / [常驻服务](../../compiler/src/daemon.zn)（`daemon/{protocol,cachePool,server}.zn`）→ [会话与快照分支](../../compiler/src/session/run.zn) → [上游包驱动](../../compiler/src/driver/packageBuild.zn)（`driver/{packagePlan,packageCompile}.zn`）→ [声明骨架](../../compiler/src/itemTree.zn)、[模块解析](../../compiler/src/resolve.zn)与[语义检查](../../compiler/src/sema.zn)（表达式/语句 `sema/expr*.zn`、摘要 `sema/summary*.zn`、契约 `sema/contract*.zn`）→ [查询复用](../../compiler/src/driver/queryEngine.zn)（`driver/query{Types,Fingerprint,Probe,Summaries,Publish}.zn`）与[单元规划](../../compiler/src/driver/unitPlan.zn) → [MIR 降级](../../compiler/src/lowerMir.zn)、[BodyMir 缓存](../../compiler/src/bodyMir.zn)、[SSA MIR](../../compiler/src/ssaMir.zn)与[ZMirWire](../../compiler/src/zmirWire.zn) → [Debug 多态泛型](../../compiler/src/polyGeneric.zn)与[泛型共享](../../compiler/src/llvm/genericShare.zn) → [LLVM 发射](../../compiler/src/emitLlvm.zn)（布局与 ABI `backend/{layoutAbi,layoutCalc}.zn`）、[进程内后端桥](../../compiler/src/backend/inprocBridge.zn)、[后端客户端](../../compiler/src/backend/workerClient.zn)、[统一纯 Zeno Daemon](../../packages/daemon/src/main.zn)、[并行对象编译](../../compiler/src/backend/emitPipeline.zn)与[链接](../../compiler/src/backend/link.zn)（`backend/{linkConfig,debugDylib,linkPlan}.zn`）。查询与调度贯穿多个阶段，这个阅读顺序不是固定执行顺序。
+**从代码读起：** [CLI 分派](../../compiler/src/main.zn) / [常驻服务](../../compiler/src/daemon.zn)（`daemon/{frame,protocol,capability,governor,workspace,execCtx,server}.zn`）→ [会话与快照分支](../../compiler/src/session/run.zn) → [上游包驱动](../../compiler/src/driver/packageBuild.zn)（`driver/{packagePlan,packageCompile}.zn`）→ [声明骨架](../../compiler/src/itemTree.zn)、[模块解析](../../compiler/src/resolve.zn)与[语义检查](../../compiler/src/sema.zn)（表达式/语句 `sema/expr*.zn`、摘要 `sema/summary*.zn`、契约 `sema/contract*.zn`）→ [查询复用](../../compiler/src/driver/queryEngine.zn)（`driver/query{Types,Fingerprint,Probe,Summaries,Publish}.zn`）与[单元规划](../../compiler/src/driver/unitPlan.zn) → [MIR 降级](../../compiler/src/lowerMir.zn)、[BodyMir 缓存](../../compiler/src/bodyMir.zn)、[SSA MIR](../../compiler/src/ssaMir.zn)与[ZMirWire](../../compiler/src/zmirWire.zn) → [Debug 多态泛型](../../compiler/src/polyGeneric.zn)与[泛型共享](../../compiler/src/llvm/genericShare.zn) → [LLVM 发射](../../compiler/src/emitLlvm.zn)（布局与 ABI `backend/{layoutAbi,layoutCalc}.zn`）、[隔离 Worker 池](../../compiler/src/backend/workerPool.zn)、[隔离 LLVM Worker](../../packages/llvm-worker/src/main.zn)、[并行对象编译](../../compiler/src/backend/emitPipeline.zn)与[链接](../../compiler/src/backend/link.zn)（`backend/{linkConfig,debugDylib,linkPlan}.zn`）。查询与调度贯穿多个阶段，这个阅读顺序不是固定执行顺序。
