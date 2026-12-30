@@ -393,6 +393,7 @@ pub struct TrustEntry {
 
 pub struct Obligation {
     pub id: U32
+    pub baseContentHash: String
     pub contentHash: String
     pub fnDefId: String
     pub fnName: String
@@ -408,6 +409,8 @@ pub struct Obligation {
     pub targetTriple: String
     pub ptrBits: U8
     pub trustDeps: Vec<String>
+    pub unresolvedDeps: Vec<String>
+    pub proofVerified: Bool
     pub hint: String
     pub suggestedClause: String
     pub activeAssumptions: Vec<String>
@@ -937,6 +940,65 @@ pub fun formatVcProp(arena: VcArena, id: VcPropId, depth: USize) -> String {
     return String.from("true")
 }
 
+/// Computes the base deterministic 256-bit statement hash (binding verifier version,
+/// target triple, pointer width, function identity, obligation kind, assumptions, and goal).
+pub fun computeObligationBaseHash(
+    arena: VcArena,
+    fnDefId: Text,
+    kind: ObligationKind,
+    targetTriple: Text,
+    ptrBits: U8,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+) -> String {
+    var d = Digest256.new()
+    d.updateField("ZENO_VC_OBLIGATION_V2")
+    d.updateField(verifierEngineVersion)
+    d.updateField(targetTriple)
+    var bitsText = String.withCapacity(4)
+    bitsText.pushFormat(ptrBits)
+    d.updateField(bitsText.view())
+    d.updateField(fnDefId)
+    d.updateField(obligationKindText(kind))
+    for i in 0..assumptions.len() {
+        d.updateField(formatVcProp(arena, assumptions.at(i), 0).view())
+    }
+    d.updateField("GOAL")
+    d.updateField(formatVcProp(arena, goal, 0).view())
+    return d.finishHex()
+}
+
+/// Canonical two-layer obligation hash combiner (identical across cold runs and cached runs).
+pub fun finalizeObligationHash(
+    baseHash: Text,
+    trustDeps: Vec<String>,
+    unresolvedDeps: Vec<String>,
+) -> String {
+    var hasExtUnres = false
+    for i in 0..unresolvedDeps.len() {
+        if unresolvedDeps.at(i).view().startsWith("unresolved-dep:") {
+            hasExtUnres = true
+            break
+        }
+    }
+    if trustDeps.len() == 0 && !hasExtUnres {
+        return String.from(baseHash)
+    }
+    var d = Digest256.new()
+    d.updateField("ZENO_VC_OB_CLOSURE_V2")
+    d.updateField(baseHash)
+    d.updateField("TRUST")
+    for i in 0..trustDeps.len() { d.updateField(trustDeps.at(i).view()) }
+    d.updateField("UNRESOLVED")
+    for i in 0..unresolvedDeps.len() {
+        let u = unresolvedDeps.at(i).view()
+        if u.startsWith("unresolved-dep:") {
+            d.updateField(u)
+        }
+    }
+    return d.finishHex()
+}
+
 /// Computes a deterministic 256-bit content hash for an obligation, binding
 /// spec version, verifier version, target triple, pointer width, function identity,
 /// obligation kind, assumptions, goal, and transitive trust dependencies.
@@ -950,25 +1012,34 @@ pub fun computeObligationHash(
     goal: VcPropId,
     trustDeps: Vec<String>,
 ) -> String {
-    var d = Digest256.new()
-    d.updateField("ZENO_VC_OBLIGATION_V1")
-    d.updateField(verifierEngineVersion)
-    d.updateField(targetTriple)
-    var bitsText = String.withCapacity(4)
-    bitsText.pushFormat(ptrBits)
-    d.updateField(bitsText.view())
-    d.updateField(fnDefId)
-    d.updateField(obligationKindText(kind))
-    for i in 0..assumptions.len() {
-        d.updateField(formatVcProp(arena, assumptions.at(i), 0).view())
+    let base = computeObligationBaseHash(arena, fnDefId, kind, targetTriple, ptrBits, assumptions, goal)
+    return finalizeObligationHash(base.view(), trustDeps, Vec::<String>.withCapacity(0))
+}
+
+pub fun computeObligationHashFull(
+    arena: VcArena,
+    fnDefId: Text,
+    kind: ObligationKind,
+    targetTriple: Text,
+    ptrBits: U8,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    trustDeps: Vec<String>,
+    unresolvedDeps: Vec<String>,
+) -> String {
+    let base = computeObligationBaseHash(arena, fnDefId, kind, targetTriple, ptrBits, assumptions, goal)
+    return finalizeObligationHash(base.view(), trustDeps, unresolvedDeps)
+}
+
+/// Recomputes an obligation's deterministic content hash from its base statement hash,
+/// final transitive trust deps, and external unresolved deps (bit-identical cold vs cached).
+pub fun recomputeFinalObligationHash(arena: VcArena, ob: Obligation) -> String {
+    let base: Text = if ob.baseContentHash.len() > 0 {
+        ob.baseContentHash.view()
+    } else {
+        ob.contentHash.view()
     }
-    d.updateField("GOAL")
-    d.updateField(formatVcProp(arena, goal, 0).view())
-    d.updateField("TRUST")
-    for i in 0..trustDeps.len() {
-        d.updateField(trustDeps.at(i).view())
-    }
-    return d.finishHex()
+    return finalizeObligationHash(base, ob.trustDeps, ob.unresolvedDeps)
 }
 
 pub struct VerificationReport {
@@ -1001,6 +1072,9 @@ pub struct VerificationReport {
     pub bmcRefutedCount: USize
     pub proofCheckedCount: USize
     pub proofCheckFailedCount: USize
+    pub unresolvedDepCount: USize
+    pub purelyProvedCount: USize
+    pub conditionalProvedCount: USize
 }
 
 pub fun emptyVerificationReport(packageName: Text, targetTriple: Text, solverName: Text) -> VerificationReport {
@@ -1034,6 +1108,9 @@ pub fun emptyVerificationReport(packageName: Text, targetTriple: Text, solverNam
         bmcRefutedCount: 0,
         proofCheckedCount: 0,
         proofCheckFailedCount: 0,
+        unresolvedDepCount: 0,
+        purelyProvedCount: 0,
+        conditionalProvedCount: 0,
     }
 }
 
@@ -1048,13 +1125,26 @@ pub fun tallyVerificationReport(mut report: VerificationReport) {
     report.trustBlockCount = 0
     report.trustAssumeCount = 0
     report.trustExternCount = 0
+    report.unresolvedDepCount = 0
+    report.purelyProvedCount = 0
+    report.conditionalProvedCount = 0
     for i in 0..report.obligations.len() {
         let ob = report.obligations.at(i)
         if ob.kind == .VacuityWarning {
             report.vacuityWarnings += 1
         }
+        if ob.unresolvedDeps.len() > 0 {
+            report.unresolvedDepCount += 1
+        }
         match ob.status {
-            .Proved => { report.provedCount += 1 }
+            .Proved => {
+                report.provedCount += 1
+                if ob.trustDeps.len() == 0 && ob.unresolvedDeps.len() == 0 {
+                    report.purelyProvedCount += 1
+                } else {
+                    report.conditionalProvedCount += 1
+                }
+            }
             .Refuted => { report.refutedCount += 1 }
             .Unknown => { report.unknownCount += 1 }
         }
@@ -1102,6 +1192,9 @@ pub fun formatVerificationReportJson(report: VerificationReport, files: FileTabl
     w.putU64("bmcRefuted", report.bmcRefutedCount as U64)
     w.putU64("proofsVerified", report.proofCheckedCount as U64)
     w.putU64("proofCheckFailed", report.proofCheckFailedCount as U64)
+    w.putU64("purelyProved", report.purelyProvedCount as U64)
+    w.putU64("conditionalProved", report.conditionalProvedCount as U64)
+    w.putU64("unresolvedDeps", report.unresolvedDepCount as U64)
     w.field("trustBudget")
     w.beginObject()
     w.putU64("trustBlocks", report.trustBlockCount as U64)
@@ -1145,6 +1238,10 @@ pub fun formatVerificationReportJson(report: VerificationReport, files: FileTabl
         w.putU64("line", ob.span.begin.line as U64)
         w.putU64("column", ob.span.begin.column as U64)
         w.putStringArray("trustDeps", ob.trustDeps)
+        if ob.unresolvedDeps.len() > 0 {
+            w.putStringArray("unresolvedDeps", ob.unresolvedDeps)
+        }
+        w.putBool("proofVerified", ob.proofVerified)
         if ob.hint.len() > 0 {
             w.putString("hint", ob.hint.view())
         }

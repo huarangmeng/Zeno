@@ -1,9 +1,16 @@
-//! Cross-package persistent contract summaries (`.zcs`).
+//! Cross-package persistent contract summaries (`.zcs`) — Schema V3 (M0-A / M0-B / M0-D).
 //!
-//! Exports a package's verified public/internal contract summaries, struct invariants,
-//! `spec fun` definitions, interface Liskov contracts, and method property tables into
-//! `<cacheDir>/verify/pkg-summary/<packageName>.zcs` so downstream packages can load
-//! upstream contracts without re-scanning upstream HIR function bodies.
+//! Exports a package's verified public/internal contract summaries, COMPLETE write-sets
+//! (including slice range bounds), struct invariants, `spec fun` definitions, interface Liskov
+//! contracts, target triple/bitwidth binding, and per-function realization + transitive trust
+//! dependencies into `<cacheDir>/verify/pkg-summary/<packageName>.zcs`.
+//!
+//! Soundness contract:
+//! - Published ONLY ONCE from the finalized, frozen `VerificationReport` (never before MIR WP,
+//!   BMC, SMT, or transitive trust closure).
+//! - Downstream loads exact target/bitwidth-matched `.zcs` records and ALWAYS imports per-function
+//!   `realized` and `trustDeps` metadata (even when upstream failed or used `trust assume`), so
+//!   downstream callers cannot bypass upstream trust assumptions or failures.
 
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use std.fs.{createDirAll, readToString, writeAtomic}
@@ -15,7 +22,13 @@ use compiler.verify.vcState.{
 }
 use compiler.verify.vcHirTable.recomputeContractSummaryDigest
 
-const pkgSummarySchemaVersion: U64 = 2
+const pkgSummarySchemaVersion: U64 = 3
+
+pub struct FnRealizationEntry {
+    pub qualifiedName: String
+    pub realized: Bool
+    pub trustDeps: Vec<String>
+}
 
 fun jsonStrP(val: JsonValue, key: Text) -> String {
     match val.asObject() {
@@ -110,13 +123,73 @@ fun pkgSummaryPaths(cacheDir: Text, packageName: Text) -> (String, String) {
     return (move dir, move file)
 }
 
-/// Serializes `hirTable`'s contract-only surface into deterministic JSON.
-/// `verified` MUST be true iff the upstream package passed verification (0 refuted, 0 unknown, 0 vacuity).
-pub fun exportPackageContractSummaryJson(packageName: Text, hirTable: HirMethodTable, verified: Bool) -> String {
+fun writeWriteRulesJson(mut w: JsonTextWriter, rules: Vec<WriteRule>) {
+    w.field("writes")
+    w.beginArray()
+    for wi in 0..rules.len() {
+        let wr = rules.at(wi)
+        w.beginObject()
+        w.putBool("empty", wr.isEmpty)
+        w.putString("root", wr.rootName.view())
+        w.putString("path", wr.fullPath.view())
+        if wr.hasRange {
+            w.putBool("hasRange", true)
+            w.putString("rangeStart", wr.rangeStartText.view())
+            w.putString("rangeEnd", wr.rangeEndText.view())
+            w.putBool("rangeInclusive", wr.rangeInclusive)
+        }
+        w.endObject()
+    }
+    w.endArray()
+}
+
+fun readWriteRulesJson(item: JsonValue) -> Vec<WriteRule> {
+    var wrs = Vec::<WriteRule>.withCapacity(0)
+    match item.asObject() {
+        Some(fObj) => {
+            match fObj.indexOf("writes") {
+                Some(wIdx) => {
+                    match fObj.at(wIdx).asArray() {
+                        Some(wArr) => {
+                            for wi in 0..wArr.len() {
+                                let we = wArr.at(wi)
+                                wrs.push(WriteRule {
+                                    isEmpty: jsonBoolP(we, "empty"),
+                                    rootName: jsonStrP(we, "root"),
+                                    fullPath: jsonStrP(we, "path"),
+                                    hasRange: jsonBoolP(we, "hasRange"),
+                                    rangeStartText: jsonStrP(we, "rangeStart"),
+                                    rangeEndText: jsonStrP(we, "rangeEnd"),
+                                    rangeInclusive: jsonBoolP(we, "rangeInclusive"),
+                                })
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return move wrs
+}
+
+/// Serializes `hirTable`'s contract surface and per-function realization/trust metadata into JSON.
+pub fun exportPackageContractSummaryJson(
+    packageName: Text,
+    targetTriple: Text,
+    ptrBits: U8,
+    hirTable: HirMethodTable,
+    verified: Bool,
+    realizations: Vec<FnRealizationEntry>,
+) -> String {
     var w = JsonTextWriter.compact(2048)
     w.beginObject()
     w.putU64("v", pkgSummarySchemaVersion)
     w.putString("package", packageName)
+    w.putString("targetTriple", targetTriple)
+    w.putU64("ptrBits", ptrBits as U64)
     w.putString("digest", hirTable.contractSummaryDigest.view())
     w.putBool("verified", verified)
 
@@ -124,27 +197,43 @@ pub fun exportPackageContractSummaryJson(packageName: Text, hirTable: HirMethodT
     w.beginArray()
     for fi in 0..hirTable.fnNames.len() {
         let sum = hirTable.fnSummaries.at(fi)
-        if sum.requiresClauses.len() == 0 && sum.ensuresClauses.len() == 0 && !sum.hasWrites {
+        if sum.packageName.len() > 0 && sum.packageName.view() != packageName {
+            continue
+        }
+        var fnRealized = verified
+        var fnTrust = Vec::<String>.withCapacity(sum.directTrustDeps.len())
+        for ti in 0..sum.directTrustDeps.len() {
+            pushUniqueName(mut fnTrust, sum.directTrustDeps.at(ti).view())
+        }
+        var matchedReal = false
+        for ri in 0..realizations.len() {
+            let re = realizations.at(ri)
+            if re.qualifiedName.view() == sum.qualifiedName.view() {
+                matchedReal = true
+                fnRealized = re.realized
+                for ti in 0..re.trustDeps.len() {
+                    pushUniqueName(mut fnTrust, re.trustDeps.at(ti).view())
+                }
+                break
+            }
+        }
+        if sum.requiresClauses.len() == 0 && sum.ensuresClauses.len() == 0 &&
+            !sum.hasWrites && fnTrust.len() == 0 && !matchedReal {
             continue
         }
         w.beginObject()
         w.putString("name", hirTable.fnNames.at(fi).view())
+        w.putString("qualifiedName", sum.qualifiedName.view())
         w.putString("ownerType", sum.ownerTypeName.view())
         w.putStringArray("params", sum.paramNames)
         w.putStringArray("requires", sum.requiresClauses)
         w.putStringArray("ensures", sum.ensuresClauses)
         w.putBool("hasWrites", sum.hasWrites)
-        w.field("writes")
-        w.beginArray()
-        for wi in 0..sum.writeRules.len() {
-            let wr = sum.writeRules.at(wi)
-            w.beginObject()
-            w.putBool("empty", wr.isEmpty)
-            w.putString("root", wr.rootName.view())
-            w.putString("path", wr.fullPath.view())
-            w.endObject()
+        writeWriteRulesJson(mut w, sum.writeRules)
+        w.putBool("realized", fnRealized)
+        if fnTrust.len() > 0 {
+            w.putStringArray("trustDeps", fnTrust)
         }
-        w.endArray()
         w.endObject()
     }
     w.endArray()
@@ -185,17 +274,7 @@ pub fun exportPackageContractSummaryJson(packageName: Text, hirTable: HirMethodT
         w.putStringArray("requires", ic.requiresClauses)
         w.putStringArray("ensures", ic.ensuresClauses)
         w.putBool("hasWrites", ic.hasWrites)
-        w.field("writes")
-        w.beginArray()
-        for wi in 0..ic.writeRules.len() {
-            let wr = ic.writeRules.at(wi)
-            w.beginObject()
-            w.putBool("empty", wr.isEmpty)
-            w.putString("root", wr.rootName.view())
-            w.putString("path", wr.fullPath.view())
-            w.endObject()
-        }
-        w.endArray()
+        writeWriteRulesJson(mut w, ic.writeRules)
         w.endObject()
     }
     w.endArray()
@@ -218,22 +297,44 @@ pub fun exportPackageContractSummaryJson(packageName: Text, hirTable: HirMethodT
     return w.finish()
 }
 
-pub fun writePackageContractSummary(cacheDir: Text, packageName: Text, hirTable: HirMethodTable, verified: Bool) {
-    if cacheDir.len() == 0 || packageName.len() == 0 { return }
+pub fun writePackageContractSummary(
+    cacheDir: Text,
+    packageName: Text,
+    targetTriple: Text,
+    ptrBits: U8,
+    hirTable: HirMethodTable,
+    verified: Bool,
+    realizations: Vec<FnRealizationEntry>,
+) -> Bool {
+    if cacheDir.len() == 0 || packageName.len() == 0 { return true }
     let (dir, file) = pkgSummaryPaths(cacheDir, packageName)
     let _ = createDirAll(dir.view())
-    let payload = exportPackageContractSummaryJson(packageName, hirTable, verified)
-    let _ = writeAtomic(file.view(), payload.asBytes())
+    let payload = exportPackageContractSummaryJson(
+        packageName, targetTriple, ptrBits, hirTable, verified, realizations,
+    )
+    match writeAtomic(file.view(), payload.asBytes()) {
+        Ok(_) => return true
+        Err(_) => return false
+    }
 }
 
-fun hasFnSummary(hirTable: HirMethodTable, fnName: Text, ownerType: Text) -> Bool {
-    for fi in 0..hirTable.fnNames.len() {
-        if hirTable.fnNames.at(fi).view() == fnName &&
-            hirTable.fnSummaries.at(fi).ownerTypeName.view() == ownerType {
-            return true
+fun findFnSummaryIdx(hirTable: HirMethodTable, pkgName: Text, qualName: Text, fnName: Text, ownerType: Text) -> Option<USize> {
+    if qualName.len() > 0 {
+        for fi in 0..hirTable.fnSummaries.len() {
+            if hirTable.fnSummaries.at(fi).qualifiedName.view() == qualName {
+                return Some(fi)
+            }
         }
     }
-    return false
+    for fi in 0..hirTable.fnNames.len() {
+        let sum = hirTable.fnSummaries.at(fi)
+        if hirTable.fnNames.at(fi).view() == fnName &&
+            sum.ownerTypeName.view() == ownerType &&
+            (pkgName.len() == 0 || sum.packageName.len() == 0 || sum.packageName.view() == pkgName) {
+            return Some(fi)
+        }
+    }
+    return None
 }
 
 fun hasSpecFn(hirTable: HirMethodTable, name: Text, ownerType: Text) -> Bool {
@@ -256,9 +357,14 @@ fun hasInterfaceContract(hirTable: HirMethodTable, ifaceName: Text, methodName: 
     return false
 }
 
-/// Loads a persisted `.zcs` contract summary JSON file and merges any missing upstream
-/// summaries, invariants, spec functions, and interface contracts into `hirTable`.
-pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMethodTable) -> Bool {
+/// Loads a persisted `.zcs` contract summary JSON file matching `(expectedTriple, expectedPtrBits)`
+/// and merges upstream contracts, write-sets, realization flags, and trust dependencies into `hirTable`.
+pub fun mergePackageContractSummaryFromJson(
+    rawJson: Text,
+    expectedTriple: Text,
+    expectedPtrBits: U8,
+    mut hirTable: HirMethodTable,
+) -> Bool {
     let parsed = match parseJson(rawJson) {
         Ok(v) => move v
         Err(_) => return false
@@ -266,14 +372,22 @@ pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMeth
     if jsonU64P(parsed, "v") != pkgSummarySchemaVersion {
         return false
     }
-    // P0-1 soundness gate: NEVER trust upstream `.zcs` summaries unless upstream verification passed!
-    if !jsonBoolP(parsed, "verified") {
+    let recTriple = jsonStrP(parsed, "targetTriple")
+    let recBits = U8.truncate(jsonU64P(parsed, "ptrBits"))
+    if expectedTriple.len() > 0 && recTriple.len() > 0 && recTriple.view() != expectedTriple {
         return false
     }
+    if expectedPtrBits > 0 && recBits > 0 && recBits != expectedPtrBits {
+        return false
+    }
+    let pkgName = jsonStrP(parsed, "package")
+    let pkgVerified = jsonBoolP(parsed, "verified")
     let root = match parsed.asObject() {
         Some(o) => o
         None => return false
     }
+    // Always merge per-function realization status & trust dependencies (even when `pkgVerified == false`!)
+    // so downstream callers accurately inherit upstream trust-assume / realization failures!
     match root.indexOf("fnSummaries") {
         Some(idx) => {
             match root.at(idx).asArray() {
@@ -281,47 +395,47 @@ pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMeth
                     for i in 0..arr.len() {
                         let item = arr.at(i)
                         let nm = jsonStrP(item, "name")
+                        let qnm = jsonStrP(item, "qualifiedName")
                         let own = jsonStrP(item, "ownerType")
-                        if nm.len() > 0 && !hasFnSummary(hirTable, nm.view(), own.view()) {
-                            var wrs = Vec::<WriteRule>.withCapacity(0)
-                            match item.asObject() {
-                                Some(fObj) => {
-                                    match fObj.indexOf("writes") {
-                                        Some(wIdx) => {
-                                            match fObj.at(wIdx).asArray() {
-                                                Some(wArr) => {
-                                                    for wi in 0..wArr.len() {
-                                                        let we = wArr.at(wi)
-                                                        wrs.push(WriteRule {
-                                                            isEmpty: jsonBoolP(we, "empty"),
-                                                            rootName: jsonStrP(we, "root"),
-                                                            fullPath: jsonStrP(we, "path"),
-                                                            hasRange: false,
-                                                            rangeStartText: String.empty(),
-                                                            rangeEndText: String.empty(),
-                                                            rangeInclusive: false,
-                                                        })
-                                                    }
-                                                }
-                                                None => {}
-                                            }
-                                        }
-                                        None => {}
-                                    }
+                        let fnReal = jsonBoolP(item, "realized")
+                        let fnTrust = jsonStrVecP(item, "trustDeps")
+                        let wrs = readWriteRulesJson(item)
+                        if nm.len() == 0 { continue }
+                        match findFnSummaryIdx(hirTable, pkgName.view(), qnm.view(), nm.view(), own.view()) {
+                            Some(existingIdx) => {
+                                var ex = hirTable.fnSummaries.atMut(existingIdx)
+                                ex.hasRealizationRecord = true
+                                ex.realized = fnReal
+                                for ti in 0..fnTrust.len() {
+                                    pushUniqueName(mut ex.directTrustDeps, fnTrust.at(ti).view())
                                 }
-                                None => {}
+                                if !ex.hasWrites && jsonBoolP(item, "hasWrites") {
+                                    ex.hasWrites = true
+                                    ex.writeRules = move wrs
+                                }
                             }
-                            hirTable.fnNames.push(move nm)
-                            hirTable.fnSummaries.push(HirFnSummary {
-                                ownerDeclId: noHirDecl,
-                                returnDeclId: noHirDecl,
-                                ownerTypeName: move own,
-                                paramNames: jsonStrVecP(item, "params"),
-                                requiresClauses: jsonStrVecP(item, "requires"),
-                                ensuresClauses: jsonStrVecP(item, "ensures"),
-                                hasWrites: jsonBoolP(item, "hasWrites"),
-                                writeRules: move wrs,
-                            })
+                            None => {
+                                if pkgVerified || fnTrust.len() > 0 || !fnReal {
+                                    hirTable.fnNames.push(move nm)
+                                    hirTable.fnSummaries.push(HirFnSummary {
+                                        qualifiedName: move qnm,
+                                        packageName: String.from(pkgName.view()),
+                                        ownerDeclId: noHirDecl,
+                                        returnDeclId: noHirDecl,
+                                        ownerTypeName: move own,
+                                        paramNames: jsonStrVecP(item, "params"),
+                                        requiresClauses: jsonStrVecP(item, "requires"),
+                                        ensuresClauses: jsonStrVecP(item, "ensures"),
+                                        hasWrites: jsonBoolP(item, "hasWrites"),
+                                        writeRules: move wrs,
+                                        directTrustDeps: move fnTrust,
+                                        hasBody: false,
+                                        isExtern: false,
+                                        realized: fnReal,
+                                        hasRealizationRecord: true,
+                                    })
+                                }
+                            }
                         }
                     }
                 }
@@ -329,6 +443,9 @@ pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMeth
             }
         }
         None => {}
+    }
+    if !pkgVerified {
+        return false
     }
     match root.indexOf("structInvariants") {
         Some(idx) => {
@@ -391,34 +508,7 @@ pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMeth
                         let ifNm = jsonStrP(item, "iface")
                         let mNm = jsonStrP(item, "method")
                         if ifNm.len() > 0 && mNm.len() > 0 && !hasInterfaceContract(hirTable, ifNm.view(), mNm.view()) {
-                            var wrs = Vec::<WriteRule>.withCapacity(0)
-                            match item.asObject() {
-                                Some(io) => {
-                                    match io.indexOf("writes") {
-                                        Some(wi) => {
-                                            match io.at(wi).asArray() {
-                                                Some(warr) => {
-                                                    for k in 0..warr.len() {
-                                                        let we = warr.at(k)
-                                                        wrs.push(WriteRule {
-                                                            isEmpty: jsonBoolP(we, "empty"),
-                                                            rootName: jsonStrP(we, "root"),
-                                                            fullPath: jsonStrP(we, "path"),
-                                                            hasRange: false,
-                                                            rangeStartText: String.empty(),
-                                                            rangeEndText: String.empty(),
-                                                            rangeInclusive: false,
-                                                        })
-                                                    }
-                                                }
-                                                None => {}
-                                            }
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                None => {}
-                            }
+                            let wrs = readWriteRulesJson(item)
                             hirTable.interfaceContracts.push(InterfaceMethodContract {
                                 interfaceName: move ifNm,
                                 methodName: move mNm,
@@ -469,24 +559,28 @@ pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMeth
 pub fun loadUpstreamPackageContractSummaries(
     cacheDir: Text,
     package: ResolvedPackage,
+    targetTriple: Text,
+    ptrBits: U8,
     mut hirTable: HirMethodTable,
 ) -> USize {
     if cacheDir.len() == 0 { return 0 }
     var hits: USize = 0
+    var anyLoaded = false
     for di in 0..package.rootManifest.dependencies.len() {
         let depName = package.rootManifest.dependencies.at(di).key.view()
         if depName.len() == 0 || depName == package.rootPackage.view() { continue }
         let (_, file) = pkgSummaryPaths(cacheDir, depName)
         match readToString(file.view()) {
             Ok(raw) => {
-                if mergePackageContractSummaryFromJson(raw.view(), mut hirTable) {
+                anyLoaded = true
+                if mergePackageContractSummaryFromJson(raw.view(), targetTriple, ptrBits, mut hirTable) {
                     hits += 1
                 }
             }
             Err(_) => {}
         }
     }
-    if hits > 0 {
+    if anyLoaded {
         recomputeContractSummaryDigest(mut hirTable)
     }
     return hits

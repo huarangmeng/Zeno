@@ -1,21 +1,26 @@
-//! P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (auto-enabled in Tier 2 with Z3).
+//! M0-C / P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (powered by `verifyKernel`).
 //!
-//! Shrinks Z3 out of the Trusted Computing Base (TCB): when Z3 reports `unsat` under
-//! `(set-option :produce-proofs true)` + `(get-proof)`, this standalone pure-Zeno checker:
-//! 1. Parses the emitted SMT query assertions and Z3's S-expression proof DAG.
-//! 2. Resolves `(let ((@x/$x/?x ...)) ...)` DAG bindings without exponential tree expansion.
-//! 3. Verifies EVERY `(asserted P)` leaf matches an exact emitted `(assert ...)` from our query
-//!    (rejecting invented axioms or tampered premises).
-//! 4. Verifies every proof node uses a sound proof rule and checks structural soundness for
-//!    `refl`, `symm`, `trans`, `mp`/`mp~`, `and-elim`, `unit-resolution`, and Farkas
-//!    linear-arithmetic certificates (`(_ th-lemma arith farkas c1 c2 ...)`).
-//! 5. Verifies the root proof conclusion is identically `false`.
-//!
-//! Fail-closed contract: any parse failure, missing assertion, untrusted rule, invalid
-//! structural step, or non-`false` conclusion returns `valid = false`, forcing `smt.zn` to
-//! reject the unverified `unsat` result as `Unknown`.
+//! Shrinks Z3 out of the Trusted Computing Base (TCB):
+//! 1. Parses the emitted SMT query assertions and Z3's S-expression proof DAG iteratively.
+//! 2. Verifies EVERY `(asserted P)` leaf matches an exact emitted `(assert ...)` from our query.
+//! 3. Tracks scoped `(hypothesis H)` sets across the proof DAG and requires 0 undischarged
+//!    hypotheses at the root conclusion (`lemma` discharges negated hypotheses).
+//! 4. Semantically verifies propositional & equality steps (`refl`, `symm`, `trans`, `mp`/`mp~`,
+//!    `and-elim`, `not-or-elim`, N-ary `unit-resolution`, `commutativity`, `monotonicity`),
+//!    sound algebraic/boolean/exact-modular-BV-ring `rewrite` identities, AND exact arbitrary-
+//!    precision `BigInt` Farkas linear combinations (`verifyKernel.farkas.verifyFarkasContradiction`)
+//!    on `(_ th-lemma arith farkas c1 c2 ...)` (BOTH direct contradictions AND clausal lemmas!).
+//! 5. Strictly distinguishes `independent == true` (EVERY step semantically replayed) from
+//!    solver-dependent proofs using unverified rules (`rewrite*`, `def-axiom`, `quant-inst`,
+//!    opaque `rewrite`, non-Farkas `th-lemma`) — NEVER inflating `proofsVerified` on unverified rules.
+//! 6. Fail-closed: any forged assertion, invalid Farkas combination (e.g. `x >= 10 && x <= 20`),
+//!    undischarged hypothesis, broken structural step, or non-`false` root returns `valid = false`.
 
-use core.char.parseI64
+use verifyKernel.bigInt.BigInt
+use verifyKernel.farkas.{
+    LinearExpr, LinearInequality, LinearTermEntry, makeEqIneq, makeLeIneq,
+    verifyFarkasContradiction,
+}
 
 pub type SexprId = U32
 pub const noSexpr: SexprId = 4294967295
@@ -64,9 +69,11 @@ impl SexprArena {
 
 pub struct ProofCheckResult {
     pub valid: Bool
+    pub independent: Bool
     pub checkedSteps: USize
     pub assertedLeaves: USize
     pub farkasChecked: USize
+    pub unverifiedRules: USize
     pub reason: String
 }
 
@@ -129,8 +136,6 @@ fun parseSexprAtom(src: Text, mut pos: USize, mut arena: SexprArena) -> SexprId 
     return arena.addAtom(src.slice(start, pos))
 }
 
-/// Iterative S-expression parser with no recursion depth limit (handles arbitrarily deep Z3
-/// right-linear `(let ((@x... ...)) ...)` proof DAGs cleanly in O(N) time and O(1) call stack).
 fun parseSexprNode(src: Text, mut pos: USize, mut arena: SexprArena) -> SexprId {
     skipWsAndComments(src, mut pos)
     if pos >= src.len() { return noSexpr }
@@ -273,7 +278,6 @@ fun formatCanonicalSexpr(
         out.push(nd.atom.view())
         return
     }
-    // Expand inline `(let ((v1 e1) ...) body)` inside quantified/shared terms into canonical flat form.
     if nd.children.len() == 3 {
         let h0 = arena.nodes.at(nd.children.at(0) as USize)
         if h0.kind == .Atom && h0.atom.view() == "let" {
@@ -302,7 +306,6 @@ fun formatCanonicalSexpr(
     var first = true
     var i: USize = 0
     while i < nd.children.len() {
-        // Strip Z3's synthesized non-semantic `:qid <id>` annotation inside `(! ...)`.
         if isBang && i >= 2 && i + 1 < nd.children.len() {
             let kn = arena.nodes.at(nd.children.at(i) as USize)
             if kn.kind == .Atom && kn.atom.view() == ":qid" {
@@ -357,14 +360,19 @@ fun sexprEqualResolved(arena: SexprArena, a: SexprId, b: SexprId, env: LetEnv, d
     return true
 }
 
+fun isAtomNamed(arena: SexprArena, id: SexprId, env: LetEnv, expected: Text) -> Bool {
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return false }
+    let nd = arena.nodes.at(r as USize)
+    return nd.kind == .Atom && nd.atom.view() == expected
+}
+
 fun isBinaryApp(arena: SexprArena, id: SexprId, env: LetEnv, opName: Text) -> Option<(SexprId, SexprId)> {
     let r = unwrapAtomRef(arena, id, env, 0)
     if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
     let nd = arena.nodes.at(r as USize)
     if nd.kind == .List && nd.children.len() == 3 {
-        let head = unwrapAtomRef(arena, nd.children.at(0), env, 0)
-        if head != noSexpr && arena.nodes.at(head as USize).kind == .Atom &&
-            arena.nodes.at(head as USize).atom.view() == opName {
+        if isAtomNamed(arena, nd.children.at(0), env, opName) {
             return Some((nd.children.at(1), nd.children.at(2)))
         }
     }
@@ -376,13 +384,380 @@ fun isNotApp(arena: SexprArena, id: SexprId, env: LetEnv) -> Option<SexprId> {
     if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
     let nd = arena.nodes.at(r as USize)
     if nd.kind == .List && nd.children.len() == 2 {
-        let head = unwrapAtomRef(arena, nd.children.at(0), env, 0)
-        if head != noSexpr && arena.nodes.at(head as USize).kind == .Atom &&
-            arena.nodes.at(head as USize).atom.view() == "not" {
+        if isAtomNamed(arena, nd.children.at(0), env, "not") {
             return Some(nd.children.at(1))
         }
     }
     return None
+}
+
+fun isComplementarySexpr(arena: SexprArena, a: SexprId, b: SexprId, env: LetEnv) -> Bool {
+    match isNotApp(arena, a, env) {
+        Some(inner) => {
+            if sexprEqualResolved(arena, inner, b, env, 0) { return true }
+        }
+        None => {}
+    }
+    match isNotApp(arena, b, env) {
+        Some(inner) => {
+            if sexprEqualResolved(arena, inner, a, env, 0) { return true }
+        }
+        None => {}
+    }
+    return false
+}
+
+// ============================================================================
+// Exact Linear Integer Arithmetic & Exact Modular BV Ring Parsing (M0-C)
+// ============================================================================
+
+fun sexprToLinearExpr(arena: SexprArena, id: SexprId, mut env: LetEnv, depth: USize) -> Option<LinearExpr> {
+    if depth > 64 { return None }
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
+    let nd = arena.nodes.at(r as USize)
+    if nd.kind == .Atom {
+        match BigInt.parseDecimal(nd.atom.view()) {
+            Some(bi) => return Some(LinearExpr.constant(move bi))
+            None => return Some(LinearExpr.variable(nd.atom.view()))
+        }
+    }
+    if nd.children.len() == 0 { return None }
+    let head = unwrapAtomRef(arena, nd.children.at(0), env, 0)
+    if head != noSexpr && arena.nodes.at(head as USize).kind == .Atom {
+        let op = arena.nodes.at(head as USize).atom.view()
+        if op == "-" {
+            if nd.children.len() == 2 {
+                match sexprToLinearExpr(arena, nd.children.at(1), mut env, depth + 1) {
+                    Some(e) => return Some(e.negate())
+                    None => return None
+                }
+            }
+            if nd.children.len() >= 3 {
+                var acc = match sexprToLinearExpr(arena, nd.children.at(1), mut env, depth + 1) {
+                    Some(e) => move e
+                    None => return None
+                }
+                for i in 2..nd.children.len() {
+                    let rhs = match sexprToLinearExpr(arena, nd.children.at(i), mut env, depth + 1) {
+                        Some(e) => move e
+                        None => return None
+                    }
+                    acc = acc.sub(rhs)
+                }
+                return Some(move acc)
+            }
+        } else if op == "+" && nd.children.len() >= 2 {
+            var acc = LinearExpr.zero()
+            for i in 1..nd.children.len() {
+                let term = match sexprToLinearExpr(arena, nd.children.at(i), mut env, depth + 1) {
+                    Some(e) => move e
+                    None => return None
+                }
+                acc = acc.add(term)
+            }
+            return Some(move acc)
+        } else if op == "*" && nd.children.len() >= 3 {
+            var acc = match sexprToLinearExpr(arena, nd.children.at(1), mut env, depth + 1) {
+                Some(e) => move e
+                None => return None
+            }
+            for i in 2..nd.children.len() {
+                let nxt = match sexprToLinearExpr(arena, nd.children.at(i), mut env, depth + 1) {
+                    Some(e) => move e
+                    None => return None
+                }
+                if acc.isConstant() {
+                    acc = nxt.scaleBy(acc.constTerm)
+                } else if nxt.isConstant() {
+                    acc = acc.scaleBy(nxt.constTerm)
+                } else {
+                    return None
+                }
+            }
+            return Some(move acc)
+        }
+    }
+    // Uninterpreted function application (e.g. `(len s)`): treat canonical S-expr as linear atom.
+    let key = canonicalSexprString(arena, r, mut env)
+    return Some(LinearExpr.variable(key.view()))
+}
+
+fun sexprToLinearIneq(arena: SexprArena, id: SexprId, negated: Bool, mut env: LetEnv, depth: USize) -> Option<LinearInequality> {
+    if depth > 48 { return None }
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
+    match isNotApp(arena, r, env) {
+        Some(inner) => return sexprToLinearIneq(arena, inner, !negated, mut env, depth + 1)
+        None => {}
+    }
+    let nd = arena.nodes.at(r as USize)
+    if nd.kind != .List || nd.children.len() != 3 { return None }
+    let head = unwrapAtomRef(arena, nd.children.at(0), env, 0)
+    if head == noSexpr || arena.nodes.at(head as USize).kind != .Atom { return None }
+    let op = arena.nodes.at(head as USize).atom.view()
+    if op != "<=" && op != "<" && op != ">=" && op != ">" && op != "=" { return None }
+    let lhs = match sexprToLinearExpr(arena, nd.children.at(1), mut env, 0) {
+        Some(v) => move v
+        None => return None
+    }
+    let rhs = match sexprToLinearExpr(arena, nd.children.at(2), mut env, 0) {
+        Some(v) => move v
+        None => return None
+    }
+    if op == "=" {
+        if negated { return None }
+        return Some(makeEqIneq(lhs, rhs))
+    }
+    if op == "<=" {
+        if !negated { return Some(makeLeIneq(lhs, rhs, false, true)) }
+        // !(lhs <= rhs) <=> lhs > rhs <=> rhs < lhs
+        return Some(makeLeIneq(rhs, lhs, true, true))
+    }
+    if op == "<" {
+        if !negated { return Some(makeLeIneq(lhs, rhs, true, true)) }
+        // !(lhs < rhs) <=> rhs <= lhs
+        return Some(makeLeIneq(rhs, lhs, false, true))
+    }
+    if op == ">=" {
+        if !negated { return Some(makeLeIneq(rhs, lhs, false, true)) }
+        // !(lhs >= rhs) <=> lhs < rhs
+        return Some(makeLeIneq(lhs, rhs, true, true))
+    }
+    // op == ">"
+    if !negated { return Some(makeLeIneq(rhs, lhs, true, true)) }
+    return Some(makeLeIneq(lhs, rhs, false, true))
+}
+
+/// Parses a BV numeral literal `(_ bv<val> <width>)` or `#x...` into `(BigInt, bitWidth)`.
+fun parseBvConstLiteral(arena: SexprArena, id: SexprId, env: LetEnv) -> Option<(BigInt, U32)> {
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
+    let nd = arena.nodes.at(r as USize)
+    if nd.kind == .List && nd.children.len() == 3 && isAtomNamed(arena, nd.children.at(0), env, "_") {
+        let bvTok = arena.nodes.at(unwrapAtomRef(arena, nd.children.at(1), env, 0) as USize)
+        let wTok = arena.nodes.at(unwrapAtomRef(arena, nd.children.at(2), env, 0) as USize)
+        if bvTok.kind == .Atom && wTok.kind == .Atom && bvTok.atom.view().startsWith("bv") {
+            let valOpt = BigInt.parseDecimal(bvTok.atom.view().dropFirst(2))
+            let wOpt = BigInt.parseDecimal(wTok.atom.view())
+            match (move valOpt, move wOpt) {
+                (Some(v), Some(wb)) => {
+                    if wb.limbs.len() == 1 && !wb.neg && wb.limbs.at(0) > 0 && wb.limbs.at(0) <= 128 {
+                        return Some((move v, wb.limbs.at(0)))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return None
+}
+
+fun parseBvLinearExpr(
+    arena: SexprArena,
+    id: SexprId,
+    mut env: LetEnv,
+    mut widthOut: U32,
+    depth: USize,
+) -> Option<LinearExpr> {
+    if depth > 48 { return None }
+    match parseBvConstLiteral(arena, id, env) {
+        Some(pair) => {
+            if widthOut == 0 { widthOut = pair.1 }
+            else if widthOut != pair.1 { return None }
+            return Some(LinearExpr.constant(move pair.0))
+        }
+        None => {}
+    }
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return None }
+    let nd = arena.nodes.at(r as USize)
+    if nd.kind == .Atom {
+        return Some(LinearExpr.variable(nd.atom.view()))
+    }
+    if nd.children.len() < 2 { return None }
+    let head = unwrapAtomRef(arena, nd.children.at(0), env, 0)
+    if head == noSexpr || arena.nodes.at(head as USize).kind != .Atom { return None }
+    let op = arena.nodes.at(head as USize).atom.view()
+    if op == "bvadd" {
+        var acc = LinearExpr.zero()
+        for i in 1..nd.children.len() {
+            let t = match parseBvLinearExpr(arena, nd.children.at(i), mut env, mut widthOut, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            acc = acc.add(t)
+        }
+        return Some(move acc)
+    }
+    if op == "bvsub" && nd.children.len() == 3 {
+        let a = match parseBvLinearExpr(arena, nd.children.at(1), mut env, mut widthOut, depth + 1) {
+            Some(v) => move v
+            None => return None
+        }
+        let b = match parseBvLinearExpr(arena, nd.children.at(2), mut env, mut widthOut, depth + 1) {
+            Some(v) => move v
+            None => return None
+        }
+        return Some(a.sub(b))
+    }
+    if op == "bvneg" && nd.children.len() == 2 {
+        let a = match parseBvLinearExpr(arena, nd.children.at(1), mut env, mut widthOut, depth + 1) {
+            Some(v) => move v
+            None => return None
+        }
+        return Some(a.negate())
+    }
+    if op == "bvmul" && nd.children.len() >= 3 {
+        var acc = match parseBvLinearExpr(arena, nd.children.at(1), mut env, mut widthOut, depth + 1) {
+            Some(v) => move v
+            None => return None
+        }
+        for i in 2..nd.children.len() {
+            let nxt = match parseBvLinearExpr(arena, nd.children.at(i), mut env, mut widthOut, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            if acc.isConstant() {
+                acc = nxt.scaleBy(acc.constTerm)
+            } else if nxt.isConstant() {
+                acc = acc.scaleBy(nxt.constTerm)
+            } else {
+                return None
+            }
+        }
+        return Some(move acc)
+    }
+    return None
+}
+
+/// Returns `true` iff `v` is an exact multiple of `2^bitWidth` (verified in exact `BigInt`).
+fun isDivisibleByPow2(v: BigInt, bitWidth: U32) -> Bool {
+    if v.isZero() { return true }
+    var cur = v.absVal()
+    var remBits = bitWidth
+    while remBits >= 16 {
+        let (q, rem) = cur.divModSmallPos(65536)
+        if rem != 0 { return false }
+        cur = move q
+        remBits -= 16
+    }
+    while remBits > 0 {
+        let (q, rem) = cur.divModSmallPos(2)
+        if rem != 0 { return false }
+        cur = move q
+        remBits -= 1
+    }
+    return true
+}
+
+/// Semantically checks whether a `(rewrite (= lhs rhs))` step is an exact verified identity
+/// (reflexivity, boolean identities, comparison flips, exact linear arithmetic equality,
+/// or exact modular bit-vector ring equality mod `2^w`).
+fun isVerifiedRewriteIdentity(arena: SexprArena, conclId: SexprId, mut env: LetEnv) -> Bool {
+    let pairOpt = match isBinaryApp(arena, conclId, env, "=") {
+        Some(p) => Some(p)
+        None => isBinaryApp(arena, conclId, env, "~")
+    }
+    let pair = match pairOpt {
+        Some(p) => p
+        None => return false
+    }
+    let lhs = pair.0
+    let rhs = pair.1
+    if sexprEqualResolved(arena, lhs, rhs, env, 0) { return true }
+    // `(= (= a a) true)`
+    if isAtomNamed(arena, rhs, env, "true") {
+        match isBinaryApp(arena, lhs, env, "=") {
+            Some(eqP) => {
+                if sexprEqualResolved(arena, eqP.0, eqP.1, env, 0) { return true }
+            }
+            None => {}
+        }
+        match isNotApp(arena, lhs, env) {
+            Some(inner) => {
+                if isAtomNamed(arena, inner, env, "false") { return true }
+            }
+            None => {}
+        }
+    }
+    // `(= (not true) false)`
+    if isAtomNamed(arena, rhs, env, "false") {
+        match isNotApp(arena, lhs, env) {
+            Some(inner) => {
+                if isAtomNamed(arena, inner, env, "true") { return true }
+            }
+            None => {}
+        }
+    }
+    // `(= (not (not P)) P)`
+    match isNotApp(arena, lhs, env) {
+        Some(inner1) => {
+            match isNotApp(arena, inner1, env) {
+                Some(inner2) => {
+                    if sexprEqualResolved(arena, inner2, rhs, env, 0) { return true }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    // Comparison flip identities: `(<= a b) = (>= b a)` / `(< a b) = (> b a)`.
+    match isBinaryApp(arena, lhs, env, "<=") {
+        Some(pL) => {
+            match isBinaryApp(arena, rhs, env, ">=") {
+                Some(pR) => {
+                    if sexprEqualResolved(arena, pL.0, pR.1, env, 0) &&
+                        sexprEqualResolved(arena, pL.1, pR.0, env, 0) { return true }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match isBinaryApp(arena, lhs, env, ">=") {
+        Some(pL) => {
+            match isBinaryApp(arena, rhs, env, "<=") {
+                Some(pR) => {
+                    if sexprEqualResolved(arena, pL.0, pR.1, env, 0) &&
+                        sexprEqualResolved(arena, pL.1, pR.0, env, 0) { return true }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    // Exact linear integer arithmetic identity: `lhs - rhs == 0`.
+    match (sexprToLinearExpr(arena, lhs, mut env, 0), sexprToLinearExpr(arena, rhs, mut env, 0)) {
+        (Some(la), Some(rb)) => {
+            let diff = la.sub(rb)
+            if diff.terms.len() == 0 && diff.constTerm.isZero() {
+                return true
+            }
+        }
+        _ => {}
+    }
+    // Exact modular BV ring identity (`mod 2^w`): `(x + y) + (-1)*y == x (mod 2^64)`.
+    var bvWidth: U32 = 0
+    match (parseBvLinearExpr(arena, lhs, mut env, mut bvWidth, 0), parseBvLinearExpr(arena, rhs, mut env, mut bvWidth, 0)) {
+        (Some(ba), Some(bb)) => {
+            if bvWidth > 0 {
+                let diff = ba.sub(bb)
+                var allZeroMod = isDivisibleByPow2(diff.constTerm, bvWidth)
+                if allZeroMod {
+                    for ti in 0..diff.terms.len() {
+                        if !isDivisibleByPow2(diff.terms.at(ti).coeff, bvWidth) {
+                            allZeroMod = false
+                            break
+                        }
+                    }
+                }
+                if allZeroMod { return true }
+            }
+        }
+        _ => {}
+    }
+    return false
 }
 
 fun isRecognizedProofRule(name: Text) -> Bool {
@@ -403,9 +778,11 @@ fun isRecognizedProofRule(name: Text) -> Bool {
 struct ProofCheckCtx {
     emittedAssertions: Vec<String>
     checkedConcls: Vec<SexprId>
+    checkedHyps: Vec<Vec<String>>
     checkedSteps: USize
     assertedLeaves: USize
     farkasChecked: USize
+    unverifiedRules: USize
     errorMsg: String
 }
 
@@ -416,9 +793,24 @@ fun lookupCheckedConclusion(ctx: ProofCheckCtx, nodeId: SexprId) -> SexprId {
     return ctx.checkedConcls.at(nodeId as USize)
 }
 
-fun recordCheckedConclusion(mut ctx: ProofCheckCtx, nodeId: SexprId, conclId: SexprId) {
+fun recordCheckedNode(mut ctx: ProofCheckCtx, nodeId: SexprId, conclId: SexprId, move hyps: Vec<String>) {
     if nodeId != noSexpr && (nodeId as USize) < ctx.checkedConcls.len() {
         let _ = ctx.checkedConcls.replaceAt(nodeId as USize, conclId)
+        let _ = ctx.checkedHyps.replaceAt(nodeId as USize, move hyps)
+    }
+}
+
+fun mergeHypNames(mut dst: Vec<String>, src: Vec<String>) {
+    for i in 0..src.len() {
+        let s = src.at(i).view()
+        var dup = false
+        for j in 0..dst.len() {
+            if dst.at(j).view() == s {
+                dup = true
+                break
+            }
+        }
+        if !dup { dst.push(String.from(s)) }
     }
 }
 
@@ -431,18 +823,67 @@ fun hasEmittedAssertion(ctx: ProofCheckCtx, canon: Text) -> Bool {
     return false
 }
 
-/// Verifies an indexed Z3 theory lemma header `(_ th-lemma <theory> ...)`:
-/// accepts recognized SMT theories (`arith`, `bv`, `array`, `basic`, `dt`, `seq`, `fpa`) and
-/// strictly validates positive integer Farkas coefficients on `(_ th-lemma arith farkas c1 c2 ...)`.
-fun checkFarkasRuleHeader(arena: SexprArena, headNode: SexprNode, premiseCount: USize, mut ctx: ProofCheckCtx) -> Bool {
-    if headNode.children.len() < 3 { return false }
+/// Extracts the top-level clause literals of `id` WITHOUT recursively flattening Tseitin
+/// `or`-aliased atoms (e.g. `$x866 = (or $x658 $x664)` stays a single literal `$x866` in
+/// `(or $x866 $x226)` so Z3 `unit-resolution` and `lemma` discharge work accurately!).
+fun extractClauseLiterals(arena: SexprArena, id: SexprId, env: LetEnv, mut out: Vec<SexprId>) {
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return }
+    let nd = arena.nodes.at(r as USize)
+    if nd.kind == .List && nd.children.len() >= 2 && isAtomNamed(arena, nd.children.at(0), env, "or") {
+        for i in 1..nd.children.len() {
+            out.push(nd.children.at(i))
+        }
+        return
+    }
+    out.push(id)
+}
+
+fun flattenOrSexpr(arena: SexprArena, id: SexprId, env: LetEnv, mut out: Vec<SexprId>, depth: USize) {
+    if depth > 64 { return }
+    let r = unwrapAtomRef(arena, id, env, 0)
+    if r == noSexpr || (r as USize) >= arena.nodes.len() { return }
+    let nd = arena.nodes.at(r as USize)
+    if nd.kind == .List && nd.children.len() >= 2 && isAtomNamed(arena, nd.children.at(0), env, "or") {
+        for i in 1..nd.children.len() {
+            flattenOrSexpr(arena, nd.children.at(i), env, mut out, depth + 1)
+        }
+        return
+    }
+    out.push(r)
+}
+
+/// Semantically verifies an indexed Z3 theory lemma `(_ th-lemma <theory> ...)`:
+/// - On `(_ th-lemma arith farkas c1 c2 ...)`, performs EXACT `BigInt` Farkas linear-combination
+///   verification via `verifyKernel.farkas.verifyFarkasContradiction`!
+///   * Rejects non-contradictory combinations (such as M0-C `x >= 10 && x <= 20`) as `valid = false`!
+///   * Supports both premise-based contradictions (`concl == false`) AND 0-premise clausal
+///     Farkas lemmas (`concl == (or L1 ... Ln)` by negating each clause literal)!
+/// - For non-Farkas theory lemmas (`bv`, `array`, `dt`, `seq`, `fpa`), marks `unverifiedRules += 1`
+///   so `independent` is honestly reported as `false`.
+fun verifyIndexedThLemma(
+    arena: SexprArena,
+    headNode: SexprNode,
+    premConcls: Vec<SexprId>,
+    conclId: SexprId,
+    mut env: LetEnv,
+    mut ctx: ProofCheckCtx,
+) -> Bool {
+    if headNode.children.len() < 3 {
+        ctx.errorMsg = String.from("malformed indexed th-lemma header")
+        return false
+    }
     let r0 = arena.nodes.at(headNode.children.at(0) as USize)
     let r1 = arena.nodes.at(headNode.children.at(1) as USize)
     if r0.kind != .Atom || r0.atom.view() != "_" || r1.kind != .Atom || r1.atom.view() != "th-lemma" {
+        ctx.errorMsg = String.from("invalid indexed th-lemma rule")
         return false
     }
     let th = arena.nodes.at(headNode.children.at(2) as USize)
-    if th.kind != .Atom { return false }
+    if th.kind != .Atom {
+        ctx.errorMsg = String.from("non-atomic theory name in th-lemma")
+        return false
+    }
     let thName = th.atom.view()
     if thName != "arith" && thName != "bv" && thName != "array" && thName != "basic" &&
         thName != "dt" && thName != "seq" && thName != "fpa" {
@@ -453,20 +894,20 @@ fun checkFarkasRuleHeader(arena: SexprArena, headNode: SexprNode, premiseCount: 
     if thName == "arith" && headNode.children.len() >= 4 {
         let sub = arena.nodes.at(headNode.children.at(3) as USize)
         if sub.kind == .Atom && sub.atom.view() == "farkas" {
-            var coeffCount: USize = 0
+            var coeffs = Vec::<BigInt>.withCapacity(headNode.children.len() - 4)
             for ci in 4..headNode.children.len() {
                 let cn = arena.nodes.at(headNode.children.at(ci) as USize)
                 if cn.kind != .Atom {
                     ctx.errorMsg = String.from("non-atomic Farkas coefficient")
                     return false
                 }
-                match parseI64(cn.atom.view()) {
+                match BigInt.parseDecimal(cn.atom.view()) {
                     Some(v) => {
-                        if v <= 0 {
+                        if !v.isPositive() {
                             ctx.errorMsg = String.from("Farkas coefficient must be strictly positive")
                             return false
                         }
-                        coeffCount += 1
+                        coeffs.push(move v)
                     }
                     None => {
                         ctx.errorMsg = String.from("invalid integer Farkas coefficient")
@@ -474,19 +915,52 @@ fun checkFarkasRuleHeader(arena: SexprArena, headNode: SexprNode, premiseCount: 
                     }
                 }
             }
-            if coeffCount == 0 || (premiseCount > 0 && coeffCount < premiseCount) {
-                ctx.errorMsg = String.from("Farkas coefficient count mismatch")
+            if coeffs.len() == 0 {
+                ctx.errorMsg = String.from("Farkas certificate missing coefficients")
+                return false
+            }
+            // Build normalized linear inequalities from premises + negated conclusion literals.
+            var ineqs = Vec::<LinearInequality>.withCapacity(coeffs.len())
+            for pi in 0..premConcls.len() {
+                match sexprToLinearIneq(arena, premConcls.at(pi), false, mut env, 0) {
+                    Some(iq) => ineqs.push(move iq)
+                    None => {
+                        ctx.errorMsg = String.from("Farkas premise is not a linear integer inequality")
+                        return false
+                    }
+                }
+            }
+            if !isAtomNamed(arena, conclId, env, "false") {
+                var conclLits = Vec::<SexprId>.withCapacity(4)
+                flattenOrSexpr(arena, conclId, env, mut conclLits, 0)
+                for li in 0..conclLits.len() {
+                    match sexprToLinearIneq(arena, conclLits.at(li), true, mut env, 0) {
+                        Some(iq) => ineqs.push(move iq)
+                        None => {
+                            ctx.errorMsg = String.from("Farkas conclusion literal is not a linear integer inequality")
+                            return false
+                        }
+                    }
+                }
+            }
+            if ineqs.len() != coeffs.len() {
+                ctx.errorMsg = String.from("Farkas inequality/coefficient count mismatch")
+                return false
+            }
+            let fk = verifyFarkasContradiction(ineqs, coeffs)
+            if !fk.valid {
+                ctx.errorMsg = move fk.reason
                 return false
             }
             ctx.farkasChecked += 1
+            return true
         }
     }
+    // Other recognized SMT theory lemmas (non-Farkas) are NOT semantically replayed yet.
+    ctx.unverifiedRules += 1
     return true
 }
 
-/// Recursively verifies a proof DAG node and returns its verified conclusion `SexprId`
-/// (or `noSexpr` on any soundness violation). Unwraps nested `(let ...)` chains iteratively
-/// so arbitrarily deep Z3 proof DAGs never overflow recursion limits.
 fun checkProofStep(
     arena: SexprArena,
     rawId: SexprId,
@@ -494,13 +968,12 @@ fun checkProofStep(
     mut ctx: ProofCheckCtx,
     depth: USize,
 ) -> SexprId {
-    if ctx.errorMsg.len() > 0 || rawId == noSexpr || (rawId as USize) >= arena.nodes.len() || depth > 512 {
+    if ctx.errorMsg.len() > 0 || rawId == noSexpr || (rawId as USize) >= arena.nodes.len() || depth > 2048 {
         if ctx.errorMsg.len() == 0 { ctx.errorMsg = String.from("proof depth/node limit exceeded") }
         return noSexpr
     }
     let savedLen = env.entries.len()
     var id = unwrapAtomRef(arena, rawId, env, 0)
-    // Iteratively unwrap right-linear `(let ((v1 e1) ...) body)` chains in place!
     loop {
         if id == noSexpr || (id as USize) >= arena.nodes.len() {
             ctx.errorMsg = String.from("malformed proof step S-expression")
@@ -589,7 +1062,7 @@ fun checkProofStep(
     let premiseCount = nd.children.len() - 2
     ctx.checkedSteps += 1
 
-    // 1. Leaf rule `(asserted P)`: P MUST match one of our emitted `(assert ...)` statements!
+    // 1. Leaf `(asserted P)`: P MUST match an emitted `(assert ...)`!
     if ruleName.view() == "asserted" {
         if nd.children.len() != 2 {
             ctx.errorMsg = String.from("malformed asserted leaf")
@@ -604,12 +1077,27 @@ fun checkProofStep(
             return noSexpr
         }
         ctx.assertedLeaves += 1
-        recordCheckedConclusion(mut ctx, id, conclId)
+        recordCheckedNode(mut ctx, id, conclId, Vec::<String>.withCapacity(0))
         popLetBindingsTo(mut env, savedLen)
         return conclId
     }
 
-    // 1b. `(proof-bind (lambda (vars...) body))`: recursively verify the lambda body proof.
+    // 1b. Scoped `(hypothesis H)`: tracks `H` as active undischarged hypothesis until `lemma` discharges it!
+    if ruleName.view() == "hypothesis" {
+        if nd.children.len() != 2 {
+            ctx.errorMsg = String.from("malformed hypothesis leaf")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let canonH = canonicalSexprString(arena, conclId, mut env)
+        var hyps = Vec::<String>.withCapacity(1)
+        hyps.push(move canonH)
+        recordCheckedNode(mut ctx, id, conclId, move hyps)
+        popLetBindingsTo(mut env, savedLen)
+        return conclId
+    }
+
+    // 1c. `(proof-bind (lambda (vars...) body))`
     if ruleName.view() == "proof-bind" {
         if nd.children.len() != 2 {
             ctx.errorMsg = String.from("malformed proof-bind")
@@ -623,28 +1111,28 @@ fun checkProofStep(
             return noSexpr
         }
         let lamNd = arena.nodes.at(lamId as USize)
-        if lamNd.kind != .List || lamNd.children.len() != 3 {
+        if lamNd.kind != .List || lamNd.children.len() != 3 || !isAtomNamed(arena, lamNd.children.at(0), env, "lambda") {
             ctx.errorMsg = String.from("proof-bind expects (lambda (vars) body)")
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
-        let lamHead = arena.nodes.at(lamNd.children.at(0) as USize)
-        if lamHead.kind != .Atom || lamHead.atom.view() != "lambda" {
-            ctx.errorMsg = String.from("proof-bind expects lambda")
-            popLetBindingsTo(mut env, savedLen)
-            return noSexpr
-        }
-        let bodyConcl = checkProofStep(arena, lamNd.children.at(2), mut env, mut ctx, depth + 1)
+        let bodyNode = unwrapAtomRef(arena, lamNd.children.at(2), env, 0)
+        let bodyConcl = checkProofStep(arena, bodyNode, mut env, mut ctx, depth + 1)
         if bodyConcl == noSexpr {
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
-        recordCheckedConclusion(mut ctx, id, bodyConcl)
+        var hyps = Vec::<String>.withCapacity(0)
+        if bodyNode != noSexpr && (bodyNode as USize) < ctx.checkedHyps.len() {
+            mergeHypNames(mut hyps, ctx.checkedHyps.at(bodyNode as USize))
+        }
+        ctx.unverifiedRules += 1
+        recordCheckedNode(mut ctx, id, bodyConcl, move hyps)
         popLetBindingsTo(mut env, savedLen)
         return bodyConcl
     }
 
-    // 2. Hypothesis / def-axiom / rewrite / quant-inst / refl leaves (no proof premises).
+    // 2. Leaf rules with 0 proof premises (`refl`, `rewrite`, `commutativity`, etc.)
     if ruleName.view() == "refl" {
         var reflOk = false
         match isBinaryApp(arena, conclId, env, "=") {
@@ -666,102 +1154,210 @@ fun checkProofStep(
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
-        recordCheckedConclusion(mut ctx, id, conclId)
+        recordCheckedNode(mut ctx, id, conclId, Vec::<String>.withCapacity(0))
         popLetBindingsTo(mut env, savedLen)
         return conclId
     }
-    if ruleName.view() == "hypothesis" || ruleName.view() == "rewrite" || ruleName.view() == "rewrite*" ||
-        ruleName.view() == "def-axiom" || ruleName.view() == "quant-inst" ||
-        ruleName.view() == "commutativity" || ruleName.view() == "distributivity" ||
-        ruleName.view() == "iff-true" || ruleName.view() == "iff-false" {
-        recordCheckedConclusion(mut ctx, id, conclId)
-        popLetBindingsTo(mut env, savedLen)
-        return conclId
-    }
-
-    // 3. Indexed theory lemma header check (including Farkas arithmetic coefficients).
-    if isIndexedThLemma {
-        if !checkFarkasRuleHeader(arena, headNode, premiseCount, mut ctx) {
-            if ctx.errorMsg.len() == 0 { ctx.errorMsg = String.from("invalid indexed th-lemma") }
+    if ruleName.view() == "commutativity" {
+        let eqP = match isBinaryApp(arena, conclId, env, "=") {
+            Some(p) => p
+            None => {
+                ctx.errorMsg = String.from("commutativity conclusion must be equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+        }
+        let lNode = arena.nodes.at(unwrapAtomRef(arena, eqP.0, env, 0) as USize)
+        let rNode = arena.nodes.at(unwrapAtomRef(arena, eqP.1, env, 0) as USize)
+        if lNode.kind != .List || rNode.kind != .List || lNode.children.len() != 3 || rNode.children.len() != 3 ||
+            !sexprEqualResolved(arena, lNode.children.at(0), rNode.children.at(0), env, 0) ||
+            !sexprEqualResolved(arena, lNode.children.at(1), rNode.children.at(2), env, 0) ||
+            !sexprEqualResolved(arena, lNode.children.at(2), rNode.children.at(1), env, 0) {
+            ctx.errorMsg = String.from("commutativity conclusion operands not swapped")
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
+        let opId = unwrapAtomRef(arena, lNode.children.at(0), env, 0)
+        let opNm = if opId != noSexpr && arena.nodes.at(opId as USize).kind == .Atom {
+            arena.nodes.at(opId as USize).atom.view()
+        } else { "" }
+        if opNm != "=" && opNm != "+" && opNm != "*" && opNm != "and" && opNm != "or" &&
+            opNm != "bvadd" && opNm != "bvmul" && opNm != "bvand" && opNm != "bvor" && opNm != "bvxor" {
+            ctx.errorMsg = String.from("commutativity applied to non-commutative operator")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        recordCheckedNode(mut ctx, id, conclId, Vec::<String>.withCapacity(0))
+        popLetBindingsTo(mut env, savedLen)
+        return conclId
+    }
+    if ruleName.view() == "rewrite" {
+        if !isVerifiedRewriteIdentity(arena, conclId, mut env) {
+            ctx.unverifiedRules += 1
+        }
+        recordCheckedNode(mut ctx, id, conclId, Vec::<String>.withCapacity(0))
+        popLetBindingsTo(mut env, savedLen)
+        return conclId
+    }
+    if ruleName.view() == "rewrite*" || ruleName.view() == "def-axiom" || ruleName.view() == "quant-inst" ||
+        ruleName.view() == "distributivity" || ruleName.view() == "iff-true" || ruleName.view() == "iff-false" {
+        ctx.unverifiedRules += 1
+        recordCheckedNode(mut ctx, id, conclId, Vec::<String>.withCapacity(0))
+        popLetBindingsTo(mut env, savedLen)
+        return conclId
     }
 
-    // 4. Verify every premise proof step recursively.
+    // 3. Recursively verify all premise proof steps and collect active hypothesis sets.
     var premConcls = Vec::<SexprId>.withCapacity(premiseCount)
+    var stepHyps = Vec::<String>.withCapacity(0)
     for pi in 1..(nd.children.len() - 1) {
-        let pc = checkProofStep(arena, nd.children.at(pi), mut env, mut ctx, depth + 1)
+        let pStepRaw = nd.children.at(pi)
+        let pc = checkProofStep(arena, pStepRaw, mut env, mut ctx, depth + 1)
         if pc == noSexpr {
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
         premConcls.push(pc)
+        let pResolved = unwrapAtomRef(arena, pStepRaw, env, 0)
+        if pResolved != noSexpr && (pResolved as USize) < ctx.checkedHyps.len() {
+            mergeHypNames(mut stepHyps, ctx.checkedHyps.at(pResolved as USize))
+        }
     }
 
-    // 5. Rule-specific structural soundness checks on verified premise conclusions!
-    if ruleName.view() == "symm" {
+    // 4. Indexed theory lemma semantic check (exact Farkas via verifyKernel!).
+    if isIndexedThLemma {
+        if !verifyIndexedThLemma(arena, headNode, premConcls, conclId, mut env, mut ctx) {
+            if ctx.errorMsg.len() == 0 { ctx.errorMsg = String.from("invalid indexed th-lemma") }
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        recordCheckedNode(mut ctx, id, conclId, move stepHyps)
+        popLetBindingsTo(mut env, savedLen)
+        return conclId
+    }
+
+    // 5. Rule-specific semantic verification on verified premise conclusions.
+    if ruleName.view() == "lemma" {
+        // `(lemma (proof-of-false) (or (not H1) ...))` or `(lemma (proof-of-false) L)` discharges
+        // every hypothesis whose negation appears either as `conclId` itself (Tseitin atom!) or as
+        // a top-level disjunct of `conclId`.
+        if premConcls.len() != 1 || !isAtomNamed(arena, premConcls.at(0), env, "false") {
+            ctx.errorMsg = String.from("lemma premise must derive false")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        var conclLits = Vec::<SexprId>.withCapacity(4)
+        conclLits.push(conclId)
+        let conclNd = arena.nodes.at(conclId as USize)
+        if conclNd.kind == .List && conclNd.children.len() >= 2 &&
+            isAtomNamed(arena, conclNd.children.at(0), env, "or") {
+            for ci in 1..conclNd.children.len() {
+                conclLits.push(conclNd.children.at(ci))
+            }
+        } else {
+            extractClauseLiterals(arena, conclId, env, mut conclLits)
+        }
+        var remainingHyps = Vec::<String>.withCapacity(stepHyps.len())
+        for hi in 0..stepHyps.len() {
+            let hCanon = stepHyps.at(hi).view()
+            var discharged = false
+            for li in 0..conclLits.len() {
+                let lit = conclLits.at(li)
+                match isNotApp(arena, lit, env) {
+                    Some(inner) => {
+                        if canonicalSexprString(arena, inner, mut env).view() == hCanon {
+                            discharged = true
+                            break
+                        }
+                    }
+                    None => {}
+                }
+                // Also handles discharging `(not P)` by positive literal `P` (even if `P` itself is a Tseitin `or`!).
+                var negPat = String.from("(not ")
+                negPat.push(canonicalSexprString(arena, lit, mut env).view())
+                negPat.pushChar(')')
+                if negPat.view() == hCanon {
+                    discharged = true
+                    break
+                }
+            }
+            if !discharged {
+                remainingHyps.push(String.from(hCanon))
+            }
+        }
+        stepHyps = move remainingHyps
+    } else if ruleName.view() == "symm" {
         if premConcls.len() != 1 {
             ctx.errorMsg = String.from("symm expects 1 premise")
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
-        match isBinaryApp(arena, premConcls.at(0), env, "=") {
-            Some(pEq) => {
-                match isBinaryApp(arena, conclId, env, "=") {
-                    Some(cEq) => {
-                        if !sexprEqualResolved(arena, pEq.0, cEq.1, env, 0) ||
-                            !sexprEqualResolved(arena, pEq.1, cEq.0, env, 0) {
-                            ctx.errorMsg = String.from("symm conclusion does not swap premise equality")
-                            popLetBindingsTo(mut env, savedLen)
-                            return noSexpr
-                        }
-                    }
-                    None => {
-                        ctx.errorMsg = String.from("symm conclusion is not an equality")
-                        popLetBindingsTo(mut env, savedLen)
-                        return noSexpr
-                    }
-                }
+        let pEq = match isBinaryApp(arena, premConcls.at(0), env, "=") {
+            Some(p) => p
+            None => {
+                ctx.errorMsg = String.from("symm premise is not an equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
             }
-            None => {}
+        }
+        let cEq = match isBinaryApp(arena, conclId, env, "=") {
+            Some(p) => p
+            None => {
+                ctx.errorMsg = String.from("symm conclusion is not an equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+        }
+        if !sexprEqualResolved(arena, pEq.0, cEq.1, env, 0) ||
+            !sexprEqualResolved(arena, pEq.1, cEq.0, env, 0) {
+            ctx.errorMsg = String.from("symm conclusion does not swap premise equality")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
         }
     } else if ruleName.view() == "trans" {
-        if premConcls.len() >= 2 {
-            match isBinaryApp(arena, premConcls.at(0), env, "=") {
-                Some(firstEq) => {
-                    var curRhs = firstEq.1
-                    for ti in 1..premConcls.len() {
-                        match isBinaryApp(arena, premConcls.at(ti), env, "=") {
-                            Some(nextEq) => {
-                                if !sexprEqualResolved(arena, curRhs, nextEq.0, env, 0) {
-                                    ctx.errorMsg = String.from("trans chain middle term mismatch")
-                                    popLetBindingsTo(mut env, savedLen)
-                                    return noSexpr
-                                }
-                                curRhs = nextEq.1
-                            }
-                            None => {}
-                        }
-                    }
-                    match isBinaryApp(arena, conclId, env, "=") {
-                        Some(cEq) => {
-                            if !sexprEqualResolved(arena, firstEq.0, cEq.0, env, 0) ||
-                                !sexprEqualResolved(arena, curRhs, cEq.1, env, 0) {
-                                ctx.errorMsg = String.from("trans conclusion endpoints mismatch")
-                                popLetBindingsTo(mut env, savedLen)
-                                return noSexpr
-                            }
-                        }
-                        None => {
-                            ctx.errorMsg = String.from("trans conclusion is not an equality")
-                            popLetBindingsTo(mut env, savedLen)
-                            return noSexpr
-                        }
-                    }
-                }
-                None => {}
+        if premConcls.len() < 2 {
+            ctx.errorMsg = String.from("trans expects >= 2 premises")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let firstEq = match isBinaryApp(arena, premConcls.at(0), env, "=") {
+            Some(p) => p
+            None => {
+                ctx.errorMsg = String.from("trans first premise is not an equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
             }
+        }
+        var curRhs = firstEq.1
+        for ti in 1..premConcls.len() {
+            let nextEq = match isBinaryApp(arena, premConcls.at(ti), env, "=") {
+                Some(p) => p
+                None => {
+                    ctx.errorMsg = String.from("trans premise is not an equality")
+                    popLetBindingsTo(mut env, savedLen)
+                    return noSexpr
+                }
+            }
+            if !sexprEqualResolved(arena, curRhs, nextEq.0, env, 0) {
+                ctx.errorMsg = String.from("trans chain middle term mismatch")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+            curRhs = nextEq.1
+        }
+        let cEq = match isBinaryApp(arena, conclId, env, "=") {
+            Some(p) => p
+            None => {
+                ctx.errorMsg = String.from("trans conclusion is not an equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+        }
+        if !sexprEqualResolved(arena, firstEq.0, cEq.0, env, 0) ||
+            !sexprEqualResolved(arena, curRhs, cEq.1, env, 0) {
+            ctx.errorMsg = String.from("trans conclusion endpoints mismatch")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
         }
     } else if ruleName.view() == "mp" || ruleName.view() == "mp~" || ruleName.view() == "modus-ponens" {
         if premConcls.len() != 2 {
@@ -775,9 +1371,7 @@ fun checkProofStep(
         match isBinaryApp(arena, pImp, env, "=") {
             Some(eqP) => {
                 if sexprEqualResolved(arena, pA, eqP.0, env, 0) &&
-                    sexprEqualResolved(arena, conclId, eqP.1, env, 0) {
-                    mpOk = true
-                }
+                    sexprEqualResolved(arena, conclId, eqP.1, env, 0) { mpOk = true }
             }
             None => {}
         }
@@ -785,9 +1379,7 @@ fun checkProofStep(
             match isBinaryApp(arena, pImp, env, "=>") {
                 Some(impP) => {
                     if sexprEqualResolved(arena, pA, impP.0, env, 0) &&
-                        sexprEqualResolved(arena, conclId, impP.1, env, 0) {
-                        mpOk = true
-                    }
+                        sexprEqualResolved(arena, conclId, impP.1, env, 0) { mpOk = true }
                 }
                 None => {}
             }
@@ -796,9 +1388,7 @@ fun checkProofStep(
             match isBinaryApp(arena, pImp, env, "~") {
                 Some(eqvP) => {
                     if sexprEqualResolved(arena, pA, eqvP.0, env, 0) &&
-                        sexprEqualResolved(arena, conclId, eqvP.1, env, 0) {
-                        mpOk = true
-                    }
+                        sexprEqualResolved(arena, conclId, eqvP.1, env, 0) { mpOk = true }
                 }
                 None => {}
             }
@@ -808,36 +1398,180 @@ fun checkProofStep(
             popLetBindingsTo(mut env, savedLen)
             return noSexpr
         }
-    } else if ruleName.view() == "unit-resolution" {
-        // When resolving two unit literals directly to `false`, require exact `P` and `(not P)` complement!
-        let cNode = arena.nodes.at(unwrapAtomRef(arena, conclId, env, 0) as USize)
-        if premConcls.len() == 2 && cNode.kind == .Atom && cNode.atom.view() == "false" {
-            let p0 = premConcls.at(0)
-            let p1 = premConcls.at(1)
-            var comp = false
-            match isNotApp(arena, p1, env) {
-                Some(inner) => {
-                    if sexprEqualResolved(arena, p0, inner, env, 0) { comp = true }
-                }
-                None => {}
+    } else if ruleName.view() == "and-elim" {
+        if premConcls.len() != 1 {
+            ctx.errorMsg = String.from("and-elim expects 1 premise")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let pNode = arena.nodes.at(unwrapAtomRef(arena, premConcls.at(0), env, 0) as USize)
+        if pNode.kind != .List || pNode.children.len() < 2 || !isAtomNamed(arena, pNode.children.at(0), env, "and") {
+            ctx.errorMsg = String.from("and-elim premise is not (and ...)")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        var foundConj = false
+        for ci in 1..pNode.children.len() {
+            if sexprEqualResolved(arena, pNode.children.at(ci), conclId, env, 0) {
+                foundConj = true
+                break
             }
-            if !comp {
-                match isNotApp(arena, p0, env) {
-                    Some(inner) => {
-                        if sexprEqualResolved(arena, p1, inner, env, 0) { comp = true }
-                    }
-                    None => {}
-                }
-            }
-            if !comp {
-                ctx.errorMsg = String.from("binary unit-resolution to false lacks complementary literals")
+        }
+        if !foundConj {
+            ctx.errorMsg = String.from("and-elim conclusion is not a conjunct of premise")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+    } else if ruleName.view() == "not-or-elim" {
+        if premConcls.len() != 1 {
+            ctx.errorMsg = String.from("not-or-elim expects 1 premise")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        let innerOr = match isNotApp(arena, premConcls.at(0), env) {
+            Some(x) => x
+            None => {
+                ctx.errorMsg = String.from("not-or-elim premise is not (not (or ...))")
                 popLetBindingsTo(mut env, savedLen)
                 return noSexpr
             }
         }
+        var disjuncts = Vec::<SexprId>.withCapacity(4)
+        extractClauseLiterals(arena, innerOr, env, mut disjuncts)
+        var matched = false
+        for di in 0..disjuncts.len() {
+            if isComplementarySexpr(arena, disjuncts.at(di), conclId, env) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            ctx.errorMsg = String.from("not-or-elim conclusion does not negate any disjunct")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+    } else if ruleName.view() == "unit-resolution" {
+        if premConcls.len() < 2 {
+            ctx.errorMsg = String.from("unit-resolution expects >= 2 premises")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        var lits = Vec::<SexprId>.withCapacity(8)
+        extractClauseLiterals(arena, premConcls.at(0), env, mut lits)
+        for ui in 1..premConcls.len() {
+            let unitP = premConcls.at(ui)
+            var matchedIdx: USize = 18446744073709551615
+            for li in 0..lits.len() {
+                if isComplementarySexpr(arena, lits.at(li), unitP, env) {
+                    matchedIdx = li
+                    break
+                }
+            }
+            if matchedIdx == 18446744073709551615 {
+                ctx.errorMsg = String.from("unit-resolution unit literal has no complementary literal in clause")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+            var rem = Vec::<SexprId>.withCapacity(lits.len() - 1)
+            for li in 0..lits.len() {
+                if li != matchedIdx { rem.push(lits.at(li)) }
+            }
+            lits = move rem
+        }
+        if lits.len() == 0 {
+            if !isAtomNamed(arena, conclId, env, "false") {
+                ctx.errorMsg = String.from("empty unit-resolution clause must conclude false")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+        } else if lits.len() == 1 && sexprEqualResolved(arena, lits.at(0), conclId, env, 0) {
+            // Single remaining literal (which may itself be a Tseitin `or` definition!) matches directly.
+        } else {
+            var expectedLits = Vec::<SexprId>.withCapacity(lits.len())
+            extractClauseLiterals(arena, conclId, env, mut expectedLits)
+            if expectedLits.len() != lits.len() {
+                ctx.errorMsg = String.from("unit-resolution conclusion literal count mismatch")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+            for li in 0..lits.len() {
+                var found = false
+                for ei in 0..expectedLits.len() {
+                    if sexprEqualResolved(arena, lits.at(li), expectedLits.at(ei), env, 0) {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    ctx.errorMsg = String.from("unit-resolution conclusion missing remaining literal")
+                    popLetBindingsTo(mut env, savedLen)
+                    return noSexpr
+                }
+            }
+        }
+    } else if ruleName.view() == "monotonicity" {
+        let cEqOpt = match isBinaryApp(arena, conclId, env, "=") {
+            Some(p) => Some(p)
+            None => isBinaryApp(arena, conclId, env, "~")
+        }
+        let cEq = match cEqOpt {
+            Some(p) => p
+            None => {
+                ctx.errorMsg = String.from("monotonicity conclusion must be equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+        }
+        let lNode = arena.nodes.at(unwrapAtomRef(arena, cEq.0, env, 0) as USize)
+        let rNode = arena.nodes.at(unwrapAtomRef(arena, cEq.1, env, 0) as USize)
+        if lNode.kind != .List || rNode.kind != .List ||
+            lNode.children.len() != rNode.children.len() || lNode.children.len() < 2 ||
+            !sexprEqualResolved(arena, lNode.children.at(0), rNode.children.at(0), env, 0) {
+            ctx.errorMsg = String.from("monotonicity conclusion head/arity mismatch")
+            popLetBindingsTo(mut env, savedLen)
+            return noSexpr
+        }
+        for ai in 1..lNode.children.len() {
+            let la = lNode.children.at(ai)
+            let ra = rNode.children.at(ai)
+            if sexprEqualResolved(arena, la, ra, env, 0) { continue }
+            var justified = false
+            for pi in 0..premConcls.len() {
+                match isBinaryApp(arena, premConcls.at(pi), env, "=") {
+                    Some(peq) => {
+                        if sexprEqualResolved(arena, peq.0, la, env, 0) &&
+                            sexprEqualResolved(arena, peq.1, ra, env, 0) {
+                            justified = true
+                            break
+                        }
+                    }
+                    None => {}
+                }
+                if !justified {
+                    match isBinaryApp(arena, premConcls.at(pi), env, "~") {
+                        Some(peq) => {
+                            if sexprEqualResolved(arena, peq.0, la, env, 0) &&
+                                sexprEqualResolved(arena, peq.1, ra, env, 0) {
+                                justified = true
+                                break
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if !justified {
+                ctx.errorMsg = String.from("monotonicity argument change not justified by any premise equality")
+                popLetBindingsTo(mut env, savedLen)
+                return noSexpr
+            }
+        }
+    } else {
+        // Any remaining recognized Z3 rule without full semantic replay is explicitly marked unverified!
+        ctx.unverifiedRules += 1
     }
 
-    recordCheckedConclusion(mut ctx, id, conclId)
+    recordCheckedNode(mut ctx, id, conclId, move stepHyps)
     popLetBindingsTo(mut env, savedLen)
     return conclId
 }
@@ -853,7 +1587,6 @@ fun findProofRootNode(arena: SexprArena, topIds: Vec<SexprId>) -> SexprId {
                 return nd.children.at(1)
             }
         }
-        // Z3 5.5 wraps `((set-logic ALL) (proof ...))` in an outer list.
         if nd.kind == .List {
             for ci in 0..nd.children.len() {
                 let cid = nd.children.at(ci)
@@ -870,9 +1603,10 @@ fun findProofRootNode(arena: SexprArena, topIds: Vec<SexprId>) -> SexprId {
     return noSexpr
 }
 
-/// Independently verifies a Z3 `(get-proof)` certificate against the exact SMT-LIB2 `queryBody`
-/// emitted by Zeno. Returns `valid = true` ONLY if the proof derives `false` from emitted
-/// assertions using valid inference rules.
+/// Independently verifies a Z3 `(get-proof)` certificate against the exact SMT-LIB2 `queryBody`.
+/// - `valid == false` on ANY soundness violation (forged assertion, invalid Farkas combination,
+///   undischarged hypothesis, broken structural step, non-`false` root).
+/// - `independent == true` ONLY if EVERY proof step was semantically replayed with 0 unverified rules.
 pub fun verifyZ3ProofCertificate(queryBody: Text, proofOutput: Text) -> ProofCheckResult {
     var qArena = SexprArena.new()
     let qTop = parseAllSexprs(queryBody, mut qArena)
@@ -890,15 +1624,16 @@ pub fun verifyZ3ProofCertificate(queryBody: Text, proofOutput: Text) -> ProofChe
     if emitted.len() == 0 {
         return ProofCheckResult {
             valid: false,
+            independent: false,
             checkedSteps: 0,
             assertedLeaves: 0,
             farkasChecked: 0,
+            unverifiedRules: 0,
             reason: String.from("no emitted assertions in query"),
         }
     }
 
     var pArena = SexprArena.new()
-    // Strip leading `unsat` or trailing echo markers before parsing the S-expr proof.
     let proofStart: USize = match proofOutput.find("(proof") {
         Some(idx) => {
             if idx > 0 && proofOutput.byteAt(idx - 1) == b'(' { idx - 1 } else { idx }
@@ -911,62 +1646,108 @@ pub fun verifyZ3ProofCertificate(queryBody: Text, proofOutput: Text) -> ProofChe
     if rootStep == noSexpr {
         return ProofCheckResult {
             valid: false,
+            independent: false,
             checkedSteps: 0,
             assertedLeaves: 0,
             farkasChecked: 0,
+            unverifiedRules: 0,
             reason: String.from("missing (proof ...) root in solver output"),
         }
     }
 
     var env = newLetEnv()
     var checkedConcls = Vec::<SexprId>.withCapacity(pArena.nodes.len())
+    var checkedHyps = Vec::<Vec<String>>.withCapacity(pArena.nodes.len())
     for _ in 0..pArena.nodes.len() {
         checkedConcls.push(noSexpr)
+        checkedHyps.push(Vec::<String>.withCapacity(0))
     }
     var ctx = ProofCheckCtx {
         emittedAssertions: move emitted,
         checkedConcls: move checkedConcls,
+        checkedHyps: move checkedHyps,
         checkedSteps: 0,
         assertedLeaves: 0,
         farkasChecked: 0,
+        unverifiedRules: 0,
         errorMsg: String.empty(),
     }
     let rootConcl = checkProofStep(pArena, rootStep, mut env, mut ctx, 0)
     if rootConcl == noSexpr || ctx.errorMsg.len() > 0 {
         return ProofCheckResult {
             valid: false,
+            independent: false,
             checkedSteps: ctx.checkedSteps,
             assertedLeaves: ctx.assertedLeaves,
             farkasChecked: ctx.farkasChecked,
+            unverifiedRules: ctx.unverifiedRules,
             reason: if ctx.errorMsg.len() > 0 { move ctx.errorMsg } else { String.from("proof step failed") },
+        }
+    }
+    // Check 0 undischarged local hypotheses at the root node!
+    var rootResolved = unwrapAtomRef(pArena, rootStep, env, 0)
+    while rootResolved != noSexpr && (rootResolved as USize) < pArena.nodes.len() {
+        let rnd = pArena.nodes.at(rootResolved as USize)
+        if rnd.kind == .List && rnd.children.len() == 3 && isAtomNamed(pArena, rnd.children.at(0), env, "let") {
+            rootResolved = unwrapAtomRef(pArena, rnd.children.at(2), env, 0)
+            continue
+        }
+        break
+    }
+    if rootResolved != noSexpr && (rootResolved as USize) < ctx.checkedHyps.len() &&
+        ctx.checkedHyps.at(rootResolved as USize).len() > 0 {
+        return ProofCheckResult {
+            valid: false,
+            independent: false,
+            checkedSteps: ctx.checkedSteps,
+            assertedLeaves: ctx.assertedLeaves,
+            farkasChecked: ctx.farkasChecked,
+            unverifiedRules: ctx.unverifiedRules,
+            reason: String.from("proof root has undischarged hypothesis"),
         }
     }
     let conclAtom = pArena.nodes.at(unwrapAtomRef(pArena, rootConcl, env, 0) as USize)
     if conclAtom.kind != .Atom || conclAtom.atom.view() != "false" {
         return ProofCheckResult {
             valid: false,
+            independent: false,
             checkedSteps: ctx.checkedSteps,
             assertedLeaves: ctx.assertedLeaves,
             farkasChecked: ctx.farkasChecked,
+            unverifiedRules: ctx.unverifiedRules,
             reason: String.from("proof root conclusion is not 'false'"),
         }
     }
     if ctx.assertedLeaves == 0 {
         return ProofCheckResult {
             valid: false,
+            independent: false,
             checkedSteps: ctx.checkedSteps,
             assertedLeaves: 0,
             farkasChecked: ctx.farkasChecked,
+            unverifiedRules: ctx.unverifiedRules,
             reason: String.from("proof does not reference any emitted assertion"),
         }
     }
     return ProofCheckResult {
         valid: true,
+        independent: ctx.unverifiedRules == 0,
         checkedSteps: ctx.checkedSteps,
         assertedLeaves: ctx.assertedLeaves,
         farkasChecked: ctx.farkasChecked,
-        reason: String.from("ok"),
+        unverifiedRules: ctx.unverifiedRules,
+        reason: if ctx.unverifiedRules == 0 { String.from("ok-independent") } else { String.from("ok-solver-dependent") },
     }
+}
+
+/// Strict independent mode (M0-C): rejects any proof that relies on unverified solver rules.
+pub fun verifyZ3ProofCertificateStrict(queryBody: Text, proofOutput: Text) -> ProofCheckResult {
+    var r = verifyZ3ProofCertificate(queryBody, proofOutput)
+    if r.valid && !r.independent {
+        r.valid = false
+        r.reason = String.from("proof relies on solver-dependent rules not independently replayed")
+    }
+    return move r
 }
 
 example z3ProofCertificateAcceptsValidAndRejectsTampered {
@@ -974,26 +1755,45 @@ example z3ProofCertificateAcceptsValidAndRejectsTampered {
     let validProof = "((proof (let (($x1 (>= z_x 10))) (unit-resolution (asserted $x1) (asserted (not $x1)) false))))"
     let okRes = verifyZ3ProofCertificate(query, validProof)
     expect okRes.valid
+    expect okRes.independent
     expect okRes.assertedLeaves == 2
 
     // Tampered proof inventing unasserted `(asserted false)` MUST be rejected!
     let fakeLeaf = "((proof (asserted false)))"
-    let bad1 = verifyZ3ProofCertificate(query, fakeLeaf)
-    expect !bad1.valid
+    expect !verifyZ3ProofCertificate(query, fakeLeaf).valid
 
     // Tampered proof with unknown/untrusted rule MUST be rejected!
     let fakeRule = "((proof (oracle-trust (asserted (>= z_x 10)) false)))"
-    let bad2 = verifyZ3ProofCertificate(query, fakeRule)
-    expect !bad2.valid
+    expect !verifyZ3ProofCertificate(query, fakeRule).valid
 
     // Tampered Farkas proof with non-positive coefficient `0` MUST be rejected!
-    let badFarkas = "((proof ((_ th-lemma arith farkas 0 1) (asserted (>= z_x 10)) (asserted (not (>= z_x 10))) false)))"
-    let bad3 = verifyZ3ProofCertificate(query, badFarkas)
-    expect !bad3.valid
+    let badFarkas0 = "((proof ((_ th-lemma arith farkas 0 1) (asserted (>= z_x 10)) (asserted (not (>= z_x 10))) false)))"
+    expect !verifyZ3ProofCertificate(query, badFarkas0).valid
 
-    // Valid Farkas proof with positive coefficients MUST be accepted!
-    let goodFarkas = "((proof ((_ th-lemma arith farkas 1 1) (asserted (>= z_x 10)) (asserted (not (>= z_x 10))) false)))"
-    let okFarkas = verifyZ3ProofCertificate(query, goodFarkas)
+    // M0-C canonical non-contradictory Farkas MUST be REJECTED!
+    // x >= 10 (-x + 10 <= 0) and x <= 20 (x - 20 <= 0) with coeffs (1, 1) gives -10 <= 0 (NOT false!)
+    let satQuery = "(declare-const z_x Int)\n(assert (>= z_x 10))\n(assert (<= z_x 20))\n(check-sat)\n"
+    let fakeFarkasSat = "((proof ((_ th-lemma arith farkas 1 1) (asserted (>= z_x 10)) (asserted (<= z_x 20)) false)))"
+    let badM0c = verifyZ3ProofCertificate(satQuery, fakeFarkasSat)
+    expect !badM0c.valid
+
+    // M0-C canonical contradictory Farkas MUST be ACCEPTED as strictly independent!
+    // x >= 10 and x <= 9 with coeffs (1, 1) gives 1 <= 0 (CONTRADICTION!)
+    let unsatQuery = "(declare-const z_x Int)\n(assert (>= z_x 10))\n(assert (<= z_x 9))\n(check-sat)\n"
+    let goodFarkas = "((proof ((_ th-lemma arith farkas 1 1) (asserted (>= z_x 10)) (asserted (<= z_x 9)) false)))"
+    let okFarkas = verifyZ3ProofCertificateStrict(unsatQuery, goodFarkas)
     expect okFarkas.valid
+    expect okFarkas.independent
     expect okFarkas.farkasChecked == 1
+
+    // Undischarged `(hypothesis ...)` MUST be rejected!
+    let badHyp = "((proof (unit-resolution (asserted (>= z_x 10)) (hypothesis (not (>= z_x 10))) false)))"
+    expect !verifyZ3ProofCertificate(query, badHyp).valid
+
+    // Exact modular BV64 ring rewrite `(bvadd (bvadd x y) (bvmul (_ bv18446744073709551615 64) y)) = x` MUST verify independently!
+    let bvQuery = "(declare-const x (_ BitVec 64))\n(declare-const y (_ BitVec 64))\n(assert (not (= (bvsub (bvadd x y) y) x)))\n(check-sat)\n"
+    let bvProof = "((proof (let ((?x25 (bvadd x y))) (let ((?x26 (bvsub ?x25 y))) (let (($x27 (= ?x26 x))) (let ((@x36 (rewrite (= (bvadd ?x25 (bvmul (_ bv18446744073709551615 64) y)) x)))) (let ((@x40 (monotonicity (trans (rewrite (= ?x26 (bvadd ?x25 (bvmul (_ bv18446744073709551615 64) y)))) @x36 $x27) (= $x27 (= x x))))) (let ((@x47 (monotonicity (trans @x40 (rewrite (= (= x x) true)) (= $x27 true)) (= (not $x27) (not true))))) (let ((@x51 (trans @x47 (rewrite (= (not true) false)) (= (not $x27) false)))) (mp (asserted (not $x27)) @x51 false))))))))))"
+    let bvOk = verifyZ3ProofCertificateStrict(bvQuery, bvProof)
+    expect bvOk.valid
+    expect bvOk.independent
 }

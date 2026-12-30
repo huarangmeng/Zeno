@@ -1289,9 +1289,13 @@ fun solveItemInPersistentSession(
                     match readSessionUntilMarker(mut sess, "__ZENO_SMT_PROOF__") {
                         Some(pOut) => {
                             let chk = verifyZ3ProofCertificate(item.queryBody.view(), pOut.view())
-                            if chk.valid {
+                            if chk.valid && chk.independent {
                                 proofVerified = true
                                 rule = String.from("smt-z3-proof-verified")
+                            } else if chk.valid {
+                                // M0-C honesty: valid proof using non-replayed solver rules MUST NOT claim `proofsVerified`!
+                                proofVerified = false
+                                rule = String.from("smt-z3-solver-dependent")
                             } else {
                                 status = .Unknown
                                 proofFailed = true
@@ -1435,10 +1439,14 @@ fun solveItemOneShotFallback(
                         if v.startsWith("unsat") || v.contains("\nunsat") {
                             if verifyProofs && kind == .Z3 {
                                 let chk = verifyZ3ProofCertificate(item.queryBody.view(), v)
-                                if chk.valid {
+                                if chk.valid && chk.independent {
                                     status = .Proved
                                     proofVerified = true
                                     rule = String.from("smt-z3-proof-verified")
+                                } else if chk.valid {
+                                    status = .Proved
+                                    proofVerified = false
+                                    rule = String.from("smt-z3-solver-dependent")
                                 } else {
                                     status = .Unknown
                                     proofFailed = true
@@ -1566,6 +1574,7 @@ fun applySmtWorkResult(mut report: VerificationReport, res: SmtWorkResult) {
     if res.proofFailed { report.proofCheckFailedCount += 1 }
     var ob = report.obligations.atMut(res.obIndex)
     ob.status = res.status
+    ob.proofVerified = res.proofVerified
     if res.status == .Proved {
         ob.action = .Eliminated
         ob.hint = String.empty()
@@ -1623,6 +1632,7 @@ pub fun refineUnknownObligationsWithSmtOptions(
             }
             var obMut = report.obligations.atMut(i)
             obMut.status = cached.status
+            obMut.proofVerified = cached.rule.view() == "smt-z3-proof-verified"
             if cached.status == .Proved {
                 obMut.action = .Eliminated
                 obMut.hint = String.empty()
@@ -1816,6 +1826,9 @@ pub fun formatVerificationLedgerJson(report: VerificationReport) -> String {
     w.putString("targetTriple", report.targetTriple.view())
     w.putU64("ptrBits", report.ptrBits as U64)
     w.putString("solver", report.solverName.view())
+    w.putU64("tier", report.verifyTier as U64)
+    w.putU64("trustEntries", report.trustLedger.len() as U64)
+    w.putU64("unresolvedDeps", report.unresolvedDepCount as U64)
     w.field("obligations")
     w.beginArray()
     for i in 0..report.obligations.len() {
@@ -1827,7 +1840,11 @@ pub fun formatVerificationLedgerJson(report: VerificationReport) -> String {
         w.putString("status", proofStatusText(ob.status))
         w.putString("action", compileActionText(ob.action))
         w.putString("rule", ob.rule.view())
+        w.putBool("proofVerified", ob.proofVerified)
         w.putStringArray("trustDeps", ob.trustDeps)
+        if ob.unresolvedDeps.len() > 0 {
+            w.putStringArray("unresolvedDeps", ob.unresolvedDeps)
+        }
         w.endObject()
     }
     w.endArray()
@@ -1841,8 +1858,26 @@ pub struct LedgerCheckResult {
     pub mismatches: Vec<String>
 }
 
-/// Offline verification against a locked ledger: checks target triple, pointer width,
-/// verifier version, and every obligation hash + trust dependency list without requiring Z3.
+fun ledgerStringArrayEquals(a: Vec<String>, b: Vec<String>) -> Bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        var found = false
+        for j in 0..b.len() {
+            if a.at(i).view() == b.at(j).view() {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    return true
+}
+
+/// M0-D strict bidirectional offline ledger verification:
+/// Checks ALL required header fields (`schemaVersion`, `kind`, `verifierVersion`, `package`,
+/// `targetTriple`, `ptrBits`), verifies 1-to-1 bidirectional obligation-set correspondence
+/// (rejecting added, deleted, duplicated, or drifted obligations, trust-dep changes, and
+/// historical failure records).
 pub fun checkReportAgainstLedger(report: VerificationReport, ledgerText: Text) -> LedgerCheckResult {
     var mismatches = Vec::<String>.withCapacity(4)
     let parsed = match parseJson(ledgerText) {
@@ -1859,27 +1894,73 @@ pub fun checkReportAgainstLedger(report: VerificationReport, ledgerText: Text) -
             return LedgerCheckResult { ok: false, matched: 0, mismatches: move mismatches }
         }
     }
-    // Check target triple & pointer width match.
-    match obj.indexOf("targetTriple") {
+    // 1. Validate ALL mandatory header fields strictly.
+    match obj.indexOf("schemaVersion") {
         Some(idx) => {
-            match obj.at(idx).asString() {
-                Some(t) => {
-                    if t != report.targetTriple.view() {
-                        var m = String.from("target triple mismatch: ledger=")
-                        m.push(t)
-                        m.push(" current=")
-                        m.push(report.targetTriple.view())
-                        mismatches.push(move m)
-                    }
-                }
-                None => {}
+            if obj.at(idx).asU64().unwrapOr(0) != (verifierSpecVersion as U64) {
+                mismatches.push(String.from("schemaVersion mismatch in verification ledger"))
             }
         }
-        None => {}
+        None => mismatches.push(String.from("verification ledger missing required 'schemaVersion'"))
     }
-    // Build map of proved obligation hashes in ledger.
+    match obj.indexOf("kind") {
+        Some(idx) => {
+            if obj.at(idx).asString().unwrapOr("") != "zeno-verification-ledger" {
+                mismatches.push(String.from("unexpected verification ledger 'kind'"))
+            }
+        }
+        None => mismatches.push(String.from("verification ledger missing required 'kind'"))
+    }
+    match obj.indexOf("verifierVersion") {
+        Some(idx) => {
+            if obj.at(idx).asString().unwrapOr("") != verifierEngineVersion {
+                mismatches.push(String.from("verifierVersion mismatch in verification ledger"))
+            }
+        }
+        None => mismatches.push(String.from("verification ledger missing required 'verifierVersion'"))
+    }
+    match obj.indexOf("package") {
+        Some(idx) => {
+            let p = obj.at(idx).asString().unwrapOr("")
+            if p != report.packageName.view() {
+                var m = String.from("package mismatch: ledger=")
+                m.push(p)
+                m.push(" current=")
+                m.push(report.packageName.view())
+                mismatches.push(move m)
+            }
+        }
+        None => mismatches.push(String.from("verification ledger missing required 'package'"))
+    }
+    match obj.indexOf("targetTriple") {
+        Some(idx) => {
+            let t = obj.at(idx).asString().unwrapOr("")
+            if t != report.targetTriple.view() {
+                var m = String.from("target triple mismatch: ledger=")
+                m.push(t)
+                m.push(" current=")
+                m.push(report.targetTriple.view())
+                mismatches.push(move m)
+            }
+        }
+        None => mismatches.push(String.from("verification ledger missing required 'targetTriple'"))
+    }
+    match obj.indexOf("ptrBits") {
+        Some(idx) => {
+            if obj.at(idx).asU64().unwrapOr(0) != (report.ptrBits as U64) {
+                mismatches.push(String.from("pointer bitwidth mismatch in verification ledger"))
+            }
+        }
+        None => mismatches.push(String.from("verification ledger missing required 'ptrBits'"))
+    }
+
+    // 2. Parse ledger obligations (detecting duplicates or missing arrays).
     var ledgerHashes = Vec::<String>.withCapacity(32)
+    var ledgerFnIds = Vec::<String>.withCapacity(32)
+    var ledgerKinds = Vec::<String>.withCapacity(32)
     var ledgerStatuses = Vec::<String>.withCapacity(32)
+    var ledgerTrusts = Vec::<Vec<String>>.withCapacity(32)
+    var ledgerUsed = Vec::<Bool>.withCapacity(32)
     match obj.indexOf("obligations") {
         Some(idx) => {
             match obj.at(idx).asArray() {
@@ -1888,62 +1969,114 @@ pub fun checkReportAgainstLedger(report: VerificationReport, ledgerText: Text) -
                         match arr.at(ai).asObject() {
                             Some(item) => {
                                 var h = String.empty()
+                                var fnId = String.empty()
+                                var kd = String.empty()
                                 var st = String.empty()
+                                var tr = Vec::<String>.withCapacity(0)
                                 match item.indexOf("obligationHash") {
-                                    Some(hi) => {
-                                        match item.at(hi).asString() {
-                                            Some(s) => { h = String.from(s) }
-                                            None => {}
-                                        }
-                                    }
+                                    Some(hi) => { h = String.from(item.at(hi).asString().unwrapOr("")) }
+                                    None => {}
+                                }
+                                match item.indexOf("fnDefId") {
+                                    Some(fi) => { fnId = String.from(item.at(fi).asString().unwrapOr("")) }
+                                    None => {}
+                                }
+                                match item.indexOf("kind") {
+                                    Some(ki) => { kd = String.from(item.at(ki).asString().unwrapOr("")) }
                                     None => {}
                                 }
                                 match item.indexOf("status") {
-                                    Some(si) => {
-                                        match item.at(si).asString() {
-                                            Some(s) => { st = String.from(s) }
+                                    Some(si) => { st = String.from(item.at(si).asString().unwrapOr("")) }
+                                    None => {}
+                                }
+                                match item.indexOf("trustDeps") {
+                                    Some(ti) => {
+                                        match item.at(ti).asArray() {
+                                            Some(tarr) => {
+                                                for k in 0..tarr.len() {
+                                                    match tarr.at(k).asString() {
+                                                        Some(ts) => tr.push(String.from(ts))
+                                                        None => {}
+                                                    }
+                                                }
+                                            }
                                             None => {}
                                         }
                                     }
                                     None => {}
                                 }
-                                if h.len() > 0 {
+                                if h.len() == 0 {
+                                    mismatches.push(String.from("ledger obligation entry missing obligationHash"))
+                                } else {
                                     ledgerHashes.push(move h)
+                                    ledgerFnIds.push(move fnId)
+                                    ledgerKinds.push(move kd)
                                     ledgerStatuses.push(move st)
+                                    ledgerTrusts.push(move tr)
+                                    ledgerUsed.push(false)
                                 }
                             }
-                            None => {}
+                            None => mismatches.push(String.from("non-object entry in ledger obligations"))
                         }
                     }
                 }
-                None => {}
+                None => mismatches.push(String.from("verification ledger 'obligations' must be an array"))
             }
         }
-        None => {
-            mismatches.push(String.from("verification ledger missing 'obligations' array"))
-        }
+        None => mismatches.push(String.from("verification ledger missing 'obligations' array"))
     }
 
+    // 3. Bidirectional 1-to-1 obligation match:
+    //    - Every current obligation MUST match a distinct proved ledger entry on (hash, fnDefId, kind, trustDeps).
+    //    - No extra/unmatched obligations may remain in the ledger (detects deleted/duplicated obligations).
     var matched: USize = 0
     for i in 0..report.obligations.len() {
         let ob = report.obligations.at(i)
-        var foundProved = false
+        let obKindTxt = obligationKindText(ob.kind)
+        var foundIdx: USize = 18446744073709551615
         for li in 0..ledgerHashes.len() {
+            if ledgerUsed.at(li) { continue }
             if ledgerHashes.at(li).view() == ob.contentHash.view() &&
-                ledgerStatuses.at(li).view() == "proved" {
-                foundProved = true
+                ledgerFnIds.at(li).view() == ob.fnDefId.view() &&
+                ledgerKinds.at(li).view() == obKindTxt &&
+                ledgerStringArrayEquals(ledgerTrusts.at(li), ob.trustDeps) {
+                foundIdx = li
                 break
             }
         }
-        if foundProved {
-            matched += 1
-        } else if ob.status != .Proved {
-            var m = String.from("unmatched or unproved obligation in ")
+        if foundIdx == 18446744073709551615 {
+            var m = String.from("missing or drifted ledger entry for ")
             m.push(ob.fnName.view())
             m.push(" (")
-            m.push(obligationKindText(ob.kind))
+            m.push(obKindTxt)
             m.push("): ")
             m.push(ob.goalText.view())
+            mismatches.push(move m)
+        } else {
+            let _ = ledgerUsed.replaceAt(foundIdx, true)
+            let lst = ledgerStatuses.at(foundIdx).view()
+            if lst != "proved" {
+                var m = String.from("ledger records non-proved status '")
+                m.push(lst)
+                m.push("' for ")
+                m.push(ob.fnName.view())
+                mismatches.push(move m)
+            } else if ob.status == .Refuted {
+                var m = String.from("current run refuted obligation ")
+                m.push(ob.fnName.view())
+                mismatches.push(move m)
+            } else {
+                matched += 1
+            }
+        }
+    }
+    for li in 0..ledgerUsed.len() {
+        if !ledgerUsed.at(li) {
+            var m = String.from("extra unmatched ledger obligation for ")
+            m.push(ledgerFnIds.at(li).view())
+            m.push(" (")
+            m.push(ledgerKinds.at(li).view())
+            m.pushChar(')')
             mismatches.push(move m)
         }
     }

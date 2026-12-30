@@ -1,0 +1,320 @@
+//! Exact Linear Integer/Real Arithmetic (LIA/LRA) Farkas Certificate Verifier.
+//!
+//! Normalizes linear inequalities into canonical form:
+//!   `sum_k (coeff_k * var_k) + constTerm <= 0`  (when `strict == false`)
+//!   `sum_k (coeff_k * var_k) + constTerm <  0`  (when `strict == true`)
+//!
+//! On integer domain (`isInteger == true`), strict inequalities `E < 0` tighten soundly to
+//! `E + 1 <= 0`, and integer cuts divide all coefficients by a positive common divisor `d > 0`
+//! rounding `constTerm` up via `ceil(constTerm / d)`.
+//!
+//! Soundness guarantee: `verifyFarkasContradiction` verifies in exact arbitrary-precision
+//! `BigInt` arithmetic that:
+//! 1. `ineqs.len() == coeffs.len()` and `ineqs.len() > 0`;
+//! 2. Every coefficient `c_i` is strictly positive (`c_i > 0`);
+//! 3. Every variable coefficient cancels identically to zero: `sum_i (c_i * a_{i,v}) == 0`;
+//! 4. The resulting constant bound is strictly contradictory:
+//!    - `constSum > 0` (deriving `constSum <= 0`, i.e., `0 <= -constSum < 0`), OR
+//!    - `constSum == 0` AND at least one participating inequality is strict (`0 < 0`).
+
+use verifyKernel.bigInt.BigInt
+
+pub struct LinearTermEntry {
+    pub varName: String
+    pub coeff: BigInt
+}
+
+/// Represents `sum(terms) + constTerm (<= or <) 0` (or `== 0` when `isEq` is true).
+pub struct LinearInequality {
+    pub terms: Vec<LinearTermEntry>
+    pub constTerm: BigInt
+    pub strict: Bool
+    pub isEq: Bool
+}
+
+pub struct LinearExpr {
+    pub terms: Vec<LinearTermEntry>
+    pub constTerm: BigInt
+}
+
+impl LinearExpr {
+    pub fun zero() -> LinearExpr {
+        return LinearExpr {
+            terms: Vec::<LinearTermEntry>.withCapacity(0),
+            constTerm: BigInt.zero(),
+        }
+    }
+
+    pub fun constant(move c: BigInt) -> LinearExpr {
+        return LinearExpr {
+            terms: Vec::<LinearTermEntry>.withCapacity(0),
+            constTerm: move c,
+        }
+    }
+
+    pub fun variable(name: Text) -> LinearExpr {
+        var terms = Vec::<LinearTermEntry>.withCapacity(1)
+        terms.push(LinearTermEntry { varName: String.from(name), coeff: BigInt.one() })
+        return LinearExpr { terms: move terms, constTerm: BigInt.zero() }
+    }
+
+    pub fun cloneExpr(self) -> LinearExpr {
+        var terms = Vec::<LinearTermEntry>.withCapacity(self.terms.len())
+        for i in 0..self.terms.len() {
+            let t = self.terms.at(i)
+            terms.push(LinearTermEntry {
+                varName: String.from(t.varName.view()),
+                coeff: t.coeff.cloneVal(),
+            })
+        }
+        return LinearExpr { terms: move terms, constTerm: self.constTerm.cloneVal() }
+    }
+
+    pub fun addScaled(mut self, other: LinearExpr, scale: BigInt) {
+        if scale.isZero() { return }
+        self.constTerm = self.constTerm.add(other.constTerm.mul(scale))
+        for i in 0..other.terms.len() {
+            let ot = other.terms.at(i)
+            let scaled = ot.coeff.mul(scale)
+            if scaled.isZero() { continue }
+            var found = false
+            for j in 0..self.terms.len() {
+                if self.terms.at(j).varName.view() == ot.varName.view() {
+                    let sum = self.terms.at(j).coeff.add(scaled)
+                    var slot = self.terms.atMut(j)
+                    slot.coeff = move sum
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                self.terms.push(LinearTermEntry {
+                    varName: String.from(ot.varName.view()),
+                    coeff: move scaled,
+                })
+            }
+        }
+        // Compact out zeroed terms so canonical cancellation check is O(1).
+        var compacted = Vec::<LinearTermEntry>.withCapacity(self.terms.len())
+        for i in 0..self.terms.len() {
+            let t = self.terms.at(i)
+            if !t.coeff.isZero() {
+                compacted.push(LinearTermEntry {
+                    varName: String.from(t.varName.view()),
+                    coeff: t.coeff.cloneVal(),
+                })
+            }
+        }
+        self.terms = move compacted
+    }
+
+    pub fun scaleBy(self, factor: BigInt) -> LinearExpr {
+        var out = LinearExpr.zero()
+        out.addScaled(self, factor)
+        return move out
+    }
+
+    pub fun negate(self) -> LinearExpr {
+        return self.scaleBy(BigInt.fromI64(-1))
+    }
+
+    pub fun add(self, other: LinearExpr) -> LinearExpr {
+        var out = self.cloneExpr()
+        out.addScaled(other, BigInt.one())
+        return move out
+    }
+
+    pub fun sub(self, other: LinearExpr) -> LinearExpr {
+        var out = self.cloneExpr()
+        out.addScaled(other, BigInt.fromI64(-1))
+        return move out
+    }
+
+    pub fun isConstant(self) -> Bool {
+        return self.terms.len() == 0
+    }
+}
+
+/// Builds a normalized inequality `lhs <= rhs` (`lhs - rhs <= 0`).
+pub fun makeLeIneq(lhs: LinearExpr, rhs: LinearExpr, strict: Bool, isInteger: Bool) -> LinearInequality {
+    var diff = lhs.sub(rhs)
+    var effStrict = strict
+    if strict && isInteger {
+        // On integers: E < 0  <==>  E + 1 <= 0
+        diff.constTerm = diff.constTerm.add(BigInt.one())
+        effStrict = false
+    }
+    return LinearInequality {
+        terms: move diff.terms,
+        constTerm: move diff.constTerm,
+        strict: effStrict,
+        isEq: false,
+    }
+}
+
+/// Builds a normalized equality `lhs == rhs` (`lhs - rhs == 0`), which may be multiplied by
+/// any nonzero (positive OR negative) Farkas coefficient in a linear combination.
+pub fun makeEqIneq(lhs: LinearExpr, rhs: LinearExpr) -> LinearInequality {
+    let diff = lhs.sub(rhs)
+    return LinearInequality {
+        terms: move diff.terms,
+        constTerm: move diff.constTerm,
+        strict: false,
+        isEq: true,
+    }
+}
+
+pub struct FarkasCheckOutcome {
+    pub valid: Bool
+    pub reason: String
+}
+
+/// Verifies an exact Farkas contradiction certificate:
+/// Given inequalities `ineqs[0..n]` and coefficients `coeffs[0..n]`:
+/// - For inequality `ineqs[i]` (`!isEq`): requires `coeffs[i] > 0`.
+/// - For equality `ineqs[i]` (`isEq`): allows any `coeffs[i] != 0` (positive or negative).
+/// - Exact `BigInt` linear combination MUST cancel EVERY variable to 0.
+/// - Resulting constant MUST be strictly contradictory (`constSum > 0`, or `constSum == 0 && anyStrict`).
+pub fun verifyFarkasContradiction(
+    ineqs: Vec<LinearInequality>,
+    coeffs: Vec<BigInt>,
+) -> FarkasCheckOutcome {
+    if ineqs.len() == 0 {
+        return FarkasCheckOutcome { valid: false, reason: String.from("empty Farkas premise list") }
+    }
+    if ineqs.len() != coeffs.len() {
+        return FarkasCheckOutcome { valid: false, reason: String.from("Farkas premise/coefficient count mismatch") }
+    }
+    var acc = LinearExpr.zero()
+    var anyStrict = false
+    var anyPositive = false
+    for i in 0..ineqs.len() {
+        let ineq = ineqs.at(i)
+        let c = coeffs.at(i)
+        if ineq.isEq {
+            if c.isZero() {
+                return FarkasCheckOutcome { valid: false, reason: String.from("Farkas equality coefficient is zero") }
+            }
+        } else {
+            if !c.isPositive() {
+                return FarkasCheckOutcome { valid: false, reason: String.from("Farkas inequality coefficient must be strictly positive") }
+            }
+            anyPositive = true
+            if ineq.strict { anyStrict = true }
+        }
+        var expr = LinearExpr {
+            terms: Vec::<LinearTermEntry>.withCapacity(ineq.terms.len()),
+            constTerm: ineq.constTerm.cloneVal(),
+        }
+        for ti in 0..ineq.terms.len() {
+            let t = ineq.terms.at(ti)
+            expr.terms.push(LinearTermEntry {
+                varName: String.from(t.varName.view()),
+                coeff: t.coeff.cloneVal(),
+            })
+        }
+        acc.addScaled(expr, c)
+    }
+    if acc.terms.len() != 0 {
+        var msg = String.from("Farkas linear combination did not eliminate variable: ")
+        msg.push(acc.terms.at(0).varName.view())
+        return FarkasCheckOutcome { valid: false, reason: move msg }
+    }
+    // Check contradiction:
+    // - If all inputs were equalities (`!anyPositive`): we derived `constTerm == 0`, contradictory iff `constTerm != 0`.
+    // - If any inequality participated: we derived `constTerm <= 0` (or `< 0` if `anyStrict`),
+    //   contradictory iff `constTerm > 0` (or `constTerm >= 0` when `anyStrict`).
+    if !anyPositive {
+        if !acc.constTerm.isZero() {
+            return FarkasCheckOutcome { valid: true, reason: String.from("ok-eq-contradiction") }
+        }
+        return FarkasCheckOutcome { valid: false, reason: String.from("Farkas equality combination yielded 0 == 0 (not contradictory)") }
+    }
+    if acc.constTerm.isPositive() || (anyStrict && acc.constTerm.isZero()) {
+        return FarkasCheckOutcome { valid: true, reason: String.from("ok-farkas") }
+    }
+    var msg = String.from("Farkas combination is not contradictory: derived ")
+    msg.push(acc.constTerm.toDecimalString().view())
+    msg.push(if anyStrict { " < 0" } else { " <= 0" })
+    return FarkasCheckOutcome { valid: false, reason: move msg }
+}
+
+/// Applies an exact integer Gomory/division cut to `ineq` (`!strict && !isEq`):
+/// if `d > 0` divides every variable coefficient in `ineq.terms`, returns the cut inequality
+/// `sum((a_k / d) * x_k) + ceil(constTerm / d) <= 0`.
+pub fun applyIntegerCut(ineq: LinearInequality, divisor: U64) -> Option<LinearInequality> {
+    if divisor == 0 || ineq.strict || ineq.isEq { return None }
+    var newTerms = Vec::<LinearTermEntry>.withCapacity(ineq.terms.len())
+    for i in 0..ineq.terms.len() {
+        let t = ineq.terms.at(i)
+        let (q, rem) = t.coeff.divModSmallPos(divisor)
+        if rem != 0 { return None }
+        newTerms.push(LinearTermEntry {
+            varName: String.from(t.varName.view()),
+            coeff: move q,
+        })
+    }
+    let newConst = ineq.constTerm.ceilDivSmallPos(divisor)
+    return Some(LinearInequality {
+        terms: move newTerms,
+        constTerm: move newConst,
+        strict: false,
+        isEq: false,
+    })
+}
+
+example m0cFarkasRejectsNonContradictionAndAcceptsRealContradiction {
+    // M0-C canonical counterexample:
+    // x >= 10 (-x + 10 <= 0) and x <= 20 (x - 20 <= 0) with coeffs (1, 1) -> -10 <= 0 (NOT contradictory!)
+    let x = LinearExpr.variable("x")
+    let c10 = LinearExpr.constant(BigInt.fromI64(10))
+    let c20 = LinearExpr.constant(BigInt.fromI64(20))
+    let c9 = LinearExpr.constant(BigInt.fromI64(9))
+
+    var badIneqs = Vec::<LinearInequality>.withCapacity(2)
+    badIneqs.push(makeLeIneq(c10.cloneExpr(), x.cloneExpr(), false, true)) // 10 <= x
+    badIneqs.push(makeLeIneq(x.cloneExpr(), c20, false, true))             // x <= 20
+    var coeffs = Vec::<BigInt>.withCapacity(2)
+    coeffs.push(BigInt.one())
+    coeffs.push(BigInt.one())
+    let badRes = verifyFarkasContradiction(badIneqs, coeffs)
+    expect !badRes.valid
+
+    // M0-C canonical positive case:
+    // x >= 10 and x <= 9 with coeffs (1, 1) -> 1 <= 0 (CONTRADICTION!)
+    var goodIneqs = Vec::<LinearInequality>.withCapacity(2)
+    goodIneqs.push(makeLeIneq(c10, x.cloneExpr(), false, true)) // 10 <= x
+    goodIneqs.push(makeLeIneq(x, c9, false, true))              // x <= 9
+    let goodRes = verifyFarkasContradiction(goodIneqs, coeffs)
+    expect goodRes.valid
+
+    // Wrong variable elimination must be rejected!
+    let y = LinearExpr.variable("y")
+    var wrongVarIneqs = Vec::<LinearInequality>.withCapacity(2)
+    wrongVarIneqs.push(makeLeIneq(LinearExpr.constant(BigInt.fromI64(10)), LinearExpr.variable("x"), false, true))
+    wrongVarIneqs.push(makeLeIneq(y, LinearExpr.constant(BigInt.fromI64(9)), false, true))
+    let badVarRes = verifyFarkasContradiction(wrongVarIneqs, coeffs)
+    expect !badVarRes.valid
+
+    // Integer cut: 2*x <= 5  (2*x - 5 <= 0) => x <= 2 (x - 2 <= 0)
+    // Wait: ceil(-5 / 2) = -2 -> x - 2 <= 0 <=> x <= 2!
+    // And 2*x >= 5 (-2*x + 5 <= 0) => ceil(5 / 2) = 3 -> -x + 3 <= 0 <=> x >= 3!
+    let twoX = LinearExpr.variable("x").scaleBy(BigInt.fromI64(2))
+    let five = LinearExpr.constant(BigInt.fromI64(5))
+    let geCut = applyIntegerCut(makeLeIneq(five.cloneExpr(), twoX.cloneExpr(), false, true), 2)
+    let leCut = applyIntegerCut(makeLeIneq(twoX, five, false, true), 2)
+    expect geCut.isSome()
+    expect leCut.isSome()
+    var cutIneqs = Vec::<LinearInequality>.withCapacity(2)
+    match move geCut {
+        Some(a) => cutIneqs.push(move a)
+        None => {}
+    }
+    match move leCut {
+        Some(b) => cutIneqs.push(move b)
+        None => {}
+    }
+    // Combining x >= 3 and x <= 2 yields 1 <= 0 (contradiction: no integer satisfies 2*x == 5)!
+    let cutRes = verifyFarkasContradiction(cutIneqs, coeffs)
+    expect cutRes.valid
+}

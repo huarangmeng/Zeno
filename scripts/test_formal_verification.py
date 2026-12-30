@@ -1863,6 +1863,218 @@ def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: P
     print("  [ok] P2-1/P2-2/P2-3 (stdlib Tier-2 Z3 BitSet/Slice.binarySearch/Vec/String, default exact BMC loop counterexamples, Tier-2 independent Z3 proof certificate checker & Mutex/await verification)")
 
 
+def test_m0_soundness_and_publication_gates(compiler: str, tmpdir: Path):
+    # =========================================================================
+    # M0-A: Write-set completeness & cache invalidation (Versions A -> B -> C -> Revert A)
+    # =========================================================================
+    m0a_dir = tmpdir / "m0aWrites"
+    (m0a_dir / "src").mkdir(parents=True)
+    (m0a_dir / "Zeno.toml").write_text(
+        '[package]\nname = "m0aWrites"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n',
+        encoding="utf-8",
+    )
+    m0a_cache = tmpdir / "m0a_shared_cache"
+    ver_a = (
+        "pub struct Pair { pub a: I64, pub b: I64 }\n"
+        "impl Pair {\n"
+        "    pub fun set(mut self) writes self.a { self.a = 9 }\n"
+        "    pub fun update(mut self) writes self.a { self.set() }\n"
+        "}\n"
+    )
+    ver_b = (
+        "pub struct Pair { pub a: I64, pub b: I64 }\n"
+        "impl Pair {\n"
+        "    pub fun set(mut self) writes self.a, self.b { self.a = 9 }\n"
+        "    pub fun update(mut self) writes self.a { self.set() }\n"
+        "}\n"
+    )
+    ver_c = (
+        "pub struct Pair { pub a: I64, pub b: I64 }\n"
+        "impl Pair {\n"
+        "    pub fun set(mut self) writes self.a, self.b { self.b = 9 }\n"
+        "    pub fun update(mut self) writes self.a { self.set() }\n"
+        "}\n"
+    )
+
+    # Version A: passes cold & warm.
+    (m0a_dir / "src/lib.zn").write_text(ver_a, encoding="utf-8")
+    ra1 = run_cmd([compiler, "verify", str(m0a_dir), "--tier=2", "--solver=none", f"--cache-dir={m0a_cache}", "--json"], check=True)
+    da1 = json.loads(ra1.stdout)
+    assert da1["summary"]["refuted"] == 0 and da1["summary"]["unknown"] == 0, da1
+
+    # Version B (ONLY `set` expands `writes self.a, self.b`; `update` unchanged!):
+    # MUST fail on BOTH shared warm cache AND fresh cold cache!
+    (m0a_dir / "src/lib.zn").write_text(ver_b, encoding="utf-8")
+    rb_warm = run_cmd([compiler, "verify", str(m0a_dir), "--tier=2", "--solver=none", f"--cache-dir={m0a_cache}", "--json"], check=False)
+    rb_cold = run_cmd([compiler, "verify", str(m0a_dir), "--tier=2", "--solver=none", f"--cache-dir={tmpdir / 'm0a_cold_b'}", "--json"], check=False)
+    assert rb_warm.returncode != 0 and rb_cold.returncode != 0, (rb_warm.stdout, rb_cold.stdout)
+    db_warm = json.loads(rb_warm.stdout)
+    db_cold = json.loads(rb_cold.stdout)
+    assert db_warm["summary"]["refuted"] >= 1 and db_cold["summary"]["refuted"] >= 1, (db_warm, db_cold)
+    assert any(o["function"].endswith("Pair.update") and o["kind"] == "frame-write" and o["status"] == "refuted" for o in db_warm["obligations"]), db_warm["obligations"]
+
+    # Version C (`self.b = 9`): refuted AND `zeno check` rejects!
+    (m0a_dir / "src/lib.zn").write_text(ver_c, encoding="utf-8")
+    rc_warm = run_cmd([compiler, "verify", str(m0a_dir), "--tier=2", "--solver=none", f"--cache-dir={m0a_cache}", "--json"], check=False)
+    assert rc_warm.returncode != 0
+    chk_c = run_cmd([compiler, "check", str(m0a_dir)], check=False)
+    assert chk_c.returncode != 0, "expected zeno check to reject Version C writes frame violation"
+
+    # Revert to Version A on SAME shared cache: MUST recover cleanly!
+    (m0a_dir / "src/lib.zn").write_text(ver_a, encoding="utf-8")
+    ra_rev = run_cmd([compiler, "verify", str(m0a_dir), "--tier=2", "--solver=none", f"--cache-dir={m0a_cache}", "--json"], check=True)
+    da_rev = json.loads(ra_rev.stdout)
+    assert da_rev["summary"]["refuted"] == 0 and da_rev["summary"]["unknown"] == 0, da_rev
+
+    # =========================================================================
+    # M0-B: Transitive trust closure & dependency realization (upstream + downstream + unrelated)
+    # =========================================================================
+    m0b_up = tmpdir / "m0bUp"
+    m0b_down = tmpdir / "m0bDown"
+    m0b_cache = tmpdir / "m0b_cache"
+    (m0b_up / "src").mkdir(parents=True)
+    (m0b_down / "src").mkdir(parents=True)
+    (m0b_up / "Zeno.toml").write_text(
+        '[package]\nname = "m0bUp"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n',
+        encoding="utf-8",
+    )
+    (m0b_down / "Zeno.toml").write_text(
+        '[package]\nname = "m0bDown"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\n'
+        f'm0bUp = {{ path = "../m0bUp" }}\n',
+        encoding="utf-8",
+    )
+    up_v1 = (
+        "pub fun positive(x: I64) -> I64\n"
+        "    ensures result > 0\n"
+        "{\n"
+        "    return 1\n"
+        "}\n"
+    )
+    up_v2_assume = (
+        "pub fun positive(x: I64) -> I64\n"
+        "    ensures result > 0\n"
+        "{\n"
+        "    trust assume x > 0\n"
+        "    return x\n"
+        "}\n"
+    )
+    down_src = (
+        "use m0bUp.lib.positive\n\n"
+        "pub fun usePositive(x: I64) -> I64\n"
+        "    ensures result > 0\n"
+        "{\n"
+        "    return positive(x)\n"
+        "}\n\n"
+        "pub fun wrapPositive(x: I64) -> I64\n"
+        "    ensures result > 0\n"
+        "{\n"
+        "    return usePositive(x)\n"
+        "}\n\n"
+        "pub fun unrelatedPure(a: I64) -> I64\n"
+        "    requires a >= 0\n"
+        "    ensures result >= 0\n"
+        "{\n"
+        "    return a\n"
+        "}\n"
+    )
+    (m0b_up / "src/lib.zn").write_text(up_v1, encoding="utf-8")
+    (m0b_down / "src/lib.zn").write_text(down_src, encoding="utf-8")
+
+    # 1) Before upstream is verified (missing `.zcs`), downstream strict Tier-2 MUST detect unresolved dep!
+    r_unres = run_cmd([compiler, "verify", str(m0b_down), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=False)
+    assert r_unres.returncode != 0, f"expected unresolved non-builtin upstream dep to fail Tier-2: {r_unres.stdout}"
+    d_unres = json.loads(r_unres.stdout)
+    assert d_unres["summary"]["unresolvedDeps"] >= 1, d_unres["summary"]
+
+    # 2) Verify clean upstream v1 -> publishes `.zcs` -> downstream Tier-2 passes cleanly!
+    run_cmd([compiler, "verify", str(m0b_up), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=True)
+    r_ok = run_cmd([compiler, "verify", str(m0b_down), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=True)
+    d_ok = json.loads(r_ok.stdout)
+    assert d_ok["summary"]["refuted"] == 0 and d_ok["summary"]["unknown"] == 0, d_ok
+    assert d_ok["summary"]["unresolvedDeps"] == 0 and d_ok["summary"]["trustBudget"]["trustAssumes"] == 0, d_ok["summary"]
+
+    # 3) Switch upstream to v2 (`trust assume x > 0`):
+    #    Upstream fails Tier-2, AND downstream callers (`usePositive` + indirect `wrapPositive`)
+    #    inherit transitive `trust-assume`, while `unrelatedPure` stays 0-trust!
+    (m0b_up / "src/lib.zn").write_text(up_v2_assume, encoding="utf-8")
+    r_up2 = run_cmd([compiler, "verify", str(m0b_up), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=False)
+    assert r_up2.returncode != 0
+    r_down2 = run_cmd([compiler, "verify", str(m0b_down), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=False)
+    assert r_down2.returncode != 0, f"expected downstream of trust-assume upstream to fail Tier-2: {r_down2.stdout}"
+    d_down2 = json.loads(r_down2.stdout)
+    use_obs = [o for o in d_down2["obligations"] if o["function"].endswith("usePositive")]
+    wrap_obs = [o for o in d_down2["obligations"] if o["function"].endswith("wrapPositive")]
+    unrel_obs = [o for o in d_down2["obligations"] if o["function"].endswith("unrelatedPure")]
+    assert any(any(t.startswith("trust-assume:") for t in o["trustDeps"]) for o in use_obs), use_obs
+    assert any(any(t.startswith("trust-assume:") for t in o["trustDeps"]) for o in wrap_obs), wrap_obs
+    assert all(o["action"] != "eliminated" for o in use_obs), use_obs
+    assert len(unrel_obs) > 0 and all(len(o["trustDeps"]) == 0 and len(o.get("unresolvedDeps", [])) == 0 for o in unrel_obs), unrel_obs
+
+    # 4) Revert upstream to v1 -> re-verify upstream -> downstream recovers cleanly!
+    (m0b_up / "src/lib.zn").write_text(up_v1, encoding="utf-8")
+    run_cmd([compiler, "verify", str(m0b_up), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=True)
+    run_cmd([compiler, "verify", str(m0b_down), "--tier=2", "--solver=none", f"--cache-dir={m0b_cache}", "--json"], check=True)
+
+    # =========================================================================
+    # M0-D: Single unified final verdict (MIR WP before ledger!) + strict bidirectional ledger check
+    # =========================================================================
+    m0d_src = tmpdir / "m0d_diamond.zn"
+    m0d_src.write_text(
+        "pub fun sixStageDiamond(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, x: I64) -> I64\n"
+        "    requires x >= 10\n"
+        "    ensures result >= 10\n"
+        "{\n"
+        "    var acc = x\n"
+        "    if a { acc = acc + 1 }\n"
+        "    if b { acc = acc + 2 }\n"
+        "    if c { acc = acc + 3 }\n"
+        "    if d { acc = acc + 4 }\n"
+        "    if e { acc = acc + 5 }\n"
+        "    if f { acc = acc + 6 }\n"
+        "    return acc\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    m0d_ledger = tmpdir / "m0d_diamond_ledger.json"
+    r_m0d = run_cmd([compiler, "verify", str(m0d_src), "--tier=2", "--solver=none", f"--emit-ledger={m0d_ledger}", "--json"], check=True)
+    d_m0d = json.loads(r_m0d.stdout)
+    l_m0d = json.loads(m0d_ledger.read_text(encoding="utf-8"))
+    # Ledger MUST already contain the post-MIR-WP proved verdict (zero stale `unknown`!).
+    assert d_m0d["summary"]["unknown"] == 0 and d_m0d["summary"]["mirWpFunctions"] >= 1, d_m0d["summary"]
+    assert all(o["status"] == "proved" for o in l_m0d["obligations"]), l_m0d["obligations"]
+    # Exact round-trip offline ledger check succeeds!
+    run_cmd([compiler, "verify", str(m0d_src), "--tier=2", "--solver=none", f"--check-ledger={m0d_ledger}"], check=True)
+
+    # Strict bidirectional tampering checks MUST ALL FAIL!
+    # (a) Altered ptrBits
+    bad_bits = dict(l_m0d)
+    bad_bits["ptrBits"] = 32
+    p_bits = tmpdir / "m0d_bad_bits.json"
+    p_bits.write_text(json.dumps(bad_bits), encoding="utf-8")
+    assert run_cmd([compiler, "verify", str(m0d_src), "--solver=none", f"--check-ledger={p_bits}"], check=False).returncode != 0
+    # (b) Duplicated obligation in ledger
+    bad_dup = dict(l_m0d)
+    bad_dup["obligations"] = list(l_m0d["obligations"]) + [l_m0d["obligations"][0]]
+    p_dup = tmpdir / "m0d_bad_dup.json"
+    p_dup.write_text(json.dumps(bad_dup), encoding="utf-8")
+    assert run_cmd([compiler, "verify", str(m0d_src), "--solver=none", f"--check-ledger={p_dup}"], check=False).returncode != 0
+    # (c) Deleted obligation in ledger
+    bad_del = dict(l_m0d)
+    bad_del["obligations"] = []
+    p_del = tmpdir / "m0d_bad_del.json"
+    p_del.write_text(json.dumps(bad_del), encoding="utf-8")
+    assert run_cmd([compiler, "verify", str(m0d_src), "--solver=none", f"--check-ledger={p_del}"], check=False).returncode != 0
+    # (d) Altered trustDeps
+    bad_tr = dict(l_m0d)
+    bad_tr["obligations"] = [dict(o, trustDeps=["trust-assume:fake"]) for o in l_m0d["obligations"]]
+    p_tr = tmpdir / "m0d_bad_tr.json"
+    p_tr.write_text(json.dumps(bad_tr), encoding="utf-8")
+    assert run_cmd([compiler, "verify", str(m0d_src), "--solver=none", f"--check-ledger={p_tr}"], check=False).returncode != 0
+
+    print("  [ok] M0-A/M0-B/M0-C/M0-D soundness & publication gates (write-set invalidation, transitive trust closure, Farkas check, unified MIR-WP + strict bidirectional ledger)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -1894,6 +2106,7 @@ def main():
         test_p0_soundness_hardening_and_machine_integers(compiler, tmpdir)
         test_p1_mir_wp_prophecy_traits_closures_triggers(compiler, tmpdir)
         test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler, tmpdir)
+        test_m0_soundness_and_publication_gates(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")

@@ -1,32 +1,23 @@
-//! Zeno Formal Verification Subsystem Facade.
+//! Zeno Formal Verification Subsystem Facade — Unified Single-Driver Pipeline (M0-D).
 //!
-//! Layers:
-//! - `compiler.verify.vcIr`: Strongly-typed Verification IR, obligations, Trust Ledger, JSON export
-//! - `compiler.verify.solver`: 100% deterministic pure-Zeno linear/congruence/quantifier kernel
-//! - `compiler.verify.vcState`: Shared VC generation state, bindings, call lookups, obligation recording
-//! - `compiler.verify.vcHirTable`: HIR method properties, getter-field bridges, struct invariants, spec fns & interface contracts
-//! - `compiler.verify.vcPkgSummary`: Cross-package persistent contract summaries (`.zcs`)
-//! - `compiler.verify.vcLower`: AST -> VC term/prop lowering and rendered contract-clause parser
-//! - `compiler.verify.vcTheories`: Ghost collection axioms (`SpecSeq`/`SpecMap`/`SpecSet`) and bounded `spec fun` fuel unfolding
-//! - `compiler.verify.vcSummaries`: Callee `ensures` instantiation, getter bridges, and `?` try assumptions
-//! - `compiler.verify.vcPathFlow`: Mutation analysis, disjoint-field SSA havoc, and sound linear/interval Phi-join
-//! - `compiler.verify.vcChecks`: Expression checks (bounds, overflow, division, preconditions) and return-exit verification
-//! - `compiler.verify.vcInterface`: Interface / trait Liskov substitution contract conformance checks
-//! - `compiler.verify.vcInfer`: Sound machine-verified automatic loop invariant inference
-//! - `compiler.verify.vcMirWp`: MIR CFG single-formula Weakest Precondition (WP) verification engine
-//! - `compiler.verify.vcControlFlow`: Multi-path control-flow explorer (`if`, `match`, loops, statements)
-//! - `compiler.verify.vcCache`: Content-addressed function-level and SMT-obligation-level incremental proof cache
-//! - `compiler.verify.mirVcGen`: Function/module/package verification driver & public API facade
-//! - `compiler.verify.smt`: Optional V4/V5 persistent incremental SMT-LIB2 sessions (Array/BitVec), counterexamples & ledger lockfile
+//! Single authoritative orchestration order (zero split post-processing or premature publication):
+//! 1. Base VC generation (`verifyResolvedPackageWithTable` — loads target-matched upstream `.zcs`).
+//! 2. MIR CFG Single-Formula WP refinement (`runMirWpPass` — runs BEFORE BMC, SMT, ledger, `.zcs`).
+//! 3. Automatic Bounded Model Checking (`runBoundedModelCheckingPass` on remaining `Unknown`).
+//! 4. Optional SMT solver + independent pure-Zeno proof certificate check (`smtProofCheck` / `verifyKernel`).
+//! 5. Transitive trust closure & dependency realization (`propagateTransitiveTrustAndRealization`).
+//! 6. Freeze single final `VerificationReport` + Tier judgment.
+//! 7. Single atomic `.zcs` publication (unfiltered full-package only) & strict bidirectional ledger emit/check.
 
 use std.fs.{readToString, writeAtomic}
 use compiler.hir.{HirModule, ResolvedPackage}
 use compiler.lowerMir.lowerHirToMir
 use compiler.mir.defaultMirLowerOptions
-use compiler.verify.mirVcGen.{VerifyCacheConfig, verifyResolvedPackageWithCache}
+use compiler.verify.mirVcGen.{VerifyCacheConfig, verifyResolvedPackageWithTable}
 use compiler.verify.vcBmc.runBoundedModelCheckingPass
-use compiler.verify.vcHirTable.buildHirMethodTable
 use compiler.verify.vcMirWp.runMirWpPass
+use compiler.verify.vcPkgSummary.writePackageContractSummary
+use compiler.verify.vcTrustClosure.propagateTransitiveTrustAndRealization
 use compiler.verify.smt.{
     LedgerCheckResult, ResolvedSolver, SmtSolverChoice, checkReportAgainstLedger,
     formatVerificationLedgerJson, parseSmtSolverChoice, refineUnknownObligationsWithSmtCached,
@@ -82,7 +73,7 @@ pub struct VerifyRunOutcome {
 
 pub fun runPackageVerification(
     package: ResolvedPackage,
-    hir: HirModule,
+    move hir: HirModule,
     options: VerifyOptions,
 ) -> VerifyRunOutcome {
     let effectiveTier: U8 = if options.tierSpecified {
@@ -102,7 +93,6 @@ pub fun runPackageVerification(
             version: String.from("none"),
         }
     }
-    // Tier 2 with Z3 automatically enables independent pure-Zeno proof certificate checking.
     let verifyProofs = resolvedSolver.available && resolvedSolver.kind == .Z3 && effectiveTier >= 2
     let smtCacheKind = if verifyProofs {
         String.from("z3-proof")
@@ -116,19 +106,31 @@ pub fun runPackageVerification(
         smtSolverVer: String.from(resolvedSolver.version.view()),
         smtTimeoutMs: options.timeoutMs,
     }
-    var report = verifyResolvedPackageWithCache(
+
+    // 1. Base deterministic VC generation (loads upstream `.zcs`, NEVER publishes prematurely).
+    let (baseReport, hirTable) = verifyResolvedPackageWithTable(
         package,
         hir,
         options.targetTriple.view(),
         options.filterPattern.view(),
         cacheCfg,
     )
+    var report = move baseReport
+
+    // 2. MIR CFG Single-Formula WP refinement BEFORE BMC, SMT, trust closure, ledger & `.zcs`!
+    var curHir = move hir
+    if report.unknownCount > 0 {
+        let mirRes = lowerHirToMir(move curHir, defaultMirLowerOptions())
+        runMirWpPass(mirRes.module, mirRes.hir, hirTable, options.filterPattern.view(), mut report)
+        curHir = move mirRes.hir
+    }
+
+    // 3. Automatic exact Bounded Model Checking on remaining `Unknown` obligations.
     if options.bmcDepth > 0 && report.unknownCount > 0 {
-        let bmcHirTable = buildHirMethodTable(package, hir)
         runBoundedModelCheckingPass(
             package,
-            hir,
-            bmcHirTable,
+            curHir,
+            hirTable,
             options.bmcDepth,
             resolvedSolver,
             options.timeoutMs,
@@ -136,6 +138,8 @@ pub fun runPackageVerification(
             mut report,
         )
     }
+
+    // 4. Optional external SMT solver + independent proof certificate checking.
     if resolvedSolver.available {
         report.solverName = String.from(resolvedSolver.version.view())
         refineUnknownObligationsWithSmtOptions(
@@ -148,12 +152,46 @@ pub fun runPackageVerification(
             verifyProofs,
         )
     }
-    let allowAssume = options.allowTrustAssume && package.rootManifest.verifyConfig.allowTrustAssume && effectiveTier < 2
-    report.verifyTier = effectiveTier
 
+    // 5. Transitive trust closure & dependency realization across the call graph & `.zcs`.
+    let realizations = propagateTransitiveTrustAndRealization(
+        package, curHir, hirTable, mut report,
+    )
+
+    // 6. Freeze single final report & compute tier verdict.
+    let allowAssume = options.allowTrustAssume &&
+        package.rootManifest.verifyConfig.allowTrustAssume &&
+        effectiveTier < 2
+    report.verifyTier = effectiveTier
+    tallyVerificationReport(mut report)
+
+    // 7. Single atomic `.zcs` publication (unfiltered full-package only) from the frozen final report!
+    var publishOk = true
+    if options.cacheDir.len() > 0 && options.filterPattern.len() == 0 {
+        let pkgVerified = report.refutedCount == 0 &&
+            report.unknownCount == 0 &&
+            report.vacuityWarnings == 0 &&
+            report.trustAssumeCount == 0 &&
+            report.unresolvedDepCount == 0
+        publishOk = writePackageContractSummary(
+            options.cacheDir.view(),
+            package.rootPackage.view(),
+            report.targetTriple.view(),
+            report.ptrBits,
+            hirTable,
+            pkgVerified,
+            realizations,
+        )
+    }
+
+    // 8. Ledger emit & strict bidirectional offline check against the SINGLE frozen final report!
+    var ledgerEmitOk = true
     if options.emitLedgerPath.len() > 0 {
         let ledgerJson = formatVerificationLedgerJson(report)
-        let _ = writeAtomic(options.emitLedgerPath.view(), ledgerJson.asBytes())
+        match writeAtomic(options.emitLedgerPath.view(), ledgerJson.asBytes()) {
+            Ok(_) => {}
+            Err(_) => { ledgerEmitOk = false }
+        }
     }
     var ledgerChecked = false
     var ledgerOk = true
@@ -172,7 +210,7 @@ pub fun runPackageVerification(
             }
         }
     }
-    let passed = evaluateVerificationTierPass(
+    let passed = publishOk && ledgerEmitOk && evaluateVerificationTierPass(
         report, effectiveTier, allowAssume, ledgerChecked, ledgerOk,
     )
     return VerifyRunOutcome {
@@ -195,7 +233,7 @@ pub fun evaluateVerificationTierPass(
     if ledgerChecked && !ledgerOk { return false }
     if !allowTrustAssume && report.trustAssumeCount > 0 { return false }
     if tier >= 2 {
-        if report.unknownCount > 0 || report.trustAssumeCount > 0 {
+        if report.unknownCount > 0 || report.trustAssumeCount > 0 || report.unresolvedDepCount > 0 {
             return false
         }
     } else if tier == 1 {
@@ -207,18 +245,6 @@ pub fun evaluateVerificationTierPass(
         }
     }
     return true
-}
-
-/// Runs the V5b MIR CFG Single-Formula WP pass over `hir`, upgrading proved obligations in `report`.
-pub fun runMirWpRefinement(
-    package: ResolvedPackage,
-    move hir: HirModule,
-    filterPattern: Text,
-    mut report: VerificationReport,
-) {
-    let mirRes = lowerHirToMir(move hir, defaultMirLowerOptions())
-    let hirTable = buildHirMethodTable(package, mirRes.hir)
-    runMirWpPass(mirRes.module, mirRes.hir, hirTable, filterPattern, mut report)
 }
 
 pub fun formatTrustLedgerText(report: VerificationReport) -> String {
