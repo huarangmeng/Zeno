@@ -22,4 +22,4 @@
 
 详见[流水线与实现导览](reference/COMPILER_ARCHITECTURE.md)、[编译与缓存契约](reference/COMPILATION.md)、[IR 验证](reference/IR.md)。
 
-后续演进见[编译架构优化方案](reference/COMPILER_ARCHITECTURE_PLAN.md)，涵盖统一编译执行模型、常驻增量计算及分阶段验收。该方案描述目标设计。
+后续演进见[编译架构优化方案](reference/COMPILER_ARCHITECTURE_PLAN.md)：S0–S12 已落地主干；下一阶段 [D0–D5](reference/COMPILER_ARCHITECTURE_PLAN.md#八常驻编译与语义控制面重写方案d0d5) 为目标设计，规划将通用并发/系统原语先下沉至 `runtime`/`std`，并一次性把 `zeno-daemon` 与 `zeno lsp` 重写为支持跨请求高并发（UDS/TCP 多路复用、MVCC 不可变快照与 Single-Flight）、真实 RSS 内存闭环与隔离执行 Worker 进程池的统一常驻控制面（不保留旧邮箱兼容层）。

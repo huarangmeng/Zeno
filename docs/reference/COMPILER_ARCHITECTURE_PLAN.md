@@ -1,22 +1,23 @@
 # 编译架构优化方案
 
-本文涵盖 S0–S12。前六节保留以 `2f93f82` 为起点的设计和验收口径。新一轮实施以 `d62741d` 为基线，先读[实施顺序](#七后续实施顺序)，再按 [S7](#s7)、[S8](#s8)、[S9](#s9)、[S10](#s10)、[S11](#s11)、[S12](#s12) 和[验收与交付](#验收与交付)拆分工作。
+本文涵盖 S0–S12 与后续常驻编译与语义控制面整体重写方案 **D0–D5**。S0–S12 已落地主干；新一轮 **D0–D5** 以“**零兼容代码、标准化能力先下沉至 `runtime`/`std`、一次性直达最终并发架构**”为原则，全面重构 `zeno-daemon`、`zeno lsp` 与后端隔离执行架构，详见[第八节：常驻编译与语义控制面重写方案（D0–D5）](#八常驻编译与语义控制面重写方案d0d5)。
 
 现状见[架构与实现](COMPILER_ARCHITECTURE.md)。已发布行为仍以[编译与缓存](COMPILATION.md)、[CLI](CLI_CONTRACT.md)、[测试](TESTING.md)和 [IR 验证](IR.md)为准。
 
 ## 当前进度与待办
 
-`4fda1b7` 完成了 S0–S6 核心改造与双不动点验收，`d62741d` 增加了原生测试分片执行，本轮已在此基础上落地 S7–S12 全部架构优化、真实工作量规模回归与双不动点验证。
+`4fda1b7` 完成了 S0–S6 核心改造与双不动点验收，`d62741d` 增加了原生测试分片执行，S7–S12 全部架构优化、真实工作量规模回归与双不动点验证均已落地主干。下一步推进 **D0–D5（常驻控制面大重写）**。
 
-| 阶段 | 已落地 | 验证入口 |
+| 阶段 | 状态与内容 | 验证入口 |
 | --- | --- | --- |
-| S0–S1 | 修复文件摘要路径传递；根包、上游包、检查及 AI 查询入口统一收口到 [analyzePackage](../../compiler/src/driver/packageAnalysis.zn) | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
-| S2 / S7 | [测试路径](../../compiler/src/session/run.zn)共享对象并引入 `ZTR1` 成对产物凭据（`.tests` 元数据校验、防空清单与篡改），修正真实 JIT 引擎日志，接通有界对象保留预算（默认 32 MiB 上限），落地真实工作量计数器 | `scripts/test_daemon.py`、`scripts/test_incremental_scaling.py` |
-| S3 / S8 | [常驻池](../../compiler/src/driver/queryResident.zn)以不可变 `Shared<ImmutableHotShard>` 零拷贝复用热分片与预建索引，`QuerySession` 直接分片路由不再平铺深拷贝 | `scripts/test_incremental_scaling.py`、`compiler` 单元测试 |
-| S4 / S9 | [查询探测](../../compiler/src/driver/queryProbe.zn)与[效果求解](../../compiler/src/sema/effects.zn)按变动集合局部重建反向边并在受影响锥体内运行迭代 Tarjan SCC（支持新增与递归撤回，不扫描全包） | `scripts/test_build_pipeline.py`、`scripts/test_incremental_scaling.py` |
-| S5 / S10 | [单元规划](../../compiler/src/driver/unitPlan.zn)在常驻池内增量缓存并复用未脏单元成员与内容摘要，仅对脏单元重算哈希并提交编译 | `scripts/test_incremental_scaling.py`、`scripts/test_compiler_incremental_ir.py` |
-| S11 | 新增 [compilePlan.zn](../../compiler/src/driver/compilePlan.zn) 统一描述检查义务、写权限与 `CoverageProof`，收口 `check` / `context` / `preview` 覆盖判定 | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
-| S6 / S12 | [inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn) 与 [emitPipeline.zn](../../compiler/src/backend/emitPipeline.zn) 实现 `zeno-daemon` 内存 IR 零临时文件直投，[zmirLower.zn](../../packages/daemon/src/zmirLower.zn) 拆分能力预检/SSA 降级并提供 A/B/C 三组自测，[linkPlan.zn](../../compiler/src/backend/linkPlan.zn) 支持可选隔离增量链接 | `out/debug/zeno-daemon --self-test-zmir`、`scripts/test_daemon.py`、`scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` |
+| S0–S1 | 已落地：修复文件摘要路径传递；根包、上游包、检查及 AI 查询入口统一收口到 [analyzePackage](../../compiler/src/driver/packageAnalysis.zn) | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
+| S2 / S7 | 已落地：[测试路径](../../compiler/src/session/run.zn)共享对象并引入 `ZTR1` 成对产物凭据（`.tests` 元数据校验、防空清单与篡改），修正真实 JIT 引擎日志，接通有界对象保留预算（默认 32 MiB 上限），落地真实工作量计数器 | `scripts/test_daemon.py`、`scripts/test_incremental_scaling.py` |
+| S3 / S8 | 已落地：[常驻池](../../compiler/src/driver/queryResident.zn)以不可变 `Shared<ImmutableHotShard>` 零拷贝复用热分片与预建索引，`QuerySession` 直接分片路由不再平铺深拷贝 | `scripts/test_incremental_scaling.py`、`compiler` 单元测试 |
+| S4 / S9 | 已落地：[查询探测](../../compiler/src/driver/queryProbe.zn)与[效果求解](../../compiler/src/sema/effects.zn)按变动集合局部重建反向边并在受影响锥体内运行迭代 Tarjan SCC（支持新增与递归撤回，不扫描全包） | `scripts/test_build_pipeline.py`、`scripts/test_incremental_scaling.py` |
+| S5 / S10 | 已落地：[单元规划](../../compiler/src/driver/unitPlan.zn)在常驻池内增量缓存并复用未脏单元成员与内容摘要，仅对脏单元重算哈希并提交编译 | `scripts/test_incremental_scaling.py`、`scripts/test_compiler_incremental_ir.py` |
+| S11 | 已落地：新增 [compilePlan.zn](../../compiler/src/driver/compilePlan.zn) 统一描述检查义务、写权限与 `CoverageProof`，收口 `check` / `context` / `preview` 覆盖判定 | `scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py` |
+| S6 / S12 | 已落地：[inprocBridge.zn](../../compiler/src/backend/inprocBridge.zn) 与 [emitPipeline.zn](../../compiler/src/backend/emitPipeline.zn) 实现 `zeno-daemon` 内存 IR 零临时文件直投，[zmirLower.zn](../../packages/daemon/src/zmirLower.zn) 拆分能力预检/SSA 降级并提供 A/B/C 三组自测，[linkPlan.zn](../../compiler/src/backend/linkPlan.zn) 支持可选隔离增量链接 | `out/debug/zeno-daemon --self-test-zmir`、`scripts/test_daemon.py`、`scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` |
+| **D0–D5** | **目标设计（待实施）**：通用系统/并发能力下沉至 `runtime`/`std`（D0），整体重写 `zeno-daemon` 为 UDS/TCP 多路复用、MVCC 并发工作区 + Single-Flight、统一调度与真实 RSS 内存治理、隔离 `zeno-llvm-worker`（SHM 零拷贝）/`zeno-jit-worker` 进程池，融合 `zeno lsp` 并彻底清除旧邮箱与兼容代码（D1–D5） | `std`/`runtime` 行为与 ABI 测试、并发压测与故障注入、全平台与双不动点门禁 |
 
 ## S0–S6 原始方案
 
@@ -741,3 +742,158 @@ scripts/verify_bootstrap.sh --release --compare-spec --verify-binary
 | S12.1 → S12.2 → S12.3 | 传输、构造与链接分项对照，跨平台及自举复验 | 正确性或收益未过门槛的路径保持关闭 |
 
 建议在[现有 CI](../../.github/workflows/ci.yml)中按成本分层。每次变更跑最小正确性和结构断言，固定机器定期运行全规模与时延对照，默认切换前覆盖 macOS、Linux、Windows 现有支持范围和双不动点。每阶段记录代码版本、输入版本、运行环境、通过项、未覆盖项、回退条件及下一步。实现已合入、正确性通过、规模通过、默认启用分别登记。实验结果、日志和样本只放 `out/` 或 `build/`，版本库只维护方法、测试与必要的状态说明。
+
+---
+
+## 八、常驻编译与语义控制面重写方案（D0–D5）
+
+**本节为目标架构设计，按最终形态一次性整体重写，不保留旧协议兼容层或双轨开关。**
+
+S0–S12 解决了单请求内部的增量语义、按需查询、单元规划和内存 IR 投递，但现有 `zeno-daemon` 仍是面向单用户 CLI 的串行代理，暴露出四类结构性上限：
+
+1. **跨请求并发度为 1**：Mailbox 文件邮箱与 `stdio` 主循环均逐条同步执行 `executeDaemonRequest`；`foregroundBusy`、`activeWorkspace`、`takeSlotCaches`/`returnSlotCaches` 以及 `compileChan`/`jitChan` 均为单请求独占，重型 `build`/`test` 会对全机所有工作区的轻量查询（`status`/`check`/`context`/`outline`）造成严重队头阻塞。
+2. **线程与内存治理割裂**：每次请求内部仍反复新建 `BuildScheduler`（4+N 线程）与多处裸 `Thread.spawn`；`WorkspaceCachePool`（1024 MiB）、`ResidentQueryPool`（256 MiB）、对象保留池（128 MiB）各自独立估算，不感知真实物理 RSS；并行流式 `InprocMemIrChannel` 未做总字节背压；`zeno lsp` 另起独立常驻进程导致语义缓存双份驻留。
+3. **故障域与稳定性不足**：Zeno 运行时 panic/OOM 为 abort-only，且 `libLLVM-23` C++ 动态库直接链接在主控 daemon 地址空间内，单次 LLVM 断言/段错误或 C++ 堆碎片膨胀会拖垮全部工作区缓存与连接；watcher 线程独立写心跳在主循环卡死时会产生“假活”；文件邮箱缺少断连取消、存在孤儿 `.res`/`.err`/`.busy.*` 清理债与 O(N²) 全量 `stderr` 轮询；250ms 单工作区全量 `stat` 扫描在大仓库和多工作区下扩展性差。
+4. **通用基础设施散落在编译器/Daemon 内**：如 `packages/daemon/src/llvmC.zn` 内裸写 `cKill` 探测 PID、`compiler/src/scheduler.zn` 自建带权 `BoundedQueue`、`inprocBridge.zn` 手写通道、`cachePool.zn` 自写文件扫描器，没有沉淀为标准库通用能力。
+
+### 8.1 设计原则与“零兼容代码”切换边界
+
+- **通用能力先下沉至 `runtime`/`std`**：凡是跨平台文件锁、原生文件事件监听、进程存活与进程组清理、优雅停机信号、CPU 核数与真实 RSS 观测、宿主内存回收、跨进程共享内存、有界加权通道、异步多许可信号量、层级取消令牌与取消组合器，一律按 Zeno 四层架构下沉至 `lib/zeno/runtime` 与 `lib/zeno/std`（规格同步登记在 [STDLIB.md](STDLIB.md#目标扩展系统观测文件锁文件监听进程组与共享内存随常驻服务重写下沉) 与 [CONCURRENCY.md](CONCURRENCY.md#9-目标扩展通用协作原语通道异步加权信号量与级联取消)），**禁止在 `compiler/` 或 `packages/daemon/` 内部私有造轮子或裸写 OS FFI**。
+- **零兼容代码，直接到达最终态**：不设立 `ZENO_DAEMON_V2` 双轨开关，不兼容旧目录邮箱协议（`inbox/*.req`、`outbox/*.res`/`.err`、`leader.d`、轮询 `daemon.lock` 心跳），不保留独立 `--mailbox`/`--jit-mailbox`/`--serve` 文件邮箱分支，不保留独立常驻的 `lspEngine` 内存池。一次性整体替换并删除全部旧实现。
+- **保留且仅保留两条正当架构边界**：
+  1. **常驻主路径**：纯 Zeno 主控进程 `zeno-daemon` + 按需懒启的三类隔离执行 Worker 进程池（`zeno-llvm-worker`、`zeno-jit-worker`、`WarmSmtWorkerPool`）及进程组托管外部工具（`lld`/`clang`）；
+  2. **无常驻独立执行路径**：自举 Stage 0、隔离单 `.zn` 文件或显式无 daemon 环境继续直跑同一编译内核（及无 `zeno-llvm-worker` 时的 `clang` 回退），确保自举链无循环依赖且确定性门禁可独立对照。
+- **确定性不变量不变**：跨请求并发、Single-Flight 复用与 Worker 隔离只改变调度与容错边界，不改变诊断排序、公开摘要、`snapshotId`、IR 字节或双不动点自举结果。
+
+### 8.2 标准化能力下沉边界（D0）
+
+下表界定哪些通用能力下沉到 `runtime`/`std`，哪些领域策略留在 `compiler/`/`daemon/`，以守住标准库的概念预算：
+
+| 下沉模块 | 新增/补强标准能力 | 平台实现约束（保持 `libzeno-runtime` 零额外框架链接） | 直接替代的旧自造轮子 |
+| --- | --- | --- | --- |
+| `std.fs` + `runtime.fs` | `File` 跨平台文件锁：`lockExclusive`/`tryLockExclusive`/`lockShared`/`tryLockShared`/`unlock` | POSIX `flock`（`LOCK_EX`/`LOCK_SH`/`LOCK_NB`）；Windows `LockFileEx`/`UnlockFileEx` | 替代 `leader.d` 目录选主、8 秒心跳猜测与无锁缓存提交 |
+| `std.fs` + `runtime.fs` | 原生事件文件监听：`FileWatcher`（`watch(path, recursive)`/`unwatch`/`nextEvent` 异步 + `tryNextEvent`，事件含 `Created`/`Modified`/`Removed`/`Renamed`/`RescanRequired`） | macOS 经 `libSystem` 的 `dlopen`/`dlsym` 懒加载 `CoreServices` `FSEvents` + `dispatch_queue`（零 `-framework CoreServices` 链接，不可用时回退目录级 `kqueue`；回调运行在外部 GCD 线程，严禁访问 Zeno TLS 任务上下文，仅做最小入队与跨线程安全 `WakeSlot` 唤醒）；Linux `inotify` 挂入 `epoll` Reactor；Windows `ReadDirectoryChangesW` 挂入 IOCP Reactor | 替代 `cachePool.zn` 250ms 单工作区全量 `stat` 轮询 |
+| `std.process` + `runtime.proc` | `process.isAlive(pid)`、`Command.newProcessGroup()`、`Child.id()`、`Child.killGroup()` | POSIX `kill(pid, 0)`（区分 `EPERM`/`ESRCH`）、子进程 `setpgid(0, 0)` + `kill(-pgid, SIGKILL)`；Windows `OpenProcess`/`GetExitCodeProcess` + Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`） | 替代 `llvmC.zn` 裸 `cKill`；杜绝取消后僵尸 `lld`/`clang`/`z3` |
+| `std.signal` + `runtime.signal` | 优雅停机异步信号监听：`ShutdownSignal`（监听 `SIGINT`/`SIGTERM` 并返回 `Future`，可接入 `CancellationToken`） | macOS `kqueue(EVFILT_SIGNAL)` / Linux `signalfd` 接入执行器 Reactor；Windows `SetConsoleCtrlHandler` 唤醒 | 补齐 daemon 与 Worker 的优雅停机清理 |
+| `std.os` + `runtime.sys`/`runtime.alloc` | 宿主资源与内存管理：`availableParallelism() -> USize`、`processMemoryInfo() -> Result<MemoryStats, IoError>`（含 `rssBytes`/`virtualBytes`）、`releaseUnusedMemory() -> Bool` | `sysconf(_SC_NPROCESSORS_ONLN)`/`GetSystemInfo`；macOS `task_info(MACH_TASK_BASIC_INFO)` / Linux `/proc/self/statm` / Windows `K32GetProcessMemoryInfo`；`releaseUnusedMemory` 排空 `runtime.alloc` 线程本地 small-cache 并调用 macOS `malloc_zone_pressure_relief` / Linux 弱解析 `malloc_trim(0)`（兼容 musl） / Windows `HeapCompact` | 替代 `scheduler.zn` 硬编码默认 `8` 核与盲估内存预算 |
+| `std.os` + `runtime.mem` | 跨进程共享内存：`SharedMemory`（`create`/`open`/`len`/`asBytes`/`asMutBytes`，RAII 自动解除映射） | Linux 优先 `memfd_create` 或 POSIX `shm_open(O_CREAT\|O_EXCL)`（macOS 受 `PSHMNAMLEN = 31` 字节硬上限约束，统一用短名如 `/zn-<pid>-<seq>`，在对端回执 `SHM_ATTACHED` 后立即 `shm_unlink`，或经 UDS `SCM_RIGHTS` 传 fd 保证零 `/dev/shm` 残留）；Windows `CreateFileMappingW` + `MapViewOfFile`（内核引用计数自动回收） | 为隔离 `zeno-llvm-worker` 提供零拷贝 IR/`ZMW1`/`.o` 通道 |
+| `std.sync` | `Channel<T>`（有界 FIFO + 可选权重背压 `sendWeighted`、同步/异步接收与 `close`）；`AsyncSemaphore` + `SemaphorePermit`（多许可/字节租约、`acquireAsync(n)`/`tryAcquire(n)` 取消感知） | 纯 Zeno 构建在现有 `Mutex` + `WakeSlot`/`Waker` 协议之上，零新增运行时 ABI | 替代 `compiler/src/scheduler.zn` 自建 `BoundedQueue` 与 `inprocBridge.zn` 手写无背压队列 |
+| `std.task` | `CancellationToken.child()`（父取消自动级联所有子令牌）；`withCancellation(token, future)` 与 `select2(f1, f2)` 具名零协程组合器 | 纯 Zeno 扩展既有 `CancellationToken`，栈内联零额外堆分配 | 支撑连接 EOF 毫秒级级联取消整棵请求任务树 |
+
+**明确不下沉到 `std` 的领域层组件**：多路复用 RPC 帧编解码（基于 `std.net` + `std.buffered` + `core.slice` 在 daemon 协议模块薄实现）、`CapabilitySpec` 能力路由、Single-Flight 计算去重表、MVCC `WorkspaceSnapshot` 与 `MemoryGovernor` 淘汰策略，均留在 `compiler/src/daemon/` 维护。
+
+### 8.3 最终目标架构：四平面分离 + 主控/执行进程隔离
+
+```mermaid
+flowchart TB
+    subgraph Clients["多协议薄客户端"]
+        CLI["zeno CLI<br/>check / build / test / verify / query / fmt / api"]
+        LSP["zeno lsp 薄适配层<br/>stdio JSON-RPC 2.0 <-> Daemon Session"]
+        Agents["多 AI Agent / 未来 MCP<br/>高并发只读查询与隔离预检"]
+    end
+
+    subgraph Hub["zeno-daemon 主控进程（100% 纯 Zeno，零 libLLVM 链接）"]
+        Transport["1. 传输与会话平面<br/>POSIX UDS / Win Loopback TCP+Cookie<br/>File 排他锁 0ms 选主 · 10B 头多路复用帧<br/>控制面独立 · 连接 EOF 级联 Cancel"]
+        Caps["2. 声明式能力注册表 (CapabilitySpec)<br/>AccessMode · PriorityLane · ResourceClass · Cancellable"]
+        Gov["3. 统一资源与内存治理平面<br/>全局单 Executor + 3 级 Priority Lane<br/>MemoryGovernor(单总账 + 字节租约 + 真实 RSS 三级水位)"]
+        MVCC["4. 状态与数据平面（Per-Workspace MVCC）<br/>ConcurrentMap&lt;WorkspaceActor&gt; · 不可变 Shared 快照<br/>Single-Flight 去重 · 全局单份 Stdlib/L2 池 · 原生 FileWatcher"]
+        Transport --> Caps --> Gov --> MVCC
+    end
+
+    subgraph Workers["受监管的原生执行 Worker 进程池（故障域、热复用与碎片隔离）"]
+        LLVM["zeno-llvm-worker 池（按需懒启 1..2 进程）<br/>SharedMemory 零拷贝传 IR/ZMW1 与 .o/.bc<br/>内部多线程 libLLVM · 崩溃自愈 · 按 RSS 平滑轮换"]
+        JIT["zeno-jit-worker 池（按需懒启 1..4 单线程进程）<br/>fork() 隔离执行 · 支持多测试包/多分片真并行"]
+        SMT["WarmSmtWorkerPool（按需懒启预热 Z3/cvc5 池）<br/>(reset) 0ms 复用 · 256 次/RSS 平滑轮换 · Cancel 时 killGroup 并补新"]
+        Ext["一次性外部工具进程组 (lld / clang)<br/>newProcessGroup · Cancel 时 killGroup 整树清理"]
+    end
+
+    CLI & LSP & Agents <-->|"长连接多路复用"| Transport
+    MVCC <-->|"SharedMemory + UDS/Pipe 控制帧"| LLVM
+    MVCC <-->|"RPC 帧"| JIT
+    MVCC <-->|"SMT-LIB2 预热管道 + Process Group"| SMT
+    MVCC <-->|"Process Group"| Ext
+```
+
+#### 平面 1：传输、选主与多路复用会话平面
+- **0ms 内核级单实例选主**：全局端点目录仍按 `(compilerDigest, absCompilerBin, toolchainEnv)` 隔离。主控进程对 `daemon.lock` 调用 `File.tryLockExclusive()` 持有排他文件锁并在其中原子写入端点描述 JSON（`pid`、`protocolVersion`、`transport`、`address`、`authTokenPath`、`startedUnixSecs`）。进程一旦退出或崩溃，OS 内核立即释放排他锁；客户端探测锁或尝试 `connect` 失败即可 0ms 拉起新实例，彻底移除 `leader.d` 与 8 秒心跳超时。
+- **跨平台长连接传输**：POSIX 使用 `std.net.UnixListener`/`UnixStream`（`<endpoint>/daemon.sock`，权限 `0600`）；Windows 使用绑定 `127.0.0.1:0` 的 `std.net.TcpListener`/`TcpStream` 并校验写入 `0600` 文件的 32 字节随机 `authToken`（由 `std.random.fill` 生成）。
+- **10 字节定长头多路复用二进制帧**：
+  ```text
+  | payloadLen: U32 LE (4B) | streamId: U32 LE (4B) | frameType: U8 (1B) | flags: U8 (1B) | payload (N B) |
+  ```
+  - 帧类型：`HELLO` / `HELLO_ACK`、`REQ`、`RESP`、`STDOUT`、`STDERR`、`EVENT`（诊断/进度/文件变更订阅）、`CANCEL`、`PING` / `PONG`、`CONTROL`（含 `status` / `shutdown` / `gc`）。
+  - 单条连接可并发复用任意多条 `streamId`；流式 `STDOUT`/`STDERR` 按块即时推送，彻底取代全量 `.err` 轮询和巨型单帧 JSON 响应。
+  - **控制面永不阻塞**：`PING`/`PONG`/`CANCEL`/`CONTROL` 在 IO 协程直接响应，`status` 直接回报真实 `rssBytes`、活跃 `streamId` 列表、各工作区状态与 Worker 池健康度，杜绝假活。
+  - **连接即取消域**：每条连接持有根 `CancellationToken`，每个活跃请求派生 `child()` 令牌；客户端发送 `CANCEL` 帧或断开连接（EOF）时毫秒级触发级联取消。
+
+#### 平面 2：声明式能力注册表（`CapabilitySpec`）
+所有功能统一作为注册能力运行在控制面之上，不再硬编码串行分支：
+
+| 能力族 | `accessMode` | 优先级 Lane | 资源档位 | 并发与取消语义 |
+| --- | --- | --- | --- | --- |
+| `daemon status` / `stop` / `cancel` / `ping` | `GlobalControl` | L0 Control | Light | IO 协程直接完成，永不被编译阻塞 |
+| `lsp` 交互查询（`hover`/`completion`/`definition`/`inlayHint`/`signatureHelp`/`codeAction`/`documentSymbol`/`workspaceSymbol`）、`query outline`/`search`/`callers`/`impls`/`context`、`fmt` | `ReadOnlySnapshot` | L0 Interactive | Light / Medium | O(1) 拿 `Shared<WorkspaceSnapshot>` 无锁全并发，随时可取消 |
+| `lsp didChange` 诊断、`query preview`（`--edits`/`--against`）、`check --fix`（`--diff`） | `OverlayIsolated` | L0 / L1 | Medium | 在基线只读快照上叠加会话私有 overlay，多路并发且绝不污染正式缓存 |
+| `check` / `api --check` | `ReadOnlySnapshot`（验证后异步提交查询缓存） | L1 Foreground | Medium | 支持 Single-Flight 同版本去重与跨工作区并发 |
+| `build` / `test` / `api --update` / `check --fix --write` / `package` | `WorkspaceWrite(ws, profile, target)` | L1 Foreground | Heavy | 跨工作区全并行；同工作区只读与构建并行；同输出目标按写锁串行（可选取消过期旧构建） |
+| `verify`（交互式单函数/单文件增量验证、LSP Proof State、`--filter`） | `OverlayIsolated` + `WarmSmtWorkerPool` | L0 / L1 | Medium | 共享热多态 MIR 与预热 SMT 池，未保存草稿实时反馈（`< 150ms`），草稿绝不落盘污染正式 `VerifiedFacts` |
+| `verify`（全包/CI 批验证） | `ReadOnlySnapshot` + `WarmSmtWorkerPool` | L1 / L2 | Heavy | 可跨工作区/义务分片并发；通过后异步提交内容寻址 `VerifiedFacts` 与义务缓存；取消时经 `Child.killGroup()` 立即清理繁忙求解器并后台补新 |
+| 变更预热 / 增量索引 / 磁盘缓存裁剪 | `BackgroundTask` | L2 Background | Light / Medium | 仅在 Green 水位且 L0/L1 空闲时运行，遇到前台请求立即让路/取消 |
+
+#### 平面 3：Per-Workspace MVCC 不可变状态、Single-Flight 与原生事件监听
+- **多工作区分片管理**：全局由 `ConcurrentMap<String, Shared<WorkspaceActor>>` 索引工作区（按规范化工作区根隔离），彻底消灭全局单 `activeWorkspace` 互相清空问题。
+- **MVCC 不可变快照**：
+  - 每个工作区维护原子切换的 `Shared<WorkspaceSnapshot>`，包含 `revision`、`FileMetaTable`、不可变写时复制的 `FileSummaryTable` 与 `ModuleSummaryTable`、`Active` 态保留的 `Option<Shared<WarmSemaImage>>`（含 LSP O(1) 符号/文件/位置索引与 LKG 残缺语法兜底）、`Option<Shared<ResidentUnitPlanView>>`，以及供 `packages/verify` 零拷贝复用的 `Option<Shared<PolyMirProgram>>` 与 `Option<Shared<VerifyResidentView>>`（详见[形式化验证架构方案 §7.1](FORMAL_VERIFICATION_ARCHITECTURE.md#71-五级处理与统一核验)）。
+  - 读请求绑定某一版本的 `Shared<WorkspaceSnapshot>` 后全程无锁读取，即使并发写者提交了版本 `V+1` 也不会破坏旧读者；`build`/`check`/`test` 的 `InputSnapshot` 不包含 `proofs/`，修改 `proofs/` 天然不使构建快照失效。
+- **全局单份共享层**：内建标准包（`core`/`runtime`/`alloc`/`std`）及已安装 `.zpkg` 的只读接口镜像在全局内容寻址 L2 池仅保留 **1 份**，所有工作区与 LSP 会话共享引用，不再按工作区重复驻留；内容寻址 `ResidentQueryPool` 继续提供 O(1) 零拷贝热分片共享。
+- **Single-Flight 计算合并**：对同一 `(workspaceKey, inputDigest, overlayDigest, compileProfile, scope)` 的并发前端解析/语义分析请求自动合并为单次 `InFlightCompute`，所有等待者共享产出的 `Shared` 快照；仅当全部等待者均取消时才取消本次计算，彻底消除 IDE 保存或 AI 多并发时的计算惊群与内存倍增。
+- **原生多工作区文件监听与四态生命周期**：
+  - 通过 `std.fs.FileWatcher` 为所有 `Active` 工作区注册原生事件监听并做 20–50ms debounce；收到事件仅递增该工作区 `revision` 与脏路径集合（收到 `RescanRequired` 时做一次增量校验），不阻塞前台请求。
+  - 工作区自动按活跃度与内存水位在四态间迁移：**`Active`**（活跃 LSP 会话或 30s 内有请求：保留 `WarmSemaImage` + 摘要）→ **`Warm`**（30s–5min 无请求：释放 HIR/AST 仅留轻量摘要）→ **`Cold`**（>5min 或内存压力：清空 L1 仅留元数据，下次按需从磁盘 L3 回填）→ **`Evicted`**（目录删除或超出槽位）。
+
+#### 平面 4：统一资源治理（`DaemonExecCtx` + `MemoryGovernor`）与隔离执行 Worker 池
+- **单一进程级调度器与 `DaemonExecCtx` 注入**：
+  - `zeno-daemon` 启动时根据 `std.os.availableParallelism()` 创建唯一全局 `Executor`（如 `asyncWorkers = clamp(cores / 2, 2, 8)`、`blockingWorkers = clamp(cores, 2, 32)`、`ioReactors = clamp(cores / 4, 1, 4)`）。
+  - 所有编译/查询/验证入口统一接收 `DaemonExecCtx`（持有共享 `Executor`、当前请求动态并发配额、`CancellationToken`、`MemoryLease` 与 Worker 池句柄），**彻底移除 `session/run.zn`、`emitPipeline.zn`、`link.zn`、`lspEngine.zn` 等处的每请求 `BuildScheduler.new` 与失控裸 `Thread.spawn`**。
+  - **三级优先级准入**：通过 `std.sync.AsyncSemaphore` 严格划分并发配额——L0 交互查询永远保底预留 `>= 2` 个并行许可，确保重型构建下 LSP/AI 查询 p95 仍保持低延迟；L1 重型构建并发上限默认 `min(2, max(1, cores / 4))` 且动态均分可用 CPU 槽位（单构建时吃满全核，双构建时自动均分）；L2 后台预热在 L0/L1 活跃时自动暂停。
+- **单一总账 `MemoryGovernor` + 真实 OS RSS 闭环**：
+  - 所有常驻缓存（各工作区 L1、全局 L2 `ResidentQueryPool`、标准库镜像）向同一 `MemoryGovernor` 统一记账，默认总软上限 `maxMemMb = 1024 MiB`（可经 `--max-mem-mb` / `ZENO_DAEMON_MAX_MEM_MB` 配置）。
+  - 在途重缓冲（流式发射到 `zeno-llvm-worker` 的 IR/`ZMW1` 缓冲与对象保留缓冲）通过 `AsyncSemaphore` 申请显式**字节租约（默认总上限 64–128 MiB）**，无租约即挂起背压生产者，彻底堵死并发大包编译的内存尖峰。
+  - 后台治理协程每 2 秒及每次重请求前后调用 `std.os.processMemoryInfo()` 读取主控与各活跃 Worker 的真实 `rssBytes`，执行三级闭环控制：
+    - **Green（< 65% 上限）**：全速常驻，允许 L2 低优预热。
+    - **Yellow（65%–85%）**：立刻停止 L2 预热，重构建并发上限降至 1，将 `Warm` 工作区降为 `Cold` 并按加权 LRU 裁剪 L2 池至 50%。
+    - **Red（> 85%）**：清空全部可逐出 L1/L2 缓存并调用 `std.os.releaseUnusedMemory()` 归还空闲页；对存在 C++ 堆碎片残留的 `zeno-llvm-worker` 触发 **`drain_and_recycle`**（排空在途 CGU 后平滑重启新 Worker，主控连接与前端热快照零中断）。
+- **主控纯 Zeno + 受监管的隔离执行 Worker 池**：
+  - **纯 Zeno 主控进程 `zeno-daemon`**：**不再链接 `libLLVM`**。仅运行 `check`、`lsp`、`query`、`fmt`、`api`、`verify` 时零 `libLLVM` 加载时间与常驻内存，且完全享有 Zeno 编译期内存安全，不受 C++ 断言/段错误或堆碎片波及。
+  - **按需懒启的 `zeno-llvm-worker` 池（1..2 进程）**：仅在收到需要代码生成的 `build`/`test` 请求时由主控懒启动并监管，内部维护多线程 `libLLVM-23` 池与每线程 `TargetMachine` 缓存。主控与 Worker 之间使用 `std.os.SharedMemory` 共享内存环（固定分槽，互斥槽位所有权随控制帧交接）零拷贝传递文本 IR 或 `ZMirWire`（`ZMW1`）及回传/落盘 `.o`/`.bc`（超大单 CGU 自动使用临时专用匿名 `SharedMemory` 段或文件回退）。若某个 CGU 触发 LLVM 内部 crash，仅该 Worker 退出，主控立即收到管道/UDS EOF，对该 CGU 返回明确错误（或按策略单次隔离重试/回退）并拉起新 Worker，**其余工作区、LSP 会话与热缓存零损失**；连续空闲超过 60s 或 RSS 触达阈值自动优雅退出/轮换。
+  - **按需懒启的 `zeno-jit-worker` 池（1..4 个严格单线程进程）**：每个 Worker 保持单线程以保证每次 `fork()` 100% POSIX 安全，池化后支持多工作区/多测试分片真正并发执行 MCJIT/ORC 测试，不再被单一 `jitChan` 串行化。
+  - **按需懒启的 `WarmSmtWorkerPool`（预热可轮换 Z3/cvc5 进程池）**：与 `zeno-llvm-worker`/`zeno-jit-worker` 同级受控，均以 `Command.newProcessGroup()` 启动并纳入 `MemoryGovernor` 真实 RSS 监控（空闲 60s 自动缩容）；稳态下通过 `(reset)` 毫秒级复用（单 Worker 达 256 次或 256 MiB RSS 后台平滑轮换）；收到取消或硬超时直接 `Child.killGroup()` 强杀并后台异步补起新预热 Worker。
+  - **外部工具进程组**：所有一次性 `lld`/`clang` 子进程统一启用 `Command.newProcessGroup()`，请求取消、超时或主控退出时一律 `Child.killGroup()` 清理整棵进程树。
+- **`zeno lsp` 融合收口**：
+  - `zeno lsp` 改为薄协议适配层：本地仅做 `stdio` JSON-RPC 2.0 `Content-Length` 帧收发与连接保活，全部文档 overlay、增量 body-only 检查、LKG 快照与 IDE 语义请求直连 `zeno-daemon` 的有状态 UDS 会话；与 CLI / AI 工具共用同一份工作区快照和标准库镜像。
+
+### 8.4 一次性实施蓝图（D0–D5）与彻底清理清单
+
+虽然按模块依赖分 D0–D5 推进编码与单测验证，但以**单一完整架构交付**，在合入前完成 D4 清理与 D5 终验，不遗留过渡兼容层：
+
+| 阶段 | 核心交付 | 必跑验证 |
+| --- | --- | --- |
+| **D0 标准库下沉** | `runtime` + `std` 实现文件锁、`FileWatcher`、`process.isAlive`/`newProcessGroup`/`killGroup`、`ShutdownSignal`、`availableParallelism`/`processMemoryInfo`/`releaseUnusedMemory`、`SharedMemory`、`Channel<T>`（含加权背压）、`AsyncSemaphore`、`CancellationToken.child()` 与 `withCancellation`/`select2` | 重编 `libzeno-runtime.a`/`.bc` + `tests/runtime/run_smoke.sh` + `lib/zeno/std` 各模块新增单测 + 三平台交叉 `check` |
+| **D1 传输与资源治理内核** | UDS/Win-TCP 多路复用 10B 帧协议、`File` 排他锁 0ms 选主、独立控制面、连接级联 `CancellationToken`、`CapabilitySpec` 路由、全局单 `Executor` + 3 级 Priority Lane、`MemoryGovernor`（单总账 + 字节租约 + 真实 RSS 三级水位） | 协议粘包/多路复用/断连取消/控制面零阻塞/RSS 水位单测 |
+| **D2 MVCC 并发与原生监听** | `WorkspaceRegistry` + 不可变 `Shared<WorkspaceSnapshot>` + 全局单份 Stdlib/L2 池 + Single-Flight 去重 + 写构建分域锁 + `FileWatcher` 事件驱动失效 + 编译器全链路注入 `DaemonExecCtx`（清除内部 `BuildScheduler.new` 与无控线程） | 16 并发读 + 2 并发跨工作区构建 + 同版本 Single-Flight 计数断言 + 确定性冷热 IR 一致性对照 |
+| **D3 隔离执行 Worker 池** | 主控 `zeno-daemon` 彻底剥离 `libLLVM`；独立 `zeno-llvm-worker`（`SharedMemory` 零拷贝环 + 多线程 `libLLVM` + 崩溃自愈 + RSS 平滑轮换）；`zeno-jit-worker` 多进程池；外部工具 `newProcessGroup`/`killGroup` | 注入 `SIGSEGV`/`SIGKILL` 杀 Worker 验证主控与热缓存零损失；并发多包测试 JIT 验证；大包背压峰值内存验证 |
+| **D4 LSP 融合与旧代码彻底清除** | `zeno lsp` 收口为薄适配层接入 `zeno-daemon` 会话；`check`/`build`/`test`/`api`/`verify`/`fmt`/`fix`/`query *` 全量接入 `CapabilitySpec`；**彻底删除**旧邮箱代码（`inbox`/`outbox`/`leader.d`/`daemon.lock` 心跳轮询）、旧 `worker_compile_*`/`worker_jit_*` 外部邮箱、`compiler/src/scheduler.zn` 自建 `BoundedQueue`、`inprocBridge.zn`、`llvmC.zn` 内 `cKill` 及 `lspEngine.zn` 独立常驻缓存池 | `scripts/test_daemon.py`、`scripts/test_build_pipeline.py`、`scripts/test_ai_maintenance.py`、LSP 端到端回归（含 IDE + CLI 同工作区共享验证） |
+| **D5 并发/内存/故障终验与自举门禁** | 混合负载压测与故障注入、更新全部文档现状描述、全平台与双不动点自举终验 | `scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` + 并发/RSS/故障矩阵回归全绿 |
+
+### 8.5 终验硬指标（并发度、内存与稳定性）
+
+在保留第六节/第七节全部单请求时延与工作量预算的基础上，D0–D5 新增以下硬性验收门槛：
+
+| 维度 | 验收场景 | 硬性通过标准 |
+| --- | --- | --- |
+| **跨请求并发与零队头阻塞** | 工作区 A 执行重型冷/增量 `build` 期间，并发向工作区 B 与工作区 A 发起 `status`、`query context`/`outline`、LSP `hover` 与 `check` | `status`/`cancel` p95 < 5 ms；工作区 B 交互查询 p95 < 50 ms；工作区 A 只读查询无锁读旧版快照不被构建阻塞；跨 2 个工作区并行构建墙钟显著低于串行之和 |
+| **Single-Flight 与去重** | 文件编辑后 10ms 内并发发出 8 个针对同一工作区同一版本的 `check`/`context`/LSP 诊断请求 | 语义分析实际执行次数 = 1（7 次命中 Single-Flight），结果 100% 一致，峰值内存不随并发数线性放大 |
+| **取消及时性与零泄漏** | 客户端在重型 `build`/`verify`（含 `z3`）进行中 `Ctrl+C` 断开连接，连续执行 20 轮 | 连接断开 100ms 内触发任务取消；残留子进程（`lld`/`clang`/`z3`）= 0、残留 `/dev/shm` 段 = 0、残留临时/邮箱文件 = 0 |
+| **内存占用与 RSS 闭环** | (1) 仅运行 LSP + `check` + `query`；(2) 轮换 8 个工作区并发混合构建 + 连续 100 次编辑（配 `--max-mem-mb=512`） | (1) 未触发 `build` 时 `zeno-llvm-worker` 进程数 = 0，零 `libLLVM` RSS；(2) 主控 + Worker 总真实 RSS 稳定受控于配置水位线内，超过 Red 水位可观察到自动逐出与 Worker 平滑轮换，空闲后 RSS 明显回落 |
+| **稳定性与故障隔离** | 向活跃 `zeno-llvm-worker` 注入 `SIGKILL`/`SIGSEGV`，同时另一个工作区正在进行 LSP 查询与 `check` | 主控 `zeno-daemon` PID 不变、LSP 与无关工作区请求零失败、受损构建精确报错或自动隔离恢复、后续构建无缝拉起新 Worker 继续工作 |
+| **确定性与自举** | 在高并发常驻与独立进程两种模式下跑完整自举与增量 IR 对照 | `scripts/test_compiler_incremental_ir.py` 逐字节一致，`scripts/verify_bootstrap.sh --release --compare-spec --verify-binary` 双不动点全绿 |

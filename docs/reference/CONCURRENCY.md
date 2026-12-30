@@ -229,3 +229,17 @@ AsyncJobPayload<T, F> / BlockingJobPayload<F>               // future/job（异�
 | `runtime.task.registerWaiter` | 通过 WakeSlot gate 取得 waiter 节点 owner 引用并安装；同一原子协议返回是否已完成，竞争与完成竞争下至多成功一次；无效 token 视为无 waiter |
 | `runtime.task.release` | 释放节点 owner 引用（归零时清除 slot active，等待在途 wake reader 后归还 node slab 与调度器引用） |
 | `runtime.task.currentTask` / `currentCancelled` / `currentScheduler` | 查询当前线程正在执行任务的 WakeSlot 代际 token、取消标记与所属调度器 |
+
+## 9. 目标扩展：通用协作原语（通道、异步加权信号量与级联取消）
+
+> **本节为目标设计（尚未落地实现）**，对应[编译架构优化方案 D0](COMPILER_ARCHITECTURE_PLAN.md#82-标准化能力下沉边界d0)。以下原语均以纯 Zeno 实现在现有 `Executor`、`WakeSlot` 与 `CancellationToken` 之上，不新增运行时调度器 ABI，不依赖地址固定。
+
+- **有界与加权背压通道（`std.sync.Channel<T>`）**：
+  - 提供 `Channel<T>.withCapacity(cap)` 与 `withLimits(cap, maxWeight)`，支持按元素数和按自定义权重（如字节数）双向背压；同步端提供 `send`/`sendWeighted`/`trySend`/`recv`/`tryRecv`/`close`，异步端提供零协程具名 `Future` 形式的 `sendAsync`/`sendWeightedAsync`/`recvAsync`。
+  - 通道关闭后排空剩余元素再返回关闭状态，唤醒所有阻塞或挂起的生产者与消费者；用于替代编译器与服务层各自维护的 `BoundedQueue` 与手写内存队列。
+- **异步多许可/加权信号量（`std.sync.AsyncSemaphore` 与 `SemaphorePermit`）**：
+  - 与现有单许可阻塞式 OS `Semaphore` 互补，`AsyncSemaphore` 面向异步任务并发准入与字节租约背压：支持 `acquire(n)`（异步返回拥有型 RAII `SemaphorePermit`，析构自动归还 `n` 个许可）、`tryAcquire(n)`、`acquireBlocking(n)` 与 `close()`。
+  - 请求超过总上限时直接返回错误避免永久挂起；挂起期间若 Future 被丢弃或取消，自动从等待队列摘除并将释放出的许可公平接力给后续等待者，杜绝许可泄漏或死锁。
+- **层级取消令牌与取消组合器（`std.task`）**：
+  - `CancellationToken.child(self) -> CancellationToken` 创建级联子令牌：父令牌取消时自动取消全部子令牌，子令牌独立取消不影响父令牌；子令牌释放时自动从父节点解绑，避免长生命周期根令牌内存累积。
+  - `withCancellation<T, F: Future<T>>(token: CancellationToken, move future: F)` 与 `select2<A, B, FA: Future<A>, FB: Future<B>>(move fa: FA, move fb: FB)` 采用栈内联具名 `Future` 结构体实现，稳态零额外堆分配；任一分支完成或取消触发时，另一未完成 Future 按普通作用域规则安全析构。

@@ -32,7 +32,7 @@ flowchart TD
 | `compiler` | 类型、所有权与效果，确定性基础规则，导出单态化前有类型的 `PolyMir`，规格擦除，校验可选证据与具体 MIR 站点的对应关系 | 不加载重型理论、SMT、BMC 或 AI，不通过标准库方法名猜测契约。不得依赖 `packages/verify` |
 | `packages/verifyKernel` | 只依赖 `core`、`alloc`。解析受限证书，按外部给定的目标和前提逐步核验，返回可复核结论和使用的假设 | 不访问文件、网络、进程或全局缓存，不做启发式搜索，不含 `trust`。签名策略和包解析不混入逻辑规则 |
 | `packages/verify` | 义务生成、搜索、摘要、缓存、独立覆盖核对的编排、参考解释器、规格审计、交互工具 | 不写普通编译缓存，不自授优化资格。覆盖核对和证明搜索分开实现 |
-| `packages/daemon` | 复用同一工作区代次下的前端与 MIR，管理有界的验证结果池和求解进程池 | 只保留可逐出镜像，草稿、过期任务和其他工作区结果不得发布 |
+| `packages/daemon` | 纯 Zeno 主控进程（D0–D5 剥离 `libLLVM` 至隔离 `zeno-llvm-worker`）：通过 Per-Workspace MVCC 不可变 `WorkspaceSnapshot` 复用前端与 `PolyMir`，统一治理有界 `VerifyResidentView` 与三类受监管隔离 Worker 池（`zeno-llvm-worker` / `zeno-jit-worker` / `WarmSmtWorkerPool`），详见[常驻控制面重写方案](COMPILER_ARCHITECTURE_PLAN.md#八常驻编译与语义控制面重写方案d0d5) | 不链接 `libLLVM`，只保留可逐出镜像，草稿（`OverlayIsolated`）、过期任务和其他工作区结果不得发布至正式 `VerifiedFacts` 缓存 |
 | `packages/cli` | 参数、请求、输出和退出码，支持直连和常驻两条路径 | 不在结果冻结后修改义务或重新判级 |
 
 **四组语言机制**分别是执行与规格值的阶段和所有权、局部证明作用域、借用归还与高阶契约、类型化多态 MIR 导出。每组规则都要给出定义域和拒绝条件。关键词数量不作为复杂度指标。基础推导和证据核对是编译器需要维护的工程职责。
@@ -272,10 +272,10 @@ allocate → RawMemPerm(分配身份、区间、对齐、逐字节初始化状�
 ### 7.1 五级处理与统一核验
 
 1. **复用。** 先核对输入代次、依赖及版本。按义务查找本地、远端或编译包材料。只有已核验且适用的证据可以结束工作。记录求解器版本、预算、种子等搜索来源，超时记录不能阻碍更高预算的重试。
-2. **复用热语义与裁剪。** `VerifyResidentPool` 与编译查询共享工作区代次、前端和 `PolyMir`。按真实依赖切片，记录消去项的依据。内存池有上限，逐出只影响耗时。
+2. **复用热语义与裁剪。** `VerifyResidentView` 挂载于 D0–D5 的 Per-Workspace 不可变 `Shared<WorkspaceSnapshot>`，与编译查询、全局单份 Stdlib/L2 池及薄 `zeno lsp` 会话共享工作区 `revision`、前端与 `PolyMir`（零 `libLLVM` 加载；且构建 `InputSnapshot` 不含 `proofs/`，修改外置证明天然不使构建快照失效）。按 `CapabilitySpec` 分为交互式单函数/单文件增量验证（`OverlayIsolated` + L0/L1 优先，草稿绝不落盘污染正式缓存）与全包/CI 批验证（`ReadOnlySnapshot` + L1/L2，验证通过后经 `File.lockExclusive` 异步提交内容寻址缓存）。按真实依赖切片并记录消去项依据；内存池纳入 `MemoryGovernor` 统一记账，逐出只影响耗时。
 3. **纯 Zeno 快路径。** 区间、差分约束、线性算术、同余、分离与帧推导输出可核验步骤。候选循环不变式先检查初始化和保持。未经复核的候选不得写入已证缓存。
 4. **按需理论。** 根据类型和依赖选择整数与 BV、数组与集合、浮点、线性堆、同步、异步与持久化、非干涉。按需激活跨理论桥接规则。触发器和展开深度只影响搜索，不改变目标含义。用全量未裁剪版本及独立语义检查对照。
-5. **并行搜索。** 按预估工作量分派任务，支持 Z3/cvc5 竞争搜索、固定资源预算及多种子回归。`WarmSmtWorkerPool` 初始试验参数为最多 8 个进程、每进程 256 次查询或 256 MiB 后轮换。按协议隔离请求，状态不确定时丢弃进程。比较全新、重置、异常重启与轮换前后的结果。
+5. **并行搜索。** 按预估工作量分派任务，支持 Z3/cvc5 竞争搜索、固定资源预算及多种子回归。`WarmSmtWorkerPool` 作为 D3 与 `zeno-llvm-worker`/`zeno-jit-worker` 平级的受监管隔离进程池，统一以 `Command.newProcessGroup()` 启动并纳入 `MemoryGovernor` 真实 `processMemoryInfo().rssBytes` 闭环监控（初始试验参数为最多 8 个进程、每进程 256 次查询或 256 MiB 后平滑轮换，空闲 60s 缩容）。稳态按协议 `(reset)` 隔离复用；收到连接 EOF / `CANCEL`（经 `CancellationToken.child()` 级联）或硬超时直接 `Child.killGroup()` 强杀整棵求解器进程树并后台异步补新，状态不确定时丢弃进程。比较全新、重置、异常重启与轮换前后的结果。
 
 所有路径汇合于 §4–5 的覆盖和核验入口。确定性发布按固定顺序选择合格证据，固定求解配置和候选选择规则，或使用显式锁定的证据集。不得依赖线程完成顺序。性能诊断按阶段列出未命中原因、求解预算、量词实例化、证书大小和检查成本。Unsat Core 仅用于建议裁剪，删前提后必须重新核验。
 

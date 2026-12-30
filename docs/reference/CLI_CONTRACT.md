@@ -233,6 +233,8 @@ zeno clean [path] [--deps] [--global] [--all] [--cache-dir <dir>] [--json]
 
 `zeno lsp [workspace] [--cache-dir <dir>] [--jobs N]` 是基于标准 JSON-RPC 2.0（`Content-Length` 帧）的常驻 IDE 语言服务：使用独立读入线程合并同一 URI 的连续 `didChange` 并响应 `$/cancelRequest` 取消；协商 UTF-8/UTF-16 位置编码与完整 RFC 3986 URI 编解码；按每个打开文件的路径向上自动定位最近 `Zeno.toml`（无清单时自动回退单文件模式，原生支持无根清单的多包单仓），为最近 4 个包根常驻带 O(1) 哈希索引的内存 `(ResolvedPackage, SemaState)` 快照并复用查询缓存；函数体内编辑走单函数快速重降级路径，输入期语法残缺时保留最近有效（LKG）语义快照以保证补全/悬停不断流；支持 `publishDiagnostics`（未保存覆盖层与 `workspace/didChangeWatchedFiles` 磁盘失效）、`hover`、`definition`（含 `use` 导入与上游泛型方法模板回溯）、`implementation`、`references`（函数按需物化精确 `callSpans` + 跨热包引用、字段/变体 HIR 语义精确匹配）、`documentSymbol`、`workspace/symbol`、`codeAction`（按请求区间裁剪并映射 `suggestions[].edits`）、`completion`（链式点号补全、LKG 残缺语法补全与智能 `use` 插入位置）、`signatureHelp`、`inlayHint`（视口裁剪的局部变量推断类型与 `@May(...)` 效果提示）、`codeLens`（`example` 与裸 `requires`/`ensures` 契约验证入口）、`formatting`（直连 `zeno fmt`）以及 `prepareRename`/`rename`。仓库内另提供薄 VS Code 扩展脚手架 [editors/vscode/](../../editors/vscode/README.md)。
 
+> **目标重写演进（D0–D5）**：`zeno lsp` 规划收口为薄协议适配层，直接连接统一的 `zeno-daemon` 有状态会话并与 CLI / AI 查询共享工作区 MVCC 不可变快照与标准库镜像，移除独立的常驻快照池（详见[常驻控制面重写方案](COMPILER_ARCHITECTURE_PLAN.md#八常驻编译与语义控制面重写方案d0d5)）。
+
 ### 2.10 `zeno verify`
 
 按选定范围生成并检查证明义务。以下为现行命令。V6 的覆盖等级、独立证书与发布协议仍是[目标设计](FORMAL_VERIFICATION_ARCHITECTURE.md)。
@@ -261,6 +263,7 @@ zeno daemon <status|stop> [workspace] [--cache-dir <dir>]
 ```
 
 - 统一单实例常驻服务 `zeno-daemon` 由 `check`/`build`/`test`/`api` 始终透明自动拉起（按 `(compilerDigest, toolchainEnv)` 隔离全局端点，通过原子目录选主避免并发双启，内置多工作区 LRU 缓存池，默认最多 6 个热工作区、内存上限 `1024 MiB`，空闲 `60s` 收缩冷工作区、`300s` 无活动自动退出，维护后台文件监听、单调 `revision`、常驻文件/模块/查询摘要缓存与进程内 `libLLVM` 编译/MCJIT 测试执行）；`status` 查询运行状态、PID、`revision` 与缓存计数；`stop` 优雅停止（内部同时支持 `start` 与 `stdio`）。
+- **目标重写契约（D0–D5，无旧协议兼容层）**：`zeno-daemon` 规划一次性重写为纯 Zeno 主控进程（零 `libLLVM` 链接），经 POSIX UDS / Windows Loopback TCP 多路复用帧协议、内核文件排他锁选主、Per-Workspace MVCC + Single-Flight 跨请求并发、统一 `MemoryGovernor`（真实 RSS 三级水位）以及隔离的 `zeno-llvm-worker`（`SharedMemory` 零拷贝）/`zeno-jit-worker`/`WarmSmtWorkerPool` 进程池服务全部命令与 `zeno lsp`；届时彻底移除旧目录邮箱与轮询心跳实现，`status` 将额外汇报真实 RSS、活跃并发流与 Worker 池健康度（详见[常驻控制面重写方案](COMPILER_ARCHITECTURE_PLAN.md#八常驻编译与语义控制面重写方案d0d5)）。
 
 ## 3. 输出流与诊断 JSON Lines 契约
 
