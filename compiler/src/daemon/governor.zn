@@ -15,7 +15,7 @@ use std.os.{availableParallelism, processMemoryInfo, releaseUnusedMemory}
 use std.sync.{
     AsyncSemaphore, AtomicBool, AtomicUsize, Mutex, MutexGuard, SemaphorePermit,
 }
-use std.task.{CancellationToken, CancelledError, Executor, withCancellation}
+use std.task.{CancellationToken, CancelledError, Executor, Task, offload, withCancellation}
 use compiler.daemon.capability.{PriorityLane, ResourceClass}
 use compiler.driver.queryResident.ResidentQueryPool
 use compiler.scheduler.BuildScheduler
@@ -307,7 +307,12 @@ pub struct AdmissionPermit {
 pub struct DaemonScheduler {
     pub hostCores: USize
     pub maxHeavyConcurrent: USize
+    /// Control/IO + outer request dispatcher executor (never re-entered by leaf compile tasks).
     exec: Shared<Executor>
+    /// Dedicated leaf compilation executor passed to `BuildScheduler.fromShared` so outer
+    /// `executeRequestBlocking` coordinators can never starve inner `parallelCheck`/`emitPipeline`
+    /// blocking workers regardless of host core count.
+    compileExec: Shared<Executor>
     l0InteractiveSem: AsyncSemaphore
     l1MediumSem: AsyncSemaphore
     l1HeavySem: AsyncSemaphore
@@ -327,28 +332,44 @@ impl DaemonScheduler {
         if cores == 0 { cores = 1 }
         if cores > 32 { cores = 32 }
 
-        var asyncWorkers = cores / 2
-        if asyncWorkers < 2 { asyncWorkers = 2 }
-        if asyncWorkers > 8 { asyncWorkers = 8 }
-
-        var blockingWorkers = cores
-        if blockingWorkers < 4 { blockingWorkers = 4 }
-        if blockingWorkers > 32 { blockingWorkers = 32 }
-
-        let exec = match Executor.withWorkerCounts(asyncWorkers, blockingWorkers) {
-            Ok(e) => move e
-            Err(_) => return Err(String.from("failed to start global daemon Executor"))
-        }
-
         // L0 Interactive ALWAYS guarantees >= 2 concurrent slots even under heavy build load.
         let l0Slots: U64 = if cores >= 2 { cores as U64 } else { 2u64 }
         let l1MediumSlots: U64 = if cores >= 4 { (cores / 2) as U64 } else { 2u64 }
         let heavySlots: USize = if cores >= 8 { 2 } else if cores >= 4 { 2 } else { 1 }
 
+        var ioAsyncWorkers = cores / 2
+        if ioAsyncWorkers < 2 { ioAsyncWorkers = 2 }
+        if ioAsyncWorkers > 8 { ioAsyncWorkers = 8 }
+
+        // Outer blocking pool strictly exceeds maximum concurrently admitted requests
+        // (`l0 + l1Medium + heavy + l2`) so admitted requests never queue behind each other.
+        var outerBlockingWorkers = (l0Slots + l1MediumSlots) as USize + heavySlots + 4
+        if outerBlockingWorkers < 8 { outerBlockingWorkers = 8 }
+        if outerBlockingWorkers > 32 { outerBlockingWorkers = 32 }
+
+        let exec = match Executor.withWorkerCounts(ioAsyncWorkers, outerBlockingWorkers) {
+            Ok(e) => move e
+            Err(_) => return Err(String.from("failed to start global daemon IO Executor"))
+        }
+
+        var compileAsyncWorkers = cores
+        if compileAsyncWorkers < 4 { compileAsyncWorkers = 4 }
+        if compileAsyncWorkers > 8 { compileAsyncWorkers = 8 }
+
+        var compileBlockingWorkers = cores
+        if compileBlockingWorkers < 4 { compileBlockingWorkers = 4 }
+        if compileBlockingWorkers > 32 { compileBlockingWorkers = 32 }
+
+        let compileExec = match Executor.withWorkerCounts(compileAsyncWorkers, compileBlockingWorkers) {
+            Ok(e) => move e
+            Err(_) => return Err(String.from("failed to start global daemon compile Executor"))
+        }
+
         return Ok(DaemonScheduler {
             hostCores: cores,
             maxHeavyConcurrent: heavySlots,
             exec: Shared.new(move exec),
+            compileExec: Shared.new(move compileExec),
             l0InteractiveSem: AsyncSemaphore.new(l0Slots),
             l1MediumSem: AsyncSemaphore.new(l1MediumSlots),
             l1HeavySem: AsyncSemaphore.new(heavySlots as U64),
@@ -363,6 +384,7 @@ impl DaemonScheduler {
             hostCores: self.hostCores,
             maxHeavyConcurrent: self.maxHeavyConcurrent,
             exec: self.exec.clone(),
+            compileExec: self.compileExec.clone(),
             l0InteractiveSem: self.l0InteractiveSem.share(),
             l1MediumSem: self.l1MediumSem.share(),
             l1HeavySem: self.l1HeavySem.share(),
@@ -484,7 +506,8 @@ impl DaemonScheduler {
         }
     }
 
-    /// Creates a request-scoped `BuildScheduler` sharing the global daemon `Executor`.
+    /// Creates a request-scoped `BuildScheduler` sharing the dedicated leaf compilation `Executor`
+    /// (isolated from the outer request dispatcher `exec` to eliminate nested blocking-pool starvation).
     pub fun requestBuildScheduler(
         self,
         requestedJobs: USize,
@@ -497,8 +520,60 @@ impl DaemonScheduler {
             quota
         }
         if eff == 0 { eff = 1 }
-        return BuildScheduler.fromShared(self.exec.clone(), eff, cancel)
+        return BuildScheduler.fromShared(self.compileExec.clone(), eff, cancel)
     }
+}
+
+async fun runInnerLeafOffloadBatch(count: USize) -> USize {
+    var tasks = Vec::<Option<Task<USize>>>.withCapacity(count)
+    for _ in 0..count {
+        let t = offload(|| { 1 as USize })
+        tasks.push(Some(move t))
+    }
+    var sum: USize = 0
+    for i in 0..tasks.len() {
+        match tasks.replaceAt(i, None) {
+            Some(rawT) => {
+                var t = move rawT
+                match await t {
+                    Ok(v) => { sum += v }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+    return sum
+}
+
+async fun testConcurrentOuterAndInnerOffloadNoDeadlock(move sched: DaemonScheduler) -> Bool {
+    // 8 concurrent outer `offload` requests on a 4-core scheduler, each synchronously invoking
+    // 4 inner leaf `offload` tasks via `requestBuildScheduler` — would deadlock if shared!
+    var outerTasks = Vec::<Option<Task<USize>>>.withCapacity(8)
+    for _ in 0..8 {
+        let reqSched = sched.requestBuildScheduler(4, 2, CancellationToken.new())
+        let t = offload(|| [move reqSched] {
+            match reqSched.runAsync(runInnerLeafOffloadBatch(4)) {
+                Ok(v) => v
+                Err(_) => 0 as USize
+            }
+        })
+        outerTasks.push(Some(move t))
+    }
+    var total: USize = 0
+    for i in 0..outerTasks.len() {
+        match outerTasks.replaceAt(i, None) {
+            Some(rawT) => {
+                var t = move rawT
+                match await t {
+                    Ok(v) => { total += v }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+    return total == 32
 }
 
 async fun testL0UnblockedWhenHeavySaturated(move sched: DaemonScheduler) -> Bool {
@@ -547,4 +622,6 @@ example memoryGovernorWaterlinesAndPriorityLanes {
     }
     let res = sched.executor().run(testL0UnblockedWhenHeavySaturated(sched.share()))
     expect res == Ok(true)
+    let nestedRes = sched.executor().run(testConcurrentOuterAndInnerOffloadNoDeadlock(sched.share()))
+    expect nestedRes == Ok(true)
 }

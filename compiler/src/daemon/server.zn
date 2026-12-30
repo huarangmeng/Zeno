@@ -28,6 +28,7 @@ use std.sync.{Atomic, AtomicBool, AtomicUsize, Channel, Mutex, MutexGuard, Semap
 use std.task.{
     CancellationToken, Either, Task, offload, select2, sleepNanos, spawn, withCancellation,
 }
+use std.thread.Thread
 use std.time.SystemTime
 use compiler.backend.workerPool.{BackendWorkerPools, resolveLlvmWorkerPath}
 use compiler.cache.store.{cachedToolContentDigestReadOnly, canonicalPathOrRaw}
@@ -997,6 +998,37 @@ fun runLspStreamWorkerBlocking(
     return exitCode
 }
 
+struct LspWorkerLaunchBox {
+    args: Option<LspWorkerLaunchArgs>
+}
+
+struct LspWorkerLaunchArgs {
+    hub: Shared<DaemonHub>
+    streamId: U32
+    workspace: String
+    inbox: Channel<LspStreamItem>
+    writer: ConnWriter
+    cancel: CancellationToken
+    doneCh: Channel<I32>
+}
+
+fun runLspWorkerThreadEntry(boxSlot: Shared<Mutex<LspWorkerLaunchBox>>) -> I32 {
+    var g = boxSlot.lock()
+    let taken = replace(mut g.args, None)
+    MutexGuard.unlock(move g)
+    match move taken {
+        Some(a) => {
+            let code = runLspStreamWorkerBlocking(
+                a.hub, a.streamId, a.workspace, a.inbox, a.writer, a.cancel,
+            )
+            let _ = a.doneCh.send(code)
+            a.doneCh.close()
+            return code
+        }
+        None => return 0
+    }
+}
+
 async fun runDaemonLspStream(
     move hub: Shared<DaemonHub>,
     streamId: U32,
@@ -1007,17 +1039,35 @@ async fun runDaemonLspStream(
     move streamsTable: Shared<Mutex<ActiveStreamTable>>,
 ) {
     let _ = hub.activeStreams.fetchAdd(1)
-    let hubCopy = hub.clone()
-    let wsOwned = move workspace
-    let inboxOwned = move inbox
-    let writerOwned = move writer
-    let cancelOwned = move streamCancel
-    let task = offload(|| [
-        move hubCopy, streamId, move wsOwned, move inboxOwned, move writerOwned, move cancelOwned
-    ] {
-        runLspStreamWorkerBlocking(hubCopy, streamId, wsOwned, inboxOwned, writerOwned, cancelOwned)
-    })
-    let _ = await task
+    let doneCh = Channel::<I32>.withCapacity(1)
+    let boxSlot = Shared.new(Mutex.new(LspWorkerLaunchBox {
+        args: Some(LspWorkerLaunchArgs {
+            hub: hub.clone(),
+            streamId: streamId,
+            workspace: move workspace,
+            inbox: move inbox,
+            writer: move writer,
+            cancel: move streamCancel,
+            doneCh: doneCh.share(),
+        }),
+    }))
+    let slotForThread = boxSlot.clone()
+    match Thread.spawn(|| [move slotForThread] {
+        runLspWorkerThreadEntry(slotForThread)
+    }) {
+        Ok(th) => {
+            let _ = await doneCh.recvAsync()
+            let _ = (move th).join()
+        }
+        Err(_) => {
+            // Fallback inline via offload only if OS thread creation fails.
+            let slotFallback = boxSlot.clone()
+            let task = offload(|| [move slotFallback] {
+                runLspWorkerThreadEntry(slotFallback)
+            })
+            let _ = await task
+        }
+    }
     removeActiveStream(streamsTable, streamId)
     let _ = hub.activeStreams.fetchSub(1)
 }
