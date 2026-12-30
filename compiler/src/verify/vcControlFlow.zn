@@ -1196,6 +1196,108 @@ pub fun verifySingleStmt(
         .SpecBlock(sb) => {
             let _ = verifyBlock(ast, sb.block, paramNames, mut env, hirTable, mut state, entryBindings, mut report, depth + 1)
         }
+        .Calc(cs) => {
+            // M2 chained equational proof block `calc { e0; op1 e1 [by { ... }]; ... }`:
+            // 1. Validate transitive direction consistency (reject mixing `<=`/`<` with `>=`/`>`!).
+            // 2. Verify each adjacent step `prevExpr op stepExpr` in isolated `by` scope.
+            // 3. Derive transitive summary `firstExpr combOp lastExpr` into outer `state.assumptions`.
+            var curExpr = cs.firstExpr
+            var curTerm = lowerExprToVcTerm(ast, curExpr, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            let firstTerm = curTerm
+            var combDir: I8 = 0 // 0: Eq, 1: Le, 2: Lt, -1: Ge, -2: Gt, 3: Implies, 4: Iff, -99: invalid
+            var allStepsProved = true
+            for ci in 0..cs.steps.len() {
+                let stp = cs.steps.at(ci)
+                let nextTerm = lowerExprToVcTerm(ast, stp.expr, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                // Check direction compatibility.
+                var stepDir: I8 = 0
+                if stp.op == .Equal { stepDir = 0 }
+                else if stp.op == .LessEqual { stepDir = 1 }
+                else if stp.op == .Less { stepDir = 2 }
+                else if stp.op == .GreaterEqual { stepDir = -1 }
+                else if stp.op == .Greater { stepDir = -2 }
+                else if stp.op == .Implication { stepDir = 3 }
+                else if stp.op == .Iff { stepDir = 4 }
+                else { stepDir = -99 }
+
+                var dirConflict = false
+                if stepDir == -99 {
+                    dirConflict = true
+                } else if combDir == 0 {
+                    combDir = stepDir
+                } else if stepDir == 0 {
+                    // Equality composes with any direction!
+                } else if (combDir == 1 || combDir == 2) && (stepDir == 1 || stepDir == 2) {
+                    if stepDir == 2 { combDir = 2 }
+                } else if (combDir == -1 || combDir == -2) && (stepDir == -1 || stepDir == -2) {
+                    if stepDir == -2 { combDir = -2 }
+                } else if (combDir == 3 || combDir == 4) && (stepDir == 3 || stepDir == 4) {
+                    if stepDir == 3 { combDir = 3 }
+                } else {
+                    dirConflict = true
+                }
+
+                if dirConflict {
+                    allStepsProved = false
+                    let fGoal = report.arena.addBoolProp(false)
+                    recordObligation(
+                        mut report, env, .StaticAssert, stp.span, "calc-direction-mismatch",
+                        state.assumptions, fGoal, Some(.Refuted), "calc-incompatible-direction", true,
+                    )
+                } else {
+                    var stepState = clonePathState(state)
+                    if stp.hasBy && stp.byBlock != noBlock {
+                        let _ = verifyBlock(ast, stp.byBlock, paramNames, mut env, hirTable, mut stepState, entryBindings, mut report, depth + 1)
+                    }
+                    let stepGoal: VcPropId = if stp.op == .Implication || stp.op == .Iff {
+                        let lp = lowerExprToVcProp(ast, curExpr, env, hirTable, stepState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        let rp = lowerExprToVcProp(ast, stp.expr, env, hirTable, stepState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        if stp.op == .Implication { report.arena.addPropBin(.Implies, lp, rp) }
+                        else { report.arena.addPropBin(.Iff, lp, rp) }
+                    } else {
+                        let cmpOp: VcCmpOp = match stp.op {
+                            .Equal => .Eq
+                            .LessEqual => .Le
+                            .Less => .Lt
+                            .GreaterEqual => .Ge
+                            .Greater => .Gt
+                            _ => .Eq
+                        }
+                        report.arena.addCmp(cmpOp, curTerm, nextTerm)
+                    }
+                    injectGhostCollectionAxioms(mut report.arena, mut stepState.assumptions, stepGoal)
+                    injectSpecFnFuelAxioms(hirTable, mut report.arena, mut stepState.assumptions, stepGoal, 3)
+                    let beforeCount = report.obligations.len()
+                    recordObligation(
+                        mut report, env, .StaticAssert, stp.span, "calc-step",
+                        stepState.assumptions, stepGoal, None, "", true,
+                    )
+                    if report.obligations.len() > beforeCount &&
+                        report.obligations.at(beforeCount).status != ProofStatus.Proved {
+                        allStepsProved = false
+                    }
+                    state.assumptions.push(stepGoal)
+                }
+                curExpr = stp.expr
+                curTerm = nextTerm
+            }
+            if allStepsProved && cs.steps.len() > 0 && combDir != -99 {
+                let summaryGoal: VcPropId = if combDir == 3 || combDir == 4 {
+                    let fp = lowerExprToVcProp(ast, cs.firstExpr, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    let lp = lowerExprToVcProp(ast, curExpr, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    if combDir == 3 { report.arena.addPropBin(.Implies, fp, lp) }
+                    else { report.arena.addPropBin(.Iff, fp, lp) }
+                } else {
+                    let cOp: VcCmpOp = if combDir == 0 { .Eq }
+                    else if combDir == 1 { .Le }
+                    else if combDir == 2 { .Lt }
+                    else if combDir == -1 { .Ge }
+                    else { .Gt }
+                    report.arena.addCmp(cOp, firstTerm, curTerm)
+                }
+                state.assumptions.push(summaryGoal)
+            }
+        }
         .While(w) => {
             checkExprObligations(ast, w.condition, mut env, hirTable, state, entryBindings, mut report, 0)
             // 1) Loop invariant initialization on entry.
@@ -1371,6 +1473,17 @@ pub fun verifySingleStmt(
                         .Call(uCall) => {
                             let ucTxt = renderContractExpr(ast, uCall.callee)
                             let ucLeaf = leafSegment(ucTxt.view())
+                            // M2 scoped `@Opaque` reveal: `reveal(fnName)` or `reveal(fnName, fuel)`!
+                            if ucLeaf == "reveal" && uCall.arguments.len() >= 1 {
+                                let targetTxt = renderContractExpr(ast, uCall.arguments.at(0))
+                                let targetLeaf = leafSegment(targetTxt.view())
+                                if targetLeaf.len() > 0 {
+                                    var revKey = String.from("$reveal#")
+                                    revKey.push(targetLeaf)
+                                    let rTerm = report.arena.addVar(0, 0, revKey.view(), .Bool)
+                                    state.assumptions.push(report.arena.addPred(rTerm))
+                                }
+                            }
                             if ucLeaf == "unlock" && ucTxt.view().contains("MutexGuard") && uCall.arguments.len() == 1 {
                                 let gArg = unwrapParensAndAccess(ast, uCall.arguments.at(0))
                                 let gName = rootPlaceName(ast, gArg)

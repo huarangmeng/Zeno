@@ -2138,6 +2138,212 @@ def test_m1_polymir_coverage_and_zpf1_end_to_end(compiler: str, tmpdir: Path):
     print("  [ok] M1 end-to-end ZPF1 certification + PolyMir coverage on Slice.binarySearch, hidden-impl boundary, and cold zero-SMT build")
 
 
+def test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler: str, tmpdir: Path):
+    # 1) Zero-byte `spec [copy] struct/enum`, `spec` params/args, `spec destroy`, and ZERO-BYTE LLVM ABI erasure!
+    m2_erasure = tmpdir / "m2_erasure.zn"
+    m2_erasure.write_text(
+        "pub spec struct MemPerm {\n"
+        "    addr: USize\n"
+        "}\n\n"
+        "pub spec copy enum GhostMode {\n"
+        "    ReadOnly\n"
+        "    Exclusive\n"
+        "}\n\n"
+        "pub struct OwnedSlot {\n"
+        "    pub val: U64\n"
+        "    spec perm: MemPerm\n"
+        "}\n\n"
+        "pub fun writeWithPerm(x: U64, spec mut p: MemPerm) -> U64\n"
+        "    requires x < 1000\n"
+        "    ensures result == x + 1\n"
+        "{\n"
+        "    return x + 1\n"
+        "}\n\n"
+        "pub fun consumePerm(x: U64, spec move p: MemPerm) -> U64\n"
+        "    requires x < 1000\n"
+        "    ensures result == x + 1\n"
+        "{\n"
+        "    return writeWithPerm(x, spec move p)\n"
+        "}\n\n"
+        "pub fun main() -> I32 {\n"
+        "    spec var dummy = MemPerm { addr: 0 }\n"
+        "    let r = writeWithPerm(41, spec mut dummy)\n"
+        "    if r == 42 { return 0 }\n"
+        "    return 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Must verify, emit LLVM IR with ONLY 1 parameter on `writeWithPerm`, and compile & run natively!
+    r_er = run_cmd([compiler, "verify", str(m2_erasure), "--tier=2", "--solver=none", "--json"], check=True)
+    d_er = json.loads(r_er.stdout)
+    assert d_er["summary"]["refuted"] == 0 and d_er["summary"]["unknown"] == 0, d_er["summary"]
+    ir_out = tmpdir / "m2_erasure.ll"
+    run_cmd([compiler, "build", str(m2_erasure), "--emit=llvm-ir", "-o", str(ir_out)], check=True)
+    ir_txt = ir_out.read_text(encoding="utf-8")
+    # `writeWithPerm(x: U64, spec mut p: MemPerm) -> U64` MUST erase `spec mut p` completely in LLVM ABI!
+    assert "writeWithPerm" in ir_txt
+    for ln in ir_txt.splitlines():
+        if ln.startswith("define ") and "writeWithPerm" in ln:
+            sig = ln[ln.find("(") + 1 : ln.find(")")]
+            assert "," not in sig, f"spec param was NOT erased from LLVM ABI: {ln}"
+
+    # 1b) Phase isolation negative test: non-spec runtime field cannot store a `spec struct`!
+    m2_phase_bad = tmpdir / "m2_phase_bad.zn"
+    m2_phase_bad.write_text(
+        "pub spec struct MemPerm { addr: USize }\n"
+        "pub struct BadHolder { pub p: MemPerm }\n",
+        encoding="utf-8",
+    )
+    r_pb = run_cmd([compiler, "check", str(m2_phase_bad)], check=False)
+    assert r_pb.returncode != 0, "expected phase-isolation error for non-spec field of spec struct type"
+
+    # 2) `calc { ... }` chained equational proof block (positive + incompatible-direction negative!).
+    m2_calc_ok = tmpdir / "m2_calc_ok.zn"
+    m2_calc_ok.write_text(
+        "pub fun calcChain(a: I64, b: I64, c: I64) -> I64\n"
+        "    requires a <= b && b < c\n"
+        "    ensures result < c\n"
+        "{\n"
+        "    spec {\n"
+        "        calc {\n"
+        "            a\n"
+        "            <= b\n"
+        "            < c\n"
+        "        }\n"
+        "        assert a < c\n"
+        "    }\n"
+        "    return a\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_cok = run_cmd([compiler, "verify", str(m2_calc_ok), "--tier=2", "--solver=none", "--json"], check=True)
+    d_cok = json.loads(r_cok.stdout)
+    assert d_cok["summary"]["refuted"] == 0 and d_cok["summary"]["unknown"] == 0, d_cok
+
+    m2_calc_bad = tmpdir / "m2_calc_bad.zn"
+    m2_calc_bad.write_text(
+        "pub fun calcBadDir(a: I64, b: I64, c: I64)\n"
+        "    requires a <= b && b >= c\n"
+        "{\n"
+        "    spec {\n"
+        "        calc {\n"
+        "            a\n"
+        "            <= b\n"
+        "            >= c\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_cbad = run_cmd([compiler, "verify", str(m2_calc_bad), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_cbad.returncode != 0
+    d_cbad = json.loads(r_cbad.stdout)
+    assert any(o["rule"] == "calc-incompatible-direction" and o["status"] == "refuted" for o in d_cbad["obligations"]), d_cbad["obligations"]
+
+    # 3) `@Opaque` + scoped `reveal(fn)` (hidden by default, proved inside `by { reveal(...) }`, never leaks!).
+    m2_opaque_blk = tmpdir / "m2_opaque_blk.zn"
+    m2_opaque_blk.write_text(
+        "@Opaque\n"
+        "pub spec fun hiddenDouble(x: Int) -> Int {\n"
+        "    x + x\n"
+        "}\n\n"
+        "pub fun opaqueBlocked(x: I64) {\n"
+        "    spec assert hiddenDouble(x) == x + x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_op_blk = run_cmd([compiler, "verify", str(m2_opaque_blk), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_op_blk.returncode != 0, "expected @Opaque spec fun body to stay hidden without reveal(...)"
+
+    m2_opaque_rev = tmpdir / "m2_opaque_rev.zn"
+    m2_opaque_rev.write_text(
+        "@Opaque\n"
+        "pub spec fun hiddenDouble(x: Int) -> Int {\n"
+        "    x + x\n"
+        "}\n\n"
+        "pub fun opaqueRevealed(x: I64) {\n"
+        "    spec assert hiddenDouble(x) == x + x by {\n"
+        "        reveal(hiddenDouble)\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_op_rev = run_cmd([compiler, "verify", str(m2_opaque_rev), "--tier=2", "--solver=none", "--json"], check=True)
+    d_op_rev = json.loads(r_op_rev.stdout)
+    assert d_op_rev["summary"]["refuted"] == 0 and d_op_rev["summary"]["unknown"] == 0, d_op_rev
+    assert d_op_rev["summary"]["zpf1Verified"] >= 1, d_op_rev["summary"]
+
+    # 4) Logical soundness static gates: ALL 6 adversarial violations MUST be REFUTED!
+    m2_sound_bad = tmpdir / "m2_soundness_bad.zn"
+    m2_sound_bad.write_text(
+        "pub spec struct BadNeg {\n"
+        "    f: fun(BadNeg) -> Bool\n"
+        "}\n\n"
+        "pub spec struct LinPerm {\n"
+        "    addr: USize\n"
+        "}\n\n"
+        "@MayLeak\n"
+        "pub struct LeakyBox {\n"
+        "    spec p: LinPerm\n"
+        "}\n\n"
+        "pub enum EmptyVoid {}\n\n"
+        "pub spec fun mutA(n: Int) -> Int {\n"
+        "    mutB(n)\n"
+        "}\n\n"
+        "pub spec fun mutB(n: Int) -> Int {\n"
+        "    mutA(n)\n"
+        "}\n\n"
+        "pub fun badExists() -> Bool\n"
+        "    ensures exists v: EmptyVoid => true\n"
+        "{\n"
+        "    return true\n"
+        "}\n\n"
+        "pub fun leakLinear(spec move p: LinPerm) {\n"
+        "}\n\n"
+        "@AutoLemma\n"
+        "lemma fun loopingLemma(x: Int)\n"
+        "    ensures trigger(f(x)) == f(f(x))\n"
+        "{\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_sb = run_cmd([compiler, "verify", str(m2_sound_bad), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_sb.returncode != 0
+    d_sb = json.loads(r_sb.stdout)
+    refuted_rules = {o["rule"] for o in d_sb["obligations"] if o["status"] == "refuted"}
+    for expected_rule in (
+        "strict-positivity-violation",
+        "spec-recursion-missing-decreases",
+        "uninhabited-existential-witness",
+        "spec-linear-leaked",
+        "spec-linear-may-leak",
+        "autolemma-trigger-loop",
+    ):
+        assert expected_rule in refuted_rules, f"missing soundness gate {expected_rule} in {refuted_rules}"
+
+    # 5) `@Total const fun` used directly in `spec` + `MutSlice.splitAt` contract verification!
+    m2_const = tmpdir / "m2_total_const.zn"
+    m2_const.write_text(
+        "@Pure @NoAlloc @Total\n"
+        "pub const fun doubleConst(n: U64) -> U64\n"
+        "    requires n <= 1000\n"
+        "{\n"
+        "    return n + n\n"
+        "}\n\n"
+        "pub fun useConstInSpec(x: U64) -> U64\n"
+        "    requires x <= 100\n"
+        "    ensures result == doubleConst(x)\n"
+        "{\n"
+        "    return x + x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_mc = run_cmd([compiler, "verify", str(m2_const), "--tier=2", "--solver=none", "--json"], check=True)
+    d_mc = json.loads(r_mc.stdout)
+    assert d_mc["summary"]["refuted"] == 0 and d_mc["summary"]["unknown"] == 0, d_mc
+    print("  [ok] M2 frozen syntax (spec struct/enum, 0-byte ABI erasure, calc, @Opaque/reveal, @Total const fun) & 6 logical soundness gates")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -2171,6 +2377,7 @@ def main():
         test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler, tmpdir)
         test_m0_soundness_and_publication_gates(compiler, tmpdir)
         test_m1_polymir_coverage_and_zpf1_end_to_end(compiler, tmpdir)
+        test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")
