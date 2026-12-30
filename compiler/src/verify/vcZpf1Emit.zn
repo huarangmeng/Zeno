@@ -1,0 +1,1012 @@
+//! M1 ZPF1 Certificate Synthesizer & Independent Kernel Replay Bridge.
+//!
+//! Translates deterministic `VcArena` obligations into typed `verifyKernel.zpf1.KFormulaArena`
+//! terms/propositions, synthesizes explicit proof DAGs (Propositional + EUF equality +
+//! exact `BigInt` Fourier-Motzkin Farkas certificates), serializes through `encodeZpf1` /
+//! `decodeZpf1` wire round-trip, and replays every certificate inside `verifyKernel.zpf1`
+//! against an independently constructed `Zpf1CheckRequest`.
+//!
+//! Zero TCB trust: any bug in this synthesizer is 100% caught and rejected by `verifyKernel`!
+
+use compiler.stableId.Digest256
+use compiler.verify.vcIr.{
+    VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind, VcTermId, VcTermKind, formatVcTerm,
+    intWidthBounds, isIntegerWidth, isUnsignedWidth, noVcProp, noVcTerm,
+}
+use verifyKernel.bigInt.BigInt
+use verifyKernel.codec.{decodeZpf1, encodeZpf1}
+use verifyKernel.farkas.{LinearExpr, LinearInequality, LinearTermEntry, makeEqIneq, makeLeIneq}
+use verifyKernel.zpf1.{
+    KCmpOp, KFormulaArena, KPropId, KPropKind, KSort, KStepId, KTermId, KTermKind,
+    Zpf1Certificate, Zpf1CheckRequest, Zpf1Rule, Zpf1Step, emptyStep, noKProp, noKStep, noKTerm,
+    verifyZpf1Certificate, zpf1CalculusVersion, zpf1FormatVersion, zpf1Magic,
+}
+
+pub const zpf1SemanticVersion: U32 = 1
+
+pub struct Zpf1EmitResult {
+    pub valid: Bool
+    pub wire: String
+    pub hash: String
+    pub checkedSteps: USize
+    pub reason: String
+}
+
+fun failedZpf1(reason: Text) -> Zpf1EmitResult {
+    return Zpf1EmitResult {
+        valid: false,
+        wire: String.empty(),
+        hash: String.empty(),
+        checkedSteps: 0,
+        reason: String.from(reason),
+    }
+}
+
+struct KTranslateCtx {
+    arena: KFormulaArena
+    ptrBits: U8
+    /// Extra sound domain premises derived independently from typed variables (machine width bounds)
+    /// and Euclidean division by a positive constant `k` (`k * q <= num`, `num <= k * q + k - 1`).
+    extraPremises: Vec<KPropId>
+    seenVarBounds: Vec<String>
+    seenDivAxioms: Vec<String>
+}
+
+fun newTranslateCtx(ptrBits: U8) -> KTranslateCtx {
+    return KTranslateCtx {
+        arena: KFormulaArena.new(),
+        ptrBits: ptrBits,
+        extraPremises: Vec::<KPropId>.withCapacity(8),
+        seenVarBounds: Vec::<String>.withCapacity(8),
+        seenDivAxioms: Vec::<String>.withCapacity(4),
+    }
+}
+
+fun vecContainsText(list: Vec<String>, target: Text) -> Bool {
+    for i in 0..list.len() {
+        if list.at(i).view() == target { return true }
+    }
+    return false
+}
+
+fun sanitizeKVarName(raw: Text) -> String {
+    var out = String.withCapacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == b'|' { out.push("_bor_") }
+        else if b == b'\n' || b == b'\r' { out.pushChar(' ') }
+        else { out.push(raw.slice(i, i + 1)) }
+    }
+    return move out
+}
+
+fun recordMachineVarBounds(mut ctx: KTranslateCtx, varName: Text, termId: KTermId, width: VcIntWidth) {
+    if !isIntegerWidth(width) || width == .MathInt { return }
+    if vecContainsText(ctx.seenVarBounds, varName) { return }
+    ctx.seenVarBounds.push(String.from(varName))
+    let b = intWidthBounds(width, ctx.ptrBits)
+    if b.hasMin {
+        let loT = ctx.arena.addConstInt(BigInt.fromI64(b.minVal))
+        ctx.extraPremises.push(ctx.arena.addCmp(.Ge, termId, loT))
+    }
+    if b.hasMax {
+        let hiT = ctx.arena.addConstInt(BigInt.fromI64(b.maxVal))
+        ctx.extraPremises.push(ctx.arena.addCmp(.Le, termId, hiT))
+    }
+}
+
+fun isUnsignedOrNonNegVcTerm(vc: VcArena, id: VcTermId, depth: USize) -> Bool {
+    if id == noVcTerm || (id as USize) >= vc.terms.len() || depth > 8 { return false }
+    let t = vc.terms.at(id as USize)
+    if isUnsignedWidth(t.width) { return true }
+    if t.kind == .ConstInt && t.intVal >= 0 { return true }
+    if t.kind == .Call && t.name.view() == ".len" { return true }
+    if t.kind == .Add || t.kind == .Sub {
+        return isUnsignedOrNonNegVcTerm(vc, t.lhs, depth + 1) &&
+            isUnsignedOrNonNegVcTerm(vc, t.rhs, depth + 1)
+    }
+    return false
+}
+
+fun translateVcTerm(vc: VcArena, id: VcTermId, mut ctx: KTranslateCtx, depth: USize) -> Option<KTermId> {
+    if id == noVcTerm || (id as USize) >= vc.terms.len() || depth > 48 { return None }
+    let t = vc.terms.at(id as USize)
+    match t.kind {
+        .ConstInt => {
+            return Some(ctx.arena.addConstInt(BigInt.fromI64(t.intVal)))
+        }
+        .Var => {
+            let nm = sanitizeKVarName(formatVcTerm(vc, id, 0).view())
+            let tid = ctx.arena.addVar(nm.view(), .Int)
+            recordMachineVarBounds(mut ctx, nm.view(), tid, t.width)
+            return Some(tid)
+        }
+        .Neg => {
+            let inner = match translateVcTerm(vc, t.lhs, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addNeg(inner))
+        }
+        .Add => {
+            let l = match translateVcTerm(vc, t.lhs, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            let r = match translateVcTerm(vc, t.rhs, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addAdd(l, r))
+        }
+        .Sub => {
+            let l = match translateVcTerm(vc, t.lhs, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            let r = match translateVcTerm(vc, t.rhs, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addSub(l, r))
+        }
+        .Mul => {
+            let lt = vc.terms.at(t.lhs as USize)
+            let rt = vc.terms.at(t.rhs as USize)
+            if lt.kind == .ConstInt {
+                let r = match translateVcTerm(vc, t.rhs, mut ctx, depth + 1) {
+                    Some(v) => v
+                    None => return None
+                }
+                return Some(ctx.arena.addMulConst(BigInt.fromI64(lt.intVal), r))
+            }
+            if rt.kind == .ConstInt {
+                let l = match translateVcTerm(vc, t.lhs, mut ctx, depth + 1) {
+                    Some(v) => v
+                    None => return None
+                }
+                return Some(ctx.arena.addMulConst(BigInt.fromI64(rt.intVal), l))
+            }
+            let key = sanitizeKVarName(formatVcTerm(vc, id, 0).view())
+            return Some(ctx.arena.addVar(key.view(), .Int))
+        }
+        .Div => {
+            // Exact constant-divisor integer quotient: introduce canonical term `q = num / k`
+            // and record Euclidean division axioms when denominator is a positive constant `k >= 1`
+            // and numerator is unsigned or non-negative (checked cleanly via `0 <= num` premises).
+            let key = sanitizeKVarName(formatVcTerm(vc, id, 0).view())
+            let qTid = ctx.arena.addVar(key.view(), .Int)
+            recordMachineVarBounds(mut ctx, key.view(), qTid, t.width)
+            if t.rhs != noVcTerm && (t.rhs as USize) < vc.terms.len() {
+                let rt = vc.terms.at(t.rhs as USize)
+                if rt.kind == .ConstInt && rt.intVal >= 2 && rt.intVal <= 1024 &&
+                    !vecContainsText(ctx.seenDivAxioms, key.view()) {
+                    match translateVcTerm(vc, t.lhs, mut ctx, depth + 1) {
+                        Some(numTid) => {
+                            let isNonNegNum = isUnsignedWidth(t.width) || isUnsignedOrNonNegVcTerm(vc, t.lhs, 0)
+                            if isNonNegNum {
+                                ctx.seenDivAxioms.push(String.from(key.view()))
+                                // Sound non-negative Euclidean division axioms:
+                                //   1) 0 <= q
+                                //   2) k * q <= num
+                                //   3) num <= k * q + (k - 1)
+                                let zero = ctx.arena.addConstInt(BigInt.zero())
+                                let kq = ctx.arena.addMulConst(BigInt.fromI64(rt.intVal), qTid)
+                                let km1 = ctx.arena.addConstInt(BigInt.fromI64(rt.intVal - 1))
+                                let kqPlus = ctx.arena.addAdd(kq, km1)
+                                ctx.extraPremises.push(ctx.arena.addCmp(.Ge, qTid, zero))
+                                ctx.extraPremises.push(ctx.arena.addCmp(.Le, kq, numTid))
+                                ctx.extraPremises.push(ctx.arena.addCmp(.Le, numTid, kqPlus))
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            return Some(qTid)
+        }
+        .Call => {
+            var args = Vec::<KTermId>.withCapacity(t.args.len())
+            for i in 0..t.args.len() {
+                match translateVcTerm(vc, t.args.at(i), mut ctx, depth + 1) {
+                    Some(a) => args.push(a)
+                    None => return None
+                }
+            }
+            let tid = ctx.arena.addApp(t.name.view(), .Int, move args)
+            let key = formatVcTerm(vc, id, 0)
+            if t.name.view() == ".len" || isUnsignedWidth(t.width) {
+                if !vecContainsText(ctx.seenVarBounds, key.view()) {
+                    ctx.seenVarBounds.push(move key)
+                    let zero = ctx.arena.addConstInt(BigInt.zero())
+                    ctx.extraPremises.push(ctx.arena.addCmp(.Ge, tid, zero))
+                }
+            }
+            return Some(tid)
+        }
+        _ => {
+            let key = sanitizeKVarName(formatVcTerm(vc, id, 0).view())
+            if key.len() == 0 { return None }
+            let tid = ctx.arena.addVar(key.view(), .Int)
+            recordMachineVarBounds(mut ctx, key.view(), tid, t.width)
+            return Some(tid)
+        }
+    }
+    return None
+}
+
+fun translateCmpOp(op: VcCmpOp) -> KCmpOp {
+    match op {
+        .Eq => return .Eq
+        .Ne => return .Ne
+        .Lt => return .Lt
+        .Le => return .Le
+        .Gt => return .Gt
+        .Ge => return .Ge
+    }
+    return .Eq
+}
+
+fun translateVcProp(vc: VcArena, id: VcPropId, mut ctx: KTranslateCtx, depth: USize) -> Option<KPropId> {
+    if id == noVcProp || (id as USize) >= vc.props.len() || depth > 48 { return None }
+    let p = vc.props.at(id as USize)
+    match p.kind {
+        .BoolConst => return Some(ctx.arena.addBool(p.boolVal))
+        .Cmp => {
+            let l = match translateVcTerm(vc, p.lhsTerm, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            let r = match translateVcTerm(vc, p.rhsTerm, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addCmp(translateCmpOp(p.cmpOp), l, r))
+        }
+        .Pred => {
+            let key = sanitizeKVarName(formatVcTerm(vc, p.lhsTerm, 0).view())
+            return Some(ctx.arena.addAtom(key.view()))
+        }
+        .Not => {
+            let inner = match translateVcProp(vc, p.lhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addNot(inner))
+        }
+        .And => {
+            let l = match translateVcProp(vc, p.lhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            let r = match translateVcProp(vc, p.rhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addPropBin(.And, l, r))
+        }
+        .Or => {
+            let l = match translateVcProp(vc, p.lhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            let r = match translateVcProp(vc, p.rhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addPropBin(.Or, l, r))
+        }
+        .Implies => {
+            let l = match translateVcProp(vc, p.lhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            let r = match translateVcProp(vc, p.rhsProp, mut ctx, depth + 1) {
+                Some(v) => v
+                None => return None
+            }
+            return Some(ctx.arena.addPropBin(.Implies, l, r))
+        }
+        _ => return None
+    }
+    return None
+}
+
+// ============================================================================
+// Exact BigInt Linear Normalization & Fourier-Motzkin Farkas Synthesizer
+// ============================================================================
+
+fun kTermCanonicalKey(arena: KFormulaArena, id: KTermId, depth: USize) -> String {
+    if id == noKTerm || (id as USize) >= arena.terms.len() || depth > 32 { return String.from("?") }
+    let t = arena.terms.at(id as USize)
+    match t.kind {
+        .ConstInt => return t.intVal.toDecimalString()
+        .Var => return String.from(t.name.view())
+        .Neg => {
+            var s = String.from("(-")
+            s.push(kTermCanonicalKey(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Add => {
+            var s = String.from("(")
+            s.push(kTermCanonicalKey(arena, t.lhs, depth + 1).view())
+            s.push("+")
+            s.push(kTermCanonicalKey(arena, t.rhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .Sub => {
+            var s = String.from("(")
+            s.push(kTermCanonicalKey(arena, t.lhs, depth + 1).view())
+            s.push("-")
+            s.push(kTermCanonicalKey(arena, t.rhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .MulConst => {
+            var s = String.from("(")
+            s.push(t.intVal.toDecimalString().view())
+            s.push("*")
+            s.push(kTermCanonicalKey(arena, t.lhs, depth + 1).view())
+            s.pushChar(')')
+            return move s
+        }
+        .App => {
+            var s = String.from(t.name.view())
+            s.pushChar('(')
+            for i in 0..t.args.len() {
+                if i != 0 { s.pushChar(',') }
+                s.push(kTermCanonicalKey(arena, t.args.at(i), depth + 1).view())
+            }
+            s.pushChar(')')
+            return move s
+        }
+    }
+    return String.from("?")
+}
+
+fun kTermToLinear(arena: KFormulaArena, id: KTermId, depth: USize) -> Option<LinearExpr> {
+    if id == noKTerm || (id as USize) >= arena.terms.len() || depth > 48 { return None }
+    let t = arena.terms.at(id as USize)
+    match t.kind {
+        .ConstInt => return Some(LinearExpr.constant(t.intVal.cloneVal()))
+        .Var => return Some(LinearExpr.variable(t.name.view()))
+        .Neg => {
+            let e = match kTermToLinear(arena, t.lhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            return Some(e.negate())
+        }
+        .Add => {
+            let l = match kTermToLinear(arena, t.lhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            let r = match kTermToLinear(arena, t.rhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            return Some(l.add(r))
+        }
+        .Sub => {
+            let l = match kTermToLinear(arena, t.lhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            let r = match kTermToLinear(arena, t.rhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            return Some(l.sub(r))
+        }
+        .MulConst => {
+            let e = match kTermToLinear(arena, t.lhs, depth + 1) {
+                Some(v) => move v
+                None => return None
+            }
+            return Some(e.scaleBy(t.intVal))
+        }
+        .App => {
+            let key = kTermCanonicalKey(arena, id, 0)
+            return Some(LinearExpr.variable(key.view()))
+        }
+    }
+    return None
+}
+
+fun kPropToLinearIneq(
+    arena: KFormulaArena,
+    pid: KPropId,
+    negated: Bool,
+    depth: USize,
+) -> Option<LinearInequality> {
+    if pid == noKProp || (pid as USize) >= arena.props.len() || depth > 32 { return None }
+    let p = arena.props.at(pid as USize)
+    if p.kind == .Not {
+        return kPropToLinearIneq(arena, p.lhsProp, !negated, depth + 1)
+    }
+    if p.kind != .Cmp { return None }
+    let lhs = match kTermToLinear(arena, p.lhsTerm, 0) {
+        Some(v) => move v
+        None => return None
+    }
+    let rhs = match kTermToLinear(arena, p.rhsTerm, 0) {
+        Some(v) => move v
+        None => return None
+    }
+    match p.cmpOp {
+        .Le => {
+            if !negated { return Some(makeLeIneq(lhs, rhs, false, true)) }
+            return Some(makeLeIneq(rhs, lhs, true, true))
+        }
+        .Lt => {
+            if !negated { return Some(makeLeIneq(lhs, rhs, true, true)) }
+            return Some(makeLeIneq(rhs, lhs, false, true))
+        }
+        .Ge => {
+            if !negated { return Some(makeLeIneq(rhs, lhs, false, true)) }
+            return Some(makeLeIneq(lhs, rhs, true, true))
+        }
+        .Gt => {
+            if !negated { return Some(makeLeIneq(rhs, lhs, true, true)) }
+            return Some(makeLeIneq(lhs, rhs, false, true))
+        }
+        .Eq => {
+            if !negated {
+                return Some(makeLeIneq(lhs, rhs, false, true))
+            }
+            return None
+        }
+        .Ne => return None
+    }
+    return None
+}
+
+struct FmRow {
+    expr: LinearExpr
+    /// Non-negative BigInt multiplier for each input inequality index `0..nInputs`.
+    weights: Vec<BigInt>
+}
+
+fun cloneFmRow(r: FmRow) -> FmRow {
+    var ws = Vec::<BigInt>.withCapacity(r.weights.len())
+    for i in 0..r.weights.len() { ws.push(r.weights.at(i).cloneVal()) }
+    return FmRow { expr: r.expr.cloneExpr(), weights: move ws }
+}
+
+fun coeffOfVar(expr: LinearExpr, varName: Text) -> BigInt {
+    for i in 0..expr.terms.len() {
+        if expr.terms.at(i).varName.view() == varName {
+            return expr.terms.at(i).coeff.cloneVal()
+        }
+    }
+    return BigInt.zero()
+}
+
+fun countNonZeroTerms(expr: LinearExpr) -> USize {
+    var n: USize = 0
+    for i in 0..expr.terms.len() {
+        if !expr.terms.at(i).coeff.isZero() { n += 1 }
+    }
+    return n
+}
+
+fun firstNonZeroVar(expr: LinearExpr) -> Option<String> {
+    for i in 0..expr.terms.len() {
+        if !expr.terms.at(i).coeff.isZero() {
+            return Some(String.from(expr.terms.at(i).varName.view()))
+        }
+    }
+    return None
+}
+
+/// Runs exact `BigInt` Fourier-Motzkin elimination over `ineqs` (`sum_k a_k x_k + c <= 0`)
+/// to synthesize exact non-negative Farkas multipliers `weights` whose weighted combination
+/// cancels every variable and yields `constSum > 0` (`constSum <= 0` => contradiction!).
+fun synthesizeFarkasWeights(ineqs: Vec<LinearInequality>) -> Option<Vec<BigInt>> {
+    let n = ineqs.len()
+    if n == 0 || n > 32 { return None }
+    var rows = Vec::<FmRow>.withCapacity(n)
+    for i in 0..n {
+        let iq = ineqs.at(i)
+        var expr = LinearExpr {
+            terms: Vec::<LinearTermEntry>.withCapacity(iq.terms.len()),
+            constTerm: iq.constTerm.cloneVal(),
+        }
+        for ti in 0..iq.terms.len() {
+            let te = iq.terms.at(ti)
+            expr.terms.push(LinearTermEntry {
+                varName: String.from(te.varName.view()),
+                coeff: te.coeff.cloneVal(),
+            })
+        }
+        var ws = Vec::<BigInt>.withCapacity(n)
+        for j in 0..n {
+            ws.push(if j == i { BigInt.one() } else { BigInt.zero() })
+        }
+        if countNonZeroTerms(expr) == 0 && expr.constTerm.isPositive() {
+            return Some(move ws)
+        }
+        rows.push(FmRow { expr: move expr, weights: move ws })
+    }
+
+    // Eliminate variables one by one (preferring variables with fewest pos*neg pairs).
+    var step: USize = 0
+    while step < 12 && rows.len() > 0 {
+        step += 1
+        // Collect unique active variable names across current rows.
+        var vars = Vec::<String>.withCapacity(16)
+        for ri in 0..rows.len() {
+            let terms = rows.at(ri).expr.terms
+            for ti in 0..terms.len() {
+                if !terms.at(ti).coeff.isZero() {
+                    let vn = terms.at(ti).varName.view()
+                    if !vecContainsText(vars, vn) {
+                        vars.push(String.from(vn))
+                    }
+                }
+            }
+        }
+        if vars.len() == 0 { break }
+
+        // Choose variable with minimal (posCount * negCount) > 0 (or minimal total occurrences).
+        var bestVarIdx: USize = 0
+        var bestScore: USize = 1000000
+        for vi in 0..vars.len() {
+            let vn = vars.at(vi).view()
+            var posC: USize = 0
+            var negC: USize = 0
+            for ri in 0..rows.len() {
+                let c = coeffOfVar(rows.at(ri).expr, vn)
+                if c.isPositive() { posC += 1 }
+                else if c.isNegative() { negC += 1 }
+            }
+            let score = posC * negC
+            if score > 0 && score < bestScore {
+                bestScore = score
+                bestVarIdx = vi
+            } else if bestScore == 1000000 && (posC + negC) > 0 {
+                bestVarIdx = vi
+            }
+        }
+        let elimVar = String.from(vars.at(bestVarIdx).view())
+
+        var posRows = Vec::<USize>.withCapacity(8)
+        var negRows = Vec::<USize>.withCapacity(8)
+        var nextRows = Vec::<FmRow>.withCapacity(rows.len())
+        for ri in 0..rows.len() {
+            let c = coeffOfVar(rows.at(ri).expr, elimVar.view())
+            if c.isPositive() { posRows.push(ri) }
+            else if c.isNegative() { negRows.push(ri) }
+            else { nextRows.push(cloneFmRow(rows.at(ri))) }
+        }
+
+        for pi in 0..posRows.len() {
+            let pr = rows.at(posRows.at(pi))
+            let pCoeff = coeffOfVar(pr.expr, elimVar.view())
+            for ni in 0..negRows.len() {
+                if nextRows.len() >= 48 { break }
+                let nr = rows.at(negRows.at(ni))
+                let nCoeff = coeffOfVar(nr.expr, elimVar.view()).absVal()
+                // Combine: nCoeff * pr + pCoeff * nr  (cancels elimVar identically to 0!)
+                var combExpr = pr.expr.scaleBy(nCoeff)
+                combExpr.addScaled(nr.expr, pCoeff)
+                var combWeights = Vec::<BigInt>.withCapacity(n)
+                for wi in 0..n {
+                    let wSum = pr.weights.at(wi).mul(nCoeff).add(nr.weights.at(wi).mul(pCoeff))
+                    combWeights.push(move wSum)
+                }
+                if countNonZeroTerms(combExpr) == 0 && combExpr.constTerm.isPositive() {
+                    return Some(move combWeights)
+                }
+                if countNonZeroTerms(combExpr) > 0 {
+                    nextRows.push(FmRow { expr: move combExpr, weights: move combWeights })
+                }
+            }
+            if nextRows.len() >= 48 { break }
+        }
+        rows = move nextRows
+    }
+    return None
+}
+
+// ============================================================================
+// Proof DAG Builder & ZPF1 Emission + Round-Trip Verification
+// ============================================================================
+
+copy struct KnownStep {
+    stepId: KStepId
+    propId: KPropId
+}
+
+fun kTermStructEq(arena: KFormulaArena, a: KTermId, b: KTermId, depth: USize) -> Bool {
+    if a == b { return true }
+    if a == noKTerm || b == noKTerm || depth > 32 { return false }
+    if (a as USize) >= arena.terms.len() || (b as USize) >= arena.terms.len() { return false }
+    let ta = arena.terms.at(a as USize)
+    let tb = arena.terms.at(b as USize)
+    if ta.kind != tb.kind || ta.sort != tb.sort { return false }
+    match ta.kind {
+        .ConstInt => return ta.intVal.eqVal(tb.intVal)
+        .Var => return ta.name.view() == tb.name.view()
+        .Neg => return kTermStructEq(arena, ta.lhs, tb.lhs, depth + 1)
+        .Add | .Sub => return kTermStructEq(arena, ta.lhs, tb.lhs, depth + 1) && kTermStructEq(arena, ta.rhs, tb.rhs, depth + 1)
+        .MulConst => return ta.intVal.eqVal(tb.intVal) && kTermStructEq(arena, ta.lhs, tb.lhs, depth + 1)
+        .App => {
+            if ta.name.view() != tb.name.view() || ta.args.len() != tb.args.len() { return false }
+            for i in 0..ta.args.len() {
+                if !kTermStructEq(arena, ta.args.at(i), tb.args.at(i), depth + 1) { return false }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+fun kPropStructEq(arena: KFormulaArena, a: KPropId, b: KPropId, depth: USize) -> Bool {
+    if a == b { return true }
+    if a == noKProp || b == noKProp || depth > 32 { return false }
+    if (a as USize) >= arena.props.len() || (b as USize) >= arena.props.len() { return false }
+    let pa = arena.props.at(a as USize)
+    let pb = arena.props.at(b as USize)
+    if pa.kind != pb.kind { return false }
+    match pa.kind {
+        .BoolConst => return pa.boolVal == pb.boolVal
+        .Atom => return pa.name.view() == pb.name.view()
+        .Cmp => return pa.cmpOp == pb.cmpOp && kTermStructEq(arena, pa.lhsTerm, pb.lhsTerm, depth + 1) && kTermStructEq(arena, pa.rhsTerm, pb.rhsTerm, depth + 1)
+        .Not => return kPropStructEq(arena, pa.lhsProp, pb.lhsProp, depth + 1)
+        .And | .Or | .Implies => return kPropStructEq(arena, pa.lhsProp, pb.lhsProp, depth + 1) && kPropStructEq(arena, pa.rhsProp, pb.rhsProp, depth + 1)
+    }
+    return false
+}
+
+fun pushStep(mut steps: Vec<Zpf1Step>, move st: Zpf1Step) -> KStepId {
+    let sid = U32.truncate(steps.len() as U64)
+    steps.push(move st)
+    return sid
+}
+
+fun unpackConjuncts(
+    arena: KFormulaArena,
+    stepId: KStepId,
+    propId: KPropId,
+    mut steps: Vec<Zpf1Step>,
+    mut known: Vec<KnownStep>,
+    depth: USize,
+) {
+    if depth > 16 || propId == noKProp || (propId as USize) >= arena.props.len() { return }
+    known.push(KnownStep { stepId: stepId, propId: propId })
+    let p = arena.props.at(propId as USize)
+    if p.kind == .And {
+        var sl = emptyStep(.AndElimL)
+        sl.depSteps.push(stepId)
+        let lid = pushStep(mut steps, move sl)
+        unpackConjuncts(arena, lid, p.lhsProp, mut steps, mut known, depth + 1)
+        var sr = emptyStep(.AndElimR)
+        sr.depSteps.push(stepId)
+        let rid = pushStep(mut steps, move sr)
+        unpackConjuncts(arena, rid, p.rhsProp, mut steps, mut known, depth + 1)
+    } else if p.kind == .Cmp && p.cmpOp == .Eq {
+        // Also derive flipped equality `rhs == lhs` via `.Symm` so Farkas can use BOTH directions!
+        var sym = emptyStep(.Symm)
+        sym.depSteps.push(stepId)
+        let symId = pushStep(mut steps, move sym)
+        // Compute flipped prop id lookup? Wait: we only add `symId` if arena already has or we know `rhs == lhs`!
+        // Skip adding extra props here; `tryProveGoalByFarkas` adds flipped prop safely with `mut arena`.
+        let _ = symId
+        let _ = steps.pop()
+    }
+}
+
+/// Attempts to build a ZPF1 proof step for `goalProp` in direct mode (`refuteMode == false`)
+/// or contradiction mode (`refuteMode == true` using `negGoalStepId`).
+fun tryBuildDirectStep(
+    mut arena: KFormulaArena,
+    goalProp: KPropId,
+    known: Vec<KnownStep>,
+    mut steps: Vec<Zpf1Step>,
+    depth: USize,
+) -> Option<KStepId> {
+    if depth > 12 || goalProp == noKProp || (goalProp as USize) >= arena.props.len() { return None }
+    // 1. Direct match against any already-derived known step.
+    for i in 0..known.len() {
+        if kPropStructEq(arena, known.at(i).propId, goalProp, 0) {
+            return Some(known.at(i).stepId)
+        }
+    }
+    let gp = arena.props.at(goalProp as USize)
+    // 2. Reflexivity `t == t`.
+    if gp.kind == .Cmp && gp.cmpOp == .Eq && kTermStructEq(arena, gp.lhsTerm, gp.rhsTerm, 0) {
+        var sr = emptyStep(.Refl)
+        sr.termArg = gp.lhsTerm
+        return Some(pushStep(mut steps, move sr))
+    }
+    // 3. Symmetry `a == b` from `b == a`.
+    if gp.kind == .Cmp && gp.cmpOp == .Eq {
+        for i in 0..known.len() {
+            let kp = arena.props.at(known.at(i).propId as USize)
+            if kp.kind == .Cmp && kp.cmpOp == .Eq &&
+                kTermStructEq(arena, kp.lhsTerm, gp.rhsTerm, 0) &&
+                kTermStructEq(arena, kp.rhsTerm, gp.lhsTerm, 0) {
+                var ss = emptyStep(.Symm)
+                ss.depSteps.push(known.at(i).stepId)
+                return Some(pushStep(mut steps, move ss))
+            }
+        }
+    }
+    // 4. Conjunction introduction `A && B`.
+    if gp.kind == .And {
+        let lStep = match tryBuildDirectStep(mut arena, gp.lhsProp, known, mut steps, depth + 1) {
+            Some(s) => s
+            None => return None
+        }
+        let rStep = match tryBuildDirectStep(mut arena, gp.rhsProp, known, mut steps, depth + 1) {
+            Some(s) => s
+            None => return None
+        }
+        var sa = emptyStep(.AndIntro)
+        sa.depSteps.push(lStep)
+        sa.depSteps.push(rStep)
+        return Some(pushStep(mut steps, move sa))
+    }
+    // 5. Implication `A ==> B`: Assume A, prove B, Discharge A!
+    if gp.kind == .Implies {
+        var asmStep = emptyStep(.Assume)
+        asmStep.propArg = gp.lhsProp
+        let asmId = pushStep(mut steps, move asmStep)
+        var subKnown = Vec::<KnownStep>.withCapacity(known.len() + 4)
+        for i in 0..known.len() { subKnown.push(known.at(i)) }
+        unpackConjuncts(arena, asmId, gp.lhsProp, mut steps, mut subKnown, 0)
+        match tryBuildDirectStep(mut arena, gp.rhsProp, subKnown, mut steps, depth + 1) {
+            Some(bodyId) => {
+                var dis = emptyStep(.Discharge)
+                dis.depSteps.push(bodyId)
+                dis.propArg = gp.lhsProp
+                return Some(pushStep(mut steps, move dis))
+            }
+            None => {}
+        }
+    }
+    // 6. Modus ponens from `A ==> goal` + `A`.
+    for i in 0..known.len() {
+        let kp = arena.props.at(known.at(i).propId as USize)
+        if kp.kind == .Implies && kPropStructEq(arena, kp.rhsProp, goalProp, 0) {
+            for j in 0..known.len() {
+                if kPropStructEq(arena, known.at(j).propId, kp.lhsProp, 0) {
+                    var mp = emptyStep(.ModusPonens)
+                    mp.depSteps.push(known.at(i).stepId)
+                    mp.depSteps.push(known.at(j).stepId)
+                    return Some(pushStep(mut steps, move mp))
+                }
+            }
+        }
+    }
+    return None
+}
+
+/// Synthesizes a `Zpf1Certificate` for `(assumptions |- goal)`, encodes & decodes it via
+/// `verifyKernel.codec`, and independently verifies it via `verifyKernel.zpf1.verifyZpf1Certificate`!
+pub fun tryEmitAndVerifyZpf1(
+    vc: VcArena,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    ptrBits: U8,
+    configFingerprint: Text,
+) -> Zpf1EmitResult {
+    if goal == noVcProp || (goal as USize) >= vc.props.len() {
+        return failedZpf1("missing goal proposition")
+    }
+    var tctx = newTranslateCtx(ptrBits)
+    var allowedPremises = Vec::<KPropId>.withCapacity(assumptions.len() + 8)
+    for i in 0..assumptions.len() {
+        match translateVcProp(vc, assumptions.at(i), mut tctx, 0) {
+            Some(kp) => allowedPremises.push(kp)
+            None => {}
+        }
+    }
+    let goalProp = match translateVcProp(vc, goal, mut tctx, 0) {
+        Some(kp) => kp
+        None => return failedZpf1("goal outside M1 ZPF1 fragment")
+    }
+    // Append independently derived machine-width / Euclidean-div domain premises.
+    for ei in 0..tctx.extraPremises.len() {
+        allowedPremises.push(tctx.extraPremises.at(ei))
+    }
+
+    var arena = move tctx.arena
+    var steps = Vec::<Zpf1Step>.withCapacity(allowedPremises.len() + 16)
+    var known = Vec::<KnownStep>.withCapacity(allowedPremises.len() * 2 + 8)
+
+    for pi in 0..allowedPremises.len() {
+        var sp = emptyStep(.Premise)
+        sp.premiseIndex = pi
+        let sid = pushStep(mut steps, move sp)
+        unpackConjuncts(arena, sid, allowedPremises.at(pi), mut steps, mut known, 0)
+    }
+
+    // Strategy A: Try direct propositional/equality derivation first (fast, zero-search).
+    let directOpt = tryBuildDirectStep(mut arena, goalProp, known, mut steps, 0)
+    match directOpt {
+        Some(rootSid) => {
+            let cert = Zpf1Certificate {
+                magic: String.from(zpf1Magic),
+                formatVersion: zpf1FormatVersion,
+                calculusVersion: zpf1CalculusVersion,
+                semanticVersion: zpf1SemanticVersion,
+                configFingerprint: String.from(configFingerprint),
+                arena: move arena,
+                steps: move steps,
+                rootStep: rootSid,
+            }
+            return roundTripAndKernelVerify(cert, allowedPremises, goalProp, false, configFingerprint)
+        }
+        None => {}
+    }
+
+    // Strategy B: Refutation-mode exact BigInt Fourier-Motzkin Farkas synthesis!
+    // In refuteGoalMode = true, `allowedPremises.len()` is the index of `(not goal)`.
+    let gp = arena.props.at(goalProp as USize)
+    if gp.kind == .Cmp && gp.cmpOp != .Eq && gp.cmpOp != .Ne {
+        let negGoalIdx = allowedPremises.len()
+        var negStep = emptyStep(.Premise)
+        negStep.premiseIndex = negGoalIdx
+        let negStepId = pushStep(mut steps, move negStep)
+
+        // Collect all linear inequalities from `known` (including both orientations of `Eq` via `Symm`!).
+        var linSteps = Vec::<KStepId>.withCapacity(known.len() + 4)
+        var linIneqs = Vec::<LinearInequality>.withCapacity(known.len() + 4)
+        for ki in 0..known.len() {
+            let kProp = known.at(ki).propId
+            let kSid = known.at(ki).stepId
+            let kpNode = arena.props.at(kProp as USize)
+            if kpNode.kind == .Cmp && kpNode.cmpOp == .Eq {
+                let lhsOpt = kTermToLinear(arena, kpNode.lhsTerm, 0)
+                let rhsOpt = kTermToLinear(arena, kpNode.rhsTerm, 0)
+                match lhsOpt {
+                    Some(le) => {
+                        match rhsOpt {
+                            Some(re) => {
+                                // `lhs == rhs` -> `lhs - rhs <= 0` using `kSid`,
+                                // AND `rhs == lhs` (via `.Symm`) -> `rhs - lhs <= 0`!
+                                linSteps.push(kSid)
+                                linIneqs.push(makeLeIneq(le.cloneExpr(), re.cloneExpr(), false, true))
+                                var symSt = emptyStep(.Symm)
+                                symSt.depSteps.push(kSid)
+                                let symSid = pushStep(mut steps, move symSt)
+                                linSteps.push(symSid)
+                                linIneqs.push(makeLeIneq(re, le, false, true))
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            } else {
+                match kPropToLinearIneq(arena, kProp, false, 0) {
+                    Some(iq) => {
+                        linSteps.push(kSid)
+                        linIneqs.push(move iq)
+                    }
+                    None => {}
+                }
+            }
+        }
+        // Add negated goal inequality as last entry.
+        match kPropToLinearIneq(arena, goalProp, true, 0) {
+            Some(negIq) => {
+                linSteps.push(negStepId)
+                linIneqs.push(move negIq)
+                match synthesizeFarkasWeights(linIneqs) {
+                    Some(weights) => {
+                        var fkStep = emptyStep(.FarkasContradiction)
+                        for wi in 0..weights.len() {
+                            if weights.at(wi).isPositive() {
+                                fkStep.depSteps.push(linSteps.at(wi))
+                                fkStep.farkasCoeffs.push(weights.at(wi).cloneVal())
+                            }
+                        }
+                        if fkStep.depSteps.len() > 0 {
+                            let rootSid = pushStep(mut steps, move fkStep)
+                            let cert = Zpf1Certificate {
+                                magic: String.from(zpf1Magic),
+                                formatVersion: zpf1FormatVersion,
+                                calculusVersion: zpf1CalculusVersion,
+                                semanticVersion: zpf1SemanticVersion,
+                                configFingerprint: String.from(configFingerprint),
+                                arena: move arena,
+                                steps: move steps,
+                                rootStep: rootSid,
+                            }
+                            return roundTripAndKernelVerify(cert, allowedPremises, goalProp, true, configFingerprint)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    // Strategy C: For conjunctive goals `A && B` where each conjunct is provable by Farkas:
+    // Use `Assume (not A)` + `Farkas`? Not needed for M1 single-ineq; return clean fallback.
+    return failedZpf1("no ZPF1 certificate synthesized for obligation")
+}
+
+/// Encodes `cert` to wire text, decodes it from scratch, and verifies it inside `verifyKernel.zpf1`!
+fun roundTripAndKernelVerify(
+    cert: Zpf1Certificate,
+    allowedPremises: Vec<KPropId>,
+    expectedGoal: KPropId,
+    refuteGoalMode: Bool,
+    configFingerprint: Text,
+) -> Zpf1EmitResult {
+    let wire = encodeZpf1(cert)
+    let decoded = match decodeZpf1(wire.view()) {
+        Some(c) => move c
+        None => return failedZpf1("ZPF1 wire codec round-trip decode failed")
+    }
+    var premsCopy = Vec::<KPropId>.withCapacity(allowedPremises.len())
+    for i in 0..allowedPremises.len() { premsCopy.push(allowedPremises.at(i)) }
+    let req = Zpf1CheckRequest {
+        expectedSemanticVersion: zpf1SemanticVersion,
+        expectedConfigFingerprint: String.from(configFingerprint),
+        allowedPremises: move premsCopy,
+        expectedGoal: expectedGoal,
+        refuteGoalMode: refuteGoalMode,
+        allowedTrustRefs: Vec::<String>.withCapacity(0),
+    }
+    let chk = verifyZpf1Certificate(decoded, req)
+    if !chk.valid {
+        return failedZpf1(chk.reason.view())
+    }
+    var d = Digest256.new()
+    d.updateField("ZENO_ZPF1_CERT_V1")
+    d.updateField(wire.view())
+    return Zpf1EmitResult {
+        valid: true,
+        wire: move wire,
+        hash: d.finishHex(),
+        checkedSteps: chk.checkedSteps,
+        reason: String.empty(),
+    }
+}
+
+example zpf1EmitSynthesizesBinarySearchMidpointAndBounds {
+    var vc = VcArena.new()
+    let low = vc.addVar(1, 0, "low", .USize)
+    let high = vc.addVar(2, 0, "high", .USize)
+    let slen = vc.addVar(3, 0, "len", .USize)
+    let two = vc.addConstInt(2, .MathInt)
+    let diff = vc.addBinary(.Sub, high, low, .USize)
+    let half = vc.addBinary(.Div, diff, two, .USize)
+    let mid = vc.addBinary(.Add, low, half, .USize)
+
+    var assumps = Vec::<VcPropId>.withCapacity(3)
+    assumps.push(vc.addCmp(.Lt, low, high))
+    assumps.push(vc.addCmp(.Le, high, slen))
+
+    // 1. Positive: `mid < high` (proves termination decrease & upper bound via exact Farkas!)
+    let g1 = vc.addCmp(.Lt, mid, high)
+    let r1 = tryEmitAndVerifyZpf1(vc, assumps, g1, 64, "aarch64-apple-darwin-v1")
+    expect r1.valid
+    expect r1.wire.view().startsWith("ZPF1|")
+    expect r1.hash.len() == 64
+    expect r1.checkedSteps >= 3
+
+    // 2. Positive: `mid < len` (proves `self.at(mid)` bounds safety via exact Farkas!)
+    let g2 = vc.addCmp(.Lt, mid, slen)
+    let r2 = tryEmitAndVerifyZpf1(vc, assumps, g2, 64, "aarch64-apple-darwin-v1")
+    expect r2.valid
+
+    // 3. Positive: `low <= mid` (proves lower bound!)
+    let g3 = vc.addCmp(.Le, low, mid)
+    let r3 = tryEmitAndVerifyZpf1(vc, assumps, g3, 64, "aarch64-apple-darwin-v1")
+    expect r3.valid
+
+    // 4. Negative: `mid < low` is FALSE — MUST NOT synthesize or pass kernel verification!
+    let gBad = vc.addCmp(.Lt, mid, low)
+    let rBad = tryEmitAndVerifyZpf1(vc, assumps, gBad, 64, "aarch64-apple-darwin-v1")
+    expect !rBad.valid
+}

@@ -77,11 +77,89 @@ fun collectCalleeBody(
     }
 }
 
-fun findFnIdx(names: Vec<String>, target: Text) -> Option<USize> {
-    for i in 0..names.len() {
-        if names.at(i).view() == target { return Some(i) }
+fun trustFnBucket(name: Text) -> USize {
+    var h: U64 = 2166136261u64
+    for i in 0..name.len() {
+        h = (h ^ (name.byteAt(i) as U64)) *% 16777619u64
+    }
+    return (h % 512u64) as USize
+}
+
+fun findFnIdxBucketed(names: Vec<String>, buckets: Vec<Vec<USize>>, target: Text) -> Option<USize> {
+    let b = buckets.at(trustFnBucket(target))
+    for i in 0..b.len() {
+        let idx = b.at(i)
+        if names.at(idx).view() == target { return Some(idx) }
     }
     return None
+}
+
+fun compactTrustTag(tag: Text, rootPkg: Text) -> String {
+    // Always preserve every `trust-assume:*` and non-builtin dependency tag verbatim!
+    if tag.startsWith("trust-assume:") { return String.from(tag) }
+    // Compact builtin stdlib (`core`/`alloc`/`std`/`runtime`) low-level extern/trust-block leaves
+    // to package-level summaries so large packages do not duplicate 60+ `core.raw.*` leaves per obligation.
+    if rootPkg != "core" && (tag.startsWith("trust-extern:core.") || tag.startsWith("trust-block:core.")) {
+        return String.from("trust-stdlib:core")
+    }
+    if rootPkg != "alloc" && (tag.startsWith("trust-extern:alloc.") || tag.startsWith("trust-block:alloc.")) {
+        return String.from("trust-stdlib:alloc")
+    }
+    if rootPkg != "std" && (tag.startsWith("trust-extern:std.") || tag.startsWith("trust-block:std.")) {
+        return String.from("trust-stdlib:std")
+    }
+    if rootPkg != "runtime" && (tag.startsWith("trust-extern:runtime.") || tag.startsWith("trust-block:runtime.")) {
+        return String.from("trust-stdlib:runtime")
+    }
+    return String.from(tag)
+}
+
+fun appendUniqueCompactTrust(mut dst: Vec<String>, src: Vec<String>, rootPkg: Text) -> Bool {
+    var changed = false
+    for i in 0..src.len() {
+        let compact = compactTrustTag(src.at(i).view(), rootPkg)
+        var found = false
+        for j in 0..dst.len() {
+            if dst.at(j).view() == compact.view() {
+                found = true
+                break
+            }
+        }
+        if !found {
+            dst.push(move compact)
+            changed = true
+        }
+    }
+    return changed
+}
+
+fun appendUniqueUnresolvedCapped(mut dst: Vec<String>, src: Vec<String>) -> Bool {
+    var changed = false
+    var localUnverCount: USize = 0
+    for j in 0..dst.len() {
+        if dst.at(j).view().startsWith("unverified-callee:") { localUnverCount += 1 }
+    }
+    for i in 0..src.len() {
+        let s = src.at(i).view()
+        var found = false
+        for j in 0..dst.len() {
+            if dst.at(j).view() == s {
+                found = true
+                break
+            }
+        }
+        if !found {
+            // Never cap cross-package `unresolved-dep:*` entries; bound same-package `unverified-callee:*`
+            // summary list to 4 representatives so 5,000-function packages stay compact and fast.
+            if s.startsWith("unverified-callee:") {
+                if localUnverCount >= 4 { continue }
+                localUnverCount += 1
+            }
+            dst.push(String.from(s))
+            changed = true
+        }
+    }
+    return changed
 }
 
 fun appendUniqueStringsChanged(mut dst: Vec<String>, src: Vec<String>) -> Bool {
@@ -126,16 +204,19 @@ pub fun propagateTransitiveTrustAndRealization(
     var fnUnresolved = Vec::<Vec<String>>.withCapacity(hirTable.fnSummaries.len() + 8)
     var fnRealized = Vec::<Bool>.withCapacity(hirTable.fnSummaries.len() + 8)
     var fnHasEnsures = Vec::<Bool>.withCapacity(hirTable.fnSummaries.len() + 8)
+    var fnBuckets = Vec::<Vec<USize>>.withCapacity(512)
+    for _ in 0..512 { fnBuckets.push(Vec::<USize>.withCapacity(0)) }
 
     // 1. Register every HIR function / merged `.zcs` summary into canonical deduplicated index.
     for fi in 0..hirTable.fnSummaries.len() {
         let sum = hirTable.fnSummaries.at(fi)
         let q = sum.qualifiedName.view()
         if q.len() == 0 { continue }
-        let idx: USize = match findFnIdx(fnNames, q) {
+        let idx: USize = match findFnIdxBucketed(fnNames, fnBuckets, q) {
             Some(ex) => ex
             None => {
                 let ni = fnNames.len()
+                fnBuckets.atMut(trustFnBucket(q)).push(ni)
                 fnNames.push(String.from(q))
                 fnPkgs.push(String.from(sum.packageName.view()))
                 fnCallees.push(Vec::<String>.withCapacity(4))
@@ -147,7 +228,7 @@ pub fun propagateTransitiveTrustAndRealization(
             }
         }
         var tSlot = fnTrust.atMut(idx)
-        let _ = appendUniqueStringsChanged(mut tSlot, sum.directTrustDeps)
+        let _ = appendUniqueCompactTrust(mut tSlot, sum.directTrustDeps, rootPkg)
         if sum.ensuresClauses.len() > 0 {
             let _ = fnHasEnsures.replaceAt(idx, true)
         }
@@ -161,7 +242,7 @@ pub fun propagateTransitiveTrustAndRealization(
         let hf = hir.functions.at(fi)
         if !hf.hasBody || hf.bodyId == noHirBody { continue }
         let q = stripMonoSuffix(hf.qualifiedName.view())
-        match findFnIdx(fnNames, q) {
+        match findFnIdxBucketed(fnNames, fnBuckets, q) {
             Some(idx) => {
                 var cList = fnCallees.atMut(idx)
                 collectCalleeBody(hir, hf.bodyId, mut cList, 0)
@@ -179,10 +260,11 @@ pub fun propagateTransitiveTrustAndRealization(
     }
     for oi in 0..report.obligations.len() {
         let ob = report.obligations.at(oi)
-        let idx: USize = match findFnIdx(fnNames, ob.fnName.view()) {
+        let idx: USize = match findFnIdxBucketed(fnNames, fnBuckets, ob.fnName.view()) {
             Some(ex) => ex
             None => {
                 let ni = fnNames.len()
+                fnBuckets.atMut(trustFnBucket(ob.fnName.view())).push(ni)
                 fnNames.push(String.from(ob.fnName.view()))
                 fnPkgs.push(String.from(rootPkg))
                 fnCallees.push(Vec::<String>.withCapacity(0))
@@ -200,11 +282,11 @@ pub fun propagateTransitiveTrustAndRealization(
             let _ = fnReportFailed.replaceAt(idx, true)
         }
         var tSlot = fnTrust.atMut(idx)
-        let _ = appendUniqueStringsChanged(mut tSlot, ob.trustDeps)
+        let _ = appendUniqueCompactTrust(mut tSlot, ob.trustDeps, rootPkg)
     }
     for ti in 0..report.trustLedger.len() {
         let te = report.trustLedger.at(ti)
-        match findFnIdx(fnNames, te.fnName.view()) {
+        match findFnIdxBucketed(fnNames, fnBuckets, te.fnName.view()) {
             Some(idx) => {
                 var tag = String.empty()
                 match te.kind {
@@ -249,44 +331,53 @@ pub fun propagateTransitiveTrustAndRealization(
         }
     }
 
+    // Pre-resolve integer callee indices ONCE so the fixed-point loop performs ZERO string lookups!
+    var fnCalleeIndices = Vec::<Vec<USize>>.withCapacity(fnNames.len())
+    for i in 0..fnNames.len() {
+        let callees = fnCallees.at(i)
+        var idxList = Vec::<USize>.withCapacity(callees.len())
+        for ci in 0..callees.len() {
+            let calleeNm = callees.at(ci).view()
+            if calleeNm == fnNames.at(i).view() { continue }
+            match findFnIdxBucketed(fnNames, fnBuckets, calleeNm) {
+                Some(cIdx) => idxList.push(cIdx)
+                None => {}
+            }
+        }
+        fnCalleeIndices.push(move idxList)
+    }
+
     // 5. Fixed-point transitive closure over the call graph (handles chains, diamonds, and SCCs!).
     var iter: USize = 0
     while iter < 32 {
         iter += 1
         var changed = false
         for i in 0..fnNames.len() {
-            let callees = fnCallees.at(i)
-            for ci in 0..callees.len() {
-                let calleeNm = callees.at(ci).view()
-                if calleeNm == fnNames.at(i).view() { continue }
-                match findFnIdx(fnNames, calleeNm) {
-                    Some(cIdx) => {
-                        // Snapshot callee vectors before mutating caller slot.
-                        var cTrust = Vec::<String>.withCapacity(fnTrust.at(cIdx).len())
-                        for k in 0..fnTrust.at(cIdx).len() {
-                            cTrust.push(String.from(fnTrust.at(cIdx).at(k).view()))
-                        }
-                        var cUnres = Vec::<String>.withCapacity(fnUnresolved.at(cIdx).len() + 1)
-                        for k in 0..fnUnresolved.at(cIdx).len() {
-                            cUnres.push(String.from(fnUnresolved.at(cIdx).at(k).view()))
-                        }
-                        if fnPkgs.at(cIdx).view() == rootPkg && fnSeenInReport.at(cIdx) && fnReportFailed.at(cIdx) {
-                            var utag = String.from("unverified-callee:")
-                            utag.push(fnNames.at(cIdx).view())
-                            pushUniqueName(mut cUnres, utag.view())
-                        }
-                        var tSlot = fnTrust.atMut(i)
-                        if appendUniqueStringsChanged(mut tSlot, cTrust) { changed = true }
-                        var uSlot = fnUnresolved.atMut(i)
-                        if appendUniqueStringsChanged(mut uSlot, cUnres) { changed = true }
-                        if !fnRealized.at(cIdx) && fnRealized.at(i) &&
-                            (fnPkgs.at(cIdx).view() == rootPkg || !isBuiltinStdPackage(fnPkgs.at(cIdx).view())) &&
-                            (fnHasEnsures.at(cIdx) || fnReportFailed.at(cIdx) || hasTrustAssumeDep(cTrust)) {
-                            let _ = fnRealized.replaceAt(i, false)
-                            changed = true
-                        }
-                    }
-                    None => {}
+            let cIndices = fnCalleeIndices.at(i)
+            for ci in 0..cIndices.len() {
+                let cIdx = cIndices.at(ci)
+                var cTrust = Vec::<String>.withCapacity(fnTrust.at(cIdx).len())
+                for k in 0..fnTrust.at(cIdx).len() {
+                    cTrust.push(String.from(fnTrust.at(cIdx).at(k).view()))
+                }
+                var cUnres = Vec::<String>.withCapacity(fnUnresolved.at(cIdx).len() + 1)
+                for k in 0..fnUnresolved.at(cIdx).len() {
+                    cUnres.push(String.from(fnUnresolved.at(cIdx).at(k).view()))
+                }
+                if fnPkgs.at(cIdx).view() == rootPkg && fnSeenInReport.at(cIdx) && fnReportFailed.at(cIdx) {
+                    var utag = String.from("unverified-callee:")
+                    utag.push(fnNames.at(cIdx).view())
+                    pushUniqueName(mut cUnres, utag.view())
+                }
+                var tSlot = fnTrust.atMut(i)
+                if appendUniqueCompactTrust(mut tSlot, cTrust, rootPkg) { changed = true }
+                var uSlot = fnUnresolved.atMut(i)
+                if appendUniqueUnresolvedCapped(mut uSlot, cUnres) { changed = true }
+                if !fnRealized.at(cIdx) && fnRealized.at(i) &&
+                    (fnPkgs.at(cIdx).view() == rootPkg || !isBuiltinStdPackage(fnPkgs.at(cIdx).view())) &&
+                    (fnHasEnsures.at(cIdx) || fnReportFailed.at(cIdx) || hasTrustAssumeDep(cTrust)) {
+                    let _ = fnRealized.replaceAt(i, false)
+                    changed = true
                 }
             }
         }
@@ -296,7 +387,7 @@ pub fun propagateTransitiveTrustAndRealization(
     // 6. Apply exact transitive closure to every obligation in `report` (only affecting callers!).
     for oi in 0..report.obligations.len() {
         let fnNm = String.from(report.obligations.at(oi).fnName.view())
-        match findFnIdx(fnNames, fnNm.view()) {
+        match findFnIdxBucketed(fnNames, fnBuckets, fnNm.view()) {
             Some(idx) => {
                 let fTrust = fnTrust.at(idx)
                 let fUnres = fnUnresolved.at(idx)
@@ -308,6 +399,8 @@ pub fun propagateTransitiveTrustAndRealization(
                 if ob.status == ProofStatus.Proved && (hasAssume || hasUnres) {
                     ob.action = CompileAction.Assumed
                     ob.proofVerified = false
+                    ob.zpf1Certified = false
+                    ob.zpf1Hash = String.empty()
                     if hasAssume && !ob.hint.view().contains("transitive trust-assume") {
                         ob.hint = String.from("conditional proof: depends on transitive trust-assume")
                     } else if hasUnres && ob.hint.len() == 0 {

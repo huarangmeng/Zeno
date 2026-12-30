@@ -2075,6 +2075,69 @@ def test_m0_soundness_and_publication_gates(compiler: str, tmpdir: Path):
     print("  [ok] M0-A/M0-B/M0-C/M0-D soundness & publication gates (write-set invalidation, transitive trust closure, Farkas check, unified MIR-WP + strict bidirectional ledger)")
 
 
+def test_m1_polymir_coverage_and_zpf1_end_to_end(compiler: str, tmpdir: Path):
+    # 1) End-to-end ZPF1 kernel certification + polymorphic PolyMir coverage on `core.slice.Slice.binarySearch`.
+    core_dir = ROOT / "lib/zeno/core"
+    r_bs = run_cmd(
+        [compiler, "verify", str(core_dir), "--filter", "core.slice.Slice.binarySearch", "--tier=2", "--solver=none", "--json"],
+        check=True,
+    )
+    d_bs = json.loads(r_bs.stdout)
+    assert d_bs["summary"]["refuted"] == 0 and d_bs["summary"]["unknown"] == 0, d_bs["summary"]
+    assert d_bs["summary"]["zpf1Verified"] >= 5, f"expected ZPF1 certificates on binarySearch: {d_bs['summary']}"
+    assert d_bs["summary"]["coverageRequired"] >= 3, f"expected polymorphic PolyMir sites on binarySearch: {d_bs['summary']}"
+    assert d_bs["summary"]["coverageComplete"] is True, f"expected complete PolyMir coverage on binarySearch: {d_bs['summary']}"
+    assert any(o.get("zpf1Certified") is True and len(o.get("zpf1Hash", "")) == 64 for o in d_bs["obligations"])
+
+    # 2) Strong vs weak hidden-implementation contract boundary:
+    #    Caller may ONLY rely on callee's published `ensures`, NEVER on stronger private implementation!
+    hid_src = tmpdir / "m1_hidden_impl.zn"
+    hid_src.write_text(
+        "pub fun secretHundred() -> I64\n"
+        "    ensures result >= 10\n"
+        "{\n"
+        "    return 100\n"
+        "}\n\n"
+        "pub fun callerWeakOk() -> I64\n"
+        "    ensures result >= 10\n"
+        "{\n"
+        "    return secretHundred()\n"
+        "}\n\n"
+        "pub fun callerStrongMustFail() -> I64\n"
+        "    ensures result >= 50\n"
+        "{\n"
+        "    return secretHundred()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_hid = run_cmd([compiler, "verify", str(hid_src), "--tier=2", "--solver=none", "--json"], check=False)
+    assert r_hid.returncode != 0, "caller relying on hidden stronger body (>=50 vs ensures >=10) must NOT pass!"
+    d_hid = json.loads(r_hid.stdout)
+    ok_obs = [o for o in d_hid["obligations"] if o["function"].endswith("callerWeakOk")]
+    bad_obs = [o for o in d_hid["obligations"] if o["function"].endswith("callerStrongMustFail")]
+    assert len(ok_obs) > 0 and all(o["status"] == "proved" and o.get("zpf1Certified") for o in ok_obs), ok_obs
+    assert any(o["status"] != "proved" for o in bad_obs), bad_obs
+
+    # 3) Zero-SMT, zero-cache normal build independence (`check` succeeds with no verify cache & no z3).
+    cold_pkg = tmpdir / "m1ColdNormal"
+    (cold_pkg / "src").mkdir(parents=True)
+    (cold_pkg / "Zeno.toml").write_text(
+        '[package]\nname = "m1ColdNormal"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n',
+        encoding="utf-8",
+    )
+    (cold_pkg / "src/lib.zn").write_text(
+        "pub fun safeAdd(x: U64) -> U64\n"
+        "    requires x < 100\n"
+        "    ensures result <= 100\n"
+        "{\n"
+        "    return x + 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run_cmd([compiler, "check", str(cold_pkg)], check=True)
+    print("  [ok] M1 end-to-end ZPF1 certification + PolyMir coverage on Slice.binarySearch, hidden-impl boundary, and cold zero-SMT build")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -2107,6 +2170,7 @@ def main():
         test_p1_mir_wp_prophecy_traits_closures_triggers(compiler, tmpdir)
         test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler, tmpdir)
         test_m0_soundness_and_publication_gates(compiler, tmpdir)
+        test_m1_polymir_coverage_and_zpf1_end_to_end(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")
