@@ -3,7 +3,10 @@
 //! Derives method read-only/len-preserving/bounds properties and zero-arg getter field bridges
 //! purely from HIR signatures, contracts, and single-statement bodies (zero hardcoded method lists).
 
-use compiler.ast.{AstArena, ContractClause, ContractClauseKind}
+use compiler.ast.{
+    AstArena, BlockId, ContractClause, ContractClauseKind, FunctionDecl, NodeId, Visibility,
+    noBlock, noNode, noType,
+}
 use compiler.diag.{FileId, Span}
 use compiler.hir.{
     HirAccessMode, HirAnnotationKind, HirBinaryOp, HirCallKind, HirDeclId, HirDeclKind,
@@ -14,9 +17,10 @@ use compiler.sema.annotations.renderContractExpr
 use compiler.stableId.Digest256
 use compiler.verify.vcIr.{VcIntWidth, isIntegerWidth, vcIntWidthTag}
 use compiler.verify.vcState.{
-    GetterFieldMapping, GetterMappingKind, HirFnSummary, HirMethodTable, ResolvedCallInfo,
-    ResolvedEnumInit, StructInvariantSummary, WriteRule, isIdentContByte, pushUniqueName,
-    rootPlaceName, stripMonoSuffix, stripWs, vcWidthForHirType,
+    GetterFieldMapping, GetterMappingKind, HirFnSummary, HirMethodTable, InterfaceMethodContract,
+    ResolvedCallInfo, ResolvedEnumInit, SpecFnSummary, StructInvariantSummary, WriteRule,
+    extractSingleExprFromBlock, isIdentContByte, pushUniqueName, rootPlaceName, stripMonoSuffix,
+    stripWs, vcWidthForHirType,
 }
 
 pub fun hirFnReceiverIsReadOnly(hf: HirFunction) -> Bool {
@@ -365,6 +369,293 @@ fun collectStructInvariantSummaries(package: ResolvedPackage, hir: HirModule) ->
     return move out
 }
 
+fun extractSingleReturnOrExprFromBlock(ast: AstArena, blockId: BlockId) -> NodeId {
+    if blockId == noBlock || blockId >= ast.blocks.len() {
+        return noNode
+    }
+    let blk = ast.block(blockId)
+    if blk.statements.len() != 1 {
+        return noNode
+    }
+    let st = ast.statement(blk.statements.at(0))
+    match st.kind {
+        .Return(r) => {
+            if r.hasValue && r.value != noNode { return r.value }
+            return noNode
+        }
+        .Expression(op) => return op.operand
+        _ => return noNode
+    }
+}
+
+fun renderSpecExpr(ast: AstArena, exprId: NodeId, depth: USize) -> String {
+    if exprId == noNode || exprId >= ast.exprs.len() || depth > 8 {
+        return String.empty()
+    }
+    match ast.exprs.at(exprId).kind {
+        .If(ifExpr) => {
+            let condTxt = renderSpecExpr(ast, ifExpr.condition, depth + 1)
+            let thenNode = extractSingleReturnOrExprFromBlock(ast, ifExpr.thenBlock)
+            let thenTxt = renderSpecExpr(ast, thenNode, depth + 1)
+            var elseTxt = String.empty()
+            if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+                let elseNode = extractSingleReturnOrExprFromBlock(ast, ifExpr.elseBlock)
+                elseTxt = renderSpecExpr(ast, elseNode, depth + 1)
+            } else if ifExpr.hasElseIf && ifExpr.elseIf != noNode {
+                elseTxt = renderSpecExpr(ast, ifExpr.elseIf, depth + 1)
+            }
+            if condTxt.len() == 0 || thenTxt.len() == 0 || elseTxt.len() == 0 {
+                return String.empty()
+            }
+            var out = String.from("if ")
+            out.push(condTxt.view())
+            out.push(" ")
+            out.pushChar('{')
+            out.pushChar(' ')
+            out.push(thenTxt.view())
+            out.pushChar(' ')
+            out.pushChar('}')
+            out.push(" else ")
+            out.pushChar('{')
+            out.pushChar(' ')
+            out.push(elseTxt.view())
+            out.pushChar(' ')
+            out.pushChar('}')
+            return move out
+        }
+        _ => return renderContractExpr(ast, exprId)
+    }
+}
+
+fun extractSpecFnBodyText(ast: AstArena, fnDecl: FunctionDecl) -> String {
+    if !fnDecl.hasBody || fnDecl.body == noBlock || fnDecl.body >= ast.blocks.len() {
+        return String.empty()
+    }
+    let bodyExpr = extractSingleReturnOrExprFromBlock(ast, fnDecl.body)
+    if bodyExpr == noNode {
+        return String.empty()
+    }
+    return renderSpecExpr(ast, bodyExpr, 0)
+}
+
+fun collectSpecFnsAndInterfaceContracts(
+    package: ResolvedPackage,
+    mut specFns: Vec<SpecFnSummary>,
+    mut ifaceContracts: Vec<InterfaceMethodContract>,
+    mut privateInferredNames: Vec<String>,
+    mut privateInferredParams: Vec<Vec<String>>,
+    mut privateInferredEnsures: Vec<String>,
+) {
+    for mi in 0..package.modules.len() {
+        let m = package.modules.at(mi)
+        if !m.parsed || m.osExcluded || m.arena.items.len() == 0 { continue }
+        let arena = m.arena
+        for ii in 0..m.ast.items.len() {
+            let item = arena.item(m.ast.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    if fnDecl.isSpec {
+                        let bodyTxt = extractSpecFnBodyText(arena, fnDecl)
+                        if bodyTxt.len() > 0 {
+                            var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+                            for pi in 0..fnDecl.signature.parameters.len() {
+                                let p = fnDecl.signature.parameters.at(pi)
+                                pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                            }
+                            let fnNm = fnDecl.signature.name.name.view()
+                            var callPat = String.from(fnNm)
+                            callPat.pushChar('(')
+                            let isRec = bodyTxt.view().contains(callPat.view())
+                            specFns.push(SpecFnSummary {
+                                name: String.from(fnNm),
+                                ownerTypeName: String.empty(),
+                                paramNames: move pNames,
+                                bodyText: move bodyTxt,
+                                isRecursive: isRec,
+                            })
+                        }
+                    } else if fnDecl.visibility == Visibility.Private &&
+                        fnDecl.contracts.len() == 0 && fnDecl.hasBody && fnDecl.body != noBlock {
+                        // V5d lightweight private helper summary inference:
+                        // for small single-return pure-looking helpers, synthesize `result == <expr>`.
+                        let bodyTxt = extractSpecFnBodyText(arena, fnDecl)
+                        if bodyTxt.len() > 0 && bodyTxt.len() <= 64 &&
+                            !bodyTxt.view().contains("if ") && !bodyTxt.view().contains("match ") &&
+                            !bodyTxt.view().contains("{{") && !bodyTxt.view().contains("?") {
+                            let fnNm = fnDecl.signature.name.name.view()
+                            var callPat = String.from(fnNm)
+                            callPat.pushChar('(')
+                            if !bodyTxt.view().contains(callPat.view()) {
+                                var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+                                for pi in 0..fnDecl.signature.parameters.len() {
+                                    let p = fnDecl.signature.parameters.at(pi)
+                                    pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                                }
+                                var ens = String.from("result == (")
+                                ens.push(bodyTxt.view())
+                                ens.pushChar(')')
+                                privateInferredNames.push(String.from(fnNm))
+                                privateInferredParams.push(move pNames)
+                                privateInferredEnsures.push(move ens)
+                            }
+                        }
+                    }
+                }
+                .Interface(iface) => {
+                    let ifaceName = iface.name.name.view()
+                    for imi in 0..iface.members.len() {
+                        match iface.members.at(imi).kind {
+                            .Function(mDecl) => {
+                                var reqs = Vec::<String>.withCapacity(2)
+                                var enss = Vec::<String>.withCapacity(2)
+                                for ci in 0..mDecl.contracts.len() {
+                                    let cl = mDecl.contracts.at(ci)
+                                    if cl.kind == .Requires { reqs.push(renderContractExpr(arena, cl.expr)) }
+                                    else if cl.kind == .Ensures { enss.push(renderContractExpr(arena, cl.expr)) }
+                                }
+                                let (hasW, wRules) = buildWriteRules(arena, mDecl.contracts)
+                                if reqs.len() > 0 || enss.len() > 0 || hasW {
+                                    var pNames = Vec::<String>.withCapacity(mDecl.signature.parameters.len())
+                                    for pi in 0..mDecl.signature.parameters.len() {
+                                        let p = mDecl.signature.parameters.at(pi)
+                                        pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                                    }
+                                    ifaceContracts.push(InterfaceMethodContract {
+                                        interfaceName: String.from(ifaceName),
+                                        methodName: String.from(mDecl.signature.name.name.view()),
+                                        paramNames: move pNames,
+                                        requiresClauses: move reqs,
+                                        ensuresClauses: move enss,
+                                        hasWrites: hasW,
+                                        writeRules: move wRules,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Impl(imp) => {
+                    var tName = String.empty()
+                    if imp.targetType != noType && imp.targetType < arena.types.len() {
+                        match arena.typeNode(imp.targetType).kind {
+                            .Named(nt) => {
+                                if nt.path.len() > 0 {
+                                    tName = String.from(nt.path.at(nt.path.len() - 1).name.view())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for imi in 0..imp.members.len() {
+                        match imp.members.at(imi).kind {
+                            .Function(fnDecl) => {
+                                if fnDecl.isSpec {
+                                    let bodyTxt = extractSpecFnBodyText(arena, fnDecl)
+                                    if bodyTxt.len() > 0 {
+                                        var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+                                        for pi in 0..fnDecl.signature.parameters.len() {
+                                            let p = fnDecl.signature.parameters.at(pi)
+                                            pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                                        }
+                                        let fnNm = fnDecl.signature.name.name.view()
+                                        var callPat = String.from(fnNm)
+                                        callPat.pushChar('(')
+                                        let isRec = bodyTxt.view().contains(callPat.view())
+                                        specFns.push(SpecFnSummary {
+                                            name: String.from(fnNm),
+                                            ownerTypeName: String.from(tName.view()),
+                                            paramNames: move pNames,
+                                            bodyText: move bodyTxt,
+                                            isRecursive: isRec,
+                                        })
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fun recomputeContractSummaryDigest(mut table: HirMethodTable) {
+    var digest = Digest256.new()
+    digest.updateField("ZENO_CONTRACT_SUMMARY_V2")
+    digest.updateU64(table.fnNames.len() as U64)
+    for fi in 0..table.fnNames.len() {
+        let sum = table.fnSummaries.at(fi)
+        digest.updateField(table.fnNames.at(fi).view())
+        digest.updateField(sum.ownerTypeName.view())
+        digest.updateBool(sum.ownerDeclId != noHirDecl)
+        digest.updateBool(sum.returnDeclId != noHirDecl)
+        digest.updateU64(sum.paramNames.len() as U64)
+        for pi in 0..sum.paramNames.len() { digest.updateField(sum.paramNames.at(pi).view()) }
+        digest.updateU64(sum.requiresClauses.len() as U64)
+        for ri in 0..sum.requiresClauses.len() { digest.updateField(sum.requiresClauses.at(ri).view()) }
+        digest.updateU64(sum.ensuresClauses.len() as U64)
+        for ei2 in 0..sum.ensuresClauses.len() { digest.updateField(sum.ensuresClauses.at(ei2).view()) }
+    }
+    digest.updateU64(table.structInvariants.len() as U64)
+    for si in 0..table.structInvariants.len() {
+        let sinv = table.structInvariants.at(si)
+        digest.updateField(sinv.typeName.view())
+        digest.updateU64(sinv.clauses.len() as U64)
+        for ci in 0..sinv.clauses.len() { digest.updateField(sinv.clauses.at(ci).view()) }
+    }
+    digest.updateU64(table.getterFields.len() as U64)
+    for gi in 0..table.getterFields.len() {
+        let gm = table.getterFields.at(gi)
+        digest.updateU64(gm.ownerDeclId as U64)
+        digest.updateField(gm.methodName.view())
+        let kindTag: U64 = match gm.kind {
+            .None => 0
+            .Field => 1
+            .FieldDiff => 2
+            .FieldCall => 3
+        }
+        digest.updateU64(kindTag)
+        digest.updateField(gm.fieldName.view())
+        digest.updateField(gm.secondFieldName.view())
+        digest.updateField(gm.subMethodName.view())
+        digest.updateU64(vcIntWidthTag(gm.returnWidth))
+    }
+    digest.updateU64(table.readOnlyNames.len() as U64)
+    for ri in 0..table.readOnlyNames.len() { digest.updateField(table.readOnlyNames.at(ri).view()) }
+    digest.updateU64(table.lenPreservingNames.len() as U64)
+    for li in 0..table.lenPreservingNames.len() { digest.updateField(table.lenPreservingNames.at(li).view()) }
+    digest.updateU64(table.idxLtLenNames.len() as U64)
+    for ii in 0..table.idxLtLenNames.len() { digest.updateField(table.idxLtLenNames.at(ii).view()) }
+    digest.updateU64(table.retWidthNames.len() as U64)
+    for wi in 0..table.retWidthNames.len() {
+        digest.updateField(table.retWidthNames.at(wi).view())
+        digest.updateU64(vcIntWidthTag(table.retWidths.at(wi)))
+    }
+    digest.updateU64(table.enumVariantNames.len() as U64)
+    for vi in 0..table.enumVariantNames.len() { digest.updateField(table.enumVariantNames.at(vi).view()) }
+    digest.updateU64(table.specFns.len() as U64)
+    for sfi in 0..table.specFns.len() {
+        let sf = table.specFns.at(sfi)
+        digest.updateField(sf.name.view())
+        digest.updateField(sf.ownerTypeName.view())
+        digest.updateField(sf.bodyText.view())
+        digest.updateBool(sf.isRecursive)
+    }
+    digest.updateU64(table.interfaceContracts.len() as U64)
+    for ici in 0..table.interfaceContracts.len() {
+        let ic = table.interfaceContracts.at(ici)
+        digest.updateField(ic.interfaceName.view())
+        digest.updateField(ic.methodName.view())
+        for ri in 0..ic.requiresClauses.len() { digest.updateField(ic.requiresClauses.at(ri).view()) }
+        for ei in 0..ic.ensuresClauses.len() { digest.updateField(ic.ensuresClauses.at(ei).view()) }
+        digest.updateBool(ic.hasWrites)
+    }
+    table.contractSummaryDigest = digest.finishHex()
+}
+
 pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMethodTable {
     let fnCount = hir.functions.len()
     var fnNames = Vec::<String>.withCapacity(fnCount)
@@ -556,58 +847,38 @@ pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMeth
         ei += 1
     }
 
-    // Compute deterministic contract-summary digest covering ONLY public/internal contracts,
-    // HIR method properties, getter-field bridges, struct invariants, and enum variants
-    // (explicitly excluding ordinary function bodies so body-only edits hit per-function cache!).
-    var digest = Digest256.new()
-    digest.updateField("ZENO_CONTRACT_SUMMARY_V1")
-    digest.updateU64(fnNames.len() as U64)
-    for fi in 0..fnNames.len() {
-        let sum = fnSummaries.at(fi)
-        digest.updateField(fnNames.at(fi).view())
-        digest.updateField(sum.ownerTypeName.view())
-        digest.updateBool(sum.ownerDeclId != noHirDecl)
-        digest.updateBool(sum.returnDeclId != noHirDecl)
-        digest.updateBool(fnReadOnly.at(fi))
-        digest.updateBool(fnPreservesLen.at(fi))
-        digest.updateBool(fnRequiresIdxLt.at(fi))
-        digest.updateU64(vcIntWidthTag(fnRetWidths.at(fi)))
-        digest.updateU64(sum.paramNames.len() as U64)
-        for pi in 0..sum.paramNames.len() { digest.updateField(sum.paramNames.at(pi).view()) }
-        digest.updateU64(sum.requiresClauses.len() as U64)
-        for ri in 0..sum.requiresClauses.len() { digest.updateField(sum.requiresClauses.at(ri).view()) }
-        digest.updateU64(sum.ensuresClauses.len() as U64)
-        for ei2 in 0..sum.ensuresClauses.len() { digest.updateField(sum.ensuresClauses.at(ei2).view()) }
-    }
-    digest.updateU64(structInvariants.len() as U64)
-    for si in 0..structInvariants.len() {
-        let sinv = structInvariants.at(si)
-        digest.updateField(sinv.typeName.view())
-        digest.updateU64(sinv.clauses.len() as U64)
-        for ci in 0..sinv.clauses.len() { digest.updateField(sinv.clauses.at(ci).view()) }
-    }
-    digest.updateU64(getterFields.len() as U64)
-    for gi in 0..getterFields.len() {
-        let gm = getterFields.at(gi)
-        digest.updateU64(gm.ownerDeclId as U64)
-        digest.updateField(gm.methodName.view())
-        let kindTag: U64 = match gm.kind {
-            .None => 0
-            .Field => 1
-            .FieldDiff => 2
-            .FieldCall => 3
+    // Collect `spec fun` definitions, interface contracts (for Liskov checking), and lightweight
+    // private single-return helper summaries across parsed modules.
+    var specFns = Vec::<SpecFnSummary>.withCapacity(8)
+    var interfaceContracts = Vec::<InterfaceMethodContract>.withCapacity(8)
+    var privNames = Vec::<String>.withCapacity(8)
+    var privParams = Vec::<Vec<String>>.withCapacity(8)
+    var privEnsures = Vec::<String>.withCapacity(8)
+    collectSpecFnsAndInterfaceContracts(
+        package, mut specFns, mut interfaceContracts, mut privNames, mut privParams, mut privEnsures,
+    )
+    // Attach inferred summaries to private single-return helpers that have no explicit `ensures`.
+    for pi in 0..privNames.len() {
+        let pNm = privNames.at(pi).view()
+        for fi in 0..fnNames.len() {
+            if fnNames.at(fi).view() == pNm {
+                let sum = fnSummaries.at(fi)
+                if sum.ownerDeclId == noHirDecl && sum.ownerTypeName.len() == 0 && sum.ensuresClauses.len() == 0 {
+                    var sumMut = fnSummaries.atMut(fi)
+                    if sumMut.paramNames.len() == 0 {
+                        let pList = privParams.at(pi)
+                        for k in 0..pList.len() {
+                            sumMut.paramNames.push(String.from(pList.at(k).view()))
+                        }
+                    }
+                    sumMut.ensuresClauses.push(String.from(privEnsures.at(pi).view()))
+                    break
+                }
+            }
         }
-        digest.updateU64(kindTag)
-        digest.updateField(gm.fieldName.view())
-        digest.updateField(gm.secondFieldName.view())
-        digest.updateField(gm.subMethodName.view())
-        digest.updateU64(vcIntWidthTag(gm.returnWidth))
     }
-    digest.updateU64(enumVariantNames.len() as U64)
-    for vi in 0..enumVariantNames.len() { digest.updateField(enumVariantNames.at(vi).view()) }
-    let contractSummaryDigest = digest.finishHex()
 
-    return HirMethodTable {
+    var table = HirMethodTable {
         fnNames: move fnNames,
         fnSummaries: move fnSummaries,
         structInvariants: move structInvariants,
@@ -622,8 +893,12 @@ pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMeth
         calls: move calls,
         enumInitFileIds: move enumInitFileIds,
         enumInits: move enumInits,
-        contractSummaryDigest: move contractSummaryDigest,
+        specFns: move specFns,
+        interfaceContracts: move interfaceContracts,
+        contractSummaryDigest: String.empty(),
     }
+    recomputeContractSummaryDigest(mut table)
+    return move table
 }
 
 pub fun buildWriteRules(ast: AstArena, clauses: Vec<ContractClause>) -> (Bool, Vec<WriteRule>) {

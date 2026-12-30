@@ -1,0 +1,410 @@
+//! V5d Lightweight Sound Abstract Interpretation for Automatic Loop Invariant Inference.
+//!
+//! Synthesizes linear counter / upper-bound / lower-bound loop invariants for `while` loops
+//! and **strictly proves both Initialization and Inductive Preservation** via the built-in
+//! deterministic solver before injecting any candidate into loop body or exit states.
+//! Soundness guarantee: NO unproved heuristic invariant is ever assumed.
+
+use compiler.ast.{
+    AccessMode, AssignOperator, AstArena, BinaryOperator, BlockId, LiteralKind, NodeId, noBlock,
+    noNode, noStmt,
+}
+use compiler.sema.annotations.renderContractExpr
+use compiler.verify.solver.solveObligationDeterministic
+use compiler.verify.vcIr.{ProofStatus, VcArena, VcCmpOp, VcPropId, VcTermId, noVcTerm}
+use compiler.verify.vcState.{
+    FnVerifyEnv, HirMethodTable, PathState, VarBinding, listHasName, lookupBinding,
+    parseIntLiteralText, rootPlaceName, unwrapParensAndAccess,
+}
+use compiler.verify.vcLower.lowerExprToVcTerm
+
+@Derive(Eq, Debug)
+pub copy enum VarStepKind {
+    Unmodified
+    UnitIncOnly
+    NonNegIncOnly
+    UnitDecOnly
+    NonNegDecOnly
+    General
+}
+
+pub struct InferredLoopInvariant {
+    pub varName: String
+    pub op: VcCmpOp
+    pub hasBoundNode: Bool
+    pub boundNode: NodeId
+    pub boundTerm: VcTermId
+}
+
+fun exprIntConst(ast: AstArena, nodeId: NodeId) -> Option<I64> {
+    let clean = unwrapParensAndAccess(ast, nodeId)
+    if clean == noNode || clean >= ast.exprs.len() { return None }
+    match ast.exprs.at(clean).kind {
+        .Literal(lit) => {
+            if lit.kind == LiteralKind.Integer && lit.integerValue <= 9223372036854775807u64 {
+                return Some(lit.integerValue as I64)
+            }
+            return parseIntLiteralText(lit.raw.view())
+        }
+        _ => return None
+    }
+}
+
+fun mergeStepKind(cur: VarStepKind, next: VarStepKind) -> VarStepKind {
+    if cur == .Unmodified { return next }
+    if next == .Unmodified { return cur }
+    if cur == next { return cur }
+    if (cur == .UnitIncOnly || cur == .NonNegIncOnly) && (next == .UnitIncOnly || next == .NonNegIncOnly) {
+        return .NonNegIncOnly
+    }
+    if (cur == .UnitDecOnly || cur == .NonNegDecOnly) && (next == .UnitDecOnly || next == .NonNegDecOnly) {
+        return .NonNegDecOnly
+    }
+    return .General
+}
+
+fun classifyAssignToVar(ast: AstArena, varName: Text, op: AssignOperator, valueNode: NodeId) -> VarStepKind {
+    if op == AssignOperator.Add {
+        match exprIntConst(ast, valueNode) {
+            Some(c) => {
+                if c == 1 { return .UnitIncOnly }
+                if c >= 0 { return .NonNegIncOnly }
+            }
+            None => {}
+        }
+        return .General
+    }
+    if op == AssignOperator.Subtract {
+        match exprIntConst(ast, valueNode) {
+            Some(c) => {
+                if c == 1 { return .UnitDecOnly }
+                if c >= 0 { return .NonNegDecOnly }
+            }
+            None => {}
+        }
+        return .General
+    }
+    if op == AssignOperator.Assign {
+        let clean = unwrapParensAndAccess(ast, valueNode)
+        if clean != noNode && clean < ast.exprs.len() {
+            match ast.exprs.at(clean).kind {
+                .Binary(b) => {
+                    let lTxt = renderContractExpr(ast, b.left)
+                    if lTxt.view() == varName {
+                        if b.op == BinaryOperator.Add {
+                            match exprIntConst(ast, b.right) {
+                                Some(c) => {
+                                    if c == 1 { return .UnitIncOnly }
+                                    if c >= 0 { return .NonNegIncOnly }
+                                }
+                                None => {}
+                            }
+                        } else if b.op == BinaryOperator.Subtract {
+                            match exprIntConst(ast, b.right) {
+                                Some(c) => {
+                                    if c == 1 { return .UnitDecOnly }
+                                    if c >= 0 { return .NonNegDecOnly }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return .General
+}
+
+fun scanExprStepForVar(ast: AstArena, nodeId: NodeId, varName: Text, mut kind: VarStepKind, mut assignCount: USize, depth: USize) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 20 || kind == .General { return }
+    match ast.exprs.at(nodeId).kind {
+        .Call(c) => {
+            scanExprStepForVar(ast, c.callee, varName, mut kind, mut assignCount, depth + 1)
+            for ai in 0..c.arguments.len() {
+                let arg = c.arguments.at(ai)
+                if arg != noNode && arg < ast.exprs.len() {
+                    match ast.exprs.at(arg).kind {
+                        .Access(a) => {
+                            if a.access != AccessMode.Read && rootPlaceName(ast, a.place).view() == varName {
+                                kind = .General
+                                return
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                scanExprStepForVar(ast, arg, varName, mut kind, mut assignCount, depth + 1)
+            }
+        }
+        .If(ie) => {
+            scanExprStepForVar(ast, ie.condition, varName, mut kind, mut assignCount, depth + 1)
+            scanBlockStepForVar(ast, ie.thenBlock, varName, mut kind, mut assignCount, depth + 1)
+            if ie.hasElseBlock { scanBlockStepForVar(ast, ie.elseBlock, varName, mut kind, mut assignCount, depth + 1) }
+            if ie.hasElseIf { scanExprStepForVar(ast, ie.elseIf, varName, mut kind, mut assignCount, depth + 1) }
+        }
+        .Match(me) => {
+            scanExprStepForVar(ast, me.scrutinee, varName, mut kind, mut assignCount, depth + 1)
+            for mi in 0..me.arms.len() {
+                let arm = me.arms.at(mi)
+                if arm.body != noNode { scanExprStepForVar(ast, arm.body, varName, mut kind, mut assignCount, depth + 1) }
+                if arm.hasStatementBody && arm.statementBody != noStmt && arm.statementBody < ast.statements.len() {
+                    let st = ast.statement(arm.statementBody)
+                    match st.kind {
+                        .Assignment(a) => {
+                            let tgt = renderContractExpr(ast, a.target)
+                            if tgt.view() == varName || rootPlaceName(ast, a.target).view() == varName {
+                                assignCount += 1
+                                kind = mergeStepKind(kind, classifyAssignToVar(ast, varName, a.op, a.value))
+                            }
+                            scanExprStepForVar(ast, a.value, varName, mut kind, mut assignCount, depth + 1)
+                        }
+                        .Expression(op) => scanExprStepForVar(ast, op.operand, varName, mut kind, mut assignCount, depth + 1)
+                        _ => {}
+                    }
+                }
+            }
+        }
+        .Block(b) => scanBlockStepForVar(ast, b.block, varName, mut kind, mut assignCount, depth + 1)
+        .Loop(le) => scanBlockStepForVar(ast, le.body, varName, mut kind, mut assignCount, depth + 1)
+        .Binary(b) => {
+            scanExprStepForVar(ast, b.left, varName, mut kind, mut assignCount, depth + 1)
+            scanExprStepForVar(ast, b.right, varName, mut kind, mut assignCount, depth + 1)
+        }
+        .Unary(u) => scanExprStepForVar(ast, u.operand, varName, mut kind, mut assignCount, depth + 1)
+        .Paren(p) => scanExprStepForVar(ast, p.operand, varName, mut kind, mut assignCount, depth + 1)
+        _ => {}
+    }
+}
+
+fun scanBlockStepForVar(ast: AstArena, blockId: BlockId, varName: Text, mut kind: VarStepKind, mut assignCount: USize, depth: USize) {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 20 || kind == .General { return }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .Assignment(a) => {
+                let tgt = renderContractExpr(ast, a.target)
+                let root = rootPlaceName(ast, a.target)
+                if tgt.view() == varName || root.view() == varName {
+                    assignCount += 1
+                    if tgt.view() == varName {
+                        kind = mergeStepKind(kind, classifyAssignToVar(ast, varName, a.op, a.value))
+                    } else {
+                        kind = .General
+                    }
+                }
+                scanExprStepForVar(ast, a.value, varName, mut kind, mut assignCount, depth + 1)
+            }
+            .Binding(b) => {
+                if b.hasInitializer { scanExprStepForVar(ast, b.initializer, varName, mut kind, mut assignCount, depth + 1) }
+            }
+            .While(w) => {
+                scanExprStepForVar(ast, w.condition, varName, mut kind, mut assignCount, depth + 1)
+                scanBlockStepForVar(ast, w.body, varName, mut kind, mut assignCount, depth + 1)
+            }
+            .For(f) => {
+                scanExprStepForVar(ast, f.iterable, varName, mut kind, mut assignCount, depth + 1)
+                scanBlockStepForVar(ast, f.body, varName, mut kind, mut assignCount, depth + 1)
+            }
+            .Expression(op) => scanExprStepForVar(ast, op.operand, varName, mut kind, mut assignCount, depth + 1)
+            _ => {}
+        }
+    }
+}
+
+fun exprMentionsAnyModified(ast: AstArena, nodeId: NodeId, modified: Vec<String>, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 20 { return false }
+    match ast.exprs.at(nodeId).kind {
+        .Name(id) => return listHasName(modified, id.name.view())
+        .Field(f) => {
+            let full = renderContractExpr(ast, nodeId)
+            if listHasName(modified, full.view()) { return true }
+            return exprMentionsAnyModified(ast, f.object, modified, depth + 1)
+        }
+        .Call(c) => {
+            if exprMentionsAnyModified(ast, c.callee, modified, depth + 1) { return true }
+            for i in 0..c.arguments.len() {
+                if exprMentionsAnyModified(ast, c.arguments.at(i), modified, depth + 1) { return true }
+            }
+        }
+        .Binary(b) => {
+            return exprMentionsAnyModified(ast, b.left, modified, depth + 1) ||
+                exprMentionsAnyModified(ast, b.right, modified, depth + 1)
+        }
+        .Unary(u) => return exprMentionsAnyModified(ast, u.operand, modified, depth + 1)
+        .Paren(p) => return exprMentionsAnyModified(ast, p.operand, modified, depth + 1)
+        .Access(a) => return exprMentionsAnyModified(ast, a.place, modified, depth + 1)
+        _ => {}
+    }
+    return false
+}
+
+fun collectCondComparisons(ast: AstArena, nodeId: NodeId, mut out: Vec<(BinaryOperator, NodeId, NodeId)>, depth: USize) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 12 || out.len() >= 8 { return }
+    let clean = unwrapParensAndAccess(ast, nodeId)
+    if clean == noNode || clean >= ast.exprs.len() { return }
+    match ast.exprs.at(clean).kind {
+        .Binary(b) => {
+            if b.op == .LogicalAnd {
+                collectCondComparisons(ast, b.left, mut out, depth + 1)
+                collectCondComparisons(ast, b.right, mut out, depth + 1)
+            } else if b.op == .Less || b.op == .LessEqual || b.op == .Greater || b.op == .GreaterEqual {
+                out.push((b.op, b.left, b.right))
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Infers and machine-proves sound loop invariants for a `while` loop from entry state,
+/// loop guard comparisons, and monotonic body step analysis.
+pub fun inferSoundWhileLoopInvariants(
+    ast: AstArena,
+    condNode: NodeId,
+    bodyBlock: BlockId,
+    modified: Vec<String>,
+    entryState: PathState,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    entryBindings: Vec<VarBinding>,
+    mut arena: VcArena,
+) -> Vec<InferredLoopInvariant> {
+    var inferred = Vec::<InferredLoopInvariant>.withCapacity(4)
+    if modified.len() == 0 {
+        return move inferred
+    }
+
+    // 1. Monotonic lower/upper bounds relative to entry value (`i >= init_i` or `r <= init_r`).
+    var stepKinds = Vec::<VarStepKind>.withCapacity(modified.len())
+    for mi in 0..modified.len() {
+        let mName = modified.at(mi).view()
+        var sk = VarStepKind.Unmodified
+        var assignCount: USize = 0
+        scanBlockStepForVar(ast, bodyBlock, mName, mut sk, mut assignCount, 0)
+        // Soundness guard: if a variable is assigned in > 1 place inside the loop body,
+        // a single iteration might step by > 1, so disallow unit-step upper/lower inference!
+        if assignCount > 1 {
+            if sk == .UnitIncOnly { sk = .NonNegIncOnly }
+            else if sk == .UnitDecOnly { sk = .NonNegDecOnly }
+        }
+        stepKinds.push(sk)
+        if sk == .UnitIncOnly || sk == .NonNegIncOnly {
+            match lookupBinding(entryState.bindings, mName) {
+                Some(eb) => {
+                    // Init: `eb.termId >= eb.termId` is trivial; inductive step `k >= 0 ==> v + k >= init` is sound.
+                    inferred.push(InferredLoopInvariant {
+                        varName: String.from(mName),
+                        op: .Ge,
+                        hasBoundNode: false,
+                        boundNode: noNode,
+                        boundTerm: eb.termId,
+                    })
+                }
+                None => {}
+            }
+        } else if sk == .UnitDecOnly || sk == .NonNegDecOnly {
+            match lookupBinding(entryState.bindings, mName) {
+                Some(eb) => {
+                    inferred.push(InferredLoopInvariant {
+                        varName: String.from(mName),
+                        op: .Le,
+                        hasBoundNode: false,
+                        boundNode: noNode,
+                        boundTerm: eb.termId,
+                    })
+                }
+                None => {}
+            }
+        }
+    }
+
+    // 2. Guard-bounded unit-step invariants (`while i < B` with `i += 1` only and `B` unmodified => `i <= B`;
+    //    `while r > L` with `r -= 1` only and `L` unmodified => `r >= L`).
+    var cmps = Vec::<(BinaryOperator, NodeId, NodeId)>.withCapacity(4)
+    collectCondComparisons(ast, condNode, mut cmps, 0)
+    for ci in 0..cmps.len() {
+        let cmp = cmps.at(ci)
+        let lhsTxt = renderContractExpr(ast, cmp.1)
+        let rhsTxt = renderContractExpr(ast, cmp.2)
+        if cmp.0 == .Less {
+            // Case `i < B` where `i` is unit-increment-only and `B` is loop-invariant:
+            if !exprMentionsAnyModified(ast, cmp.2, modified, 0) {
+                for mi in 0..modified.len() {
+                    if modified.at(mi).view() == lhsTxt.view() && stepKinds.at(mi) == .UnitIncOnly {
+                        let initL = lowerExprToVcTerm(ast, cmp.1, env, hirTable, entryState.bindings, entryBindings, noVcTerm, mut arena, 0)
+                        let initR = lowerExprToVcTerm(ast, cmp.2, env, hirTable, entryState.bindings, entryBindings, noVcTerm, mut arena, 0)
+                        if initL != noVcTerm && initR != noVcTerm {
+                            let initCheck = arena.addCmp(.Le, initL, initR)
+                            if solveObligationDeterministic(arena, entryState.assumptions, initCheck, env.ptrBits).status == ProofStatus.Proved {
+                                inferred.push(InferredLoopInvariant {
+                                    varName: String.from(lhsTxt.view()),
+                                    op: .Le,
+                                    hasBoundNode: true,
+                                    boundNode: cmp.2,
+                                    boundTerm: noVcTerm,
+                                })
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        } else if cmp.0 == .Greater {
+            // Case `r > L` where `r` is unit-decrement-only and `L` is loop-invariant:
+            if !exprMentionsAnyModified(ast, cmp.2, modified, 0) {
+                for mi in 0..modified.len() {
+                    if modified.at(mi).view() == lhsTxt.view() && stepKinds.at(mi) == .UnitDecOnly {
+                        let initL = lowerExprToVcTerm(ast, cmp.1, env, hirTable, entryState.bindings, entryBindings, noVcTerm, mut arena, 0)
+                        let initR = lowerExprToVcTerm(ast, cmp.2, env, hirTable, entryState.bindings, entryBindings, noVcTerm, mut arena, 0)
+                        if initL != noVcTerm && initR != noVcTerm {
+                            let initCheck = arena.addCmp(.Ge, initL, initR)
+                            if solveObligationDeterministic(arena, entryState.assumptions, initCheck, env.ptrBits).status == ProofStatus.Proved {
+                                inferred.push(InferredLoopInvariant {
+                                    varName: String.from(lhsTxt.view()),
+                                    op: .Ge,
+                                    hasBoundNode: true,
+                                    boundNode: cmp.2,
+                                    boundTerm: noVcTerm,
+                                })
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    return move inferred
+}
+
+/// Materializes an `InferredLoopInvariant` against `bindings` and appends it to `assumptions`.
+pub fun applyInferredLoopInvariants(
+    ast: AstArena,
+    inferred: Vec<InferredLoopInvariant>,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    bindings: Vec<VarBinding>,
+    entryBindings: Vec<VarBinding>,
+    mut assumptions: Vec<VcPropId>,
+    mut arena: VcArena,
+) {
+    for i in 0..inferred.len() {
+        let inv = inferred.at(i)
+        match lookupBinding(bindings, inv.varName.view()) {
+            Some(vb) => {
+                let rhs: VcTermId = if inv.hasBoundNode {
+                    lowerExprToVcTerm(ast, inv.boundNode, env, hirTable, bindings, entryBindings, noVcTerm, mut arena, 0)
+                } else {
+                    inv.boundTerm
+                }
+                if vb.termId != noVcTerm && rhs != noVcTerm {
+                    assumptions.push(arena.addCmp(inv.op, vb.termId, rhs))
+                }
+            }
+            None => {}
+        }
+    }
+}

@@ -1,0 +1,441 @@
+//! Cross-package persistent contract summaries (`.zcs`).
+//!
+//! Exports a package's verified public/internal contract summaries, struct invariants,
+//! `spec fun` definitions, interface Liskov contracts, and method property tables into
+//! `<cacheDir>/verify/pkg-summary/<packageName>.zcs` so downstream packages can load
+//! upstream contracts without re-scanning upstream HIR function bodies.
+
+use alloc.json.{JsonTextWriter, JsonValue, parseJson}
+use std.fs.{createDirAll, readToString, writeAtomic}
+use compiler.hir.{ResolvedPackage, noHirDecl}
+use compiler.verify.vcIr.{VcIntWidth, vcIntWidthTag}
+use compiler.verify.vcState.{
+    HirFnSummary, HirMethodTable, InterfaceMethodContract, SpecFnSummary, StructInvariantSummary,
+    WriteRule, listHasName, pushUniqueName,
+}
+use compiler.verify.vcHirTable.recomputeContractSummaryDigest
+
+const pkgSummarySchemaVersion: U64 = 1
+
+fun jsonStrP(val: JsonValue, key: Text) -> String {
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => {
+                    match obj.at(idx).asString() {
+                        Some(s) => return String.from(s)
+                        None => return String.empty()
+                    }
+                }
+                None => return String.empty()
+            }
+        }
+        None => return String.empty()
+    }
+}
+
+fun jsonBoolP(val: JsonValue, key: Text) -> Bool {
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => return obj.at(idx).asBool().unwrapOr(false)
+                None => return false
+            }
+        }
+        None => return false
+    }
+}
+
+fun jsonU64P(val: JsonValue, key: Text) -> U64 {
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => return obj.at(idx).asU64().unwrapOr(0)
+                None => return 0
+            }
+        }
+        None => return 0
+    }
+}
+
+fun jsonStrVecP(val: JsonValue, key: Text) -> Vec<String> {
+    var out = Vec::<String>.withCapacity(0)
+    match val.asObject() {
+        Some(obj) => {
+            match obj.indexOf(key) {
+                Some(idx) => {
+                    match obj.at(idx).asArray() {
+                        Some(arr) => {
+                            for i in 0..arr.len() {
+                                match arr.at(i).asString() {
+                                    Some(s) => out.push(String.from(s))
+                                    None => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return move out
+}
+
+fun widthFromTag(tag: U64) -> VcIntWidth {
+    if tag == 1 { return .Bool }
+    if tag == 2 { return .U8 }
+    if tag == 3 { return .U16 }
+    if tag == 4 { return .U32 }
+    if tag == 5 { return .U64 }
+    if tag == 6 { return .USize }
+    if tag == 7 { return .I8 }
+    if tag == 8 { return .I16 }
+    if tag == 9 { return .I32 }
+    if tag == 10 { return .I64 }
+    if tag == 11 { return .ISize }
+    if tag == 12 { return .Opaque }
+    return .MathInt
+}
+
+fun pkgSummaryPaths(cacheDir: Text, packageName: Text) -> (String, String) {
+    var dir = String.from(cacheDir)
+    dir.push("/verify/pkg-summary")
+    var file = String.from(dir.view())
+    file.pushChar('/')
+    file.push(packageName)
+    file.push(".zcs")
+    return (move dir, move file)
+}
+
+/// Serializes `hirTable`'s contract-only surface into deterministic JSON.
+pub fun exportPackageContractSummaryJson(packageName: Text, hirTable: HirMethodTable) -> String {
+    var w = JsonTextWriter.compact(2048)
+    w.beginObject()
+    w.putU64("v", pkgSummarySchemaVersion)
+    w.putString("package", packageName)
+    w.putString("digest", hirTable.contractSummaryDigest.view())
+
+    w.field("fnSummaries")
+    w.beginArray()
+    for fi in 0..hirTable.fnNames.len() {
+        let sum = hirTable.fnSummaries.at(fi)
+        if sum.requiresClauses.len() == 0 && sum.ensuresClauses.len() == 0 {
+            continue
+        }
+        w.beginObject()
+        w.putString("name", hirTable.fnNames.at(fi).view())
+        w.putString("ownerType", sum.ownerTypeName.view())
+        w.putStringArray("params", sum.paramNames)
+        w.putStringArray("requires", sum.requiresClauses)
+        w.putStringArray("ensures", sum.ensuresClauses)
+        w.endObject()
+    }
+    w.endArray()
+
+    w.field("structInvariants")
+    w.beginArray()
+    for si in 0..hirTable.structInvariants.len() {
+        let inv = hirTable.structInvariants.at(si)
+        w.beginObject()
+        w.putString("typeName", inv.typeName.view())
+        w.putStringArray("clauses", inv.clauses)
+        w.endObject()
+    }
+    w.endArray()
+
+    w.field("specFns")
+    w.beginArray()
+    for sfi in 0..hirTable.specFns.len() {
+        let sf = hirTable.specFns.at(sfi)
+        w.beginObject()
+        w.putString("name", sf.name.view())
+        w.putString("ownerType", sf.ownerTypeName.view())
+        w.putStringArray("params", sf.paramNames)
+        w.putString("body", sf.bodyText.view())
+        w.putBool("rec", sf.isRecursive)
+        w.endObject()
+    }
+    w.endArray()
+
+    w.field("interfaceContracts")
+    w.beginArray()
+    for ici in 0..hirTable.interfaceContracts.len() {
+        let ic = hirTable.interfaceContracts.at(ici)
+        w.beginObject()
+        w.putString("iface", ic.interfaceName.view())
+        w.putString("method", ic.methodName.view())
+        w.putStringArray("params", ic.paramNames)
+        w.putStringArray("requires", ic.requiresClauses)
+        w.putStringArray("ensures", ic.ensuresClauses)
+        w.putBool("hasWrites", ic.hasWrites)
+        w.field("writes")
+        w.beginArray()
+        for wi in 0..ic.writeRules.len() {
+            let wr = ic.writeRules.at(wi)
+            w.beginObject()
+            w.putBool("empty", wr.isEmpty)
+            w.putString("root", wr.rootName.view())
+            w.putString("path", wr.fullPath.view())
+            w.endObject()
+        }
+        w.endArray()
+        w.endObject()
+    }
+    w.endArray()
+
+    w.putStringArray("readOnlyNames", hirTable.readOnlyNames)
+    w.putStringArray("lenPreservingNames", hirTable.lenPreservingNames)
+    w.putStringArray("idxLtLenNames", hirTable.idxLtLenNames)
+    w.putStringArray("enumVariantNames", hirTable.enumVariantNames)
+    w.field("retWidths")
+    w.beginArray()
+    for wi in 0..hirTable.retWidthNames.len() {
+        w.beginObject()
+        w.putString("name", hirTable.retWidthNames.at(wi).view())
+        w.putU64("w", vcIntWidthTag(hirTable.retWidths.at(wi)))
+        w.endObject()
+    }
+    w.endArray()
+
+    w.endObject()
+    return w.finish()
+}
+
+pub fun writePackageContractSummary(cacheDir: Text, packageName: Text, hirTable: HirMethodTable) {
+    if cacheDir.len() == 0 || packageName.len() == 0 { return }
+    let (dir, file) = pkgSummaryPaths(cacheDir, packageName)
+    let _ = createDirAll(dir.view())
+    let payload = exportPackageContractSummaryJson(packageName, hirTable)
+    let _ = writeAtomic(file.view(), payload.asBytes())
+}
+
+fun hasFnSummary(hirTable: HirMethodTable, fnName: Text, ownerType: Text) -> Bool {
+    for fi in 0..hirTable.fnNames.len() {
+        if hirTable.fnNames.at(fi).view() == fnName &&
+            hirTable.fnSummaries.at(fi).ownerTypeName.view() == ownerType {
+            return true
+        }
+    }
+    return false
+}
+
+fun hasSpecFn(hirTable: HirMethodTable, name: Text, ownerType: Text) -> Bool {
+    for i in 0..hirTable.specFns.len() {
+        let sf = hirTable.specFns.at(i)
+        if sf.name.view() == name && sf.ownerTypeName.view() == ownerType {
+            return true
+        }
+    }
+    return false
+}
+
+fun hasInterfaceContract(hirTable: HirMethodTable, ifaceName: Text, methodName: Text) -> Bool {
+    for i in 0..hirTable.interfaceContracts.len() {
+        let ic = hirTable.interfaceContracts.at(i)
+        if ic.interfaceName.view() == ifaceName && ic.methodName.view() == methodName {
+            return true
+        }
+    }
+    return false
+}
+
+/// Loads a persisted `.zcs` contract summary JSON file and merges any missing upstream
+/// summaries, invariants, spec functions, and interface contracts into `hirTable`.
+pub fun mergePackageContractSummaryFromJson(rawJson: Text, mut hirTable: HirMethodTable) -> Bool {
+    let parsed = match parseJson(rawJson) {
+        Ok(v) => move v
+        Err(_) => return false
+    }
+    if jsonU64P(parsed, "v") != pkgSummarySchemaVersion {
+        return false
+    }
+    let root = match parsed.asObject() {
+        Some(o) => o
+        None => return false
+    }
+    match root.indexOf("fnSummaries") {
+        Some(idx) => {
+            match root.at(idx).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        let nm = jsonStrP(item, "name")
+                        let own = jsonStrP(item, "ownerType")
+                        if nm.len() > 0 && !hasFnSummary(hirTable, nm.view(), own.view()) {
+                            hirTable.fnNames.push(move nm)
+                            hirTable.fnSummaries.push(HirFnSummary {
+                                ownerDeclId: noHirDecl,
+                                returnDeclId: noHirDecl,
+                                ownerTypeName: move own,
+                                paramNames: jsonStrVecP(item, "params"),
+                                requiresClauses: jsonStrVecP(item, "requires"),
+                                ensuresClauses: jsonStrVecP(item, "ensures"),
+                            })
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match root.indexOf("structInvariants") {
+        Some(idx) => {
+            match root.at(idx).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        let tn = jsonStrP(item, "typeName")
+                        var exists = false
+                        for si in 0..hirTable.structInvariants.len() {
+                            if hirTable.structInvariants.at(si).typeName.view() == tn.view() {
+                                exists = true
+                                break
+                            }
+                        }
+                        if tn.len() > 0 && !exists {
+                            hirTable.structInvariants.push(StructInvariantSummary {
+                                declId: noHirDecl,
+                                typeName: move tn,
+                                clauses: jsonStrVecP(item, "clauses"),
+                            })
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match root.indexOf("specFns") {
+        Some(idx) => {
+            match root.at(idx).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        let nm = jsonStrP(item, "name")
+                        let own = jsonStrP(item, "ownerType")
+                        if nm.len() > 0 && !hasSpecFn(hirTable, nm.view(), own.view()) {
+                            hirTable.specFns.push(SpecFnSummary {
+                                name: move nm,
+                                ownerTypeName: move own,
+                                paramNames: jsonStrVecP(item, "params"),
+                                bodyText: jsonStrP(item, "body"),
+                                isRecursive: jsonBoolP(item, "rec"),
+                            })
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match root.indexOf("interfaceContracts") {
+        Some(idx) => {
+            match root.at(idx).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        let ifNm = jsonStrP(item, "iface")
+                        let mNm = jsonStrP(item, "method")
+                        if ifNm.len() > 0 && mNm.len() > 0 && !hasInterfaceContract(hirTable, ifNm.view(), mNm.view()) {
+                            var wrs = Vec::<WriteRule>.withCapacity(0)
+                            match item.asObject() {
+                                Some(io) => {
+                                    match io.indexOf("writes") {
+                                        Some(wi) => {
+                                            match io.at(wi).asArray() {
+                                                Some(warr) => {
+                                                    for k in 0..warr.len() {
+                                                        let we = warr.at(k)
+                                                        wrs.push(WriteRule {
+                                                            isEmpty: jsonBoolP(we, "empty"),
+                                                            rootName: jsonStrP(we, "root"),
+                                                            fullPath: jsonStrP(we, "path"),
+                                                        })
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                            hirTable.interfaceContracts.push(InterfaceMethodContract {
+                                interfaceName: move ifNm,
+                                methodName: move mNm,
+                                paramNames: jsonStrVecP(item, "params"),
+                                requiresClauses: jsonStrVecP(item, "requires"),
+                                ensuresClauses: jsonStrVecP(item, "ensures"),
+                                hasWrites: jsonBoolP(item, "hasWrites"),
+                                writeRules: move wrs,
+                            })
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    let ro = jsonStrVecP(parsed, "readOnlyNames")
+    for i in 0..ro.len() { pushUniqueName(mut hirTable.readOnlyNames, ro.at(i).view()) }
+    let lp = jsonStrVecP(parsed, "lenPreservingNames")
+    for i in 0..lp.len() { pushUniqueName(mut hirTable.lenPreservingNames, lp.at(i).view()) }
+    let il = jsonStrVecP(parsed, "idxLtLenNames")
+    for i in 0..il.len() { pushUniqueName(mut hirTable.idxLtLenNames, il.at(i).view()) }
+    let ev = jsonStrVecP(parsed, "enumVariantNames")
+    for i in 0..ev.len() { pushUniqueName(mut hirTable.enumVariantNames, ev.at(i).view()) }
+    match root.indexOf("retWidths") {
+        Some(idx) => {
+            match root.at(idx).asArray() {
+                Some(arr) => {
+                    for i in 0..arr.len() {
+                        let item = arr.at(i)
+                        let nm = jsonStrP(item, "name")
+                        if nm.len() > 0 && !listHasName(hirTable.retWidthNames, nm.view()) {
+                            hirTable.retWidthNames.push(move nm)
+                            hirTable.retWidths.push(widthFromTag(jsonU64P(item, "w")))
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    return true
+}
+
+/// Loads persisted `.zcs` contract summaries for all direct dependencies of `package`.
+pub fun loadUpstreamPackageContractSummaries(
+    cacheDir: Text,
+    package: ResolvedPackage,
+    mut hirTable: HirMethodTable,
+) -> USize {
+    if cacheDir.len() == 0 { return 0 }
+    var hits: USize = 0
+    for di in 0..package.rootManifest.dependencies.len() {
+        let depName = package.rootManifest.dependencies.at(di).key.view()
+        if depName.len() == 0 || depName == package.rootPackage.view() { continue }
+        let (_, file) = pkgSummaryPaths(cacheDir, depName)
+        match readToString(file.view()) {
+            Ok(raw) => {
+                if mergePackageContractSummaryFromJson(raw.view(), mut hirTable) {
+                    hits += 1
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    if hits > 0 {
+        recomputeContractSummaryDigest(mut hirTable)
+    }
+    return hits
+}

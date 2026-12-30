@@ -1,0 +1,660 @@
+//! V5c Content-Level Ghost Collection Axioms (`SpecSeq`, `SpecMap`, `SpecSet`)
+//! and Controlled Fuel-Bounded `spec fun` Unfolding.
+//!
+//! Instantiates sound algebraic axioms over the actual VC terms appearing in an obligation
+//! (zero unbounded quantifier explosion!) and unfolds `spec fun` definitions up to bounded fuel
+//! (supporting conditional `if c { a } else { b }` recursive definitions with `decreases`).
+
+use compiler.verify.vcIr.{
+    VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind, VcTermId, VcTermKind, formatVcTerm,
+    noVcProp, noVcTerm,
+}
+use compiler.verify.vcState.{
+    HirMethodTable, SpecFnSummary, VarBinding, leafSegment, updateBindingTerm,
+}
+use compiler.verify.vcLower.parseEnsuresClauseToVcProp
+
+fun collectUniqueTermsFromTerm(arena: VcArena, tid: VcTermId, mut out: Vec<VcTermId>, depth: USize) {
+    if tid == noVcTerm || (tid as USize) >= arena.terms.len() || depth > 24 || out.len() >= 96 {
+        return
+    }
+    for i in 0..out.len() {
+        if out.at(i) == tid { return }
+    }
+    out.push(tid)
+    let t = arena.terms.at(tid as USize)
+    if t.lhs != noVcTerm { collectUniqueTermsFromTerm(arena, t.lhs, mut out, depth + 1) }
+    if t.rhs != noVcTerm { collectUniqueTermsFromTerm(arena, t.rhs, mut out, depth + 1) }
+    for i in 0..t.args.len() {
+        collectUniqueTermsFromTerm(arena, t.args.at(i), mut out, depth + 1)
+    }
+}
+
+fun collectUniqueTermsFromProp(arena: VcArena, pid: VcPropId, mut out: Vec<VcTermId>, depth: USize) {
+    if pid == noVcProp || (pid as USize) >= arena.props.len() || depth > 24 || out.len() >= 96 {
+        return
+    }
+    let p = arena.props.at(pid as USize)
+    if p.lhsTerm != noVcTerm { collectUniqueTermsFromTerm(arena, p.lhsTerm, mut out, depth + 1) }
+    if p.rhsTerm != noVcTerm { collectUniqueTermsFromTerm(arena, p.rhsTerm, mut out, depth + 1) }
+    if p.lhsProp != noVcProp { collectUniqueTermsFromProp(arena, p.lhsProp, mut out, depth + 1) }
+    if p.rhsProp != noVcProp { collectUniqueTermsFromProp(arena, p.rhsProp, mut out, depth + 1) }
+    for i in 0..p.quantBounds.len() {
+        let qb = p.quantBounds.at(i)
+        if qb.hasRange {
+            collectUniqueTermsFromTerm(arena, qb.rangeLo, mut out, depth + 1)
+            collectUniqueTermsFromTerm(arena, qb.rangeHi, mut out, depth + 1)
+        }
+    }
+}
+
+/// Instantiates sound algebraic axioms for `SpecSeq`, `SpecMap`, and `SpecSet` terms present
+/// across `assumptions` and `goal`, appending them into `assumptions`.
+pub fun injectGhostCollectionAxioms(
+    mut arena: VcArena,
+    mut assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+) {
+    var terms = Vec::<VcTermId>.withCapacity(32)
+    for i in 0..assumptions.len() {
+        collectUniqueTermsFromProp(arena, assumptions.at(i), mut terms, 0)
+    }
+    collectUniqueTermsFromProp(arena, goal, mut terms, 0)
+
+    let count = terms.len()
+    for i in 0..count {
+        let tid = terms.at(i)
+        var isCall = false
+        var nmStr = String.empty()
+        var argc: USize = 0
+        var arg0: VcTermId = noVcTerm
+        var arg1: VcTermId = noVcTerm
+        var arg2: VcTermId = noVcTerm
+        if (tid as USize) < arena.terms.len() {
+            let t = arena.terms.at(tid as USize)
+            if t.kind == .Call {
+                isCall = true
+                nmStr = String.from(t.name.view())
+                argc = t.args.len()
+                if argc >= 1 { arg0 = t.args.at(0) }
+                if argc >= 2 { arg1 = t.args.at(1) }
+                if argc >= 3 { arg2 = t.args.at(2) }
+            }
+        }
+        if !isCall { continue }
+        let nm = nmStr.view()
+
+        // 1. `SpecSeq.empty()` -> `len == 0`
+        if (nm == "SpecSeq.empty" || nm == "SpecSeq.new") && argc == 0 {
+            var lArgs = Vec::<VcTermId>.withCapacity(1)
+            lArgs.push(tid)
+            let lenT = arena.addCall(".len", move lArgs, .USize)
+            let zero = arena.addConstInt(0, .MathInt)
+            assumptions.push(arena.addCmp(.Eq, lenT, zero))
+            continue
+        }
+
+        // 2. `SpecSeq.push(s, v)` -> `len == s.len() + 1`, `push[s.len()] == v`, frame for `j < s.len()`
+        if nm == ".push" && argc == 2 {
+            let s = arg0
+            let v = arg1
+            var sLenArgs = Vec::<VcTermId>.withCapacity(1)
+            sLenArgs.push(s)
+            let sLen = arena.addCall(".len", move sLenArgs, .USize)
+            var tLenArgs = Vec::<VcTermId>.withCapacity(1)
+            tLenArgs.push(tid)
+            let tLen = arena.addCall(".len", move tLenArgs, .USize)
+            let one = arena.addConstInt(1, .MathInt)
+            let plusOne = arena.addBinary(.Add, sLen, one, .MathInt)
+            assumptions.push(arena.addCmp(.Eq, tLen, plusOne))
+            let atEnd = arena.addIndex(tid, sLen, .MathInt)
+            assumptions.push(arena.addCmp(.Eq, atEnd, v))
+            for j in 0..count {
+                let otid = terms.at(j)
+                var isMatch = false
+                var idx: VcTermId = noVcTerm
+                var otWidth: VcIntWidth = .MathInt
+                if (otid as USize) < arena.terms.len() {
+                    let ot = arena.terms.at(otid as USize)
+                    if ot.kind == .Index && ot.lhs == tid {
+                        isMatch = true
+                        idx = ot.rhs
+                        otWidth = ot.width
+                    }
+                }
+                if isMatch {
+                    let ltOld = arena.addCmp(.Lt, idx, sLen)
+                    let oldElem = arena.addIndex(s, idx, otWidth)
+                    let eqOld = arena.addCmp(.Eq, otid, oldElem)
+                    assumptions.push(arena.addPropBin(.Implies, ltOld, eqOld))
+                }
+            }
+            continue
+        }
+
+        // 3. `SpecSeq.update(s, idx, val)` -> `len == s.len()`, `upd[idx] == val`, `j != idx ==> upd[j] == s[j]`
+        if nm == ".update" && argc == 3 {
+            let s = arg0
+            let idx = arg1
+            let val = arg2
+            var sLenArgs = Vec::<VcTermId>.withCapacity(1)
+            sLenArgs.push(s)
+            let sLen = arena.addCall(".len", move sLenArgs, .USize)
+            var tLenArgs = Vec::<VcTermId>.withCapacity(1)
+            tLenArgs.push(tid)
+            let tLen = arena.addCall(".len", move tLenArgs, .USize)
+            assumptions.push(arena.addCmp(.Eq, tLen, sLen))
+            let atIdx = arena.addIndex(tid, idx, .MathInt)
+            assumptions.push(arena.addCmp(.Eq, atIdx, val))
+            for j in 0..count {
+                let otid = terms.at(j)
+                var isMatch = false
+                var jIdx: VcTermId = noVcTerm
+                var otWidth: VcIntWidth = .MathInt
+                if (otid as USize) < arena.terms.len() {
+                    let ot = arena.terms.at(otid as USize)
+                    if ot.kind == .Index && ot.lhs == tid && ot.rhs != idx {
+                        isMatch = true
+                        jIdx = ot.rhs
+                        otWidth = ot.width
+                    }
+                }
+                if isMatch {
+                    let neq = arena.addCmp(.Ne, jIdx, idx)
+                    let oldElem = arena.addIndex(s, jIdx, otWidth)
+                    let eqOld = arena.addCmp(.Eq, otid, oldElem)
+                    assumptions.push(arena.addPropBin(.Implies, neq, eqOld))
+                }
+            }
+            continue
+        }
+
+        // 4. `SpecSeq.slice(s, l, r)` -> `(0 <= l && l <= r && r <= s.len()) ==> len == r - l`
+        if nm == ".slice" && argc == 3 {
+            let s = arg0
+            let lo = arg1
+            let hi = arg2
+            var sLenArgs = Vec::<VcTermId>.withCapacity(1)
+            sLenArgs.push(s)
+            let sLen = arena.addCall(".len", move sLenArgs, .USize)
+            var tLenArgs = Vec::<VcTermId>.withCapacity(1)
+            tLenArgs.push(tid)
+            let tLen = arena.addCall(".len", move tLenArgs, .USize)
+            let le1 = arena.addCmp(.Le, lo, hi)
+            let le2 = arena.addCmp(.Le, hi, sLen)
+            let valid = arena.addPropBin(.And, le1, le2)
+            let diff = arena.addBinary(.Sub, hi, lo, .MathInt)
+            let eqLen = arena.addCmp(.Eq, tLen, diff)
+            assumptions.push(arena.addPropBin(.Implies, valid, eqLen))
+            continue
+        }
+
+        // 5. `SpecSeq.concat(a, b)` -> `len == a.len() + b.len()`
+        if nm == ".concat" && argc == 2 {
+            let a = arg0
+            let b = arg1
+            var aArgs = Vec::<VcTermId>.withCapacity(1)
+            aArgs.push(a)
+            let aLen = arena.addCall(".len", move aArgs, .USize)
+            var bArgs = Vec::<VcTermId>.withCapacity(1)
+            bArgs.push(b)
+            let bLen = arena.addCall(".len", move bArgs, .USize)
+            var tArgs = Vec::<VcTermId>.withCapacity(1)
+            tArgs.push(tid)
+            let tLen = arena.addCall(".len", move tArgs, .USize)
+            let sum = arena.addBinary(.Add, aLen, bLen, .MathInt)
+            assumptions.push(arena.addCmp(.Eq, tLen, sum))
+            continue
+        }
+
+        // 6. `SpecMap.insert(m, k, v)` -> `contains(k) == true`, `get(k) == v`, frame for `k2 != k`
+        if nm == ".insert" && argc == 3 {
+            let m = arg0
+            let k = arg1
+            let v = arg2
+            var cArgs = Vec::<VcTermId>.withCapacity(2)
+            cArgs.push(tid)
+            cArgs.push(k)
+            let cTerm = arena.addCall(".contains", move cArgs, .Bool)
+            assumptions.push(arena.addPred(cTerm))
+            var gArgs = Vec::<VcTermId>.withCapacity(2)
+            gArgs.push(tid)
+            gArgs.push(k)
+            let gTerm = arena.addCall(".get", move gArgs, .MathInt)
+            assumptions.push(arena.addCmp(.Eq, gTerm, v))
+            for j in 0..count {
+                let otid = terms.at(j)
+                var matchKind: U8 = 0
+                var k2: VcTermId = noVcTerm
+                var otWidth: VcIntWidth = .MathInt
+                if (otid as USize) < arena.terms.len() {
+                    let ot = arena.terms.at(otid as USize)
+                    if ot.kind == .Call && ot.args.len() == 2 && ot.args.at(0) == tid {
+                        k2 = ot.args.at(1)
+                        otWidth = ot.width
+                        if ot.name.view() == ".get" && k2 != k {
+                            matchKind = 1
+                        } else if ot.name.view() == ".contains" && k2 != k {
+                            matchKind = 2
+                        }
+                    }
+                }
+                if matchKind == 1 {
+                    let neq = arena.addCmp(.Ne, k2, k)
+                    var ogArgs = Vec::<VcTermId>.withCapacity(2)
+                    ogArgs.push(m)
+                    ogArgs.push(k2)
+                    let oldGet = arena.addCall(".get", move ogArgs, otWidth)
+                    assumptions.push(arena.addPropBin(.Implies, neq, arena.addCmp(.Eq, otid, oldGet)))
+                } else if matchKind == 2 {
+                    let eqK = arena.addCmp(.Eq, k2, k)
+                    var ocArgs = Vec::<VcTermId>.withCapacity(2)
+                    ocArgs.push(m)
+                    ocArgs.push(k2)
+                    let oldC = arena.addPred(arena.addCall(".contains", move ocArgs, .Bool))
+                    let rhs = arena.addPropBin(.Or, eqK, oldC)
+                    assumptions.push(arena.addPropBin(.Iff, arena.addPred(otid), rhs))
+                }
+            }
+            continue
+        }
+
+        // 7. `SpecSet.insert(s, x)` -> `contains(x) == true`, `contains(y) <==> (y == x || s.contains(y))`
+        if nm == ".insert" && argc == 2 {
+            let s = arg0
+            let x = arg1
+            var cArgs = Vec::<VcTermId>.withCapacity(2)
+            cArgs.push(tid)
+            cArgs.push(x)
+            let cTerm = arena.addCall(".contains", move cArgs, .Bool)
+            assumptions.push(arena.addPred(cTerm))
+            for j in 0..count {
+                let otid = terms.at(j)
+                var isMatch = false
+                var y: VcTermId = noVcTerm
+                if (otid as USize) < arena.terms.len() {
+                    let ot = arena.terms.at(otid as USize)
+                    if ot.kind == .Call && ot.name.view() == ".contains" && ot.args.len() == 2 && ot.args.at(0) == tid {
+                        y = ot.args.at(1)
+                        if y != x { isMatch = true }
+                    }
+                }
+                if isMatch {
+                    let eqX = arena.addCmp(.Eq, y, x)
+                    var ocArgs = Vec::<VcTermId>.withCapacity(2)
+                    ocArgs.push(s)
+                    ocArgs.push(y)
+                    let oldC = arena.addPred(arena.addCall(".contains", move ocArgs, .Bool))
+                    assumptions.push(arena.addPropBin(.Iff, arena.addPred(otid), arena.addPropBin(.Or, eqX, oldC)))
+                }
+            }
+            continue
+        }
+
+        // 8. `SpecSet/SpecMap.remove(s, x)` -> `!contains(x)`, `y != x ==> (contains(y) <==> s.contains(y))`
+        if nm == ".remove" && argc == 2 {
+            let s = arg0
+            let x = arg1
+            var cArgs = Vec::<VcTermId>.withCapacity(2)
+            cArgs.push(tid)
+            cArgs.push(x)
+            let cTerm = arena.addCall(".contains", move cArgs, .Bool)
+            assumptions.push(arena.addNot(arena.addPred(cTerm)))
+            for j in 0..count {
+                let otid = terms.at(j)
+                var isMatch = false
+                var y: VcTermId = noVcTerm
+                if (otid as USize) < arena.terms.len() {
+                    let ot = arena.terms.at(otid as USize)
+                    if ot.kind == .Call && ot.name.view() == ".contains" && ot.args.len() == 2 && ot.args.at(0) == tid {
+                        y = ot.args.at(1)
+                        if y != x { isMatch = true }
+                    }
+                }
+                if isMatch {
+                    let neq = arena.addCmp(.Ne, y, x)
+                    var ocArgs = Vec::<VcTermId>.withCapacity(2)
+                    ocArgs.push(s)
+                    ocArgs.push(y)
+                    let oldC = arena.addPred(arena.addCall(".contains", move ocArgs, .Bool))
+                    assumptions.push(arena.addPropBin(.Implies, neq, arena.addPropBin(.Iff, arena.addPred(otid), oldC)))
+                }
+            }
+            continue
+        }
+
+        // 9. `SpecSet.union(a, b)` / `.intersect(a, b)`
+        if (nm == ".union" || nm == ".intersect") && argc == 2 {
+            let a = arg0
+            let b = arg1
+            let isUnion = nm == ".union"
+            for j in 0..count {
+                let otid = terms.at(j)
+                var isMatch = false
+                var y: VcTermId = noVcTerm
+                if (otid as USize) < arena.terms.len() {
+                    let ot = arena.terms.at(otid as USize)
+                    if ot.kind == .Call && ot.name.view() == ".contains" && ot.args.len() == 2 && ot.args.at(0) == tid {
+                        y = ot.args.at(1)
+                        isMatch = true
+                    }
+                }
+                if isMatch {
+                    var aArgs = Vec::<VcTermId>.withCapacity(2)
+                    aArgs.push(a)
+                    aArgs.push(y)
+                    let aC = arena.addPred(arena.addCall(".contains", move aArgs, .Bool))
+                    var bArgs = Vec::<VcTermId>.withCapacity(2)
+                    bArgs.push(b)
+                    bArgs.push(y)
+                    let bC = arena.addPred(arena.addCall(".contains", move bArgs, .Bool))
+                    let comb = arena.addPropBin(if isUnion { VcPropKind.Or } else { VcPropKind.And }, aC, bC)
+                    assumptions.push(arena.addPropBin(.Iff, arena.addPred(otid), comb))
+                }
+            }
+            continue
+        }
+    }
+}
+
+/// Splits a top-level `if <cond> { <thenExpr> } else { <elseExpr> }` rendered body string.
+fun splitTopLevelIfElseBody(raw: Text) -> Option<(String, String, String)> {
+    let s = raw.trim()
+    if !s.startsWith("if ") { return None }
+    var pos: USize = 3
+    var depth: USize = 0
+    var open1: USize = 18446744073709551615
+    while pos < s.len() {
+        let b = s.byteAt(pos)
+        if b == b'(' || b == b'[' { depth += 1 }
+        else if (b == b')' || b == b']') && depth > 0 { depth -= 1 }
+        else if b == b'{' && depth == 0 {
+            open1 = pos
+            break
+        }
+        pos += 1
+    }
+    if open1 == 18446744073709551615 { return None }
+    let condTxt = s.slice(3, open1).trim()
+    var bDepth: USize = 1
+    var close1 = open1 + 1
+    while close1 < s.len() && bDepth > 0 {
+        let b = s.byteAt(close1)
+        if b == b'{' { bDepth += 1 }
+        else if b == b'}' { bDepth -= 1 }
+        if bDepth > 0 { close1 += 1 }
+    }
+    if bDepth != 0 { return None }
+    let thenTxt = s.slice(open1 + 1, close1).trim()
+    let rest = s.dropFirst(close1 + 1).trim()
+    if !rest.startsWith("else") { return None }
+    let afterElse = rest.dropFirst(4).trim()
+    if afterElse.len() < 2 || afterElse.byteAt(0) != b'{' || afterElse.byteAt(afterElse.len() - 1) != b'}' {
+        return None
+    }
+    let elseTxt = afterElse.slice(1, afterElse.len() - 1).trim()
+    if condTxt.len() == 0 || thenTxt.len() == 0 || elseTxt.len() == 0 { return None }
+    return Some((String.from(condTxt), String.from(thenTxt), String.from(elseTxt)))
+}
+
+fun findSpecFnByCallName(hirTable: HirMethodTable, rawCallName: Text, argCount: USize) -> Option<USize> {
+    let leaf = if rawCallName.startsWith(".") { rawCallName.dropFirst(1) } else { leafSegment(rawCallName) }
+    for i in 0..hirTable.specFns.len() {
+        let sf = hirTable.specFns.at(i)
+        if sf.name.view() == leaf && sf.paramNames.len() == argCount {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+fun evalGroundIntTerm(arena: VcArena, tid: VcTermId, depth: USize) -> Option<I64> {
+    if tid == noVcTerm || (tid as USize) >= arena.terms.len() || depth > 16 { return None }
+    let t = arena.terms.at(tid as USize)
+    match t.kind {
+        .ConstInt => return Some(t.intVal)
+        .ToMathInt | .Narrow => return evalGroundIntTerm(arena, t.lhs, depth + 1)
+        .Neg => {
+            match evalGroundIntTerm(arena, t.lhs, depth + 1) {
+                Some(v) => {
+                    if v > -9223372036854775807 { return Some(0 - v) }
+                    return None
+                }
+                None => return None
+            }
+        }
+        .Add => {
+            let a = match evalGroundIntTerm(arena, t.lhs, depth + 1) { Some(v) => v, None => return None }
+            let b = match evalGroundIntTerm(arena, t.rhs, depth + 1) { Some(v) => v, None => return None }
+            if a > -1000000000 && a < 1000000000 && b > -1000000000 && b < 1000000000 {
+                return Some(a + b)
+            }
+            return None
+        }
+        .Sub => {
+            let a = match evalGroundIntTerm(arena, t.lhs, depth + 1) { Some(v) => v, None => return None }
+            let b = match evalGroundIntTerm(arena, t.rhs, depth + 1) { Some(v) => v, None => return None }
+            if a > -1000000000 && a < 1000000000 && b > -1000000000 && b < 1000000000 {
+                return Some(a - b)
+            }
+            return None
+        }
+        .Mul => {
+            let a = match evalGroundIntTerm(arena, t.lhs, depth + 1) { Some(v) => v, None => return None }
+            let b = match evalGroundIntTerm(arena, t.rhs, depth + 1) { Some(v) => v, None => return None }
+            if a > -10000 && a < 10000 && b > -10000 && b < 10000 {
+                return Some(a * b)
+            }
+            return None
+        }
+        _ => return None
+    }
+}
+
+fun evalGroundBoolProp(arena: VcArena, pid: VcPropId, depth: USize) -> Option<Bool> {
+    if pid == noVcProp || (pid as USize) >= arena.props.len() || depth > 16 { return None }
+    let p = arena.props.at(pid as USize)
+    match p.kind {
+        .BoolConst => return Some(p.boolVal)
+        .Not => {
+            match evalGroundBoolProp(arena, p.lhsProp, depth + 1) {
+                Some(b) => return Some(!b)
+                None => return None
+            }
+        }
+        .And => {
+            let a = evalGroundBoolProp(arena, p.lhsProp, depth + 1)
+            let b = evalGroundBoolProp(arena, p.rhsProp, depth + 1)
+            match a {
+                Some(av) => {
+                    if !av { return Some(false) }
+                    return b
+                }
+                None => {
+                    match b {
+                        Some(bv) => if !bv { return Some(false) }
+                        None => {}
+                    }
+                    return None
+                }
+            }
+        }
+        .Or => {
+            let a = evalGroundBoolProp(arena, p.lhsProp, depth + 1)
+            let b = evalGroundBoolProp(arena, p.rhsProp, depth + 1)
+            match a {
+                Some(av) => {
+                    if av { return Some(true) }
+                    return b
+                }
+                None => {
+                    match b {
+                        Some(bv) => if bv { return Some(true) }
+                        None => {}
+                    }
+                    return None
+                }
+            }
+        }
+        .Cmp => {
+            let l = match evalGroundIntTerm(arena, p.lhsTerm, depth + 1) { Some(v) => v, None => return None }
+            let r = match evalGroundIntTerm(arena, p.rhsTerm, depth + 1) { Some(v) => v, None => return None }
+            match p.cmpOp {
+                .Eq => return Some(l == r)
+                .Ne => return Some(l != r)
+                .Lt => return Some(l < r)
+                .Le => return Some(l <= r)
+                .Gt => return Some(l > r)
+                .Ge => return Some(l >= r)
+            }
+        }
+        _ => return None
+    }
+}
+
+fun emitSingleSpecFnEquation(
+    callTerm: VcTermId,
+    bodyText: Text,
+    hirTable: HirMethodTable,
+    callB: Vec<VarBinding>,
+    mut assumptions: Vec<VcPropId>,
+    mut arena: VcArena,
+) {
+    match splitTopLevelIfElseBody(bodyText) {
+        Some(parts) => {
+            let condP = parseEnsuresClauseToVcProp(parts.0.view(), hirTable, callB, callB, noVcTerm, mut arena)
+            if condP != noVcProp {
+                match evalGroundBoolProp(arena, condP, 0) {
+                    Some(true) => {
+                        var tClause = String.from("result == (")
+                        tClause.push(parts.1.view())
+                        tClause.pushChar(')')
+                        let thenEq = parseEnsuresClauseToVcProp(tClause.view(), hirTable, callB, callB, callTerm, mut arena)
+                        if thenEq != noVcProp { assumptions.push(thenEq) }
+                        return
+                    }
+                    Some(false) => {
+                        var eClause = String.from("result == (")
+                        eClause.push(parts.2.view())
+                        eClause.pushChar(')')
+                        let elseEq = parseEnsuresClauseToVcProp(eClause.view(), hirTable, callB, callB, callTerm, mut arena)
+                        if elseEq != noVcProp { assumptions.push(elseEq) }
+                        return
+                    }
+                    None => {}
+                }
+                var tClause = String.from("result == (")
+                tClause.push(parts.1.view())
+                tClause.pushChar(')')
+                let thenEq = parseEnsuresClauseToVcProp(tClause.view(), hirTable, callB, callB, callTerm, mut arena)
+                if thenEq != noVcProp {
+                    assumptions.push(arena.addPropBin(.Implies, condP, thenEq))
+                }
+                var eClause = String.from("result == (")
+                eClause.push(parts.2.view())
+                eClause.pushChar(')')
+                let elseEq = parseEnsuresClauseToVcProp(eClause.view(), hirTable, callB, callB, callTerm, mut arena)
+                if elseEq != noVcProp {
+                    assumptions.push(arena.addPropBin(.Implies, arena.addNot(condP), elseEq))
+                }
+            }
+        }
+        None => {
+            // Try boolean predicate equivalence first (`f(x) <==> body`), else value equality (`f(x) == body`).
+            let isBoolLike = bodyText.contains("==") || bodyText.contains("!=") ||
+                bodyText.contains("<=") || bodyText.contains(">=") ||
+                bodyText.contains(" < ") || bodyText.contains(" > ") ||
+                bodyText.contains("&&") || bodyText.contains("||") ||
+                bodyText.contains("forall ") || bodyText.contains("exists ")
+            if isBoolLike {
+                let bodyP = parseEnsuresClauseToVcProp(bodyText, hirTable, callB, callB, noVcTerm, mut arena)
+                if bodyP != noVcProp {
+                    assumptions.push(arena.addPropBin(.Iff, arena.addPred(callTerm), bodyP))
+                }
+            } else {
+                var eqClause = String.from("result == (")
+                eqClause.push(bodyText)
+                eqClause.pushChar(')')
+                let eqP = parseEnsuresClauseToVcProp(eqClause.view(), hirTable, callB, callB, callTerm, mut arena)
+                if eqP != noVcProp {
+                    assumptions.push(eqP)
+                }
+            }
+        }
+    }
+}
+
+/// Unfolds `spec fun` calls appearing in `assumptions` + `goal` up to `maxFuel` levels
+/// (strictly bounded, deterministic, safe for recursive `spec fun`s with `decreases`).
+pub fun injectSpecFnFuelAxioms(
+    hirTable: HirMethodTable,
+    mut arena: VcArena,
+    mut assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    maxFuel: USize,
+) {
+    if hirTable.specFns.len() == 0 || maxFuel == 0 { return }
+    var unfoldedKeys = Vec::<String>.withCapacity(16)
+    var step: USize = 0
+    while step < maxFuel {
+        var terms = Vec::<VcTermId>.withCapacity(32)
+        for i in 0..assumptions.len() {
+            collectUniqueTermsFromProp(arena, assumptions.at(i), mut terms, 0)
+        }
+        collectUniqueTermsFromProp(arena, goal, mut terms, 0)
+        var addedAny = false
+        for ti in 0..terms.len() {
+            let tid = terms.at(ti)
+            var isCall = false
+            var tName = String.empty()
+            var tArgs = Vec::<VcTermId>.withCapacity(0)
+            if (tid as USize) < arena.terms.len() {
+                let t = arena.terms.at(tid as USize)
+                if t.kind == .Call {
+                    isCall = true
+                    tName = String.from(t.name.view())
+                    tArgs = Vec::<VcTermId>.withCapacity(t.args.len())
+                    for ai in 0..t.args.len() { tArgs.push(t.args.at(ai)) }
+                }
+            }
+            if !isCall { continue }
+            match findSpecFnByCallName(hirTable, tName.view(), tArgs.len()) {
+                Some(sfi) => {
+                    let key = formatVcTerm(arena, tid, 0)
+                    var seen = false
+                    for ui in 0..unfoldedKeys.len() {
+                        if unfoldedKeys.at(ui).view() == key.view() {
+                            seen = true
+                            break
+                        }
+                    }
+                    if seen { continue }
+                    unfoldedKeys.push(move key)
+                    let sf = hirTable.specFns.at(sfi)
+                    var callB = Vec::<VarBinding>.withCapacity(sf.paramNames.len())
+                    for pi in 0..sf.paramNames.len() {
+                        var aTerm = tArgs.at(pi)
+                        match evalGroundIntTerm(arena, aTerm, 0) {
+                            Some(iv) => { aTerm = arena.addConstInt(iv, .MathInt) }
+                            None => {}
+                        }
+                        let aw = if aTerm != noVcTerm && (aTerm as USize) < arena.terms.len() {
+                            arena.term(aTerm).width
+                        } else {
+                            .MathInt
+                        }
+                        updateBindingTerm(mut callB, sf.paramNames.at(pi).view(), 0, aTerm, aw)
+                    }
+                    let before = assumptions.len()
+                    emitSingleSpecFnEquation(tid, sf.bodyText.view(), hirTable, callB, mut assumptions, mut arena)
+                    if assumptions.len() > before {
+                        addedAny = true
+                    }
+                }
+                None => {}
+            }
+        }
+        if !addedAny { break }
+        step += 1
+    }
+}

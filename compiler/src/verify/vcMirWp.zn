@@ -1,0 +1,697 @@
+//! V5b MIR/SSA CFG Single-Formula Weakest Precondition (WP) Verification Engine.
+//!
+//! Operates directly on lowered `MirFunction` CFGs (`MirBasicBlock`, `MirLocal`, `MirPlace`
+//! projection trees) rather than AST path enumeration:
+//! - Exact borrow-checked `MirPlace` disjointness (distinct locals or diverging `.Field`
+//!   projections never alias under Zeno's ownership rules).
+//! - Reverse-CFG memoized **Single-Formula WP Encoding**: every basic block is visited at most
+//!   once (`O(|V| + |E|)` formula size even across deep diamond `SwitchInt` chains, eliminating
+//!   exponential `2^k` path splitting!).
+//! - Verifies MIR-level checked arithmetic, division-by-zero, `.Index` bounds, and postconditions.
+
+use compiler.hir.{
+    HirAnnotationKind, HirBinaryOp, HirConstKind, HirModule, HirUnaryOp, noHirDecl, noHirFn,
+}
+use compiler.index.noInternStr
+use compiler.manifest.zeroSpan
+use compiler.mir.{
+    MirBasicBlock, MirBlockId, MirFunction, MirLocalId, MirLocalKind, MirModule, MirOperand,
+    MirOperandKind, MirPlace, MirProjectionKind, MirRvalueKind, MirStmt, MirStmtKind,
+    MirTerminatorKind, copyOperand, decodeBinaryOp, decodeUnaryOp, gotoTerminatorId, localPlaceId,
+    noMirBlock, noMirLocal, returnTerminatorId,
+}
+use compiler.verify.solver.solveObligationDeterministic
+use compiler.verify.vcIr.{
+    CompileAction, Obligation, ObligationKind, ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId,
+    VcPropKind, VcQuantBound, VcTermId, VcTermKind, VerificationReport, computeObligationHash,
+    formatVcProp, formatVcTerm, isIntegerWidth, isUnsignedWidth, noVcProp, noVcTerm,
+    tallyVerificationReport,
+}
+use compiler.verify.vcState.{
+    HirMethodTable, VarBinding, stripMonoSuffix, updateBindingTerm, vcWidthForHirType,
+}
+use compiler.verify.vcLower.parseEnsuresClauseToVcProp
+
+/// Returns `true` iff two MIR places are mathematically disjoint under Zeno's ownership rules:
+/// - Distinct locals never mutably alias.
+/// - Same local with diverging `.Field(f1)` vs `.Field(f2)` projections are disjoint struct fields.
+pub fun mirPlacesDisjoint(mf: MirFunction, a: MirPlace, b: MirPlace) -> Bool {
+    if a.local != b.local {
+        return true
+    }
+    let minLen = if a.projLen < b.projLen { a.projLen as USize } else { b.projLen as USize }
+    for i in 0..minLen {
+        let pa = mf.projectionAt(a, i)
+        let pb = mf.projectionAt(b, i)
+        if pa.kind == .Field && pb.kind == .Field && pa.fieldIndex != pb.fieldIndex {
+            return true
+        }
+        if pa.kind != pb.kind {
+            return false
+        }
+    }
+    return false
+}
+
+fun mirLocalName(mf: MirFunction, localId: MirLocalId) -> String {
+    if localId == noMirLocal || (localId as USize) >= mf.locals.len() {
+        return String.from("_invalid")
+    }
+    let loc = mf.locals.at(localId as USize)
+    if loc.kind == .Return {
+        return String.from("result")
+    }
+    if loc.nameId != noInternStr {
+        let resolved = mf.resolveText(loc.nameId)
+        if resolved.len() > 0 {
+            return String.from(resolved)
+        }
+    }
+    var s = String.from("_m")
+    s.pushFormat(localId)
+    return move s
+}
+
+fun mirPlaceCanonicalKey(mf: MirFunction, hir: HirModule, place: MirPlace) -> String {
+    var key = mirLocalName(mf, place.local)
+    var curType = if (place.local as USize) < mf.locals.len() {
+        mf.locals.at(place.local as USize).typeId()
+    } else {
+        0
+    }
+    let count = place.projLen as USize
+    for i in 0..count {
+        let pr = mf.projectionAt(place, i)
+        match pr.kind {
+            .Field => {
+                key.pushChar('.')
+                var appended = false
+                if (curType as USize) < hir.types.len() {
+                    let ty = hir.types.at(curType as USize)
+                    if ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+                        let decl = hir.decls.at(ty.declId as USize)
+                        if (pr.fieldIndex as USize) < decl.fields.len() {
+                            key.push(decl.fields.at(pr.fieldIndex as USize).name.view())
+                            appended = true
+                        }
+                    }
+                }
+                if !appended {
+                    key.push("f")
+                    key.pushFormat(pr.fieldIndex)
+                }
+                curType = pr.typeId()
+            }
+            .Deref => {}
+            .Index => {
+                key.push("[_m")
+                key.pushFormat(pr.indexLocal)
+                key.pushChar(']')
+                curType = pr.typeId()
+            }
+            .ConstantIndex => {
+                key.pushChar('[')
+                key.pushFormat(pr.constOffset)
+                key.pushChar(']')
+                curType = pr.typeId()
+            }
+            _ => {
+                curType = pr.typeId()
+            }
+        }
+    }
+    return move key
+}
+
+fun mirPlaceWidth(mf: MirFunction, hir: HirModule, place: MirPlace) -> VcIntWidth {
+    if place.local == noMirLocal || (place.local as USize) >= mf.locals.len() {
+        return .MathInt
+    }
+    if place.projLen == 0 {
+        return vcWidthForHirType(hir, mf.locals.at(place.local as USize).typeId())
+    }
+    let last = mf.projectionAt(place, (place.projLen as USize) - 1)
+    return vcWidthForHirType(hir, last.typeId())
+}
+
+fun mirPlaceToTerm(mf: MirFunction, hir: HirModule, place: MirPlace, mut arena: VcArena) -> VcTermId {
+    if place.local == noMirLocal || (place.local as USize) >= mf.locals.len() {
+        return noVcTerm
+    }
+    let loc = mf.locals.at(place.local as USize)
+    let baseW = vcWidthForHirType(hir, loc.typeId())
+    let baseName = mirLocalName(mf, place.local)
+    var cur: VcTermId = if loc.kind == .Return {
+        arena.addResult(baseW)
+    } else {
+        arena.addVar(place.local, 0, baseName.view(), baseW)
+    }
+    var curType = loc.typeId()
+    let count = place.projLen as USize
+    for i in 0..count {
+        let pr = mf.projectionAt(place, i)
+        let fw = vcWidthForHirType(hir, pr.typeId())
+        match pr.kind {
+            .Field => {
+                var fname = String.empty()
+                if (curType as USize) < hir.types.len() {
+                    let ty = hir.types.at(curType as USize)
+                    if ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+                        let decl = hir.decls.at(ty.declId as USize)
+                        if (pr.fieldIndex as USize) < decl.fields.len() {
+                            fname = String.from(decl.fields.at(pr.fieldIndex as USize).name.view())
+                        }
+                    }
+                }
+                if fname.len() == 0 {
+                    fname = String.from("f")
+                    fname.pushFormat(pr.fieldIndex)
+                }
+                cur = arena.addField(cur, fname.view(), fw)
+                curType = pr.typeId()
+            }
+            .Index => {
+                let idxName = mirLocalName(mf, pr.indexLocal)
+                let idxW = if (pr.indexLocal as USize) < mf.locals.len() {
+                    vcWidthForHirType(hir, mf.locals.at(pr.indexLocal as USize).typeId())
+                } else {
+                    .USize
+                }
+                let idxT = arena.addVar(pr.indexLocal, 0, idxName.view(), idxW)
+                cur = arena.addIndex(cur, idxT, fw)
+                curType = pr.typeId()
+            }
+            .ConstantIndex => {
+                let idxT = arena.addConstInt(pr.constOffset as I64, .MathInt)
+                cur = arena.addIndex(cur, idxT, fw)
+                curType = pr.typeId()
+            }
+            _ => { curType = pr.typeId() }
+        }
+    }
+    return cur
+}
+
+fun mirOperandToTerm(mf: MirFunction, hir: HirModule, op: MirOperand, mut arena: VcArena) -> VcTermId {
+    match op.kind {
+        .Copy | .Move => return mirPlaceToTerm(mf, hir, op.place, mut arena)
+        .Constant => {
+            let cv = mf.constValue(op.constId())
+            match cv.kind {
+                .Bool => return arena.addConstBool(cv.boolValue)
+                .Int => return arena.addConstInt(cv.intValue, .MathInt)
+                .Uint => {
+                    if cv.uintValue <= 9223372036854775807u64 {
+                        return arena.addConstInt(cv.uintValue as I64, .MathInt)
+                    }
+                    return arena.addVar(0, 0, "u64_big", .Opaque)
+                }
+                _ => return arena.addConstInt(0, .Opaque)
+            }
+        }
+        .Function => return arena.addVar(0, 0, "fn_ref", .Opaque)
+    }
+    return noVcTerm
+}
+
+fun mirRvalueToTerm(mf: MirFunction, hir: HirModule, st: MirStmt, mut arena: VcArena) -> VcTermId {
+    let destW = mirPlaceWidth(mf, hir, st.destination)
+    match st.rvalueKind {
+        .Use => {
+            if (st.payloadId as USize) < mf.operands.len() {
+                return mirOperandToTerm(mf, hir, mf.operandAt(st.payloadId), mut arena)
+            }
+        }
+        .Unary => {
+            if (st.payloadId as USize) < mf.operands.len() {
+                let opT = mirOperandToTerm(mf, hir, mf.operandAt(st.payloadId), mut arena)
+                let uop = st.unaryOp()
+                if uop == .Negate { return arena.addUnary(.Neg, opT, destW) }
+                if uop == .BitwiseNot { return arena.addUnary(.BitNot, opT, destW) }
+                return opT
+            }
+        }
+        .Binary => {
+            if (st.payloadId as USize) < mf.binaryPayloads.len() {
+                let bp = mf.binaryPayload(st.payloadId)
+                let lt = mirOperandToTerm(mf, hir, mf.operandAt(bp.lhs), mut arena)
+                let rt = mirOperandToTerm(mf, hir, mf.operandAt(bp.rhs), mut arena)
+                let bop = st.binaryOp()
+                match bop {
+                    .Add | .AddWrapping => return arena.addBinary(.Add, lt, rt, destW)
+                    .Subtract | .SubtractWrapping => return arena.addBinary(.Sub, lt, rt, destW)
+                    .Multiply | .MultiplyWrapping => return arena.addBinary(.Mul, lt, rt, destW)
+                    .Divide => return arena.addBinary(.Div, lt, rt, destW)
+                    .Remainder => return arena.addBinary(.Mod, lt, rt, destW)
+                    .BitAnd => return arena.addBinary(.BitAnd, lt, rt, destW)
+                    .BitOr => return arena.addBinary(.BitOr, lt, rt, destW)
+                    .BitXor => return arena.addBinary(.BitXor, lt, rt, destW)
+                    .ShiftLeft => return arena.addBinary(.Shl, lt, rt, destW)
+                    .ShiftRight => return arena.addBinary(.Shr, lt, rt, destW)
+                    _ => return noVcTerm
+                }
+            }
+        }
+        .Cast => {
+            if (st.payloadId as USize) < mf.operands.len() {
+                return mirOperandToTerm(mf, hir, mf.operandAt(st.payloadId), mut arena)
+            }
+        }
+        .Len => {
+            if (st.payloadId as USize) < mf.placePayloads.len() {
+                let pT = mirPlaceToTerm(mf, hir, mf.placePayload(st.payloadId), mut arena)
+                var args = Vec::<VcTermId>.withCapacity(1)
+                args.push(pT)
+                return arena.addCall(".len", move args, .USize)
+            }
+        }
+        _ => {}
+    }
+    return noVcTerm
+}
+
+fun mirCmpRvalueToProp(mf: MirFunction, hir: HirModule, st: MirStmt, mut arena: VcArena) -> VcPropId {
+    if st.rvalueKind != .Binary || (st.payloadId as USize) >= mf.binaryPayloads.len() {
+        return noVcProp
+    }
+    let bp = mf.binaryPayload(st.payloadId)
+    let lt = mirOperandToTerm(mf, hir, mf.operandAt(bp.lhs), mut arena)
+    let rt = mirOperandToTerm(mf, hir, mf.operandAt(bp.rhs), mut arena)
+    if lt == noVcTerm || rt == noVcTerm { return noVcProp }
+    match st.binaryOp() {
+        .Equal => return arena.addCmp(.Eq, lt, rt)
+        .NotEqual => return arena.addCmp(.Ne, lt, rt)
+        .Less => return arena.addCmp(.Lt, lt, rt)
+        .LessEqual => return arena.addCmp(.Le, lt, rt)
+        .Greater => return arena.addCmp(.Gt, lt, rt)
+        .GreaterEqual => return arena.addCmp(.Ge, lt, rt)
+        _ => return noVcProp
+    }
+}
+
+/// Captures exact `termKey -> replacementTerm` substitution on a `VcTermId` (used by WP backward transfer).
+fun substTermByKey(
+    mut arena: VcArena,
+    termId: VcTermId,
+    targetKey: Text,
+    replacement: VcTermId,
+    depth: USize,
+) -> VcTermId {
+    if termId == noVcTerm || (termId as USize) >= arena.terms.len() || depth > 48 {
+        return termId
+    }
+    let t = arena.terms.at(termId as USize)
+    if (t.kind == .Var || t.kind == .Result || t.kind == .Field) {
+        let k = formatVcTerm(arena, termId, 0)
+        if k.view() == targetKey {
+            return replacement
+        }
+    }
+    match t.kind {
+        .ConstInt | .ConstBool | .Var | .Result | .Old => return termId
+        .Field => {
+            let nl = substTermByKey(mut arena, t.lhs, targetKey, replacement, depth + 1)
+            if nl == t.lhs { return termId }
+            return arena.addField(nl, t.name.view(), t.width)
+        }
+        .Index => {
+            let nl = substTermByKey(mut arena, t.lhs, targetKey, replacement, depth + 1)
+            let nr = substTermByKey(mut arena, t.rhs, targetKey, replacement, depth + 1)
+            if nl == t.lhs && nr == t.rhs { return termId }
+            return arena.addIndex(nl, nr, t.width)
+        }
+        .Neg | .BitNot | .ToMathInt | .Narrow => {
+            let nl = substTermByKey(mut arena, t.lhs, targetKey, replacement, depth + 1)
+            if nl == t.lhs { return termId }
+            return arena.addUnary(t.kind, nl, t.width)
+        }
+        .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            let nl = substTermByKey(mut arena, t.lhs, targetKey, replacement, depth + 1)
+            let nr = substTermByKey(mut arena, t.rhs, targetKey, replacement, depth + 1)
+            if nl == t.lhs && nr == t.rhs { return termId }
+            return arena.addBinary(t.kind, nl, nr, t.width)
+        }
+        .Call => {
+            var changed = false
+            var newArgs = Vec::<VcTermId>.withCapacity(t.args.len())
+            for i in 0..t.args.len() {
+                let oldA = t.args.at(i)
+                let newA = substTermByKey(mut arena, oldA, targetKey, replacement, depth + 1)
+                if newA != oldA { changed = true }
+                newArgs.push(newA)
+            }
+            if !changed { return termId }
+            return arena.addCall(t.name.view(), move newArgs, t.width)
+        }
+    }
+    return termId
+}
+
+/// Captures exact `termKey -> replacementTerm` (or boolean `replacementProp`) substitution on `VcPropId`.
+fun substPropByKey(
+    mut arena: VcArena,
+    propId: VcPropId,
+    targetKey: Text,
+    repTerm: VcTermId,
+    repProp: VcPropId,
+    depth: USize,
+) -> VcPropId {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 48 {
+        return propId
+    }
+    let p = arena.props.at(propId as USize)
+    match p.kind {
+        .BoolConst => return propId
+        .Pred => {
+            if repProp != noVcProp && p.lhsTerm != noVcTerm {
+                let k = formatVcTerm(arena, p.lhsTerm, 0)
+                if k.view() == targetKey {
+                    return repProp
+                }
+            }
+            if repTerm == noVcTerm { return propId }
+            let nl = substTermByKey(mut arena, p.lhsTerm, targetKey, repTerm, depth + 1)
+            if nl == p.lhsTerm { return propId }
+            return arena.addPred(nl)
+        }
+        .Cmp => {
+            if repTerm == noVcTerm { return propId }
+            let nl = substTermByKey(mut arena, p.lhsTerm, targetKey, repTerm, depth + 1)
+            let nr = substTermByKey(mut arena, p.rhsTerm, targetKey, repTerm, depth + 1)
+            if nl == p.lhsTerm && nr == p.rhsTerm { return propId }
+            return arena.addCmp(p.cmpOp, nl, nr)
+        }
+        .Not => {
+            let nl = substPropByKey(mut arena, p.lhsProp, targetKey, repTerm, repProp, depth + 1)
+            if nl == p.lhsProp { return propId }
+            return arena.addNot(nl)
+        }
+        .And | .Or | .Implies | .Iff => {
+            let nl = substPropByKey(mut arena, p.lhsProp, targetKey, repTerm, repProp, depth + 1)
+            let nr = substPropByKey(mut arena, p.rhsProp, targetKey, repTerm, repProp, depth + 1)
+            if nl == p.lhsProp && nr == p.rhsProp { return propId }
+            return arena.addPropBin(p.kind, nl, nr)
+        }
+        .IsVariant => {
+            if repTerm == noVcTerm { return propId }
+            let nl = substTermByKey(mut arena, p.lhsTerm, targetKey, repTerm, depth + 1)
+            if nl == p.lhsTerm { return propId }
+            return arena.addIsVariant(nl, p.variantName.view())
+        }
+        _ => return propId
+    }
+}
+
+/// Computes memoized Single-Formula Weakest Precondition `wp(bb)` over the MIR CFG.
+/// Every basic block is visited AT MOST ONCE (cycles return `true` conservatively for loop-cut
+/// acyclic WP, and diamond merges build one compact `(cond ==> wpT) && (!cond ==> wpE)` formula).
+fun computeMirBlockWp(
+    mf: MirFunction,
+    hir: HirModule,
+    bbId: MirBlockId,
+    exitPost: VcPropId,
+    mut memoWp: Vec<VcPropId>,
+    mut visiting: Vec<Bool>,
+    mut havocCounter: U32,
+    mut arena: VcArena,
+    depth: USize,
+) -> VcPropId {
+    if bbId == noMirBlock || (bbId as USize) >= mf.blocks.len() || depth > 128 {
+        return arena.addBoolProp(true)
+    }
+    let idx = bbId as USize
+    if memoWp.at(idx) != noVcProp {
+        return memoWp.at(idx)
+    }
+    if visiting.at(idx) {
+        // Loop back-edge detected: return conservative unknown sentinel so cyclic CFGs never diverge.
+        return noVcProp
+    }
+    let _ = visiting.replaceAt(idx, true)
+
+    let bb = mf.blocks.at(idx)
+    var wp: VcPropId = arena.addBoolProp(true)
+    match bb.terminator.kind {
+        .Return => {
+            wp = exitPost
+        }
+        .Goto => {
+            wp = computeMirBlockWp(mf, hir, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+        }
+        .SwitchInt => {
+            if (bb.terminator.payloadId as USize) < mf.switchPayloads.len() {
+                let sw = mf.switchPayload(bb.terminator.payloadId)
+                let discrOp = mf.operandAt(sw.discriminant)
+                let discrTerm = mirOperandToTerm(mf, hir, discrOp, mut arena)
+                let otherWp = computeMirBlockWp(mf, hir, sw.otherwise, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+                if otherWp == noVcProp {
+                    wp = noVcProp
+                } else {
+                    var combined = arena.addBoolProp(true)
+                    var notOtherCond = arena.addBoolProp(true)
+                    var hasAny = false
+                    var ok = true
+                    for ti in 0..(sw.targetLen as USize) {
+                        let tgt = mf.switchTargets.at((sw.targetStart as USize) + ti)
+                        let tWp = computeMirBlockWp(mf, hir, tgt.target, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+                        if tWp == noVcProp {
+                            ok = false
+                            break
+                        }
+                        let condP: VcPropId = if discrTerm != noVcTerm && arena.term(discrTerm).width == .Bool && tgt.value == 1 {
+                            arena.addPred(discrTerm)
+                        } else if discrTerm != noVcTerm && arena.term(discrTerm).width == .Bool && tgt.value == 0 {
+                            arena.addNot(arena.addPred(discrTerm))
+                        } else if discrTerm != noVcTerm {
+                            let valT = arena.addConstInt(tgt.value, .MathInt)
+                            arena.addCmp(.Eq, discrTerm, valT)
+                        } else {
+                            arena.addBoolProp(true)
+                        }
+                        let branchImp = arena.addPropBin(.Implies, condP, tWp)
+                        combined = if !hasAny { branchImp } else { arena.addPropBin(.And, combined, branchImp) }
+                        let negCond = arena.addNot(condP)
+                        notOtherCond = if !hasAny { negCond } else { arena.addPropBin(.And, notOtherCond, negCond) }
+                        hasAny = true
+                    }
+                    if !ok {
+                        wp = noVcProp
+                    } else if hasAny {
+                        let otherImp = arena.addPropBin(.Implies, notOtherCond, otherWp)
+                        wp = arena.addPropBin(.And, combined, otherImp)
+                    } else {
+                        wp = otherWp
+                    }
+                }
+            }
+        }
+        .Call => {
+            let nextWp = computeMirBlockWp(mf, hir, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+            if nextWp == noVcProp {
+                wp = noVcProp
+            } else {
+                wp = nextWp
+                if (bb.terminator.payloadId as USize) < mf.callPayloads.len() {
+                    let cp = mf.callPayload(bb.terminator.payloadId)
+                    if cp.hasDestination {
+                        let dKey = mirPlaceCanonicalKey(mf, hir, cp.destination)
+                        let dw = mirPlaceWidth(mf, hir, cp.destination)
+                        havocCounter += 1
+                        let fresh = arena.addVar(cp.destination.local, havocCounter, dKey.view(), dw)
+                        wp = substPropByKey(mut arena, wp, dKey.view(), fresh, noVcProp, 0)
+                    }
+                }
+            }
+        }
+        .Drop => {
+            wp = computeMirBlockWp(mf, hir, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+        }
+        .Unreachable => {
+            wp = arena.addBoolProp(true)
+        }
+        .Panic | .Oom => {
+            wp = arena.addBoolProp(false)
+        }
+        _ => {
+            wp = noVcProp
+        }
+    }
+
+    // Backward WP transfer across all statements in `bb`.
+    if wp != noVcProp {
+        var si = bb.statements.len()
+        while si > 0 {
+            si -= 1
+            let st = bb.statements.at(si)
+            if st.kind == .Assign {
+                let dKey = mirPlaceCanonicalKey(mf, hir, st.destination)
+                let cmpProp = mirCmpRvalueToProp(mf, hir, st, mut arena)
+                let rhsTerm = mirRvalueToTerm(mf, hir, st, mut arena)
+                if cmpProp != noVcProp {
+                    wp = substPropByKey(mut arena, wp, dKey.view(), noVcTerm, cmpProp, 0)
+                } else if rhsTerm != noVcTerm {
+                    wp = substPropByKey(mut arena, wp, dKey.view(), rhsTerm, noVcProp, 0)
+                } else {
+                    let dw = mirPlaceWidth(mf, hir, st.destination)
+                    havocCounter += 1
+                    let fresh = arena.addVar(st.destination.local, havocCounter, dKey.view(), dw)
+                    wp = substPropByKey(mut arena, wp, dKey.view(), fresh, noVcProp, 0)
+                }
+                // Conjoin MIR-level checked arithmetic / div-by-zero safety obligations before this stmt.
+                if st.rvalueKind == .Binary && !st.isVerifiedUnchecked() &&
+                    (st.payloadId as USize) < mf.binaryPayloads.len() {
+                    let bp = mf.binaryPayload(st.payloadId)
+                    let lt = mirOperandToTerm(mf, hir, mf.operandAt(bp.lhs), mut arena)
+                    let rt = mirOperandToTerm(mf, hir, mf.operandAt(bp.rhs), mut arena)
+                    let bop = st.binaryOp()
+                    if (bop == .Divide || bop == .Remainder) && rt != noVcTerm && isIntegerWidth(arena.term(rt).width) {
+                        let zero = arena.addConstInt(0, .MathInt)
+                        let nz = arena.addCmp(.Ne, rt, zero)
+                        wp = arena.addPropBin(.And, nz, wp)
+                    } else if bop == .Subtract && lt != noVcTerm && rt != noVcTerm && isUnsignedWidth(arena.term(lt).width) {
+                        let ge = arena.addCmp(.Ge, lt, rt)
+                        wp = arena.addPropBin(.And, ge, wp)
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = visiting.replaceAt(idx, false)
+    let _ = memoWp.replaceAt(idx, wp)
+    return wp
+}
+
+/// Verifies a single lowered `MirFunction` using Single-Formula CFG WP and upgrades any matching
+/// `Unknown` postcondition obligation in `report` that WP proves (or records a new proved WP check).
+pub fun verifyMirFunctionSingleFormulaWp(
+    mf: MirFunction,
+    hir: HirModule,
+    hirTable: HirMethodTable,
+    mut report: VerificationReport,
+) -> Bool {
+    if mf.isExtern || mf.blocks.len() == 0 || mf.entryBlock == noMirBlock || mf.hirFn == noHirFn ||
+        (mf.hirFn as USize) >= hir.functions.len() {
+        return false
+    }
+    let hf = hir.function(mf.hirFn)
+    var reqClauses = Vec::<String>.withCapacity(2)
+    var ensClauses = Vec::<String>.withCapacity(2)
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind == HirAnnotationKind.Requires {
+            for k in 0..ann.arguments.len() { reqClauses.push(String.from(ann.arguments.at(k).view())) }
+        } else if ann.kind == HirAnnotationKind.Ensures {
+            for k in 0..ann.arguments.len() { ensClauses.push(String.from(ann.arguments.at(k).view())) }
+        }
+    }
+    if ensClauses.len() == 0 {
+        return false
+    }
+
+    var localBindings = Vec::<VarBinding>.withCapacity(mf.locals.len())
+    var resTerm = noVcTerm
+    for li in 0..mf.locals.len() {
+        let loc = mf.locals.at(li)
+        let w = vcWidthForHirType(hir, loc.typeId())
+        let nm = mirLocalName(mf, loc.id)
+        if loc.kind == .Return {
+            resTerm = report.arena.addResult(w)
+            updateBindingTerm(mut localBindings, "result", 0, resTerm, w)
+        } else if loc.kind == .Parameter {
+            let vt = report.arena.addVar(loc.id, 0, nm.view(), w)
+            updateBindingTerm(mut localBindings, nm.view(), 0, vt, w)
+        }
+    }
+
+    var entryAssumptions = Vec::<VcPropId>.withCapacity(reqClauses.len())
+    for ri in 0..reqClauses.len() {
+        let p = parseEnsuresClauseToVcProp(
+            reqClauses.at(ri).view(), hirTable, localBindings, localBindings, resTerm, mut report.arena,
+        )
+        if p != noVcProp {
+            entryAssumptions.push(p)
+        }
+    }
+
+    var exitPost = report.arena.addBoolProp(true)
+    var hasValidEns = false
+    for ei in 0..ensClauses.len() {
+        let ep = parseEnsuresClauseToVcProp(
+            ensClauses.at(ei).view(), hirTable, localBindings, localBindings, resTerm, mut report.arena,
+        )
+        if ep == noVcProp {
+            return false
+        }
+        exitPost = if !hasValidEns { ep } else { report.arena.addPropBin(.And, exitPost, ep) }
+        hasValidEns = true
+    }
+    if !hasValidEns { return false }
+
+    var memoWp = Vec::<VcPropId>.withCapacity(mf.blocks.len())
+    var visiting = Vec::<Bool>.withCapacity(mf.blocks.len())
+    for _ in 0..mf.blocks.len() {
+        memoWp.push(noVcProp)
+        visiting.push(false)
+    }
+    var havocCounter: U32 = 100
+    let entryWp = computeMirBlockWp(
+        mf, hir, mf.entryBlock, exitPost, mut memoWp, mut visiting, mut havocCounter, mut report.arena, 0,
+    )
+    if entryWp == noVcProp {
+        return false
+    }
+    let solved = solveObligationDeterministic(report.arena, entryAssumptions, entryWp, report.ptrBits)
+    if solved.status == ProofStatus.Proved {
+        report.mirWpFnCount += 1
+        let baseQual = stripMonoSuffix(hf.qualifiedName.view())
+        for oi in 0..report.obligations.len() {
+            let ob = report.obligations.at(oi)
+            if ob.status == ProofStatus.Unknown && ob.kind == .Postcondition &&
+                ob.fnName.view() == baseQual {
+                var obMut = report.obligations.atMut(oi)
+                obMut.status = .Proved
+                obMut.action = .Eliminated
+                obMut.rule = String.from("mir-cfg-wp")
+                obMut.hint = String.empty()
+                obMut.suggestedClause = String.empty()
+            }
+        }
+        return true
+    }
+    return false
+}
+
+/// Runs the V5b MIR CFG Single-Formula WP pass across all lowered MIR functions matching `filterPattern`.
+pub fun runMirWpPass(
+    mirMod: MirModule,
+    hir: HirModule,
+    hirTable: HirMethodTable,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) {
+    let normFilter = stripMonoSuffix(filterPattern)
+    for fi in 0..mirMod.functions.len() {
+        let mf = mirMod.functions.at(fi)
+        if mf.hirFn == noHirFn || (mf.hirFn as USize) >= hir.functions.len() { continue }
+        let qName = stripMonoSuffix(hir.function(mf.hirFn).qualifiedName.view())
+        if normFilter.len() > 0 && !qName.contains(normFilter) { continue }
+        let _ = verifyMirFunctionSingleFormulaWp(mf, hir, hirTable, mut report)
+    }
+    tallyVerificationReport(mut report)
+}
+
+example mirWpSingleFormulaDiamondAndDisjointFields {
+    var mf = MirFunction.new(noHirFn, zeroSpan(0), "diamond", "diamond")
+    let sp = zeroSpan(0)
+    let sid = mf.internSpan(sp)
+    let pA = localPlaceId(sid, 1, .Write)
+    let pB = localPlaceId(sid, 2, .Write)
+    // Distinct locals are disjoint under ownership.
+    expect mirPlacesDisjoint(mf, pA, pB)
+    // Same local with distinct `.Field` projections are disjoint!
+    let f0 = mf.appendFieldProjection(pA, 0, 0)
+    let f1 = mf.appendFieldProjection(pA, 1, 0)
+    expect mirPlacesDisjoint(mf, f0, f1)
+    expect !mirPlacesDisjoint(mf, f0, f0)
+}

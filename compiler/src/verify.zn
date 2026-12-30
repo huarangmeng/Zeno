@@ -4,19 +4,28 @@
 //! - `compiler.verify.vcIr`: Strongly-typed Verification IR, obligations, Trust Ledger, JSON export
 //! - `compiler.verify.solver`: 100% deterministic pure-Zeno linear/congruence/quantifier kernel
 //! - `compiler.verify.vcState`: Shared VC generation state, bindings, call lookups, obligation recording
-//! - `compiler.verify.vcHirTable`: HIR method properties, getter-field bridges, struct invariants, call-site index
+//! - `compiler.verify.vcHirTable`: HIR method properties, getter-field bridges, struct invariants, spec fns & interface contracts
+//! - `compiler.verify.vcPkgSummary`: Cross-package persistent contract summaries (`.zcs`)
 //! - `compiler.verify.vcLower`: AST -> VC term/prop lowering and rendered contract-clause parser
+//! - `compiler.verify.vcTheories`: Ghost collection axioms (`SpecSeq`/`SpecMap`/`SpecSet`) and bounded `spec fun` fuel unfolding
 //! - `compiler.verify.vcSummaries`: Callee `ensures` instantiation, getter bridges, and `?` try assumptions
 //! - `compiler.verify.vcPathFlow`: Mutation analysis, disjoint-field SSA havoc, and sound linear/interval Phi-join
 //! - `compiler.verify.vcChecks`: Expression checks (bounds, overflow, division, preconditions) and return-exit verification
+//! - `compiler.verify.vcInterface`: Interface / trait Liskov substitution contract conformance checks
+//! - `compiler.verify.vcInfer`: Sound machine-verified automatic loop invariant inference
+//! - `compiler.verify.vcMirWp`: MIR CFG single-formula Weakest Precondition (WP) verification engine
 //! - `compiler.verify.vcControlFlow`: Multi-path control-flow explorer (`if`, `match`, loops, statements)
 //! - `compiler.verify.vcCache`: Content-addressed function-level and SMT-obligation-level incremental proof cache
 //! - `compiler.verify.mirVcGen`: Function/module/package verification driver & public API facade
-//! - `compiler.verify.smt`: Optional V4/V5 persistent incremental SMT-LIB2 sessions, counterexamples & ledger lockfile
+//! - `compiler.verify.smt`: Optional V4/V5 persistent incremental SMT-LIB2 sessions (Array/BitVec), counterexamples & ledger lockfile
 
 use std.fs.{readToString, writeAtomic}
 use compiler.hir.{HirModule, ResolvedPackage}
+use compiler.lowerMir.lowerHirToMir
+use compiler.mir.defaultMirLowerOptions
 use compiler.verify.mirVcGen.{VerifyCacheConfig, verifyResolvedPackageWithCache}
+use compiler.verify.vcHirTable.buildHirMethodTable
+use compiler.verify.vcMirWp.runMirWpPass
 use compiler.verify.smt.{
     LedgerCheckResult, ResolvedSolver, SmtSolverChoice, checkReportAgainstLedger,
     formatVerificationLedgerJson, parseSmtSolverChoice, refineUnknownObligationsWithSmtCached,
@@ -40,6 +49,10 @@ pub struct VerifyOptions {
     pub checkLedgerPath: String
     pub cacheDir: String
     pub jobs: USize
+    pub tier: U8
+    pub tierSpecified: Bool
+    pub useMirWp: Bool
+    pub allowTrustAssume: Bool
 }
 
 pub fun defaultVerifyOptions(targetTriple: Text) -> VerifyOptions {
@@ -55,6 +68,10 @@ pub fun defaultVerifyOptions(targetTriple: Text) -> VerifyOptions {
         checkLedgerPath: String.empty(),
         cacheDir: String.empty(),
         jobs: 1,
+        tier: 0,
+        tierSpecified: false,
+        useMirWp: false,
+        allowTrustAssume: true,
     }
 }
 
@@ -106,6 +123,17 @@ pub fun runPackageVerification(
             options.jobs,
         )
     }
+    let effectiveTier: U8 = if options.tierSpecified {
+        options.tier
+    } else if package.rootManifest.verifyConfig.tierSpecified {
+        package.rootManifest.verifyConfig.tier
+    } else {
+        0
+    }
+    let effectiveStrict = options.strict || package.rootManifest.verifyConfig.strict
+    let allowAssume = options.allowTrustAssume && package.rootManifest.verifyConfig.allowTrustAssume && effectiveTier < 2
+    report.verifyTier = effectiveTier
+
     if options.emitLedgerPath.len() > 0 {
         let ledgerJson = formatVerificationLedgerJson(report)
         let _ = writeAtomic(options.emitLedgerPath.view(), ledgerJson.asBytes())
@@ -127,16 +155,55 @@ pub fun runPackageVerification(
             }
         }
     }
-    let hasHardFailure = report.refutedCount > 0 ||
-        (options.strict && report.unknownCount > 0) ||
-        (ledgerChecked && !ledgerOk)
+    let passed = evaluateVerificationTierPass(
+        report, effectiveTier, effectiveStrict, allowAssume, ledgerChecked, ledgerOk,
+    )
     return VerifyRunOutcome {
         report: move report,
         ledgerChecked: ledgerChecked,
         ledgerOk: ledgerOk,
         ledgerMismatches: move ledgerMismatches,
-        passed: !hasHardFailure,
+        passed: passed,
     }
+}
+
+pub fun evaluateVerificationTierPass(
+    report: VerificationReport,
+    tier: U8,
+    strict: Bool,
+    allowTrustAssume: Bool,
+    ledgerChecked: Bool,
+    ledgerOk: Bool,
+) -> Bool {
+    if report.refutedCount > 0 { return false }
+    if ledgerChecked && !ledgerOk { return false }
+    if !allowTrustAssume && report.trustAssumeCount > 0 { return false }
+    if strict && report.unknownCount > 0 { return false }
+    if tier >= 2 {
+        if report.unknownCount > 0 || report.trustAssumeCount > 0 {
+            return false
+        }
+    } else if tier == 1 {
+        for i in 0..report.obligations.len() {
+            let ob = report.obligations.at(i)
+            if ob.status != ProofStatus.Proved && ob.action == CompileAction.Rejected {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// Runs the V5b MIR CFG Single-Formula WP pass over `hir`, upgrading proved obligations in `report`.
+pub fun runMirWpRefinement(
+    package: ResolvedPackage,
+    move hir: HirModule,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) {
+    let mirRes = lowerHirToMir(move hir, defaultMirLowerOptions())
+    let hirTable = buildHirMethodTable(package, mirRes.hir)
+    runMirWpPass(mirRes.module, mirRes.hir, hirTable, filterPattern, mut report)
 }
 
 pub fun formatTrustLedgerText(report: VerificationReport) -> String {

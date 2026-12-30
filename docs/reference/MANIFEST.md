@@ -34,6 +34,12 @@ inlineAsm = false
 interrupts = false
 threadSafety = false
 dependencyTrust = false
+
+[verify]
+tier = 0
+strict = false
+auditTrust = false
+allowTrustAssume = true
 ```
 
 ## 包和目标
@@ -64,3 +70,12 @@ dependencyTrust = false
 `trust` 默认关闭。`ffi`、`rawMemory`、`hardware`、`inlineAsm`、`interrupts`、`threadSafety` 分别授权外部调用、裸内存、硬件操作、内联汇编、中断入口和人工线程安全承诺。授权须同时满足目标能力、包策略和源码边界。
 
 hosted 禁止 `hardware`、`inlineAsm` 和 `interrupts`。kernel 和 embedded 必须设 `requireReport = true`。报告按稳定顺序列出包、调用位置、能力和外部符号。`allowedPackages` 限定允许的包，`dependencyTrust` 控制第三方依赖能否使用授权。发行内建包能力由工具链清单校验，用户包不能冒充内建包。收紧授权后必须重新验证受影响的依赖、桥接和缓存项。
+
+## 形式化验证策略（`[verify]`）
+
+可选的 `[verify]` 表控制 `zeno verify` 的默认门禁等级，命令行显式参数优先级高于清单：
+
+- `tier`：取整数 `0`、`1` 或 `2`（默认 `0`）。Tier 0 仅在 `refuted` 义务时失败；Tier 1 额外阻断契约、接口里氏替换、帧写入与 `@NoPanic` 硬义务上的 `unknown`；Tier 2 阻断任意 `unknown` 并禁止 `trust assume`。
+- `strict`：布尔值，等价于 `--strict`（默认 `false`）。
+- `auditTrust`：布尔值，默认输出 Trust Ledger 审计清单（默认 `false`）。
+- `allowTrustAssume`：布尔值，为 `false` 时任何 `trust assume` 都会导致验证失败（默认 `true`，Tier 2 下强制关闭）。

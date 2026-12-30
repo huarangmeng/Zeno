@@ -957,6 +957,337 @@ def test_adversarial_soundness_suite(compiler: str, tmpdir: Path):
     print("  [ok] adversarial soundness suite (10/10 buggy patterns rejected/unproved, 0 false positives)")
 
 
+def test_v5b_mir_wp_and_cross_package_summary(compiler: str, tmpdir: Path):
+    # 1. MIR CFG Single-Formula WP proves a 6-stage diamond CFG (2^6 = 64 paths > AST cap) in O(CFG)!
+    wp_src = tmpdir / "v5b_mir_wp.zn"
+    wp_src.write_text(
+        "pub fun sixStageDiamond(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool) -> I64\n"
+        "    ensures result >= 6 && result <= 12\n"
+        "{\n"
+        "    var x: I64 = 0\n"
+        "    if a { x = x + 1 } else { x = x + 2 }\n"
+        "    if b { x = x + 1 } else { x = x + 2 }\n"
+        "    if c { x = x + 1 } else { x = x + 2 }\n"
+        "    if d { x = x + 1 } else { x = x + 2 }\n"
+        "    if e { x = x + 1 } else { x = x + 2 }\n"
+        "    if f { x = x + 1 } else { x = x + 2 }\n"
+        "    return x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_wp = run_cmd([compiler, "verify", str(wp_src), "--mir-wp", "--no-cache", "--strict", "--json"], check=True)
+    d_wp = json.loads(r_wp.stdout)
+    assert d_wp["summary"]["refuted"] == 0 and d_wp["summary"]["unknown"] == 0, d_wp
+    assert d_wp["summary"]["mirWpFunctions"] >= 1, d_wp["summary"]
+
+    # Negative soundness check: buggy diamond branch does NOT get falsely proved by --mir-wp!
+    wp_bad = tmpdir / "v5b_mir_wp_bad.zn"
+    wp_bad.write_text(
+        "pub fun badDiamond(a: Bool, b: Bool, c: Bool) -> I64\n"
+        "    ensures result >= 3\n"
+        "{\n"
+        "    var x: I64 = 0\n"
+        "    if a { x = x + 1 } else { x = x + 0 }\n"
+        "    if b { x = x + 1 } else { x = x + 1 }\n"
+        "    if c { x = x + 1 } else { x = x + 1 }\n"
+        "    return x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_bad = run_cmd([compiler, "verify", str(wp_bad), "--mir-wp", "--no-cache", "--json"], check=False)
+    d_bad = json.loads(r_bad.stdout)
+    assert d_bad["summary"]["mirWpFunctions"] == 0, d_bad
+    assert d_bad["summary"]["unknown"] > 0 or d_bad["summary"]["refuted"] > 0, d_bad
+
+    # 2. Cross-package persistent contract summary (.zcs) exported by upstream & loaded by downstream.
+    shared_cache = tmpdir / "v5b_pkg_cache"
+    up_pkg = tmpdir / "upLib"
+    (up_pkg / "src").mkdir(parents=True)
+    (up_pkg / "Zeno.toml").write_text(
+        '[package]\nname = "upLib"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\n',
+        encoding="utf-8",
+    )
+    (up_pkg / "src" / "lib.zn").write_text(
+        "pub fun boundedInc(x: U64) -> U64\n"
+        "    requires x < 100\n"
+        "    ensures result == x + 1\n"
+        "{\n"
+        "    return x + 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run_cmd([compiler, "verify", str(up_pkg), f"--cache-dir={shared_cache}", "--strict", "--json"], check=True)
+    zcs_path = shared_cache / "query" / "verify" / "pkg-summary" / "upLib.zcs"
+    assert zcs_path.exists(), f"expected cross-package contract summary at {zcs_path}"
+
+    down_pkg = tmpdir / "downApp"
+    (down_pkg / "src").mkdir(parents=True)
+    (down_pkg / "Zeno.toml").write_text(
+        '[package]\nname = "downApp"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\n'
+        'upLib = { path = "../upLib" }\n',
+        encoding="utf-8",
+    )
+    (down_pkg / "src" / "lib.zn").write_text(
+        "use upLib.lib.boundedInc\n\n"
+        "pub fun callUp(v: U64) -> U64\n"
+        "    requires v < 50\n"
+        "    ensures result == v + 1\n"
+        "{\n"
+        "    return boundedInc(v)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_down = run_cmd([compiler, "verify", str(down_pkg), f"--cache-dir={shared_cache}", "--strict", "--json"], check=True)
+    d_down = json.loads(r_down.stdout)
+    assert d_down["summary"]["refuted"] == 0 and d_down["summary"]["unknown"] == 0, d_down
+    assert d_down["cache"]["pkgSummaryHits"] >= 1, d_down["cache"]
+    print("  [ok] V5b MIR CFG single-formula WP (6-stage diamond + negative check) & cross-package .zcs contract summaries")
+
+
+def test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler: str, tmpdir: Path):
+    # 1. Ghost SpecSeq/SpecMap/SpecSet axioms + controlled recursive `spec fun` fuel unfolding.
+    v5c_src = tmpdir / "v5c_theories.zn"
+    v5c_src.write_text(
+        "spec fun dbl(x: Int) -> Int {\n"
+        "    x + x\n"
+        "}\n\n"
+        "spec fun sumTo(n: Int) -> Int\n"
+        "    decreases n\n"
+        "{\n"
+        "    if n <= 0 { 0 } else { n + sumTo(n - 1) }\n"
+        "}\n\n"
+        "pub fun useSpecFns(x: I64) -> I64\n"
+        "    requires x >= 0 && x < 100\n"
+        "    ensures result == dbl(x)\n"
+        "{\n"
+        "    spec assert sumTo(2) == 3\n"
+        "    return x + x\n"
+        "}\n\n"
+        "pub fun ghostCollectionAxioms(s: SpecSeq<Int>, m: SpecMap<Int, Int>, st: SpecSet<Int>, i: Int, j: Int, v: Int)\n"
+        "    requires j != i\n"
+        "{\n"
+        "    spec assert s.push(v).len() == s.len() + 1\n"
+        "    spec assert s.push(v)[s.len()] == v\n"
+        "    spec assert s.update(i, v)[i] == v\n"
+        "    spec assert s.update(i, v)[j] == s[j]\n"
+        "    spec assert m.insert(i, v).get(i) == v\n"
+        "    spec assert m.insert(i, v).get(j) == m.get(j)\n"
+        "    spec assert st.insert(i).contains(i)\n"
+        "    spec assert !st.remove(i).contains(i)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_th = run_cmd([compiler, "verify", str(v5c_src), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    d_th = json.loads(r_th.stdout)
+    assert d_th["summary"]["refuted"] == 0 and d_th["summary"]["unknown"] == 0, d_th
+    assert d_th["summary"]["proved"] >= 10, d_th["summary"]
+
+    # 2. Exact 64-bit BitVec + SMT Array theories via Z3 (when z3 is installed).
+    if shutil.which("z3") is not None:
+        bv_src = tmpdir / "v5c_smt_bv_arr.zn"
+        bv_src.write_text(
+            "pub fun bitvecOrAndIdentity(x: U64, y: U64) -> U64\n"
+            "    ensures result == x\n"
+            "{\n"
+            "    return (x | y) & x\n"
+            "}\n\n"
+            "pub fun bitvecMaskUpper(x: U64, mask: U64) -> U64\n"
+            "    ensures result <= mask\n"
+            "{\n"
+            "    return x & mask\n"
+            "}\n\n"
+            "pub fun bitvecShiftLe(x: U64) -> U64\n"
+            "    ensures result <= x\n"
+            "{\n"
+            "    return x >> 1\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_bv = run_cmd([compiler, "verify", str(bv_src), "--solver=z3", "--no-cache", "--strict", "--json"], check=True)
+        d_bv = json.loads(r_bv.stdout)
+        assert d_bv["summary"]["refuted"] == 0 and d_bv["summary"]["unknown"] == 0, d_bv
+
+    # 3. Interface / Trait Liskov substitution conformance: compliant passes; strengthened requires / weakened ensures / expanded writes fail!
+    liskov_ok = tmpdir / "v5c_liskov_ok.zn"
+    liskov_ok.write_text(
+        "pub interface Scorer {\n"
+        "    fun score(self, x: I64) -> I64\n"
+        "        requires x >= 0\n"
+        "        ensures result >= x\n"
+        "}\n\n"
+        "pub struct GoodScorer { pub bias: I64 }\n\n"
+        "impl Scorer for GoodScorer {\n"
+        "    fun score(self, x: I64) -> I64\n"
+        "        requires x >= 0\n"
+        "        ensures result >= x + 1\n"
+        "    {\n"
+        "        return x + 1\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_lok = run_cmd([compiler, "verify", str(liskov_ok), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    d_lok = json.loads(r_lok.stdout)
+    assert d_lok["summary"]["refuted"] == 0 and d_lok["summary"]["unknown"] == 0, d_lok
+
+    liskov_bad = tmpdir / "v5c_liskov_bad.zn"
+    liskov_bad.write_text(
+        "pub interface Scorer {\n"
+        "    fun score(self, x: I64) -> I64\n"
+        "        requires x >= 0\n"
+        "        ensures result >= x\n"
+        "}\n\n"
+        "pub interface MutBox {\n"
+        "    fun bump(mut self)\n"
+        "        writes self.a\n"
+        "}\n\n"
+        "pub struct BadPre {}\n"
+        "impl Scorer for BadPre {\n"
+        "    fun score(self, x: I64) -> I64\n"
+        "        requires x >= 10\n"
+        "        ensures result >= x\n"
+        "    {\n"
+        "        return x\n"
+        "    }\n"
+        "}\n\n"
+        "pub struct BadPost {}\n"
+        "impl Scorer for BadPost {\n"
+        "    fun score(self, x: I64) -> I64\n"
+        "        requires x >= 0\n"
+        "        ensures result >= 0\n"
+        "    {\n"
+        "        return 0\n"
+        "    }\n"
+        "}\n\n"
+        "pub struct BadFrame { pub a: I64, pub b: I64 }\n"
+        "impl MutBox for BadFrame {\n"
+        "    fun bump(mut self)\n"
+        "        writes self.a, self.b\n"
+        "    {\n"
+        "        self.a = 1\n"
+        "        self.b = 2\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_lbad = run_cmd([compiler, "verify", str(liskov_bad), "--solver=none", "--no-cache", "--json"], check=False)
+    d_lbad = json.loads(r_lbad.stdout)
+    obs = d_lbad["obligations"]
+    bad_pre_st = [o["status"] for o in obs if o["function"].endswith("BadPre.score") and o["path"] == "liskov-requires-contravariance"]
+    bad_post_st = [o["status"] for o in obs if o["function"].endswith("BadPost.score") and o["path"] == "liskov-ensures-covariance"]
+    bad_frame_st = [o["status"] for o in obs if o["function"].endswith("BadFrame.bump") and o["path"] == "liskov-writes-frame"]
+    assert "unknown" in bad_pre_st or "refuted" in bad_pre_st, obs
+    assert "unknown" in bad_post_st or "refuted" in bad_post_st, obs
+    assert "refuted" in bad_frame_st, obs
+    print("  [ok] V5c SpecSeq/SpecMap/SpecSet axioms, recursive spec fun fuel, Z3 64-bit BitVec & Trait Liskov checks")
+
+
+def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdir: Path):
+    # 1. Sound automatic loop invariant inference (ZERO manual `invariant`!) + private helper summary inference.
+    infer_src = tmpdir / "v5d_infer.zn"
+    infer_src.write_text(
+        "fun privPlusTwo(x: U64) -> U64 {\n"
+        "    return x + 2\n"
+        "}\n\n"
+        "pub fun callerUsesPriv(x: U64) -> U64\n"
+        "    requires x < 100\n"
+        "    ensures result == x + 2\n"
+        "{\n"
+        "    return privPlusTwo(x)\n"
+        "}\n\n"
+        "pub fun autoLoopScan(s: Slice<U64>) -> USize\n"
+        "    ensures result == s.len()\n"
+        "{\n"
+        "    var i: USize = 0\n"
+        "    while i < s.len() {\n"
+        "        let _ = s.at(i)\n"
+        "        i += 1\n"
+        "    }\n"
+        "    return i\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_inf = run_cmd([compiler, "verify", str(infer_src), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    d_inf = json.loads(r_inf.stdout)
+    assert d_inf["summary"]["refuted"] == 0 and d_inf["summary"]["unknown"] == 0, d_inf
+    assert d_inf["summary"]["inferredInvariants"] >= 2, d_inf["summary"]
+
+    # Soundness check: loop with TWO increments in one iteration MUST NOT falsely infer `i <= s.len()`!
+    bad_loop = tmpdir / "v5d_infer_bad_double_inc.zn"
+    bad_loop.write_text(
+        "pub fun doubleStepLoop(s: Slice<U64>, extra: Bool) -> USize\n"
+        "    ensures result == s.len()\n"
+        "{\n"
+        "    var i: USize = 0\n"
+        "    while i < s.len() {\n"
+        "        if extra { i += 1 }\n"
+        "        i += 1\n"
+        "    }\n"
+        "    return i\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_bl = run_cmd([compiler, "verify", str(bad_loop), "--solver=none", "--no-cache", "--json"], check=False)
+    d_bl = json.loads(r_bl.stdout)
+    post_st = [o["status"] for o in d_bl["obligations"] if o["kind"] == "postcondition"]
+    assert "proved" not in post_st, d_bl
+
+    # 2. Tiered verification (`--tier=0|1|2` + `[verify] tier = 2` in Zeno.toml) + AI-Verify JSON feedback!
+    tier_pkg = tmpdir / "tierPkg"
+    (tier_pkg / "src").mkdir(parents=True)
+    (tier_pkg / "Zeno.toml").write_text(
+        '[package]\nname = "tierPkg"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\n\n'
+        '[verify]\ntier = 2\n',
+        encoding="utf-8",
+    )
+    (tier_pkg / "src" / "lib.zn").write_text(
+        "pub fun trustedShortcut(x: I64) -> I64\n"
+        "    ensures result > 0\n"
+        "{\n"
+        "    trust assume x > 0\n"
+        "    return x\n"
+        "}\n\n"
+        "pub fun unprovedApi(s: Slice<U64>, i: USize) -> U64\n"
+        "    requires i <= s.len()\n"
+        "    ensures result == result\n"
+        "{\n"
+        "    return s.at(i)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    # Manifest default `[verify] tier = 2` MUST fail (unknown + trust assume)!
+    r_t2 = run_cmd([compiler, "verify", str(tier_pkg), "--no-cache", "--json"], check=False)
+    assert r_t2.returncode != 0, f"expected tier=2 manifest gate to reject unknown/trust-assume: {r_t2.stdout}"
+    d_t2 = json.loads(r_t2.stdout)
+    assert d_t2["summary"]["tier"] == 2, d_t2["summary"]
+    assert d_t2["summary"]["trustBudget"]["trustAssumes"] == 1, d_t2["summary"]
+    unk_obs = [o for o in d_t2["obligations"] if o["status"] == "unknown"]
+    assert len(unk_obs) >= 1 and len(unk_obs[0].get("hint", "")) > 0 and len(unk_obs[0].get("suggestedClause", "")) > 0, unk_obs
+    assert len(unk_obs[0].get("activeAssumptions", [])) >= 1, unk_obs
+
+    # Explicit `--tier=0` overrides manifest and succeeds (0 refuted).
+    r_t0 = run_cmd([compiler, "verify", str(tier_pkg), "--tier=0", "--no-cache", "--json"], check=True)
+    d_t0 = json.loads(r_t0.stdout)
+    assert d_t0["summary"]["tier"] == 0, d_t0["summary"]
+
+    # Explicit `--tier=1` passes when only `trustedShortcut` (proved via trust assume, no unknown) is checked,
+    # while `--tier=2` rejects it due to `trust assume`!
+    r_t1_ok = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=1", "--no-cache", "--json"], check=True)
+    assert json.loads(r_t1_ok.stdout)["summary"]["tier"] == 1
+    r_t2_fail = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=2", "--no-cache", "--json"], check=False)
+    assert r_t2_fail.returncode != 0, "expected --tier=2 to reject trust assume even when proved"
+
+    # AI-Verify loop: `zeno context --function --json` exposes `hint` & `suggestedClause`!
+    r_ctx = run_cmd([compiler, "context", str(tier_pkg), "--function", "unprovedApi", "--json"], check=True)
+    d_ctx = json.loads(r_ctx.stdout)
+    v_obs = d_ctx.get("verification", {}).get("obligations", [])
+    assert any(o.get("status") == "unknown" and len(o.get("suggestedClause", "")) > 0 for o in v_obs), d_ctx
+    print("  [ok] V5d auto loop invariant/private helper inference, Tier 0/1/2 + [verify] manifest & AI-Verify feedback loop")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -982,6 +1313,9 @@ def main():
         test_preview_writes_and_trust_compatibility(compiler, tmpdir)
         test_context_and_check_audit_trust(compiler, tmpdir)
         test_v5a_incremental_cache_persistent_smt_and_hints(compiler, tmpdir)
+        test_v5b_mir_wp_and_cross_package_summary(compiler, tmpdir)
+        test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler, tmpdir)
+        test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")

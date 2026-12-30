@@ -277,18 +277,31 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
 5. **Soundness 对抗回归套件**：
    - 将系统性对抗负样例（越界差一、无符号下溢/上溢、`break` 提前出循环、无 `ensures` 可变调用、`writes` 越权、矛盾前置空真、构造破坏不变式、同字段修改不误保留旧值、缓存精确失效）纳入 `scripts/test_formal_verification.py`，要求误放数恒为 `0`。
 
-### 7.2 V5b：SSA MIR CFG 单公式 WP 编码与跨包契约摘要（目标设计）
+### 7.2 V5b：MIR CFG 单公式 WP 编码与跨包持久化契约摘要（已落地）
 
-- **下沉至 SSA MIR**：以 `compiler/src/ssaMir.zn` 的 SSA CFG、支配边界与借用检查后的精确 `Place` 投影替代 AST 路径枚举，通过单公式 Weakest Precondition（WP）消除分支路径复制与 AST 启发式 TCB，把所有权无别名优势直接转化为精确帧条件。
-- **跨包持久化契约摘要**：将依赖包的公开契约摘要、结构体不变式与 getter 映射写入包产物接口元数据（`packageArtifact.zn`），使多包大仓库无需重扫上游 HIR 即可按单函数局部化验证。
+- **MIR CFG 单公式 WP 引擎（`vcMirWp` / `--mir-wp`）**：直接运行于 `lowerHirToMir` 产出的 `MirFunction` CFG（`MirBasicBlock`、`MirLocal`、`MirPlace` 投影树）上：
+  - 基于 Zeno 所有权语义实现精确 `MirPlace` 不相交判定（不同局部或分叉 `.Field(f1)`/`.Field(f2)` 投影保证无别名）；
+  - 通过反向 CFG 记忆化编码每个基本块至多访问一次，将菱形 `SwitchInt` 合并为单条 $O(|V|+|E|)$ 弱前置条件公式 `(cond ==> wpT) && (!cond ==> wpE)`，彻底消除 $2^k$ 路径分裂。
+- **跨包持久化契约摘要（`vcPkgSummary`）**：将包的契约摘要、结构体不变式、`spec fun` 定义、接口契约与方法属性持久化到 `<cacheDir>/verify/pkg-summary/<pkg>.zcs`；下游验证自动加载直接依赖的 `.zcs` 摘要而无需重扫上游 HIR 函数体。
 
-### 7.3 V5c：内容级幽灵视图与 SMT 理论补全（目标设计）
+### 7.3 V5c：内容级幽灵视图、SMT Array/BitVec 理论与接口里氏替换检查（已落地）
 
-- **幽灵模型视图**：打通 `core.spec` 中零运行时开销的 `SpecSeq<T>` / `SpecMap<K, V>` / `SpecSet<T>` 与 `spec fun view(self)` 约定，使容器契约与业务算法正确性证明不再暴露私有字段。
-- **求解理论扩展**：为 SMT 后端补齐 Array 理论（`select`/`store` 切片元素推理）、精确 64 位 BitVec（位运算/编码/加密）、递归 `spec fun` 受控 fuel 展开以及 Trait 契约继承（里氏替换）检查。
+- **幽灵集合代数公理与受控 fuel 展开（`vcTheories`）**：
+  - 自动按义务中出现的词项实例化 `SpecSeq`（`empty`/`push`/`update`/`slice`/`concat`/`len`/`[i]`）、`SpecMap`（`insert`/`remove`/`get`/`contains`）与 `SpecSet`（`insert`/`remove`/`union`/`intersect`/`contains`）公理；
+  - 对非递归及带 `decreases` 的递归 `spec fun` 执行有界 fuel 展开（支持条件 `if c { a } else { b }` 定义方程），兼顾内置内核与外部 SMT 归纳证明。
+- **SMT 理论补全（`smt`）**：
+  - **Array 理论**：`.Index`/`.get` 编码为 `(select arr idx)`，`.update`/`.insert`/`.push` 编码为 `(store arr idx val)`，`.contains`/`.remove` 编码为 `(Array Int Bool)` 读写；
+  - **精确 64 位 BitVec 理论**：`&`/`|`/`^`/`<<`/`>>`/`~` 通过 `(bv2int (bvand/bvor/bvxor/bvshl/bvlshr/bvnot ((_ int2bv 64) ...) ...))` 精确桥接至 Z3/cvc5 位向量求解器。
+- **Trait / 接口里氏替换契约检查（`vcInterface`）**：对每个 `impl Target: Interface` 方法自动验证前置条件逆变（`iface.requires ==> impl.requires`）、后置条件协变（`(iface.requires && impl.ensures) ==> iface.ensures`）与帧写入收敛（`impl.writes ⊆ iface.writes`）。
 
-### 7.4 V5d：分级验证、自动推断与 AI-Verify 零幻觉闭环（目标设计）
+### 7.4 V5d：分级验证、自动循环不变式推断与 AI-Verify 零幻觉闭环（已落地）
 
-- **分级采用策略（Tiered Verification）**：Tier 0（全仓零注解自动消除越界/溢出/除零）→ Tier 1（公开 API 契约 + `@NoPanic` + 零 `unknown`）→ Tier 2（关键算法/协议功能正确性 + 离线 Ledger 锁文件门禁）。
-- **轻量抽象解释推断**：对常见线性计数循环与私有辅助函数自动推断区间/差约束不变式与局部摘要，显著降低人工标注税。
-- **AI 生成规格 + 确定性验证器裁决**：通过 `zeno verify --json`（含 `hint` 与反例）和 `zeno context` 形成自动化迭代闭环，AI 负责候选 `invariant`/`ensures`/`lemma` 合成，Zeno 验证器与 Trust Ledger 做零幻觉绝对裁判。
+- **分级门禁（`--tier 0|1|2` 与 `Zeno.toml [verify]`）**：
+  - **Tier 0**（默认）：安全检查自动消除，仅在存在 `refuted` 或账本漂移时失败；
+  - **Tier 1**：额外阻断公开 API 契约、接口里氏替换、`writes` 帧及 `@NoPanic` 硬义务上的 `unknown`；
+  - **Tier 2**：阻断任意 `unknown` 并禁止任何 `trust assume`（零作弊审计门禁）。
+- **声音的自动循环不变式与私有辅助函数摘要推断（`vcInfer` / `vcHirTable`）**：
+  - 对 `while` 循环分析单调步长（严格核验单赋值点防超步），合成候选上下界不变式并经内置求解器同时证明初始化与归纳保持后才注入循环体与出口；
+  - 对无显式 `ensures` 的私有单返回纯辅助函数自动推导 `result == (...)` 局部摘要，降低人工标注税。
+- **AI-Verify 零幻觉反馈闭环（`verify --json` + `context --function --json`）**：
+  - 未证义务同时导出 `hint`、`suggestedClause`（可直接粘贴的候选 `requires`/`invariant`/`ensures`）与 `activeAssumptions`（当前活跃路径事实），报告摘要附带 `trustBudget`（`trustBlocks`/`trustAssumes`/`trustExterns`）与 `inferredInvariants` / `mirWpFunctions` 统计。
