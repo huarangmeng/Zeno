@@ -12,7 +12,7 @@ platform = { path = "../platform" }
 
 依赖键是当前单元的 `use` 根，必须为合法的小驼峰标识符。允许与依赖自身包名不同。内建包只能来自当前发行版；显式导入也须声明依赖。预导入名字不受影响。路径依赖相对于声明清单解析，禁止绝对路径，目标必须含有效清单。
 
-生产源码使用 `[dependencies]`。同级 `tests/` 和 `benchmark/` 是独立的黑盒单元，分别使用 `[tests.dependencies]` 和 `[benchmark.dependencies]`，可导入自身、被测包的公开接口及本单元的直接依赖。它们不继承生产包的导入根，不会随生产包传递给消费者。`src/` 内白盒示例遵守生产包的导入规则。`zeno check <pkg> --benchmark` 检查基准源码，无计时框架或自动运行约定。
+生产源码使用 `[dependencies]`。同级 `tests/` 和 `benchmark/` 是独立的黑盒单元，分别使用 `[tests.dependencies]` 和 `[benchmark.dependencies]`，可导入自身、被测包的公开接口及本单元的直接依赖。它们不继承生产包的导入根，不会随生产包传递给消费者。`src/` 内白盒示例遵守生产包的导入规则。`zeno benchmark check <pkg>` 检查基准源码，无计时框架或自动运行约定。
 
 例如，[`alloc/Zeno.toml`](../../lib/zeno/alloc/Zeno.toml) 的生产单元仅声明 `core`；黑盒测试声明 `core` 和 `std`；[`benchmark/vecAppend.zn`](../../lib/zeno/alloc/benchmark/vecAppend.zn) 使用基准单元声明的 `std` 来读时钟。三个目录共用这份清单：
 
@@ -20,7 +20,7 @@ platform = { path = "../platform" }
 | --- | --- | --- |
 | `zeno build lib/zeno/alloc` | 生产 | `dependencies` |
 | `zeno test lib/zeno/alloc` | 生产、黑盒测试 | `dependencies`、`tests.dependencies` |
-| `zeno check lib/zeno/alloc --benchmark` | 生产、基准 | `dependencies`、`benchmark.dependencies` |
+| `zeno benchmark check lib/zeno/alloc` | 生产、基准 | `dependencies`、`benchmark.dependencies` |
 
 ```toml
 [workspace]

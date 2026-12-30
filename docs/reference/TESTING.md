@@ -117,7 +117,7 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 
 ## 当前测试矩阵
 
-- **改动面自动路由**（[classify_changes.py](../../scripts/classify_changes.py)）：直接解析工作区各包的 `Zeno.toml` 自动推导反向依赖闭包（无需手写文件级白名单，未知路径安全回退全量），统一分为 `docs-only`、`tests-only`、`pkg-scoped` 与 `full` 四档，并经 [ci_run_platform.sh](../../scripts/ci_run_platform.sh) 统一驱动 POSIX CI。纯文档改动仅跑 L0 跳过三平台；纯测试/spec/`benchmark/` 改动直接复用已校验种子；**CI 不执行任何计时基准**（仅在受影响包变更时做 `zeno check <pkg> --benchmark` 编译检查），本地开发者可通过 `zeno benchmark <pkg>` 或 `scripts/dev_verify.sh --changed --with-bench` 按需运行。
+- **改动面自动路由**（[classify_changes.py](../../scripts/classify_changes.py)）：直接解析工作区各包的 `Zeno.toml` 自动推导反向依赖闭包（无需手写文件级白名单，未知路径安全回退全量），统一分为 `docs-only`、`tests-only`、`pkg-scoped` 与 `full` 四档，并经 [ci_run_platform.sh](../../scripts/ci_run_platform.sh) 统一驱动 POSIX CI。纯文档改动仅跑 L0 跳过三平台；纯测试/spec/`benchmark/` 改动直接复用已校验种子；**CI 不执行任何计时基准**（仅在受影响包变更时做 `zeno benchmark check <pkg>` 编译检查），本地开发者可通过 `zeno benchmark <pkg>` 或 `scripts/dev_verify.sh --changed --with-bench` 按需运行。
 - **日常快速自验证**（[dev_verify.sh](../../scripts/dev_verify.sh)）：支持 `--changed`（按当前工作区/分支改动面自动选测与检查受影响包的 `benchmark/` 编译，加 `--with-bench` 可在本地额外串行执行受影响的计时基准，配 `--dry-run` 可预览计划）；默认以 `-O0` 单趟构建独立 CLI（`packages/cli`，内含编译器内核）到 `out/debug/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。`--with-runtime` 按编译顺序先用种子重建当前源码的宿主归档，再构建链接新运行时的 CLI，并用新 CLI 重新生成运行时归档、执行烟雾测试和跨目标检查。
 - **运行时 ABI 烟雾与基准测试**（[tests/runtime/run_smoke.sh](../../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并行运行功能烟雾测试（支持 `--smokes all|none|csv` 按改动面过滤）；本地按需可在安静窗口串行运行运行时基准（`task_fairness_bench`、`poll_pipe_bench`、`net_bench`，经 `--bench-only --benches <csv>` 选测，CI 默认不运行计时基准）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
@@ -137,7 +137,7 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 | --- | --- | --- |
 | `<pkg>/src/**/*.zn` 的 `example` | 白盒单元测试：私有函数、内部不变量 | 保持少量、就近放置；`core`/`alloc` 等 freestanding 源码只使用内建 `expect`，不导入 `std.test`；生产构建与链接不包含 `example` |
 | `<pkg>/tests/**/*.zn` | 黑盒单元测试（默认位置） | `zeno test <pkg>` 自动发现为独立 `tests` 包，仅可访问目标包 `pub` 接口；同目录可通过 `use tests.<mod>` 复用辅助模块；外部包放在 `[tests.dependencies]` |
-| `<pkg>/benchmark/**/*.zn` | 黑盒基准模块 | `zeno check <pkg> --benchmark` 单独检查；可导入被测包、同单元模块和 `[benchmark.dependencies]` 中的包；不参与普通构建或测试 |
+| `<pkg>/benchmark/**/*.zn` | 黑盒基准模块 | `zeno benchmark check <pkg>` 单独检查；可导入被测包、同单元模块和 `[benchmark.dependencies]` 中的包；不参与普通构建或测试 |
 | `<pkg>/tests/fixtures/*` | 静态数据夹具 | 仅 `.zn` 会被当作测试模块加载；数据文件使用其他扩展名 |
 | `tests/spec/**` | 语言、诊断、工具链契约 | 由 `scripts/run_spec_tests.py` 驱动，不是包内单元测试 |
 | `tests/runtime`、`tests/ffi` | 运行时 ABI 与 C 互操作烟雾测试 | 由 `run_smoke.sh` 驱动，保持独立 |

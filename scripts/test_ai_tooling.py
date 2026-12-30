@@ -144,7 +144,7 @@ def main() -> int:
             "    return a + s.len()\n"
             "}\n"
         )
-        r_ctx = run(exe, ["context", str(later_pkg), "--at", "src/main.zn:3:13", "--compact", "--json"], root)
+        r_ctx = run(exe, ["query", "context", str(later_pkg), "--at", "src/main.zn:3:13", "--compact", "--json"], root)
         assert r_ctx.returncode == 0, r_ctx
         ctx_j = json.loads(r_ctx.stdout)
         assert ctx_j["compact"] is True and ctx_j["target"]["startLine"] == 3, ctx_j
@@ -152,12 +152,12 @@ def main() -> int:
         assert s_avail and s_avail[0].get("usedLater") is True and 4 in s_avail[0].get("laterUseLines", []), s_avail
 
         # 5. callers, impls, search -i --receiver --param
-        r_cal = run(exe, ["callers", str(pkg), "uniqueCalc", "--json"], root)
+        r_cal = run(exe, ["query", "callers", str(pkg), "uniqueCalc", "--json"], root)
         assert r_cal.returncode == 0, r_cal
         cal_j = json.loads(r_cal.stdout)
         assert cal_j["externalCallers"] == "unknown" and len(cal_j["callers"]) == 1, cal_j
 
-        r_srch = run(exe, ["search", str(pkg), "calc", "-i", "--param", "I32", "--json"], root)
+        r_srch = run(exe, ["query", "search", str(pkg), "calc", "-i", "--param", "I32", "--json"], root)
         assert r_srch.returncode == 0, r_srch
         srch_j = json.loads(r_srch.stdout)
         assert any(it["symbol"] == "sugpkg.helper.uniqueCalc" and it["startLine"] == 1 for it in srch_j["items"]), srch_j
@@ -173,7 +173,7 @@ def main() -> int:
         shutil.copytree(task_dir, cur_dir)
         # Task edit: modify main.zn
         (cur_dir / "src/main.zn").write_text("use sugpkg.helper.uniqueCalc\npub fun run() -> I32 { return uniqueCalc(6) }\n")
-        r_tw = run(exe, ["preview", str(cur_dir), "--against", str(base_dir), "--task-base", str(task_dir), "--json"], root)
+        r_tw = run(exe, ["query", "preview", str(cur_dir), "--against", str(base_dir), "--task-base", str(task_dir), "--json"], root)
         assert r_tw.returncode == 0, r_tw
         tw_j = json.loads(r_tw.stdout)
         ws = tw_j["workspace"]

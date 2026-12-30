@@ -1,6 +1,6 @@
 # Zeno 形式化验证：语言、语法与工具链总体设计
 
-**状态：已落地（V1–V5 及 P0–P2 全部能力已实现并纳入自举验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、溢出检查纯 Zeno 确定性求解内核、全机器位宽与精确回绕语义、默认内置的 MIR CFG Loop-Cut 单公式 WP 与直接 MIR 检查消除、`mut` 可变借用 Prophecy 与区间帧 `writes a[lo..hi]`、泛型 Trait 契约派发与纯闭包摘要、`zeno verify` 极简 CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`，含量词 `:pattern` 触发器）、默认内置的精确有界模型检测（BMC）、Tier 2 自动激活的独立纯 Zeno Z3 证明证书检查器、`Mutex<T>`/`await` 并发不变式验证、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）与 `zeno context`/`lsp` 集成均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
+**状态：已落地（V1–V5 及 P0–P2 全部能力已实现并纳入自举验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、溢出检查纯 Zeno 确定性求解内核、全机器位宽与精确回绕语义、默认内置的 MIR CFG Loop-Cut 单公式 WP 与直接 MIR 检查消除、`mut` 可变借用 Prophecy 与区间帧 `writes a[lo..hi]`、泛型 Trait 契约派发与纯闭包摘要、`zeno verify` 极简 CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`，含量词 `:pattern` 触发器）、默认内置的精确有界模型检测（BMC）、Tier 2 自动激活的独立纯 Zeno Z3 证明证书检查器、`Mutex<T>`/`await` 并发不变式验证、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno query preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）与 `zeno query context`/`lsp` 集成均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
 
 **核心目标：让库作者能说明一个操作对所有合法输入承诺什么，让调用者不看实现也能可靠地依赖这一承诺。** 第一个检验是：更换实现但保留承诺，调用方证明仍然有效；削弱承诺、扩大写入或新增信任假设，依赖它的证明必须失效。这个目标不依赖 AI、编辑器或在线服务。
 
@@ -227,7 +227,7 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
 
 区分三个产物：**公开契约**（进入 `Zeno.api`，规定调用者可以依赖的 `requires`/`ensures`/`writes`/`decreases`/`pub invariant` 与公开 `spec fun`）；**实现摘要**（记录推导的写入、效果与本次验证读取的依赖）；**证明记录**（绑定源快照、目标平台、规范版本、验证器版本与信任清单）。绝不因今天的实现碰巧未写某字段，就未经选择地把它发布为永久公开承诺。
 
-- **接口兼容与增量复用**：对接口实现和公开演进，不得加强 `requires`、削弱 `ensures`、扩大 `writes` 或新增隐蔽 `trust` 假设；`zeno preview` 的 `contractCompatibility` 与 `queryEngine` 缓存键同步覆盖上述维度与目标字长。
+- **接口兼容与增量复用**：对接口实现和公开演进，不得加强 `requires`、削弱 `ensures`、扩大 `writes` 或新增隐蔽 `trust` 假设；`zeno query preview` 的 `contractCompatibility` 与 `queryEngine` 缓存键同步覆盖上述维度与目标字长。
 - **跨包对照基准**：沿用 [addLayoutSize 强契约](../../tests/spec/compile-pass/contractComposition.zn) 与 [弱契约](../../tests/spec/compile-fail/contractCompositionWeak.zn)。隐藏函数体后，前者仍允许调用者凭公开契约与常量完成组合证明；后者缺保证必须报错，绝不能偷看实现补足。
 - **Trust Ledger（信任账本）**：`zeno check` / `zeno verify --audit-trust` 按包与公开函数汇总传递依赖的 `trust extern` 与 `trust assume` 清单，让安全代码层保持 100% 机器证明，把人工审查面积压缩到极窄原语。
 - **标准库试点顺序（由简到繁）**：
@@ -242,7 +242,7 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
 
 - **循环与递归**：普通有限范围 `for` 先自动合成界限与终止性；需要算法知识时使用显式 `invariant`、`decreases`、`spec assert ... by { ... }` 和 `lemma fun`。每个 `continue` 都须重建不变式，每个 `break` 单独检查出口；递归按调用图中的强连通分量（相互递归组）共同检查同一个良基序，满足良基下降的递归与 `while` 均可纳入 `@Total`。
 - **可信基础（TCB）与差分核验**：可信基础包括源程序语义、MIR/VC 生成器、小型确定性检查内核，以及显式列出的外部模型和 `trust` 假设。外部 SMT 求解器只负责搜索；严格保证模式须由确定性内核重放证书或锁定验证记录。超时不是反例；当求解器给出模型反例（`sat`）时，将反例映射回源码参数值，生成可重放的 `example` / `expect` 用例并在沙箱执行以区分真实代码缺陷与规格过弱。证书检查无法排除义务遗漏或后端误编译，需结合注错回归、小域穷举与原生执行差分核验；自举字节一致检验确定性，不证明验证器健全。
-- **与 `zeno context` / AI 工作流的协同**：不将 AI 纳入可信基础。验证器通过 `zeno context` 的结构化协议暴露未证义务、活跃事实、失效记录与反例，AI 或开发者据此补全 `invariant`、`spec assert` 和 `lemma`；只要通过确定性内核或证书检查，审阅者只需审核公开契约是否符合需求，不必信任证明的生成来源。
+- **与 `zeno query context` / AI 工作流的协同**：不将 AI 纳入可信基础。验证器通过 `zeno query context` 的结构化协议暴露未证义务、活跃事实、失效记录与反例，AI 或开发者据此补全 `invariant`、`spec assert` 和 `lemma`；只要通过确定性内核或证书检查，审阅者只需审核公开契约是否符合需求，不必信任证明的生成来源。
 
 ## 6. 交付顺序与发布门槛
 
@@ -251,7 +251,7 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
 | V1 语法定型与 MIR 验证 IR | 一次性落地后置契约子句、`spec`/`lemma`/`trust assume` 与 `<==>` 解析/类型检查并迁移移除旧注解；废除 AST 字符串双轨，在 MIR/SSA 上构建强类型义务与纯 Zeno 确定性线性/等价类内核 | 删边界、换求值序、调用前清空 `Map`、整数边界溢出或前提矛盾空真仍标已证；不可检查项被静默放行；实参重复求值 |
 | V2 帧条件、组合与信任账本 | 实现 `writes` 帧条件、公开摘要进 `Zeno.api`、增量验证缓存与 Trust Ledger；同一客户端分别使用源码和仅摘要的库 | 弱化 `ensures`、加强 `requires`、扩大 `writes`、改变目标字长或新增 `trust` 依赖后仍命中旧证明 |
 | V3 归纳、类型不变式与数据抽象 | 点亮类型 `invariant`、循环 `invariant`/`decreases`、`spec fun`/`lemma fun` 与 `SpecSeq`/`SpecSet`/`SpecMap`；在 `BitSet`、`Slice`/`Vec`、`binarySearch`、`Text` 上端到端试点 | 去掉前缀不变式仍声称最早性、删除下降步骤仍声称终止、公开方法破坏类型不变式未报错或递归逻辑函数未检查终止 |
-| V4 深度求解与证书生态 | 引入 `zeno verify` 外部 SMT 后端、反例转可执行 `example`、证书重放/锁定账本与 `zeno context` 未证义务导出；并发另建资源协议与原子内存模型后再纳入 | 仅因机器安装求解器就改变 `zeno check`/`build` 结论；超时被误报为反例；未建模的共享写入被顺序规则忽略 |
+| V4 深度求解与证书生态 | 引入 `zeno verify` 外部 SMT 后端、反例转可执行 `example`、证书重放/锁定账本与 `zeno query context` 未证义务导出；并发另建资源协议与原子内存模型后再纳入 | 仅因机器安装求解器就改变 `zeno check`/`build` 结论；超时被误报为反例；未建模的共享写入被顺序规则忽略 |
 
 每批均需固定报告 5 项硬指标：**按性质分类的已证/未知比例、注错反例的误放数（必须为 0）、规格与证明代码行数比、冷验/增量验证耗时、以及实际消除的运行时检查数与发现的真实缺陷数**。出现任何误放或跨目标错用证明即阻断发布，不能用总体证明率抵消。规范版本、目标配置、检查器版本、依赖契约指纹与信任清单均进入证明缓存键。
 

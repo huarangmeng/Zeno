@@ -92,7 +92,7 @@ def main():
             (app/"tests/check.zn").write_text("use client.main.sample\nexample caller { expect sample() == 7 }\n")
         upstream = root/"current/library/src/api.zn"
         upstream.write_text(upstream.read_text().replace("    pub fun nextValue", "    @NoAlloc\n    pub fun nextValue"))
-        diff = run("diff",app,"--against",root/"base/app","--api","--effects")
+        diff = run("query", "preview", app, "--against", root/"base/app", "--json")
         assert diff.returncode == 0, diff
         report = json.loads(diff.stdout)
         assert any(c["symbol"] == "upstream.api.Reader.nextValue" and c["fields"] == "effects" for c in report["apiChanges"])
@@ -117,7 +117,7 @@ def main():
         # A valid source at the very same path is still a different revision.
         for f,content in before.items():
             f.write_bytes(content.replace(b";",b"\n"))
-        stale = run("preview",app,"--edits",patch,"--json")
+        stale = run("query", "preview", app, "--edits", patch, "--json")
         rejected = json.loads(stale.stdout)
         assert stale.returncode == 1 and rejected["status"] == "rejected" and "sourceFingerprint" in rejected["message"], stale
         for f,content in before.items(): f.write_bytes(content)

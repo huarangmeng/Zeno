@@ -124,7 +124,7 @@ usage() {
   --runtime-smokes S   运行时功能烟雾过滤（all|none|csv，默认 all）
   --runtime-benches S  运行时基准门禁过滤（all|none|csv，默认 none，仅本地按需开启）
   --zeno-benches S     要串行运行的 Zeno benchmark 包列表（none|csv，默认 none，仅本地按需开启）
-  --check-benchmarks S 要执行 `zeno check <pkg> --benchmark` 的包列表（none|csv，默认 none）
+  --check-benchmarks S 要执行 `zeno benchmark check <pkg>` 的包列表（none|csv，默认 none）
   --skip-ffi           跳过 C FFI 烟雾测试
   --skip-compiler-test 跳过编译器内置单元测试
   --skip-pipeline      跳过 test_build_pipeline.py 回归
@@ -860,8 +860,8 @@ if [[ "$CHECK_BENCHMARKS" != "none" && -n "$CHECK_BENCHMARKS" ]]; then
         echo "==> 检查受影响包的 benchmark/ 编译语义 (${CHECK_BENCH_PKGS[*]})"
         for bpkg in "${CHECK_BENCH_PKGS[@]}"; do
             [[ -n "$bpkg" ]] || continue
-            echo "  -> zeno check $bpkg --benchmark"
-            ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$b_cache" ZENO_DAEMON_DIR="$b_daemon" "$CLI2_BIN" check "$bpkg" --benchmark
+            echo "  -> zeno benchmark check $bpkg"
+            ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$b_cache" ZENO_DAEMON_DIR="$b_daemon" "$CLI2_BIN" benchmark check "$bpkg"
         done
         ZENO_DAEMON_DIR="$b_daemon" "$CLI2_BIN" daemon stop >/dev/null 2>&1 || true
         rm -rf "$b_cache" "$b_daemon"

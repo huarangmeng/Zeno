@@ -600,8 +600,8 @@ fi
 
 if [[ "${#CHECK_BENCH_TARGETS[@]}" -gt 0 ]]; then
     for bpkg in "${CHECK_BENCH_TARGETS[@]}"; do
-        echo "==> zeno check $bpkg --benchmark"
-        (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" check "$bpkg" --benchmark)
+        echo "==> zeno benchmark check $bpkg"
+        (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" benchmark check "$bpkg")
     done
 fi
 

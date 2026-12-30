@@ -151,9 +151,168 @@ impl LlvmEmitter {
     // Internal calling convention decisions (single source of truth).
     // ------------------------------------------------------------------------
 
-    // 标量和视图最多 16 字节；别名和聚合的大小已在布局表中计算。
+    // 标量和纯 32/64 位字宽聚合（最多 16 字节，例如 Text / Slice / Shared / Span）保持直接传递；
+    // 超过 16 字节的聚合，以及含子字宽元素（i1/i8/i16）或 Packed 布局的聚合统一走内部间接 ABI，
+    // 避免 LLVM 在 AArch64 DarwinPCS 上拆分 FCA 子字宽栈参数时 GlobalISel 与 SelectionDAG
+    // 步长不一致（1/2 字节 vs 4 字节）导致跨函数/跨优化级别 ABI 破坏，同时消除 16x ldrb 展开开销。
     pub fun isLargeAbiAggregate(self, typeId: HirTypeId) -> Bool {
-        return self.typeSize(typeId) > abiAggregateDirectLimit
+        if self.typeSize(typeId) > abiAggregateDirectLimit {
+            return true
+        }
+        return self.isSubWordAggregateForInternalAbi(typeId, 0)
+    }
+
+    fun isSubWordAggregateForInternalAbi(self, typeId: HirTypeId, depth: USize) -> Bool {
+        if depth >= 32 {
+            return true
+        }
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || (resolved as USize) >= self.readTables().hir.types.len() {
+            return false
+        }
+        let ty = self.readTables().hir.typeAt(resolved)
+        match ty.kind {
+            .Primitive | .Pointer | .Function | .Slice | .MutSlice | .DynInterface | .Inferred | .Error => {
+                return false
+            }
+            .Tuple | .Array => {
+                return self.abiTypeContainsSubWordLeaf(resolved, depth + 1)
+            }
+            .Named => {
+                let declId = ty.declId
+                if declId == noHirDecl || (declId as USize) >= self.readTables().hir.decls.len() {
+                    return false
+                }
+                let decl = self.readTables().hir.decl(declId)
+                match decl.builtinRole {
+                    .AtomicBool | .AtomicU32 | .AtomicUsize | .File | .Thread | .Scope | .ForeignPointer |
+                    .Text | .Slice | .MutSlice | .Shared | .Mutex | .MutexGuard | .ThreadHandle => {
+                        return false
+                    }
+                    .Interior | .Atomic => {
+                        let inner = self.containerElementType(resolved)
+                        if inner != noHirType {
+                            return self.isSubWordAggregateForInternalAbi(inner, depth + 1)
+                        }
+                        return false
+                    }
+                    .Table => {
+                        return self.abiTypeContainsSubWordLeaf(resolved, depth + 1)
+                    }
+                    .Option | .Result => {
+                        if decl.variants.len() == 0 {
+                            return false
+                        }
+                        return self.abiTypeContainsSubWordLeaf(resolved, depth + 1)
+                    }
+                    .None | .Vec | .Buffer | .Box => {
+                        if decl.kind == HirDeclKind.Struct || decl.kind == HirDeclKind.Enum {
+                            return self.abiTypeContainsSubWordLeaf(resolved, depth + 1)
+                        }
+                        return false
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    fun abiTypeContainsSubWordLeaf(self, typeId: HirTypeId, depth: USize) -> Bool {
+        if depth >= 32 {
+            return true
+        }
+        let resolved = self.resolveAliasType(typeId)
+        if resolved == noHirType || (resolved as USize) >= self.readTables().hir.types.len() {
+            return true
+        }
+        let ty = self.readTables().hir.typeAt(resolved)
+        match ty.kind {
+            .Primitive => {
+                return ty.primitive == .Bool || ty.primitive == .I8 || ty.primitive == .U8 ||
+                    ty.primitive == .I16 || ty.primitive == .U16
+            }
+            .Pointer | .Function | .Slice | .MutSlice | .DynInterface => {
+                return false
+            }
+            .Inferred | .Error => {
+                return true
+            }
+            .Tuple => {
+                for i in 0..ty.elements.len() {
+                    if self.abiTypeContainsSubWordLeaf(ty.elements.at(i), depth + 1) {
+                        return true
+                    }
+                }
+                return false
+            }
+            .Array => {
+                if ty.arrayLength == 0 {
+                    return false
+                }
+                return self.abiTypeContainsSubWordLeaf(ty.innerType, depth + 1)
+            }
+            .Named => {
+                let declId = ty.declId
+                if declId == noHirDecl || (declId as USize) >= self.readTables().hir.decls.len() {
+                    return false
+                }
+                let decl = self.readTables().hir.decl(declId)
+                match decl.builtinRole {
+                    .AtomicBool => return true
+                    .AtomicU32 | .AtomicUsize | .Text | .Slice | .MutSlice | .Shared |
+                    .Mutex | .MutexGuard | .ThreadHandle | .File | .Thread | .Scope | .ForeignPointer => {
+                        return false
+                    }
+                    .Interior | .Atomic => {
+                        let inner = self.containerElementType(resolved)
+                        if inner != noHirType {
+                            return self.abiTypeContainsSubWordLeaf(inner, depth + 1)
+                        }
+                        return false
+                    }
+                    .Table => {
+                        if self.tableKeyCount(resolved) == 0 {
+                            return false
+                        }
+                        return self.abiTypeContainsSubWordLeaf(self.tableValueType(resolved), depth + 1)
+                    }
+                    .Option | .Result => {
+                        if decl.variants.len() == 0 {
+                            return false
+                        }
+                    }
+                    .None | .Vec | .Buffer | .Box => {}
+                }
+                if decl.kind == HirDeclKind.Struct {
+                    if decl.layoutKind == HirLayoutKind.Packed {
+                        return true
+                    }
+                    for f in 0..decl.fields.len() {
+                        let ft = self.concreteFieldTypeAt(resolved, f)
+                        if self.abiTypeContainsSubWordLeaf(ft, depth + 1) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                if decl.kind == HirDeclKind.Enum {
+                    let totalSize = self.enumSizeForType(resolved)
+                    let totalAlign = self.typeAlign(resolved)
+                    if totalSize == 0 {
+                        return false
+                    }
+                    if totalAlign >= 8 && totalSize % 8 == 0 {
+                        return false
+                    }
+                    if totalAlign == 4 && totalSize % 4 == 0 {
+                        return false
+                    }
+                    return true
+                }
+                return false
+            }
+        }
+        return false
     }
 
     pub fun abiTypesMatchPhysically(self, lhs: HirTypeId, rhs: HirTypeId) -> Bool {
@@ -273,39 +432,17 @@ impl LlvmEmitter {
     }
 
     pub fun emitSretAlloca(mut self, typeId: HirTypeId) -> String {
-        let slot = self.newValue()
-        var line = String.from("  ")
-        line.push(slot.view())
-        line.push(" = alloca ")
-        line.push(self.typeString(typeId).view())
-        line.push(", align ")
-        line.pushFormat(self.typeAlign(typeId))
-        self.emitLine(line.view())
-        return move slot
+        let ty = self.typeString(typeId)
+        return self.emitAllocaAligned(ty.view(), self.typeAlign(typeId))
     }
 
     /// Spills an aggregate value into a fresh aligned stack slot and returns
     /// the slot pointer.
     pub fun spillAbiValue(mut self, typeId: HirTypeId, token: Text) -> String {
-        let slot = self.newValue()
         let ty = self.typeString(typeId)
         let alignment = self.typeAlign(typeId)
-        var line = String.from("  ")
-        line.push(slot.view())
-        line.push(" = alloca ")
-        line.push(ty.view())
-        line.push(", align ")
-        line.pushFormat(alignment)
-        self.emitLine(line.view())
-        var storeLine = String.from("  store ")
-        storeLine.push(ty.view())
-        storeLine.push(" ")
-        storeLine.push(token)
-        storeLine.push(", ptr ")
-        storeLine.push(slot.view())
-        storeLine.push(", align ")
-        storeLine.pushFormat(alignment)
-        self.emitLine(storeLine.view())
+        let slot = self.emitAllocaAligned(ty.view(), alignment)
+        self.emitStoreAligned(ty.view(), token, slot.view(), alignment)
         return move slot
     }
 
@@ -1135,90 +1272,74 @@ impl LlvmEmitter {
         let isNiche = self.enumIsNicheForType(typeId)
         let totalSize = self.enumSizeForType(typeId)
         let totalAlign = self.typeAlign(typeId)
+        let kindLabel: Text = if isNiche {
+            "niche"
+        } else if self.enumPayloadSizeForType(typeId) == 0 {
+            "tag-only"
+        } else {
+            "tagged"
+        }
         self.headerOut.push("%zeno.e.")
         self.headerOut.pushFormat(self.emittedTypeId(typeId))
-        if isNiche {
-            if totalSize == 1 && totalAlign == 1 {
-                self.headerOut.push(" = type {{ i8 }} ; niche align 1 size 1\n")
-                return
-            }
-            if totalSize == 2 && totalAlign == 2 {
-                self.headerOut.push(" = type {{ i16 }} ; niche align 2 size 2\n")
-                return
-            }
-            if totalSize == 4 && totalAlign == 4 {
-                self.headerOut.push(" = type {{ i32 }} ; niche align 4 size 4\n")
-                return
-            }
-            if totalSize == 8 && totalAlign == 8 {
-                self.headerOut.push(" = type {{ i64 }} ; niche align 8 size 8\n")
-                return
-            }
-            self.headerOut.push(" = type {{ ")
-            if totalAlign == 8 && totalSize % 8 == 0 {
-                self.headerOut.push("[")
-                self.headerOut.pushFormat(totalSize / 8)
-                self.headerOut.push(" x i64]")
-            } else if totalAlign == 4 && totalSize % 4 == 0 {
-                self.headerOut.push("[")
-                self.headerOut.pushFormat(totalSize / 4)
-                self.headerOut.push(" x i32]")
-            } else if totalAlign == 2 && totalSize % 2 == 0 {
-                self.headerOut.push("[")
-                self.headerOut.pushFormat(totalSize / 2)
-                self.headerOut.push(" x i16]")
-            } else {
-                self.headerOut.push("[")
-                self.headerOut.pushFormat(totalSize)
-                self.headerOut.push(" x i8]")
-                if totalAlign > 1 {
-                    self.appendLlvmAlignmentField(totalAlign)
-                }
-            }
-            self.headerOut.push(" }} ; niche align ")
+        if totalSize == 0 {
+            self.headerOut.push(" = type {{}} ; ")
+            self.headerOut.push(kindLabel)
+            self.headerOut.push(" align ")
             self.headerOut.pushFormat(totalAlign)
-            self.headerOut.push(" size ")
-            self.headerOut.pushFormat(totalSize)
-            self.headerOut.push("\n")
+            self.headerOut.push(" size 0\n")
             return
         }
-        let tagSize = self.enumTagSizeForType(typeId)
-        let tagTy = LlvmEmitter.enumTagLlvmTypeForSize(tagSize)
-        let payloadSize = self.enumPayloadSizeForType(typeId)
-        if payloadSize == 0 {
-            self.headerOut.push(" = type {{ ")
-            self.headerOut.push(tagTy)
-            self.headerOut.push(" }} ; tag-only align ")
-            self.headerOut.pushFormat(totalAlign)
-            self.headerOut.push(" size ")
-            self.headerOut.pushFormat(totalSize)
-            self.headerOut.push("\n")
+        if totalSize == 1 && totalAlign == 1 {
+            self.headerOut.push(" = type {{ i8 }} ; ")
+            self.headerOut.push(kindLabel)
+            self.headerOut.push(" align 1 size 1\n")
             return
         }
-        let payloadBase = self.enumPayloadBaseOffsetForType(typeId)
-        let padBytes = if payloadBase > tagSize { payloadBase - tagSize } else { 0 as USize }
-        let bodyEnd = addLayoutSize(payloadBase, payloadSize)
-        let tailPad = if totalSize > bodyEnd { totalSize - bodyEnd } else { 0 as USize }
+        if totalSize == 2 && totalAlign == 2 {
+            self.headerOut.push(" = type {{ i16 }} ; ")
+            self.headerOut.push(kindLabel)
+            self.headerOut.push(" align 2 size 2\n")
+            return
+        }
+        if totalSize == 4 && totalAlign == 4 {
+            self.headerOut.push(" = type {{ i32 }} ; ")
+            self.headerOut.push(kindLabel)
+            self.headerOut.push(" align 4 size 4\n")
+            return
+        }
+        if totalSize == 8 && totalAlign == 8 {
+            self.headerOut.push(" = type {{ i64 }} ; ")
+            self.headerOut.push(kindLabel)
+            self.headerOut.push(" align 8 size 8\n")
+            return
+        }
         self.headerOut.push(" = type {{ ")
-        self.headerOut.push(tagTy)
-        self.headerOut.push(", ")
-        if padBytes > 0 {
+        if totalAlign >= 8 && totalSize % 8 == 0 {
             self.headerOut.push("[")
-            self.headerOut.pushFormat(padBytes)
-            self.headerOut.push(" x i8], ")
-        }
-        self.headerOut.push("[")
-        self.headerOut.pushFormat(payloadSize)
-        self.headerOut.push(" x i8]")
-        if tailPad > 0 {
-            self.headerOut.push(", [")
-            self.headerOut.pushFormat(tailPad)
+            self.headerOut.pushFormat(totalSize / 8)
+            self.headerOut.push(" x i64]")
+            if totalAlign > 8 {
+                self.appendLlvmAlignmentField(totalAlign)
+            }
+        } else if totalAlign == 4 && totalSize % 4 == 0 {
+            self.headerOut.push("[")
+            self.headerOut.pushFormat(totalSize / 4)
+            self.headerOut.push(" x i32]")
+        } else if totalAlign == 2 && totalSize % 2 == 0 {
+            self.headerOut.push("[")
+            self.headerOut.pushFormat(totalSize / 2)
+            self.headerOut.push(" x i16]")
+        } else {
+            self.headerOut.push("[")
+            self.headerOut.pushFormat(totalSize)
             self.headerOut.push(" x i8]")
+            if totalAlign > 1 {
+                self.appendLlvmAlignmentField(totalAlign)
+            }
         }
-        if totalAlign > tagSize {
-            self.appendLlvmAlignmentField(totalAlign)
-        }
-        self.headerOut.push(" }} ; tag + payload align ")
+        self.headerOut.push(" }} ; ")
+        self.headerOut.push(kindLabel)
+        self.headerOut.push(" align ")
         self.headerOut.pushFormat(totalAlign)
         self.headerOut.push(" size ")
         self.headerOut.pushFormat(totalSize)

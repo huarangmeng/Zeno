@@ -117,7 +117,7 @@
 
 ## 5. 网络基准套件与按改动面触发
 
-网络子系统在所属包内以一等 `benchmark` 声明与内建 `std.bench.Bencher` 提供基准套件（零 `main.zn`、零外部包路径依赖、不进入生产构建与 `Zeno.api`）；**CI 不执行任何计时基准**（仅在受影响包变更时执行零计时开销的 `zeno check <pkg> --benchmark` 编译检查）：
+网络子系统在所属包内以一等 `benchmark` 声明与内建 `std.bench.Bencher` 提供基准套件（零 `main.zn`、零外部包路径依赖、不进入生产构建与 `Zeno.api`）；**CI 不执行任何计时基准**（仅在受影响包变更时执行零计时开销的 `zeno benchmark check <pkg>` 编译检查）：
 
 - **`std` 包内置基准套件**（`lib/zeno/std/benchmark/net.zn`，经 `zeno benchmark lib/zeno/std --filter net` 直接构建与运行，终端直接输出中位数、MAD 与吞吐；加 `--save <dir>` 可写出 `zeno.bench.report/1` 供 `zeno benchmark compare/promote` 使用）：
   - `benchmark.net.addrParseV4`、`benchmark.net.addrParseV6`（零分配 `core.net.SocketAddr.parse`）

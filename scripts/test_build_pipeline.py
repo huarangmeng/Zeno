@@ -66,17 +66,17 @@ def package_unit_dependencies(zeno, root):
             assert error in proc.stderr, proc
 
     check(["test", pkg])
-    check(["check", pkg, "--benchmark"])
+    check(["benchmark", "check", pkg])
     manifest.write_text(owner + prod + test + bench.replace("../helper", "../missing"))
     check(["check", pkg])
     check(["test", pkg])
-    check(["check", pkg, "--benchmark"], "dependency path does not exist")
+    check(["benchmark", "check", pkg], "dependency path does not exist")
     manifest.write_text(owner + prod + test + bench)
     for cmd, file, alias in ((["test", pkg], tests, "inputs"),
-                             (["check", pkg, "--benchmark"], workload, "fixture"),
+                             (["benchmark", "check", pkg], workload, "fixture"),
                              (["test", pkg], tests, "core"),
                              (["test", pkg], src, "fixture"),
-                             (["check", pkg, "--benchmark"], src, "inputs")):
+                             (["benchmark", "check", pkg], src, "inputs")):
         before = file.read_text()
         file.write_text(f"use {alias}.data\n" + before)
         check(cmd, f"unknown package or dependency '{alias}'")
@@ -1321,10 +1321,10 @@ def p3_telemetry_and_stats(zeno, root):
     assert st1["link_time"] > 0, st1
     assert st1["cache_bytes_written"] > 0, st1
 
-    # `zeno stats` reads the persisted last run cleanly in both JSON and text format.
-    st_cli = json.loads(run([zeno, "stats", "--cache-dir", cache, "--json"]).stdout)
+    # `zeno cache stats` reads the persisted last run cleanly in both JSON and text format.
+    st_cli = json.loads(run([zeno, "cache", "stats", "--cache-dir", cache, "--json"]).stdout)
     assert st_cli["command"] == "build" and st_cli["objects_compiled"] == 16, st_cli
-    st_txt = run([zeno, "stats", "--cache-dir", cache]).stdout
+    st_txt = run([zeno, "cache", "stats", "--cache-dir", cache]).stdout
     assert "files:" in st_txt and "functions:" in st_txt, st_txt
 
     # Edit 1 function: ItemTree early-cutoff avoids rebuilding declarations, and
@@ -2203,8 +2203,8 @@ def dual_domain_package_local_build_and_global_query_cache(zeno, root):
     assert Path(st_json["query"]["dir"]).resolve() == global_cache_v1.resolve(), st_json
     up_names = {u["name"] for u in st_json["upstream_packages"]}
     assert {"core", "alloc", "std", "mathDep"}.issubset(up_names), up_names
-    b_stat = json.loads(assert_run([local_zeno, "stats", app_dir, "--scope", "build", "--json"]).stdout)
-    q_stat = json.loads(assert_run([local_zeno, "stats", app_dir, "--scope", "query", "--json"]).stdout)
+    b_stat = json.loads(assert_run([local_zeno, "cache", "stats", app_dir, "--scope", "build", "--json"]).stdout)
+    q_stat = json.loads(assert_run([local_zeno, "cache", "stats", app_dir, "--scope", "query", "--json"]).stdout)
     assert b_stat["command"] == "build" and q_stat["command"] == "check", (b_stat, q_stat)
 
     # 4. Delete query subdirs of ~/.zeno/cache/v1 (leaving packages/ & dylib/) + remove binary -> pure relink succeeds!
@@ -2925,8 +2925,8 @@ def s9_slot_shift_and_s11_cross_command_coverage(zeno: Path, root: Path):
         "pub fun main() -> I32 { return targetFn() }\n"
         'fun unreachableHelper() -> I32 { return "bad" }\n'
     )
-    # S11: `context` query on `main` (read-only) must NOT allow subsequent `check` to miss unreachable error!
-    ctx_res = run([zeno, "context", pkg, "--function", "s9s11.main.main", "--cache-dir", cache])
+    # S11: `query context` on `main` (read-only) must NOT allow subsequent `check` to miss unreachable error!
+    ctx_res = run([zeno, "query", "context", pkg, "--function", "s9s11.main.main", "--cache-dir", cache])
     assert "s9s11.main.main" in ctx_res.stdout, ctx_res.stdout
     r_chk = run([zeno, "check", pkg, "--cache-dir", cache], expected=1)
     assert "type" in r_chk.stderr or "mismatch" in r_chk.stderr or "E0301" in r_chk.stderr, r_chk.stderr

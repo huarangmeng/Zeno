@@ -266,6 +266,11 @@ def verify(exe):
         for bad_args in (
             [exe, "package", "--project", src / "kit", "-o", root / "legacy1.zpkg"],
             [exe, "package", src / "kit", "--dest", root / "legacy2.zpkg"],
+            [exe, "package", src / "kit", "--verify"],
+            [exe, "clean", "--cache"],
+            [exe, "diff", src / "kit", "--against", src / "kit"],
+            [exe, "stats"],
+            [exe, "editor-session", src / "kit"],
             [exe, "build", src / "kit", "--dev"],
         ):
             bad_cli = subprocess.run(bad_args, env=env, capture_output=True)
@@ -396,7 +401,7 @@ def verify(exe):
         search_cache = root / "discovery-cache"
         query = json.loads(
             subprocess.check_output(
-                [exe, "search", app, "kit.lib", "--deps", "--cache-dir", search_cache],
+                [exe, "query", "search", app, "kit.lib", "--deps", "--cache-dir", search_cache],
                 cwd=root,
                 env=env,
             )

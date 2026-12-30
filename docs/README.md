@@ -30,7 +30,7 @@ Zeno 用一套语言规则描述值、资源和外部能力；编译器负责验
 
 ```sh
 zeno test lib/zeno/alloc --filter tests.vec.
-zeno check lib/zeno/alloc --benchmark
+zeno benchmark check lib/zeno/alloc
 ```
 
 第一条运行向量行为测试；第二条只检查基准源码和依赖，**不会输出耗时**。要了解为什么测试能使用宿主服务而生产库仍可 freestanding，读[包与交付](PACKAGE.md)；想判断一份时间报告能说明什么，读[Benchmark 库](BENCHMARK_DESIGN.md)。

@@ -177,7 +177,7 @@ def test_preview_writes_and_trust_compatibility(compiler: str, tmpdir: Path):
         "}\n"
     )
     res = run_cmd(
-        [compiler, "preview", str(cand_dir), "--against", str(base_dir), "--json"],
+        [compiler, "query", "preview", str(cand_dir), "--against", str(base_dir), "--json"],
         check=False,
     )
     data = json.loads(res.stdout)
@@ -186,13 +186,13 @@ def test_preview_writes_and_trust_compatibility(compiler: str, tmpdir: Path):
     assert "writes_expanded" in kinds, f"expected writes_expanded in {findings}"
     assert "trust_added" in kinds, f"expected trust_added in {findings}"
     assert any(f.get("blocking") for f in findings)
-    print("  [ok] zeno preview detects writes_expanded and trust_added")
+    print("  [ok] zeno query preview detects writes_expanded and trust_added")
 
 
-def test_context_and_check_audit_trust(compiler: str, tmpdir: Path):
+def test_context_and_verify_audit_trust(compiler: str, tmpdir: Path):
     target = ROOT / "tests/spec/compile-pass/formalVerificationCore.zn"
     ctx_res = run_cmd(
-        [compiler, "context", str(target), "--function", "boundedLoop", "--json"],
+        [compiler, "query", "context", str(target), "--function", "boundedLoop", "--json"],
         check=True,
     )
     ctx_data = json.loads(ctx_res.stdout)
@@ -202,16 +202,18 @@ def test_context_and_check_audit_trust(compiler: str, tmpdir: Path):
     assert ctx_data["verification"]["refuted"] == 0
     assert all("action" in ob for ob in ctx_data["verification"]["obligations"])
 
-    # Warm the check snapshot + query cache FIRST, then re-run with `--audit-trust` on the SAME cache dir.
+    # `--audit-trust` belongs exclusively to `zeno verify` (rejected on `zeno check`).
+    bad_chk = run_cmd([compiler, "check", str(target), "--audit-trust"], check=False)
+    assert bad_chk.returncode == 2, f"expected check --audit-trust to fail with rc=2, got {bad_chk.returncode}"
     cache_dir = tmpdir / "audit-cache"
-    run_cmd([compiler, "check", str(target), "--cache-dir", str(cache_dir)], check=True)
+    run_cmd([compiler, "verify", str(target), "--cache-dir", str(cache_dir)], check=True)
     audit_res = run_cmd(
-        [compiler, "check", str(target), "--audit-trust", "--cache-dir", str(cache_dir)],
+        [compiler, "verify", str(target), "--audit-trust", "--cache-dir", str(cache_dir)],
         check=True,
     )
     assert "Trust Ledger" in audit_res.stdout, f"missing Trust Ledger on warm cache:\n{audit_res.stdout}"
     assert "trust-assume" in audit_res.stdout, f"missing trust-assume on warm cache:\n{audit_res.stdout}"
-    print("  [ok] zeno context --function --json (eliminatedChecks/action) & warm-cache zeno check --audit-trust")
+    print("  [ok] zeno query context --function --json (eliminatedChecks/action) & warm-cache zeno verify --audit-trust")
 
 
 def test_inline_if_match_and_phi_join(compiler: str, tmpdir: Path):
@@ -1294,8 +1296,8 @@ def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdi
     r_t2_fail = run_cmd([compiler, "verify", str(tier_pkg), "--filter", "trustedShortcut", "--tier=2", "--json"], check=False)
     assert r_t2_fail.returncode != 0, "expected --tier=2 to reject trust assume even when proved"
 
-    # AI-Verify loop: `zeno context --function --json` exposes `hint` & `suggestedClause`!
-    r_ctx = run_cmd([compiler, "context", str(tier_pkg), "--function", "unprovedApi", "--json"], check=True)
+    # AI-Verify loop: `zeno query context --function --json` exposes `hint` & `suggestedClause`!
+    r_ctx = run_cmd([compiler, "query", "context", str(tier_pkg), "--function", "unprovedApi", "--json"], check=True)
     d_ctx = json.loads(r_ctx.stdout)
     v_obs = d_ctx.get("verification", {}).get("obligations", [])
     assert any(o.get("status") == "unknown" and len(o.get("suggestedClause", "")) > 0 for o in v_obs), d_ctx
@@ -1884,7 +1886,7 @@ def main():
         test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler, tmpdir)
         test_contract_clauses_and_fmt(compiler, tmpdir)
         test_preview_writes_and_trust_compatibility(compiler, tmpdir)
-        test_context_and_check_audit_trust(compiler, tmpdir)
+        test_context_and_verify_audit_trust(compiler, tmpdir)
         test_v5a_incremental_cache_persistent_smt_and_hints(compiler, tmpdir)
         test_v5b_mir_wp_and_cross_package_summary(compiler, tmpdir)
         test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler, tmpdir)

@@ -80,7 +80,7 @@ TASKS = [
             "    expect v.at(1).view() == \"beta\"\n"
             "}\n"
         ),
-        "group_b_query": ["search", "{pkg}", "tryPush", "-i", "--receiver", "Vec", "--deps", "--json"],
+        "group_b_query": ["query", "search", "{pkg}", "tryPush", "-i", "--receiver", "Vec", "--deps", "--json"],
     },
     {
         "id": "02-protocol-endian-ext",
@@ -134,7 +134,7 @@ TASKS = [
             "    expect readU16Be(empty.view()) == None\n"
             "}\n"
         ),
-        "group_b_query": ["context", "{pkg}", "--function", "readU16Le", "--compact", "--json"],
+        "group_b_query": ["query", "context", "{pkg}", "--function", "readU16Le", "--compact", "--json"],
     },
     {
         "id": "03-ownership-later-use",
@@ -171,7 +171,7 @@ TASKS = [
             "    expect measureAndTake(String.from(\"zeno\")) == 8\n"
             "}\n"
         ),
-        "group_b_query": ["context", "{pkg}", "--at", "src/owner.zn:4:17", "--compact", "--json"],
+        "group_b_query": ["query", "context", "{pkg}", "--at", "src/owner.zn:4:17", "--compact", "--json"],
     },
     {
         "id": "04-noalloc-strip",
@@ -212,7 +212,7 @@ TASKS = [
             "    expect stripPrefix(\"中文\", \"中\") == \"文\"\n"
             "}\n"
         ),
-        "group_b_query": ["context", "{pkg}", "--function", "stripPrefix", "--json"],
+        "group_b_query": ["query", "context", "{pkg}", "--function", "stripPrefix", "--json"],
     },
     {
         "id": "05-cross-module-callers",
@@ -237,7 +237,7 @@ TASKS = [
             "use task05.userB.runB\n"
             "example hidden { expect runB() == 18 }\n"
         ),
-        "group_b_query": ["callers", "{pkg}", "computeScore", "--json"],
+        "group_b_query": ["query", "callers", "{pkg}", "computeScore", "--json"],
     },
     {
         "id": "06-compilable-behavior-bug",
@@ -268,7 +268,7 @@ TASKS = [
             "use task06.clamp.clampMax\n"
             "example hidden { expect clampMax(15, 10) == 10\n expect clampMax(10, 10) == 10 }\n"
         ),
-        "group_b_query": ["outline", "{pkg}", "--json"],
+        "group_b_query": ["query", "outline", "{pkg}", "--json"],
     },
     {
         "id": "07-missing-import-fix",
@@ -287,7 +287,7 @@ TASKS = [
             "use task07.main.entry\n"
             "example hidden { expect entry() == 42 }\n"
         ),
-        "group_b_query": ["search", "{pkg}", "doubleIt", "--json"],
+        "group_b_query": ["query", "search", "{pkg}", "doubleIt", "--json"],
     },
     {
         "id": "08-derive-debug-format",
@@ -318,7 +318,7 @@ TASKS = [
             "use task08.model.{Metric, renderMetric}\n"
             "example hidden { expect renderMetric(Metric { count: 42 }).view() == \"Metric {{ count: 42 }}\" }\n"
         ),
-        "group_b_query": ["impls", "{pkg}", "Metric", "--json"],
+        "group_b_query": ["query", "impls", "{pkg}", "Metric", "--json"],
     },
     {
         "id": "09-three-way-attribution",
@@ -337,7 +337,7 @@ TASKS = [
             "use task09.task.feature\n"
             "example hidden { expect feature() == 10 }\n"
         ),
-        "group_b_query": ["outline", "{pkg}", "--module-graph", "--json"],
+        "group_b_query": ["query", "outline", "{pkg}", "--module-graph", "--json"],
     },
     {
         "id": "10-spec-gap-endian",
@@ -354,7 +354,7 @@ TASKS = [
                 "}\n"
             ),
         },
-        "group_b_query": ["context", "{pkg}", "--hole", "word", "--compact", "--json"],
+        "group_b_query": ["query", "context", "{pkg}", "--hole", "word", "--compact", "--json"],
     },
     {
         "id": "11-spec-gap-lookup",
@@ -373,7 +373,7 @@ TASKS = [
                 "}\n"
             ),
         },
-        "group_b_query": ["context", "{pkg}", "--hole", "pick", "--compact", "--json"],
+        "group_b_query": ["query", "context", "{pkg}", "--hole", "pick", "--compact", "--json"],
     },
     {
         "id": "12-review-injected-regression",
@@ -490,7 +490,7 @@ def calibrate_all(compiler: Path, report_out: Path | None) -> int:
                 rec["checks"]["naive_test_fooled"] = r_naive.returncode == 0
                 r_prev = run_cmd(
                     compiler,
-                    ["preview", str(cand_dir), "--against", str(pkg_dir), "--run-affected", "--json"],
+                    ["query", "preview", str(cand_dir), "--against", str(pkg_dir), "--run-affected", "--json"],
                     root,
                 )
                 caught = False
@@ -534,8 +534,8 @@ def calibrate_all(compiler: Path, report_out: Path | None) -> int:
 
 GROUP_ALLOWED_TOOLS = {
     "A": ["check", "test", "build", "fmt"],
-    "B": ["check", "test", "build", "fmt", "outline", "search", "context", "callers", "impls", "verify"],
-    "C": ["check", "test", "build", "fmt", "outline", "search", "context", "callers", "impls", "verify", "preview", "diff"],
+    "B": ["check", "test", "build", "fmt", "query", "verify"],
+    "C": ["check", "test", "build", "fmt", "query", "verify"],
 }
 
 

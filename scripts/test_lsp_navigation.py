@@ -770,11 +770,11 @@ def test_generic_monomorphization_dedup(compiler: Path, repo_root: Path) -> None
         if client.proc.poll() is None:
             client.proc.kill()
 
-    # 5e. CLI `zeno callers` deduplicates monomorphized targets and never emits `$hash` symbols.
+    # 5e. CLI `zeno query callers` deduplicates monomorphized targets and never emits `$hash` symbols.
     env_cli = os.environ.copy()
     env_cli["ZENO_DAEMON_NESTED"] = "1"
     callers_res = subprocess.run(
-        [str(compiler), "callers", str(repo_root / "lib/zeno/alloc"), "Vec.emptyIn", "--json"],
+        [str(compiler), "query", "callers", str(repo_root / "lib/zeno/alloc"), "Vec.emptyIn", "--json"],
         env=env_cli,
         capture_output=True,
         text=True,

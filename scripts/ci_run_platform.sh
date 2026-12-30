@@ -88,8 +88,8 @@ if [[ "$CHECK_BENCHMARKS" != "none" && -n "$CHECK_BENCHMARKS" ]]; then
     IFS=',' read -r -a BENCH_PKGS <<<"$CHECK_BENCHMARKS"
     for bpkg in "${BENCH_PKGS[@]}"; do
         [[ -n "$bpkg" ]] || continue
-        echo "  -> zeno check $bpkg --benchmark"
-        "$SEED_BIN" check "$bpkg" --benchmark
+        echo "  -> zeno benchmark check $bpkg"
+        "$SEED_BIN" benchmark check "$bpkg"
     done
 fi
 if [[ "$SPEC_MODE" != "none" ]]; then

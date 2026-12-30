@@ -4,7 +4,7 @@
 
 **足够**指客户端能够判断一个候选是否符合已知要求，知道还缺什么依据，并能在同一快照继续查询。**最小**指每条默认展示的信息都能回答一个与当前选择有关的问题。系统不承诺从有限示例唯一恢复人的意图。
 
-现行 [`zeno context`](../CLI_CONTRACT.md#26-zeno-context) 支持按函数、表达式位置和缺口查询。下文描述完整目标，离线搜索、一跳声明摘要、双向分析与按引用展开是分期交付的设计。
+现行 [`zeno query context`](../CLI_CONTRACT.md#271-zeno-query-context) 支持按函数、表达式位置和缺口查询。下文描述完整目标，离线搜索、一跳声明摘要、双向分析与按引用展开是分期交付的设计。
 
 ## 从不知道名字开始
 
@@ -53,9 +53,9 @@ fun lookupLabel(counters: Map<String, Counter>, name: Text) -> Option<Text> from
 可在仓库根目录用[现有用例](../../../tests/spec/context-query/lookupLabel/case.json)对照函数与缺口两种查询。
 
 ```sh
-zeno context tests/spec/context-query/lookupLabel --function lookupLabel --json
-zeno context tests/spec/context-query/lookupLabel --hole label --json
-zeno context tests/spec/context-query/lookupLabel --hole label --max-candidates 1 --json
+zeno query context tests/spec/context-query/lookupLabel --function lookupLabel --json
+zeno query context tests/spec/context-query/lookupLabel --hole label --json
+zeno query context tests/spec/context-query/lookupLabel --hole label --max-candidates 1 --json
 ```
 
 第一条查整个函数，期望返回 `Option<Text>`。第二条查 `Some` 内的表达式，期望变成 `Text`。第三条只显示一个候选，仍然保留来源和槽位事实。`queryStatus: "ok"`、`sourceStatus: "incomplete"`、候选 `pending` 和断言 `not_run` 可以同时成立。

@@ -127,7 +127,7 @@ example firstWord {
 - 草稿检查可继续验证其他函数，并返回 `incomplete`。依赖占位符的分支不得产生已证明的所有权、效果、CTFE 或范围事实。草稿不进入已验证缓存。常规检查、测试、构建和发布在选中模块含占位符时都要失败，即使占位符位于不可达代码。
 - 上下文来自当前快照。过滤不可见、已移动、借用冲突或无法满足已知约束的候选。候选不承诺满足全部行为示例。
 
-`zeno context src/protocol.zn --hole word --json` 的响应示意如下（节选）。
+`zeno query context src/protocol.zn --hole word --json` 的响应示意如下（节选）。
 
 ```json
 {
@@ -164,7 +164,7 @@ example firstWord {
 - `constraints` 聚合显式效果承诺与契约标注，`effects` 单独报告显式效果承诺，`derivedEffects` 报告推导效果，`returnSources` 报告返回来源约束。候选由期望类型、返回来源约束、可用值的权限与当前事实按正式类型合一和前置条件检查搜索得到：只接受权限允许、前置条件被当前事实蕴含、返回来源符合 `from` 且不违反调用方硬约束的调用链；不依赖特定方法名。`alternatives` 为每个候选附 `status`（待检查）、来源、所依赖事实、累计效果、导入与已用声明签名；`candidates` 是同一结果的表达式列表，均非穷尽且不声称通过行为示例。`examples` 按解析后的 `defId` 反向调用图线性裁剪，只保留直接或经调用边到达目标（含其泛型单态实例）的示例；`behavior` 收集顶层及嵌套控制流中的 `expect` 与 `std.test` 断言，并按目标函数、接收者与匹配绑定反向裁剪 `setup` 行，去掉无关断言及其构造依赖；`--function` 同时解析自由函数与 `Type.method` 方法名（保留真实泛型参数名，对带 `tests/**` 的 `freestanding` 包按 hosted profile 检查测试包），并纳入包级 `tests/**` 黑盒示例：先按完整限定名与限定后缀匹配，简单名优先查询包根内函数（方法同名时保留既有解析顺序）；多个同名自由函数或无法消除歧义时返回 `queryStatus: ambiguous` 与匹配列表；无直接调用边到达方法时保守回退到包级示例并在 `unknowns` 说明；`coverage` 标记核心上下文与搜索是否被预算截断；`evidence` 区分编译器已证明、示例实测和未运行。
 - 未保存草稿通过只读覆盖层 `--overlay <project-relative-path>=<draft-file>` 生效，优先于磁盘内容；查询以只读方式复用摘要/查询缓存及上游包产物，草稿检查不发布摘要缓存、不更新 `Zeno.api` 或已验证构建记录。`snapshotId` 覆盖影响语义的清单、目标、编译器版本、配置、生产源码哈希、`tests/**` 文件树与 `Zeno.api` 内容（含预检内存覆盖层），不含工作区绝对路径。
 
-补丁预检 `zeno preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，以只读方式复用摘要缓存与未受覆盖的上游包产物，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`behavior`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。`behavior` 独立比较基线与候选的示例断言（含嵌套控制流内的 `expect` 与 `std.test` 断言）与输入构造（`setupChanges`）及示例依赖函数（`dependencyChanges`）；依赖按真实解析调用图跨模块收集，包含断言内部嵌套调用产生的辅助函数，但不把直接断言目标函数当作依赖；删除断言、改写期望、缩小输入域、修改示例调用的辅助函数或删除示例都使保护失败并可见；受保护执行同时恢复基线示例块及其基线依赖函数源码（包括跨模块依赖所在模块）；默认不运行项目代码，未运行断言标 `not_run`；`--run-affected` 在隔离临时工作区通过单次 `zeno test --report-json` 复用单一测试 harness 运行受影响示例，并使用恢复基线示例后的源码，候选改写验收条件不能掩盖回归。失败按 `failureKind` 区分业务差异（`behavior`，含 `expect failed` 与 `assertion failed`）与安全失败（`safety`），并附反例断言、`detail` 与可重放的 `replay` 过滤命令；静态安全/契约诊断列入 `staticFailures`。`contractCompatibility` 对公开声明做语义比较：旧 `requires` 必须蕴含新前置（否则 `requires_strengthened` 阻断），新 `ensures` 必须蕴含旧后置（否则 `ensures_weakened` 阻断）；兼容的削弱前置或加强后置仅可见不阻断。`--run-affected` 还对变更的 `@Pure`、无契约、原生/Text 基本参数（至多 2 个）且无同模块辅助依赖的函数生成确定性边界输入，在隔离工作区将基线函数副本与候选并排执行，把区分输入、两侧结果与 `value_changed`/`candidate_panic` 分类写入 `behavior.differential`，并明确列出输入域与“相等不构成等价证明”的边界；发现差异使 `checks.differential.ok=false` 与预检失败；行为失败通过运行时 `expect failed at line N` 定位到具体基线断言并附 `failedLine`；示例中同一接收者重复 `.clone()` 时在 `evidenceLimits` 提示该证据无法区分返回句柄身份与互换句柄。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
+补丁预检 `zeno query preview <pkg> --edits edits.json --json` 使用同一快照模型：`edits.json` 含 `baseSnapshotId` 与 `edits`（工作区相对路径、原文件半开 UTF-8 字节区间、`replacement`）。拒绝过期基线、越界、无效 UTF-8 边界和重叠编辑，全部校验通过才一次性生成隔离候选，以只读方式复用摘要缓存与未受覆盖的上游包产物，不覆写源文件、`Zeno.api` 或正式缓存。输出分列 `apiChanges`、`affected`（附调用原因与文件位置）、`checks`、`tests`、`behavior`、`unknowns` 与 `diagnostics`；只报告当前快照可见的调用方。`behavior` 独立比较基线与候选的示例断言（含嵌套控制流内的 `expect` 与 `std.test` 断言）与输入构造（`setupChanges`）及示例依赖函数（`dependencyChanges`）；依赖按真实解析调用图跨模块收集，包含断言内部嵌套调用产生的辅助函数，但不把直接断言目标函数当作依赖；删除断言、改写期望、缩小输入域、修改示例调用的辅助函数或删除示例都使保护失败并可见；受保护执行同时恢复基线示例块及其基线依赖函数源码（包括跨模块依赖所在模块）；默认不运行项目代码，未运行断言标 `not_run`；`--run-affected` 在隔离临时工作区通过单次 `zeno test --report-json` 复用单一测试 harness 运行受影响示例，并使用恢复基线示例后的源码，候选改写验收条件不能掩盖回归。失败按 `failureKind` 区分业务差异（`behavior`，含 `expect failed` 与 `assertion failed`）与安全失败（`safety`），并附反例断言、`detail` 与可重放的 `replay` 过滤命令；静态安全/契约诊断列入 `staticFailures`。`contractCompatibility` 对公开声明做语义比较：旧 `requires` 必须蕴含新前置（否则 `requires_strengthened` 阻断），新 `ensures` 必须蕴含旧后置（否则 `ensures_weakened` 阻断）；兼容的削弱前置或加强后置仅可见不阻断。`--run-affected` 还对变更的 `@Pure`、无契约、原生/Text 基本参数（至多 2 个）且无同模块辅助依赖的函数生成确定性边界输入，在隔离工作区将基线函数副本与候选并排执行，把区分输入、两侧结果与 `value_changed`/`candidate_panic` 分类写入 `behavior.differential`，并明确列出输入域与“相等不构成等价证明”的边界；发现差异使 `checks.differential.ok=false` 与预检失败；行为失败通过运行时 `expect failed at line N` 定位到具体基线断言并附 `failedLine`；示例中同一接收者重复 `.clone()` 时在 `evidenceLimits` 提示该证据无法区分返回句柄身份与互换句柄。公开摘要与 `Zeno.api` 不一致标记为 `E0312` 失败项，不自动更新摘要使其通过。
 
 两个端序都满足类型、长度与 `readU16Le` 的前置条件，第一条示例负责区分它们。填入 `data.readU16Le(0)` 后，重新检查整个函数及受影响的调用者，并运行对应示例。
 
@@ -176,14 +176,14 @@ example firstWord {
 
 | 目标命令 | 必须返回的内容 |
 | --- | --- |
-| `zeno context <symbol>` | 签名、文档、示例、直接使用的可见声明与约束，默认不展开依赖函数体 |
-| `zeno context <path> --hole <name> \| --at <file>:<byte>` | 目标位置的范围与符号、期望/实际类型、可用变量及访问方式、带来源的事实、显式与推导效果、约束、示例引用、候选与未知项；草稿通过只读覆盖层隔离 |
-| `zeno preview <pkg> --edits <edits.json> [--run-affected]` | 基线/候选快照、公开契约差异、可见受影响调用方及原因、检查与公开摘要结果、建议及实测示例；不修改工作区、不发布缓存 |
+| `zeno query context <path> --function <symbol>` | 签名、文档、示例、直接使用的可见声明与约束，默认不展开依赖函数体 |
+| `zeno query context <path> --hole <name> \| --at <file>:<byte>` | 目标位置的范围与符号、期望/实际类型、可用变量及访问方式、带来源的事实、显式与推导效果、约束、示例引用、候选与未知项；草稿通过只读覆盖层隔离 |
+| `zeno query preview <pkg> --edits <edits.json> [--run-affected]` | 基线/候选快照、公开契约差异、可见受影响调用方及原因、检查与公开摘要结果、建议及实测示例；不修改工作区、不发布缓存 |
 | `zeno inspect <symbol>` | 区分显式承诺、推导效果、未知效果及调用证据，给出返回来源与派发方式 |
 | `zeno check` | 默认启用快照与查询增量复用，输出受影响闭包及诊断，缺少基线时执行完整检查 |
 | `zeno explain <code>` | 规则、错误原因与修复方向。具体错误实例还应附带发生和失效位置 |
 | `zeno api --update` | 重新生成 `Zeno.api` 并列出与上一版的差异 |
-| `zeno diff <pkg> --against <base>` | 对比两个快照的接口、访问、来源、前后置条件、ABI 与效果变化，列出受影响调用者 |
+| `zeno query preview <pkg> --against <base>` | 对比两个快照的接口、访问、来源、前后置条件、ABI 与效果变化，列出受影响调用者 |
 | `zeno test --filter <pat>` | 按子串或 `--exact` 显式指定测试范围 |
 
 机器输出带版本。位置用文件内 UTF-8 半开字节区间，行列从 1 开始。修改建议绑定源文件指纹，过期时拒绝自动应用。诊断按包、文件、偏移和错误码稳定排序，缓存命中必须重放。工具离线可用，无模型调用或跨工程索引要求。
