@@ -692,6 +692,103 @@ def test_advanced_ide_features(compiler: Path) -> None:
     print("  PASS: UTF-16 CJK, chained/LKG completion, smart auto-import, semantic field refs, impls, signatureHelp, rename, fmt, inlayHint, bare-contract codeLens verified")
 
 
+def test_generic_monomorphization_dedup(compiler: Path, repo_root: Path) -> None:
+    print("[5/5] Testing generic monomorphization deduplication (codeLens, documentSymbol, inlayHint, workspace/symbol, callers)...")
+    vec_file = (repo_root / "lib/zeno/alloc/src/vec.zn").resolve()
+    vec_text = vec_file.read_text(encoding="utf-8")
+    vec_uri = vec_file.as_uri()
+    empty_in_line, _ = find_line_col(vec_text, "pub fun emptyIn(")
+    from_slice_in_line, _ = find_line_col(vec_text, "pub fun fromSliceIn(")
+
+    client = LspClient(compiler, repo_root / "lib/zeno/alloc")
+    try:
+        client.request("initialize", {"rootUri": (repo_root / "lib/zeno/alloc").as_uri()})
+        client.notify("initialized", {})
+        client.notify(
+            "textDocument/didOpen",
+            {"textDocument": {"uri": vec_uri, "languageId": "zeno", "version": 1, "text": vec_text}},
+        )
+        diags = client.wait_diagnostics(vec_uri)
+        assert len(diags["diagnostics"]) == 0, f"unexpected diagnostics in vec.zn: {diags}"
+
+        # 5a. CodeLens: NO `$` monomorphization hashes, NO duplicate lenses on any line, exact 1 lens on emptyIn & fromSliceIn.
+        res_cl, _ = client.request("textDocument/codeLens", {"textDocument": {"uri": vec_uri}})
+        lenses = res_cl["result"]
+        assert isinstance(lenses, list) and len(lenses) >= 10, lenses
+        seen_lenses: set[tuple[int, str, str]] = set()
+        empty_in_lenses = []
+        from_slice_in_lenses = []
+        for cl in lenses:
+            cmd = cl["command"]
+            arg1 = cmd["arguments"][1] if len(cmd["arguments"]) > 1 else ""
+            assert "$" not in arg1, f"monomorphized `$` leaked into CodeLens: {cl}"
+            line0 = cl["range"]["start"]["line"]
+            key = (line0, cmd["command"], arg1)
+            assert key not in seen_lenses, f"duplicate CodeLens found: {cl}"
+            seen_lenses.add(key)
+            if line0 == empty_in_line:
+                empty_in_lenses.append(cl)
+            if line0 == from_slice_in_line:
+                from_slice_in_lenses.append(cl)
+        assert len(empty_in_lenses) == 1, f"expected 1 CodeLens on emptyIn (line {empty_in_line}), got {empty_in_lenses}"
+        assert empty_in_lenses[0]["command"]["arguments"][1] == "alloc.vec.Vec.emptyIn", empty_in_lenses
+        assert len(from_slice_in_lenses) == 1, f"expected 1 CodeLens on fromSliceIn, got {from_slice_in_lenses}"
+        assert from_slice_in_lenses[0]["command"]["arguments"][1] == "alloc.vec.Vec.fromSliceIn", from_slice_in_lenses
+
+        # 5b. DocumentSymbol: NO `$` monomorphized names, NO duplicate `(line, name)` entries.
+        res_sym, _ = client.request("textDocument/documentSymbol", {"textDocument": {"uri": vec_uri}})
+        syms = res_sym["result"]
+        assert isinstance(syms, list) and len(syms) >= 10, syms
+        seen_syms: set[tuple[int, str]] = set()
+        for sym in syms:
+            assert "$" not in sym["name"], f"monomorphized `$` leaked into DocumentSymbol: {sym}"
+            skey = (sym["range"]["start"]["line"], sym["name"])
+            assert skey not in seen_syms, f"duplicate DocumentSymbol found: {sym}"
+            seen_syms.add(skey)
+
+        # 5c. InlayHint: NO duplicate `(line, character)` hints on generic function bodies.
+        res_ih, _ = client.request(
+            "textDocument/inlayHint",
+            {
+                "textDocument": {"uri": vec_uri},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 400, "character": 0}},
+            },
+        )
+        seen_ih: set[tuple[int, int]] = set()
+        for ih in res_ih["result"]:
+            pos = (ih["position"]["line"], ih["position"]["character"])
+            assert pos not in seen_ih, f"duplicate InlayHint at {pos}: {ih}"
+            seen_ih.add(pos)
+
+        # 5d. WorkspaceSymbol: NO `$` monomorphized names for generic methods.
+        res_ws, _ = client.request("workspace/symbol", {"query": "emptyIn"})
+        for sym in res_ws["result"]:
+            assert "$" not in sym["name"], f"monomorphized `$` leaked into workspace/symbol: {sym}"
+
+        client.close()
+    finally:
+        if client.proc.poll() is None:
+            client.proc.kill()
+
+    # 5e. CLI `zeno callers` deduplicates monomorphized targets and never emits `$hash` symbols.
+    env_cli = os.environ.copy()
+    env_cli["ZENO_DAEMON_NESTED"] = "1"
+    callers_res = subprocess.run(
+        [str(compiler), "callers", str(repo_root / "lib/zeno/alloc"), "Vec.emptyIn", "--json"],
+        env=env_cli,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert callers_res.returncode == 0, (callers_res.stdout, callers_res.stderr)
+    callers_json = json.loads(callers_res.stdout)
+    targets = callers_json.get("targets", [])
+    assert len(targets) == 1 and targets[0]["symbol"] == "alloc.vec.Vec.emptyIn", callers_json
+    for c in callers_json.get("callers", []):
+        assert "$" not in c.get("caller", ""), callers_json
+    print("  PASS: zero monomorphized `$` leaks or duplicates in codeLens, documentSymbol, inlayHint, workspace/symbol, and callers")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -703,6 +800,7 @@ def main() -> int:
     test_mini_two_file_package(compiler)
     test_single_file_from_repo_root(compiler, repo_root)
     test_advanced_ide_features(compiler)
+    test_generic_monomorphization_dedup(compiler, repo_root)
     print("test_lsp_navigation: ALL PASS!")
     return 0
 

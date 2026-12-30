@@ -12,8 +12,9 @@ use compiler.cli.lspEngine.{
     LspEngineState, LspLocation, LspRootSnapshot, LspTarget, LspTargetKind,
     buildFunctionTarget, declKindLabel, ensureSnapshotIndexForFile, extractIdentAtByte,
     findEnclosingFnAtByte, findModuleIndexForFile, findReferencesAcrossEngine, getDocText,
-    pushUniqueLocation, resolveCursorTarget, resolveReceiverDeclAtByte, resolveSpanAbsPath,
-    resolveTargetAtByte, sortLocations, spanToLspRange,
+    isMonomorphizedHirDecl, isMonomorphizedHirFn, pushUniqueLocation, resolveCursorTarget,
+    resolveReceiverDeclAtByte, resolveSpanAbsPath, resolveTargetAtByte, sortLocations,
+    spanToLspRange, stripMonoQualifiedName,
 }
 use compiler.cli.lspText.{
     LspPos, LspRange, byteOffsetToLineCol, findAutoImportInsertLine, findEnclosingCallSite,
@@ -142,6 +143,7 @@ pub fun collectDocumentSymbols(snap: LspRootSnapshot, workspace: Text, canonFile
     for di in 0..snap.state.hir.declCount() {
         let d = snap.state.hir.decl(U32.truncate(di as U64))
         if d.moduleId != modId || d.span.file != fileId || d.kind == .Function { continue }
+        if isMonomorphizedHirDecl(d) { continue }
         let kindNum: U64 = match d.kind {
             .Struct => 23
             .Enum => 10
@@ -150,6 +152,15 @@ pub fun collectDocumentSymbols(snap: LspRootSnapshot, workspace: Text, canonFile
             _ => 5
         }
         let r = spanToLspRange(snap, workspace, d.span)
+        var dup = false
+        for ei in 0..out.len() {
+            let ex = out.at(ei)
+            if ex.range.start.line0 == r.start.line0 && ex.name.view() == d.name.view() {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
         out.push(LspSymbolInfo {
             name: String.from(d.name.view()),
             detail: String.from(declKindLabel(d.kind)),
@@ -162,7 +173,18 @@ pub fun collectDocumentSymbols(snap: LspRootSnapshot, workspace: Text, canonFile
         let f = snap.state.hir.function(U32.truncate(fi as U64))
         if f.moduleId != modId || f.span.file != fileId { continue }
         if f.name.view().startsWith("__closure_") { continue }
+        if isMonomorphizedHirFn(snap, f) { continue }
         let r = spanToLspRange(snap, workspace, f.span)
+        var dup = false
+        for ei in 0..out.len() {
+            let ex = out.at(ei)
+            if ex.range.start.line0 == r.start.line0 && ex.range.start.char0 == r.start.char0 &&
+                ex.name.view() == f.name.view() {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
         let sig = functionSignatureUsing(snap.state, f, queryGenericNames(snap.state.hir, f.id))
         out.push(LspSymbolInfo {
             name: String.from(f.name.view()),
@@ -189,6 +211,7 @@ pub fun collectWorkspaceSymbols(mut engine: LspEngineState, query: Text) -> Vec<
         for di in 0..snap.state.hir.declCount() {
             let d = snap.state.hir.decl(U32.truncate(di as U64))
             if d.kind == .Function || d.moduleId >= snap.package.modules.len() { continue }
+            if isMonomorphizedHirDecl(d) { continue }
             let m = snap.package.modules.at(d.moduleId)
             if m.builtin || m.osExcluded { continue }
             if !asciiContainsIgnoreCase(d.name.view(), query) && !asciiContainsIgnoreCase(d.qualifiedName.view(), query) {
@@ -213,10 +236,7 @@ pub fun collectWorkspaceSymbols(mut engine: LspEngineState, query: Text) -> Vec<
         for fi in 0..snap.state.hir.functionCount() {
             let f = snap.state.hir.function(U32.truncate(fi as U64))
             if f.isExample || f.name.view().startsWith("__closure_") { continue }
-            if (f.id as USize) < snap.state.fnMetas.len() {
-                let fm = snap.state.fnMetas.at(f.id as USize)
-                if fm.instanceId.len() > 0 && fm.instanceId.view() != fm.defId.view() { continue }
-            }
+            if isMonomorphizedHirFn(snap, f) { continue }
             if f.moduleId >= snap.package.modules.len() { continue }
             let m = snap.package.modules.at(f.moduleId)
             if m.builtin || m.osExcluded { continue }
@@ -496,12 +516,13 @@ pub fun collectInlayHints(
     let modId = snap.package.modules.at(modIdx).id
     let useUtf8 = snap.useUtf8
 
-    // Collect functions in this file intersecting the viewport.
+    // Collect source-level functions in this file intersecting the viewport (excluding mono clones).
     var visibleFns = Vec::<HirFnId>.withCapacity(16)
     for fi in 0..snap.state.hir.functionCount() {
         let f = snap.state.hir.function(U32.truncate(fi as U64))
         if f.moduleId != modId || f.span.file != fileId || f.isExample { continue }
         if f.name.view().startsWith("__closure_") { continue }
+        if isMonomorphizedHirFn(snap, f) { continue }
         let r = spanToLspRange(snap, workspace, f.span)
         if hasViewport && !rangesIntersect(r, viewportRange) { continue }
         visibleFns.push(f.id)
@@ -525,12 +546,23 @@ pub fun collectInlayHints(
             label.pushChar(')')
             let r = spanToLspRange(snap, workspace, f.span)
             let lineText = lineTextAt0(docText, r.start.line0)
-            out.push(LspInlayInfo {
-                line0: r.start.line0,
-                char0: lineLenInEncoding(lineText.view(), useUtf8),
-                label: move label,
-                kind: 1,
-            })
+            let hintChar = lineLenInEncoding(lineText.view(), useUtf8)
+            var dupHint = false
+            for hi in 0..out.len() {
+                let ex = out.at(hi)
+                if ex.line0 == r.start.line0 && ex.char0 == hintChar {
+                    dupHint = true
+                    break
+                }
+            }
+            if !dupHint {
+                out.push(LspInlayInfo {
+                    line0: r.start.line0,
+                    char0: hintChar,
+                    label: move label,
+                    kind: 1,
+                })
+            }
         }
         // 2. Inferred local variable type hints (`let x = ...` / `var x = ...`).
         for li in 0..f.locals.len() {
@@ -560,12 +592,22 @@ pub fun collectInlayHints(
                 continue
             }
             let hintPos = byteOffsetToLineCol(docText, nameEndByte, useUtf8)
-            out.push(LspInlayInfo {
-                line0: hintPos.line0,
-                char0: hintPos.char0,
-                label: move tyLabel,
-                kind: 1,
-            })
+            var dupLoc = false
+            for hi in 0..out.len() {
+                let ex = out.at(hi)
+                if ex.line0 == hintPos.line0 && ex.char0 == hintPos.char0 {
+                    dupLoc = true
+                    break
+                }
+            }
+            if !dupLoc {
+                out.push(LspInlayInfo {
+                    line0: hintPos.line0,
+                    char0: hintPos.char0,
+                    label: move tyLabel,
+                    kind: 1,
+                })
+            }
         }
     }
     return move out
@@ -620,8 +662,9 @@ pub fun collectCodeLenses(snap: LspRootSnapshot, workspace: Text, canonFile: Tex
                 let modId = snap.package.modules.at(modIdx).id
                 for fi in 0..snap.state.hir.functionCount() {
                     let f = snap.state.hir.function(U32.truncate(fi as U64))
-                    if f.moduleId != modId || f.span.file != fileId || f.isExample { continue }
+                    if f.moduleId != modId || f.span.file != fileId || f.isExample || f.isDestroy { continue }
                     if f.name.view().startsWith("__closure_") { continue }
+                    if isMonomorphizedHirFn(snap, f) { continue }
                     var hasContract = false
                     if (f.id as USize) < snap.state.fnMetas.len() {
                         let meta = snap.state.fnMetas.at(f.id as USize)
@@ -639,13 +682,24 @@ pub fun collectCodeLenses(snap: LspRootSnapshot, workspace: Text, canonFile: Tex
                     }
                     if !hasContract { continue }
                     let r = spanToLspRange(snap, workspace, f.span)
+                    let baseQualName = stripMonoQualifiedName(f.qualifiedName.view())
+                    var dupLens = false
+                    for li in 0..out.len() {
+                        let ex = out.at(li)
+                        if ex.line0 == r.start.line0 && ex.command.view() == "zeno.verifyFunction" &&
+                            ex.arg2.view() == baseQualName {
+                            dupLens = true
+                            break
+                        }
+                    }
+                    if dupLens { continue }
                     out.push(LspCodeLensInfo {
                         line0: r.start.line0,
                         endChar0: 1,
                         title: String.from("Verify contracts"),
                         command: String.from("zeno.verifyFunction"),
                         arg1: String.from(targetPath),
-                        arg2: String.from(f.qualifiedName.view()),
+                        arg2: String.from(baseQualName),
                     })
                 }
             }
