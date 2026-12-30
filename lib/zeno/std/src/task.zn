@@ -19,6 +19,7 @@ use runtime.task.{
     taskSpawn, taskSpawnBlocking, taskSpawnLocal, taskTimerCreate, taskTimerPoll,
     taskTimerRelease, taskWait, taskWake,
 }
+use std.sync.{Atomic, Mutex, MutexGuard}
 
 struct TaskCellHeader {
     refs: U64
@@ -1348,189 +1349,428 @@ pub fun timeoutNanos<T, F: Future<T>>(nanos: U64, move future: F) -> TimeoutFutu
     }
 }
 
-struct CancellationState {
-    cancelled: U64
-    lock: U64
-    waitersPtr: U64
-    waitersLen: U64
-    waitersCap: U64
+struct CancelChildEntry {
+    id: U64
+    core: Shared<CancelCore>
 }
 
-fun cancelWordSlot(state: CPointer<U8>, offset: USize) -> CPointer<U64> {
-    return trust { ptrCast::<U8, U64>(ptrByteAdd(state, offset as ISize)) }
+struct CancelCoreInner {
+    waiters: Vec<U64>
+    children: Vec<CancelChildEntry>
+    nextChildId: U64
 }
 
-fun cancelSpinLock(state: CPointer<U8>) {
-    let lock = cancelWordSlot(state, offsetOf::<CancellationState>("lock") as USize)
-    while true {
-        let cas = atomicCompareExchangeU64(lock, 0u64, 1u64)
-        if cas.0 {
-            return
+struct CancelCore {
+    cancelled: Atomic<U64>
+    inner: Mutex<CancelCoreInner>
+}
+
+struct CancellationTokenHandle {
+    core: Shared<CancelCore>
+    parent: Option<Shared<CancelCore>>
+    childId: U64
+}
+
+fun removeCancelChild(parent: Shared<CancelCore>, childId: U64) {
+    if childId == 0u64 {
+        return
+    }
+    var guard = parent.inner.lock()
+    for i in 0..guard.value.children.len() {
+        if guard.value.children.at(i).id == childId {
+            let _ = guard.value.children.removeAt(i)
+            break
+        }
+    }
+    MutexGuard.unlock(move guard)
+}
+
+fun registerCancelWaiter(core: Shared<CancelCore>, token: U64) -> Bool {
+    if core.cancelled.load() != 0u64 {
+        return true
+    }
+    if token == 0u64 {
+        return false
+    }
+    var guard = core.inner.lock()
+    if core.cancelled.load() != 0u64 {
+        MutexGuard.unlock(move guard)
+        return true
+    }
+    var exists = false
+    for i in 0..guard.value.waiters.len() {
+        if guard.value.waiters.at(i) == token {
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        guard.value.waiters.push(token)
+    }
+    MutexGuard.unlock(move guard)
+    return false
+}
+
+fun unregisterCancelWaiter(core: Shared<CancelCore>, token: U64) {
+    if token == 0u64 {
+        return
+    }
+    var guard = core.inner.lock()
+    for i in 0..guard.value.waiters.len() {
+        if guard.value.waiters.at(i) == token {
+            let _ = guard.value.waiters.removeAt(i)
+            break
+        }
+    }
+    MutexGuard.unlock(move guard)
+}
+
+fun cancelCoreCascade(root: Shared<CancelCore>) {
+    var stack = Vec::<Shared<CancelCore>>.empty()
+    stack.push(root.clone())
+    while !stack.isEmpty() {
+        let cur = match stack.pop() {
+            Some(c) => move c
+            None => break
+        }
+        if cur.cancelled.exchange(1u64) != 0u64 {
+            continue
+        }
+        var guard = cur.inner.lock()
+        var waiters = Vec::<U64>.empty()
+        swap(mut guard.value.waiters, mut waiters)
+        var children = Vec::<CancelChildEntry>.empty()
+        swap(mut guard.value.children, mut children)
+        MutexGuard.unlock(move guard)
+
+        for i in 0..waiters.len() {
+            let tok = waiters.at(i)
+            if tok != 0u64 {
+                taskWake(tok)
+            }
+        }
+        while !children.isEmpty() {
+            match children.pop() {
+                Some(entry) => {
+                    let CancelChildEntry { id: _, core } = move entry
+                    stack.push(move core)
+                }
+                None => break
+            }
         }
     }
 }
 
-fun cancelSpinUnlock(state: CPointer<U8>) {
-    let lock = cancelWordSlot(state, offsetOf::<CancellationState>("lock") as USize)
-    atomicStoreU64(lock, 0u64)
-}
-
-impl CancellationState {
+impl CancellationTokenHandle {
     destroy {
-        if self.waitersPtr != 0u64 && self.waitersCap > 0u64 {
-            let ptr: CPointer<U8> = pointerFromU64(self.waitersPtr)
-            runtimeAllocatorDeallocate(ptr, (self.waitersCap as USize) *% sizeOf::<U64>(), alignOf::<U64>())
+        match self.parent {
+            Some(p) => removeCancelChild(p, self.childId)
+            None => {}
         }
     }
 }
 
-/// Cooperative cancellation signal shareable across tasks and servers.
+/// Cooperative hierarchical cancellation signal shareable across tasks and servers.
+///
+/// Supports cascade cancellation via [CancellationToken.child]: cancelling a parent automatically
+/// cancels all live descendants, while dropping a child token unregisters it from its parent
+/// immediately with zero reference cycles.
 pub struct CancellationToken {
-    state: Shared<CancellationState>
+    handle: Shared<CancellationTokenHandle>
 }
 
 /// Future returned by [CancellationToken.cancelled] that completes when cancelled.
 pub struct CancelledFuture {
-    state: Shared<CancellationState>
+    core: Shared<CancelCore>
+    wakerToken: U64
+    completed: Bool
 }
 
 impl CancellationToken {
-    /// Creates a new uncancelled [CancellationToken].
+    /// Creates a new uncancelled root [CancellationToken].
     pub fun new() -> CancellationToken {
+        let core = Shared.new(CancelCore {
+            cancelled: Atomic.new(0u64),
+            inner: Mutex.new(CancelCoreInner {
+                waiters: Vec::<U64>.empty(),
+                children: Vec::<CancelChildEntry>.empty(),
+                nextChildId: 1u64,
+            }),
+        })
         return CancellationToken {
-            state: Shared.new(CancellationState {
-                cancelled: 0u64,
-                lock: 0u64,
-                waitersPtr: 0u64,
-                waitersLen: 0u64,
-                waitersCap: 0u64,
+            handle: Shared.new(CancellationTokenHandle {
+                core: move core,
+                parent: None,
+                childId: 0u64,
             }),
         }
     }
 
-    /// Clones a handle pointing to the same cancellation signal.
+    /// Clones a handle pointing to the same cancellation node.
     pub fun clone(self) -> CancellationToken {
-        return CancellationToken { state: self.state.clone() }
+        return CancellationToken { handle: self.handle.clone() }
     }
 
-    /// Returns `true` if [CancellationToken.cancel] has been called.
+    /// Creates a child [CancellationToken] linked to `self`.
+    ///
+    /// Cancelling `self` cascades to the child and all of its descendants; cancelling the child
+    /// does not affect `self`. When all clones of the child drop, it is automatically detached
+    /// from `self` so long-lived root tokens accumulate no dead children.
+    pub fun child(self) -> CancellationToken {
+        let parentCore = self.handle.core.clone()
+        if parentCore.cancelled.load() != 0u64 {
+            let childCore = Shared.new(CancelCore {
+                cancelled: Atomic.new(1u64),
+                inner: Mutex.new(CancelCoreInner {
+                    waiters: Vec::<U64>.empty(),
+                    children: Vec::<CancelChildEntry>.empty(),
+                    nextChildId: 1u64,
+                }),
+            })
+            return CancellationToken {
+                handle: Shared.new(CancellationTokenHandle {
+                    core: move childCore,
+                    parent: None,
+                    childId: 0u64,
+                }),
+            }
+        }
+        let childCore = Shared.new(CancelCore {
+            cancelled: Atomic.new(0u64),
+            inner: Mutex.new(CancelCoreInner {
+                waiters: Vec::<U64>.empty(),
+                children: Vec::<CancelChildEntry>.empty(),
+                nextChildId: 1u64,
+            }),
+        })
+        var guard = parentCore.inner.lock()
+        if parentCore.cancelled.load() != 0u64 {
+            MutexGuard.unlock(move guard)
+            childCore.cancelled.store(1u64)
+            return CancellationToken {
+                handle: Shared.new(CancellationTokenHandle {
+                    core: move childCore,
+                    parent: None,
+                    childId: 0u64,
+                }),
+            }
+        }
+        let cid = guard.value.nextChildId
+        guard.value.nextChildId +%= 1u64
+        guard.value.children.push(CancelChildEntry { id: cid, core: childCore.clone() })
+        MutexGuard.unlock(move guard)
+        return CancellationToken {
+            handle: Shared.new(CancellationTokenHandle {
+                core: move childCore,
+                parent: Some(move parentCore),
+                childId: cid,
+            }),
+        }
+    }
+
+    /// Returns `true` if this token (or any ancestor) has been cancelled.
     @NoAlloc @NoPanic @NoBlock
     pub fun isCancelled(self) -> Bool {
-        let base: CPointer<U8> = trust { ptrCast::<CancellationState, U8>(self.state.dataPointer()) }
-        let slot = cancelWordSlot(base, offsetOf::<CancellationState>("cancelled") as USize)
-        return atomicLoadU64(ptrAsConst(slot)) != 0u64
+        return self.handle.core.cancelled.load() != 0u64
     }
 
-    /// Marks the token cancelled and wakes all awaiting [CancelledFuture] tasks.
+    /// Marks this token and all live descendant tokens cancelled, waking all awaiting futures.
     pub fun cancel(self) {
-        let base: CPointer<U8> = trust { ptrCast::<CancellationState, U8>(self.state.dataPointer()) }
-        let cancelSlot = cancelWordSlot(base, offsetOf::<CancellationState>("cancelled") as USize)
-        if atomicExchangeU64(cancelSlot, 1u64) != 0u64 {
-            return
-        }
-        cancelSpinLock(base)
-        let ptrSlot = cancelWordSlot(base, offsetOf::<CancellationState>("waitersPtr") as USize)
-        let lenSlot = cancelWordSlot(base, offsetOf::<CancellationState>("waitersLen") as USize)
-        let capSlot = cancelWordSlot(base, offsetOf::<CancellationState>("waitersCap") as USize)
-        let rawPtr: U64 = scopeReadWord(base, offsetOf::<CancellationState>("waitersPtr") as USize)
-        let count: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersLen") as USize) as USize
-        let cap: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersCap") as USize) as USize
-        scopeWriteWord(base, offsetOf::<CancellationState>("waitersPtr") as USize, 0u64)
-        scopeWriteWord(base, offsetOf::<CancellationState>("waitersLen") as USize, 0u64)
-        scopeWriteWord(base, offsetOf::<CancellationState>("waitersCap") as USize, 0u64)
-        let _ = ptrSlot
-        let _ = lenSlot
-        let _ = capSlot
-        cancelSpinUnlock(base)
-        if rawPtr != 0u64 {
-            var i: USize = 0
-            while i < count {
-                let tok: U64 = scopeReadWord(pointerFromU64(rawPtr), i *% 8)
-                if tok != 0u64 {
-                    taskWake(tok)
-                }
-                i += 1
-            }
-            if cap > 0 {
-                runtimeAllocatorDeallocate(
-                    pointerFromU64(rawPtr),
-                    cap *% sizeOf::<U64>(),
-                    alignOf::<U64>(),
-                )
-            }
-        }
+        cancelCoreCascade(self.handle.core.clone())
     }
 
-    /// Returns a future that resolves once [CancellationToken.cancel] is invoked.
+    /// Returns a zero-coroutine future that resolves once cancelled.
     pub fun cancelled(self) -> CancelledFuture {
-        return CancelledFuture { state: self.state.clone() }
+        return CancelledFuture {
+            core: self.handle.core.clone(),
+            wakerToken: 0u64,
+            completed: false,
+        }
+    }
+}
+
+impl CancelledFuture {
+    destroy {
+        if !self.completed && self.wakerToken != 0u64 {
+            unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+        }
     }
 }
 
 impl Future<Unit> for CancelledFuture {
     fun poll(mut self, mut cx: Context) -> Poll<Unit> {
-        let base: CPointer<U8> = trust { ptrCast::<CancellationState, U8>(self.state.dataPointer()) }
-        let cancelSlot = cancelWordSlot(base, offsetOf::<CancellationState>("cancelled") as USize)
-        if atomicLoadU64(ptrAsConst(cancelSlot)) != 0u64 {
+        if self.core.cancelled.load() != 0u64 {
+            if self.wakerToken != 0u64 {
+                unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+                self.wakerToken = 0u64
+            }
+            self.completed = true
             return .Ready(())
         }
-        let token = cx.waker().id()
-        if token == 0u64 {
-            return .Pending
+        let tok = cx.waker().id()
+        if self.wakerToken != 0u64 && self.wakerToken != tok {
+            unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+            self.wakerToken = 0u64
         }
-        cancelSpinLock(base)
-        if atomicLoadU64(ptrAsConst(cancelSlot)) != 0u64 {
-            cancelSpinUnlock(base)
+        if registerCancelWaiter(self.core.clone(), tok) {
+            self.wakerToken = 0u64
+            self.completed = true
             return .Ready(())
         }
-        var rawPtr: U64 = scopeReadWord(base, offsetOf::<CancellationState>("waitersPtr") as USize)
-        var len: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersLen") as USize) as USize
-        var cap: USize = scopeReadWord(base, offsetOf::<CancellationState>("waitersCap") as USize) as USize
-        // Avoid duplicating an already-registered waker token on re-poll.
-        var exists = false
-        if rawPtr != 0u64 {
-            var i: USize = 0
-            while i < len {
-                let existingTok: U64 = scopeReadWord(pointerFromU64(rawPtr), i *% 8)
-                if existingTok == token {
-                    exists = true
-                    break
-                }
-                i += 1
-            }
-        }
-        if !exists {
-            if len >= cap {
-                let newCap: USize = if cap == 0 { 8 } else { cap *% 2 }
-                let newPtr = runtimeAllocatorAllocate(newCap *% sizeOf::<U64>(), alignOf::<U64>())
-                if isNull::<U8>(newPtr) {
-                    cancelSpinUnlock(base)
-                    return .Pending
-                }
-                let newRaw = pointerToU64(newPtr)
-                if rawPtr != 0u64 && len > 0 {
-                    var j: USize = 0
-                    while j < len {
-                        let v: U64 = scopeReadWord(pointerFromU64(rawPtr), j *% 8)
-                        scopeWriteWord(newPtr, j *% 8, v)
-                        j += 1
-                    }
-                    runtimeAllocatorDeallocate(
-                        pointerFromU64(rawPtr),
-                        cap *% sizeOf::<U64>(),
-                        alignOf::<U64>(),
-                    )
-                }
-                rawPtr = newRaw
-                cap = newCap
-                scopeWriteWord(base, offsetOf::<CancellationState>("waitersPtr") as USize, rawPtr)
-                scopeWriteWord(base, offsetOf::<CancellationState>("waitersCap") as USize, cap as U64)
-            }
-            scopeWriteWord(pointerFromU64(rawPtr), len *% 8, token)
-            len += 1
-            scopeWriteWord(base, offsetOf::<CancellationState>("waitersLen") as USize, len as U64)
-        }
-        cancelSpinUnlock(base)
+        self.wakerToken = tok
         return .Pending
+    }
+}
+
+/// Error returned by [withCancellation] when the token cancels before the wrapped future completes.
+@Derive(Eq)
+pub copy enum CancelledError {
+    /// The associated [CancellationToken] was cancelled.
+    Cancelled
+}
+
+impl Debug for CancelledError {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        match self {
+            .Cancelled => return sink.writeText("Cancelled")
+        }
+    }
+}
+
+/// Zero-allocation combinator future returned by [withCancellation].
+pub struct WithCancellationFuture<T, F> {
+    core: Shared<CancelCore>
+    future: F
+    wakerToken: U64
+    finished: Bool
+}
+
+impl<T, F> WithCancellationFuture<T, F> {
+    destroy {
+        if !self.finished && self.wakerToken != 0u64 {
+            unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+        }
+    }
+}
+
+impl<T, F: Future<T>> Future<Result<T, CancelledError>> for WithCancellationFuture<T, F> {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<T, CancelledError>> {
+        if self.core.cancelled.load() != 0u64 {
+            if self.wakerToken != 0u64 {
+                unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+                self.wakerToken = 0u64
+            }
+            self.finished = true
+            let err: Result<T, CancelledError> = Err(.Cancelled)
+            return .Ready(move err)
+        }
+        match self.future.poll(mut cx) {
+            .Ready(val) => {
+                if self.wakerToken != 0u64 {
+                    unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+                    self.wakerToken = 0u64
+                }
+                self.finished = true
+                let ok: Result<T, CancelledError> = Ok(move val)
+                return .Ready(move ok)
+            }
+            .Pending => {}
+        }
+        let tok = cx.waker().id()
+        if self.wakerToken != 0u64 && self.wakerToken != tok {
+            unregisterCancelWaiter(self.core.clone(), self.wakerToken)
+            self.wakerToken = 0u64
+        }
+        if registerCancelWaiter(self.core.clone(), tok) {
+            self.wakerToken = 0u64
+            self.finished = true
+            let err: Result<T, CancelledError> = Err(.Cancelled)
+            return .Ready(move err)
+        }
+        self.wakerToken = tok
+        return .Pending
+    }
+}
+
+/// Races `future` against `token` without extra heap allocation.
+/// Returns `Ok(value)` if `future` completes first, or `Err(CancelledError.Cancelled)` once
+/// `token` is cancelled (dropping `future` on scope exit).
+pub fun withCancellation<T, F: Future<T>>(
+    token: CancellationToken,
+    move future: F,
+) -> WithCancellationFuture<T, F> {
+    return WithCancellationFuture<T, F> {
+        core: token.handle.core.clone(),
+        future: move future,
+        wakerToken: 0u64,
+        finished: false,
+    }
+}
+
+/// Tagged sum type returned by [select2].
+pub enum Either<A, B> {
+    /// The first future completed first.
+    Left(A)
+    /// The second future completed first.
+    Right(B)
+}
+
+/// Zero-allocation fair binary race future returned by [select2].
+pub struct Select2Future<A, B, FA, FB> {
+    first: FA
+    second: FB
+    pollFirstNext: Bool
+    finished: Bool
+}
+
+impl<A, B, FA: Future<A>, FB: Future<B>> Future<Either<A, B>> for Select2Future<A, B, FA, FB> {
+    fun poll(mut self, mut cx: Context) -> Poll<Either<A, B>> {
+        let firstTurn = self.pollFirstNext
+        self.pollFirstNext = !firstTurn
+        if firstTurn {
+            match self.first.poll(mut cx) {
+                .Ready(a) => {
+                    self.finished = true
+                    return .Ready(.Left(move a))
+                }
+                .Pending => {}
+            }
+            match self.second.poll(mut cx) {
+                .Ready(b) => {
+                    self.finished = true
+                    return .Ready(.Right(move b))
+                }
+                .Pending => return .Pending
+            }
+        } else {
+            match self.second.poll(mut cx) {
+                .Ready(b) => {
+                    self.finished = true
+                    return .Ready(.Right(move b))
+                }
+                .Pending => {}
+            }
+            match self.first.poll(mut cx) {
+                .Ready(a) => {
+                    self.finished = true
+                    return .Ready(.Left(move a))
+                }
+                .Pending => return .Pending
+            }
+        }
+    }
+}
+
+/// Fairly races two futures inline on the stack without extra heap allocation.
+/// When one completes, the losing future is cleanly dropped when the returned future leaves scope.
+pub fun select2<A, B, FA: Future<A>, FB: Future<B>>(
+    move first: FA,
+    move second: FB,
+) -> Select2Future<A, B, FA, FB> {
+    return Select2Future<A, B, FA, FB> {
+        first: move first,
+        second: move second,
+        pollFirstNext: true,
+        finished: false,
     }
 }

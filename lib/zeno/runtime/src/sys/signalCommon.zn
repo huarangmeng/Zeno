@@ -1,0 +1,293 @@
+//! Shared cross-platform graceful shutdown signal state (mutex, condvar, and async waker list).
+//!
+//! Platform backends deliver observed shutdown signals (`SIGINT`/`SIGTERM` or Windows console
+//! control events) to `notifyShutdownSignal` from a safe non-signal-handler context (self-pipe
+//! monitor thread on POSIX; console control thread on Windows).
+
+use core.ffi.CPointer
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, isNull, nullPtr, ptrAdd,
+    ptrAddr, ptrAsConst, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+}
+
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.status.{statusInvalidArgument, statusOk, statusOutOfMemory, statusWouldBlock}
+use runtime.sys.sync.{
+    broadcastCondvar, createCondvar, createMutex, deadlineAfter, lockMutex, unlockMutex,
+    waitCondvar, waitCondvarUntil,
+}
+use runtime.task.taskWake
+
+/// Atomic init state: `0` = uninit, `1` = initializing, `2` = ready.
+static sigStateInit: U64 = 0u64
+static sigMutexAddr: U64 = 0u64
+static sigCondAddr: U64 = 0u64
+/// Triggered signal number (`0` = none).
+static sigTriggered: U64 = 0u64
+/// Active subscriber reference count (protected by mutex).
+static sigRefCount: U64 = 0u64
+/// Dynamic waker token table (protected by mutex).
+static sigWaitersPtr: U64 = 0u64
+static sigWaitersLen: U64 = 0u64
+static sigWaitersCap: U64 = 0u64
+
+pkg fun ensureShutdownSyncInit() -> Bool {
+    trust {
+        let initPtr = addressOfMut::<U64>(mut sigStateInit)
+        loop {
+            let st = atomicLoadU64(ptrAsConst::<U64>(initPtr))
+            if st == 2u64 {
+                return true
+            }
+            if st == 0u64 {
+                let (won, _) = atomicCompareExchangeU64(initPtr, 0u64, 1u64)
+                if won {
+                    var mtx = nullPtr::<U8>()
+                    var cv = nullPtr::<U8>()
+                    let mOk = createMutex(addressOfMut::<CPointer<U8>>(mut mtx)) == 0
+                    let cOk = mOk && createCondvar(addressOfMut::<CPointer<U8>>(mut cv)) == 0
+                    if !cOk {
+                        atomicStoreU64(initPtr, 0u64)
+                        return false
+                    }
+                    atomicStoreU64(addressOfMut::<U64>(mut sigMutexAddr), ptrAddr::<U8>(mtx) as U64)
+                    atomicStoreU64(addressOfMut::<U64>(mut sigCondAddr), ptrAddr::<U8>(cv) as U64)
+                    atomicStoreU64(initPtr, 2u64)
+                    return true
+                }
+            }
+        }
+    }
+}
+
+fun sigMutex() -> CPointer<U8> {
+    return trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut sigMutexAddr))) as USize)
+    }
+}
+
+fun sigCond() -> CPointer<U8> {
+    return trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut sigCondAddr))) as USize)
+    }
+}
+
+pkg fun shutdownLock() -> Bool {
+    if !ensureShutdownSyncInit() {
+        return false
+    }
+    let _ = lockMutex(sigMutex())
+    return true
+}
+
+pkg fun shutdownUnlock() {
+    let _ = unlockMutex(sigMutex())
+}
+
+/// Caller must hold `shutdownLock()`. Returns new subscriber count.
+pkg fun shutdownIncSubscribers() -> U64 {
+    trust {
+        let p = addressOfMut::<U64>(mut sigRefCount)
+        let next = ptrReadMut::<U64>(p) +% 1u64
+        ptrWrite::<U64>(p, next)
+        return next
+    }
+}
+
+/// Caller must hold `shutdownLock()`. Returns remaining subscriber count.
+pkg fun shutdownDecSubscribers() -> U64 {
+    trust {
+        let p = addressOfMut::<U64>(mut sigRefCount)
+        let cur = ptrReadMut::<U64>(p)
+        if cur == 0u64 {
+            return 0u64
+        }
+        let next = cur -% 1u64
+        ptrWrite::<U64>(p, next)
+        return next
+    }
+}
+
+/// Records `signalNumber` if none recorded yet and wakes all sync + async waiters.
+pkg fun notifyShutdownSignal(signalNumber: I32) {
+    if signalNumber <= 0 {
+        return
+    }
+    let sigU64 = signalNumber as U64
+    let trigPtr: CPointer<U64> = trust { addressOfMut::<U64>(mut sigTriggered) }
+    let _ = trust { atomicCompareExchangeU64(trigPtr, 0u64, sigU64) }
+    if !shutdownLock() {
+        return
+    }
+    let _ = broadcastCondvar(sigCond())
+    let rawPtr: U64 = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersPtr)) }
+    let count: USize = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersLen)) as USize }
+    trust {
+        ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersPtr), 0u64)
+        ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersLen), 0u64)
+        ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersCap), 0u64)
+    }
+    shutdownUnlock()
+    if rawPtr != 0u64 {
+        let table = ptrFromAddr::<U64>(rawPtr as USize)
+        var i: USize = 0
+        while i < count {
+            let tok = ptrReadMut::<U64>(ptrAdd::<U64>(table, i))
+            if tok != 0u64 {
+                let _ = taskWake(tok)
+            }
+            i += 1
+        }
+        freeBytes(ptrFromAddr::<U8>(rawPtr as USize))
+    }
+}
+
+pkg fun shutdownPollCommon() -> I32 {
+    let v: U64 = trust { atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut sigTriggered))) }
+    return I32.truncate(v)
+}
+
+pkg fun shutdownResetCommon() {
+    trust { atomicStoreU64(addressOfMut::<U64>(mut sigTriggered), 0u64) }
+}
+
+pkg fun shutdownWaitTimeoutCommon(timeoutNanos: U64, outSignal: CPointer<I32>) -> I32 {
+    if isNull::<I32>(outSignal) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<I32>(outSignal, 0)
+    let fast = shutdownPollCommon()
+    if fast != 0 {
+        ptrWrite::<I32>(outSignal, fast)
+        return statusOk
+    }
+    if timeoutNanos == 0u64 {
+        return statusWouldBlock
+    }
+    if !shutdownLock() {
+        return statusOutOfMemory
+    }
+    var cur = shutdownPollCommon()
+    if cur == 0 {
+        let infinite = timeoutNanos == 18446744073709551615u64
+        if infinite {
+            while cur == 0 {
+                let _ = waitCondvar(sigCond(), sigMutex())
+                cur = shutdownPollCommon()
+            }
+        } else {
+            var ms = timeoutNanos / 1000000u64
+            if (timeoutNanos % 1000000u64) != 0u64 {
+                ms += 1u64
+            }
+            match deadlineAfter(ms) {
+                Some(dl) => { let _ = waitCondvarUntil(sigCond(), sigMutex(), dl) }
+                None => {}
+            }
+            cur = shutdownPollCommon()
+        }
+    }
+    shutdownUnlock()
+    if cur != 0 {
+        ptrWrite::<I32>(outSignal, cur)
+        return statusOk
+    }
+    return statusWouldBlock
+}
+
+pkg fun shutdownRegisterWaiterCommon(wakerToken: U64, outSignal: CPointer<I32>) -> I32 {
+    if isNull::<I32>(outSignal) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<I32>(outSignal, 0)
+    let fast = shutdownPollCommon()
+    if fast != 0 {
+        ptrWrite::<I32>(outSignal, fast)
+        return statusOk
+    }
+    if wakerToken == 0u64 {
+        return statusWouldBlock
+    }
+    if !shutdownLock() {
+        return statusOutOfMemory
+    }
+    let cur = shutdownPollCommon()
+    if cur != 0 {
+        shutdownUnlock()
+        ptrWrite::<I32>(outSignal, cur)
+        return statusOk
+    }
+    let rawPtr: U64 = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersPtr)) }
+    let len: USize = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersLen)) as USize }
+    let cap: USize = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersCap)) as USize }
+    var exists = false
+    if rawPtr != 0u64 {
+        let table = ptrFromAddr::<U64>(rawPtr as USize)
+        var i: USize = 0
+        while i < len {
+            if ptrReadMut::<U64>(ptrAdd::<U64>(table, i)) == wakerToken {
+                exists = true
+                break
+            }
+            i += 1
+        }
+    }
+    if !exists {
+        if len >= cap {
+            let newCap: USize = if cap == 0 { 8 } else { cap * 2 }
+            let newMem = allocBytes(newCap * 8)
+            if isNull::<U8>(newMem) {
+                shutdownUnlock()
+                return statusOutOfMemory
+            }
+            let newTable = ptrCast::<U8, U64>(newMem)
+            if rawPtr != 0u64 {
+                let oldTable = ptrFromAddr::<U64>(rawPtr as USize)
+                var i: USize = 0
+                while i < len {
+                    ptrWrite::<U64>(ptrAdd::<U64>(newTable, i), ptrReadMut::<U64>(ptrAdd::<U64>(oldTable, i)))
+                    i += 1
+                }
+                freeBytes(ptrFromAddr::<U8>(rawPtr as USize))
+            }
+            trust {
+                ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersPtr), ptrAddr::<U8>(newMem) as U64)
+                ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersCap), newCap as U64)
+            }
+        }
+        let curPtr: U64 = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersPtr)) }
+        let table = ptrFromAddr::<U64>(curPtr as USize)
+        ptrWrite::<U64>(ptrAdd::<U64>(table, len), wakerToken)
+        trust {
+            ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersLen), (len + 1) as U64)
+        }
+    }
+    shutdownUnlock()
+    return statusWouldBlock
+}
+
+pkg fun shutdownUnregisterWaiterCommon(wakerToken: U64) {
+    if wakerToken == 0u64 || !shutdownLock() {
+        return
+    }
+    let rawPtr: U64 = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersPtr)) }
+    let len: USize = trust { ptrReadMut::<U64>(addressOfMut::<U64>(mut sigWaitersLen)) as USize }
+    if rawPtr != 0u64 && len > 0 {
+        let table = ptrFromAddr::<U64>(rawPtr as USize)
+        var i: USize = 0
+        while i < len {
+            if ptrReadMut::<U64>(ptrAdd::<U64>(table, i)) == wakerToken {
+                let last = len - 1
+                if i != last {
+                    ptrWrite::<U64>(ptrAdd::<U64>(table, i), ptrReadMut::<U64>(ptrAdd::<U64>(table, last)))
+                }
+                trust {
+                    ptrWrite::<U64>(addressOfMut::<U64>(mut sigWaitersLen), last as U64)
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    shutdownUnlock()
+}

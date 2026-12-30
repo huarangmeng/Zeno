@@ -1,0 +1,715 @@
+//! Windows native filesystem watcher backend (`WatchBackend`) powered by `ReadDirectoryChangesW` + IOCP.
+@!Os(Windows)
+
+use core.ffi.{CConstPointer, CFunction, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAdd, isNull, isNullConst, nullPtr, ptrAdd, ptrAddr, ptrAsConst,
+    ptrByteAdd, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite,
+    ptrWriteBytes,
+}
+
+use runtime.sys.error.{lastError, statusFromError}
+use runtime.sys.heap.{allocBytes, freeBytes, freeHostBufferData}
+use runtime.sys.pal.contract.WatchBackend
+use runtime.sys.pal.windows.wide.{
+    encodeWideText, freeEncodedWide, wideToUtf8HostBuffer, zeroWideScratch,
+}
+use runtime.sys.status.{
+    statusInvalidArgument, statusNotFound, statusOk, statusOutOfMemory, statusSystemError,
+}
+use runtime.sys.sync.{createMutex, destroyMutex, lockMutex, unlockMutex}
+use runtime.sys.thread.{join, spawnUnit}
+use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer, RuntimeWatchEvent}
+use runtime.sys.watchCommon.{
+    WatchEventQueue, watchKindCreated, watchKindMetadata, watchKindModified, watchKindRemoved,
+    watchKindRenamed, watchKindRescanRequired, watchQueueClose, watchQueueCreate,
+    watchQueueDestroy, watchQueuePush, watchQueueRegisterWaiter, watchQueueTryPop,
+    watchQueueUnregisterWaiter, watchQueueWaitPop,
+}
+
+@Export("CreateIoCompletionPort")
+trust extern "C" fun cWinWatchCreateIocp(
+    fileHandle: CPointer<U8>,
+    existingIocp: CPointer<U8>,
+    completionKey: U64,
+    concurrentThreads: U32,
+) -> CPointer<U8>
+
+@Export("GetQueuedCompletionStatus")
+trust extern "C" fun cWinWatchGetQueued(
+    iocp: CPointer<U8>,
+    bytesTransferred: CPointer<U32>,
+    completionKey: CPointer<U64>,
+    overlapped: CPointer<CPointer<U8>>,
+    milliseconds: U32,
+) -> I32
+
+@Export("PostQueuedCompletionStatus")
+trust extern "C" fun cWinWatchPostQueued(
+    iocp: CPointer<U8>,
+    bytesTransferred: U32,
+    completionKey: U64,
+    overlapped: CPointer<U8>,
+) -> I32
+
+@Export("CreateFileW")
+trust extern "C" fun cWinWatchCreateFileW(
+    path: CConstPointer<U16>,
+    access: U32,
+    share: U32,
+    security: CPointer<U8>,
+    disposition: U32,
+    flags: U32,
+    template: CPointer<U8>,
+) -> CPointer<U8>
+
+@Export("GetFileAttributesW")
+trust extern "C" fun cWinWatchGetAttrsW(path: CConstPointer<U16>) -> U32
+
+@Export("ReadDirectoryChangesW")
+trust extern "C" fun cReadDirectoryChangesW(
+    dirHandle: CPointer<U8>,
+    buf: CPointer<U8>,
+    bufLen: U32,
+    watchSubtree: I32,
+    notifyFilter: U32,
+    bytesReturned: CPointer<U32>,
+    overlapped: CPointer<U8>,
+    completionRoutine: CPointer<U8>,
+) -> I32
+
+@Export("CancelIoEx")
+trust extern "C" fun cWinWatchCancelIoEx(handle: CPointer<U8>, overlapped: CPointer<U8>) -> I32
+
+@Export("CloseHandle")
+trust extern "C" fun cWinWatchCloseHandle(handle: CPointer<U8>) -> I32
+
+const winInvalidHandleAddr: USize = 18446744073709551615
+const winWatchBufBytes: USize = 16384
+// FILE_NOTIFY_CHANGE_FILE_NAME(0x1)|DIR_NAME(0x2)|ATTRIBUTES(0x4)|SIZE(0x8)|LAST_WRITE(0x10)|CREATION(0x40)
+const winNotifyFilter: U32 = 0x5Fu32
+
+@Layout(C)
+copy struct WinWatchEntry {
+    ovl0: U64
+    ovl1: U64
+    ovl2: U64
+    ovl3: U64
+    watchId: U64
+    recursive: I32
+    removing: I32
+    inFlight: I32
+    isFileWatch: I32
+    dirHandle: CPointer<U8>
+    rootPath: CPointer<U8>
+    rootPathLen: USize
+    filterName: CPointer<U8>
+    filterNameLen: USize
+    buf: CPointer<U8>
+    next: CPointer<WinWatchEntry>
+}
+
+@Layout(C)
+copy struct WinWatcher {
+    queue: CPointer<WatchEventQueue>
+    lock: CPointer<U8>
+    iocp: CPointer<U8>
+    threadHandle: U64
+    nextId: U64
+    stopping: I32
+    activeInFlight: I32
+    entries: CPointer<WinWatchEntry>
+}
+
+fun winHandleValid(h: CPointer<U8>) -> Bool {
+    return !isNull::<U8>(h) && ptrAddr::<U8>(h) != winInvalidHandleAddr
+}
+
+fun winCopyBytes(src: CConstPointer<U8>, len: USize) -> CPointer<U8> {
+    let mem = allocBytes(len + 1)
+    if isNull::<U8>(mem) {
+        return nullPtr::<U8>()
+    }
+    if len > 0 {
+        ptrCopyNonOverlapping::<U8>(src, mem, len)
+    }
+    ptrWrite::<U8>(ptrAdd::<U8>(mem, len), 0)
+    return mem
+}
+
+fun winJoinPath(
+    base: CConstPointer<U8>,
+    baseLen: USize,
+    rel: CConstPointer<U8>,
+    relLen: USize,
+    mut outLen: USize,
+) -> CPointer<U8> {
+    var needSep = false
+    if baseLen > 0 {
+        let last = ptrRead::<U8>(constPtrAdd::<U8>(base, baseLen - 1))
+        if last != b'\\' && last != b'/' {
+            needSep = true
+        }
+    }
+    let sepLen: USize = if needSep { 1 } else { 0 }
+    let total = baseLen + sepLen + relLen
+    let mem = allocBytes(total + 1)
+    if isNull::<U8>(mem) {
+        outLen = 0
+        return nullPtr::<U8>()
+    }
+    if baseLen > 0 {
+        ptrCopyNonOverlapping::<U8>(base, mem, baseLen)
+    }
+    if needSep {
+        ptrWrite::<U8>(ptrAdd::<U8>(mem, baseLen), b'\\')
+    }
+    if relLen > 0 {
+        ptrCopyNonOverlapping::<U8>(rel, ptrAdd::<U8>(mem, baseLen + sepLen), relLen)
+    }
+    ptrWrite::<U8>(ptrAdd::<U8>(mem, total), 0)
+    outLen = total
+    return mem
+}
+
+fun winBytesEqualInsensitive(a: CConstPointer<U8>, aLen: USize, b: CConstPointer<U8>, bLen: USize) -> Bool {
+    if aLen != bLen {
+        return false
+    }
+    var i: USize = 0
+    while i < aLen {
+        var ca = ptrRead::<U8>(constPtrAdd::<U8>(a, i))
+        var cb = ptrRead::<U8>(constPtrAdd::<U8>(b, i))
+        if ca >= b'A' && ca <= b'Z' { ca += 32 }
+        if cb >= b'A' && cb <= b'Z' { cb += 32 }
+        if ca != cb {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fun winMapAction(action: U32) -> U32 {
+    if action == 1u32 { return watchKindCreated }
+    if action == 2u32 { return watchKindRemoved }
+    if action == 3u32 { return watchKindModified }
+    if action == 4u32 || action == 5u32 { return watchKindRenamed }
+    return watchKindMetadata
+}
+
+fun armWinWatch(entryPtr: CPointer<WinWatchEntry>) -> Bool {
+    var entry = ptrReadMut::<WinWatchEntry>(entryPtr)
+    entry.ovl0 = 0u64
+    entry.ovl1 = 0u64
+    entry.ovl2 = 0u64
+    entry.ovl3 = 0u64
+    ptrWrite::<WinWatchEntry>(entryPtr, entry)
+    let ovlPtr = ptrCast::<WinWatchEntry, U8>(entryPtr)
+    let ok: I32 = trust {
+        cReadDirectoryChangesW(
+            entry.dirHandle,
+            entry.buf,
+            U32.truncate(winWatchBufBytes),
+            entry.recursive,
+            winNotifyFilter,
+            nullPtr::<U32>(),
+            ovlPtr,
+            nullPtr::<U8>(),
+        )
+    }
+    return ok != 0
+}
+
+fun freeWinWatchEntry(entryPtr: CPointer<WinWatchEntry>) {
+    if isNull::<WinWatchEntry>(entryPtr) {
+        return
+    }
+    let e = ptrReadMut::<WinWatchEntry>(entryPtr)
+    if winHandleValid(e.dirHandle) {
+        let _ = trust { cWinWatchCloseHandle(e.dirHandle) }
+    }
+    if !isNull::<U8>(e.rootPath) { freeBytes(e.rootPath) }
+    if !isNull::<U8>(e.filterName) { freeBytes(e.filterName) }
+    if !isNull::<U8>(e.buf) { freeBytes(e.buf) }
+    freeBytes(ptrFromAddr::<U8>(ptrAddr::<WinWatchEntry>(entryPtr)))
+}
+
+fun unlinkWinEntryLocked(wPtr: CPointer<WinWatcher>, target: CPointer<WinWatchEntry>) {
+    var w = ptrReadMut::<WinWatcher>(wPtr)
+    var prev = nullPtr::<WinWatchEntry>()
+    var cur = w.entries
+    while !isNull::<WinWatchEntry>(cur) {
+        let item = ptrReadMut::<WinWatchEntry>(cur)
+        if cur == target {
+            if isNull::<WinWatchEntry>(prev) {
+                w.entries = item.next
+                ptrWrite::<WinWatcher>(wPtr, w)
+            } else {
+                var pVal = ptrReadMut::<WinWatchEntry>(prev)
+                pVal.next = item.next
+                ptrWrite::<WinWatchEntry>(prev, pVal)
+            }
+            return
+        }
+        prev = cur
+        cur = item.next
+    }
+}
+
+@Abi(C) @NoPanic
+fun winWatchIocpThread(arg: CPointer<U8>) {
+    if isNull::<U8>(arg) {
+        return
+    }
+    let wPtr = ptrCast::<U8, WinWatcher>(arg)
+    let init = ptrReadMut::<WinWatcher>(wPtr)
+    let iocp = init.iocp
+    let mtx = init.lock
+    let q = init.queue
+
+    loop {
+        var bytesXfer: U32 = 0u32
+        var key: U64 = 0u64
+        var ovl: CPointer<U8> = nullPtr::<U8>()
+        let ok: I32 = trust {
+            cWinWatchGetQueued(
+                iocp,
+                addressOfMut::<U32>(mut bytesXfer),
+                addressOfMut::<U64>(mut key),
+                addressOfMut::<CPointer<U8>>(mut ovl),
+                4294967295u32, // INFINITE
+            )
+        }
+        if key == 0u64 && isNull::<U8>(ovl) {
+            let _ = lockMutex(mtx)
+            let w = ptrReadMut::<WinWatcher>(wPtr)
+            let done = w.stopping != 0 && w.activeInFlight <= 0
+            let _ = unlockMutex(mtx)
+            if done {
+                break
+            }
+            continue
+        }
+        if isNull::<U8>(ovl) {
+            continue
+        }
+        let entryPtr = ptrCast::<U8, WinWatchEntry>(ovl)
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<WinWatcher>(wPtr)
+        var e = ptrReadMut::<WinWatchEntry>(entryPtr)
+        e.inFlight = 0
+        ptrWrite::<WinWatchEntry>(entryPtr, e)
+        w.activeInFlight -= 1
+        ptrWrite::<WinWatcher>(wPtr, w)
+        let shouldDiscard = w.stopping != 0 || e.removing != 0
+        if shouldDiscard {
+            unlinkWinEntryLocked(wPtr, entryPtr)
+            let doneAfter = w.stopping != 0 && w.activeInFlight <= 0
+            let _ = unlockMutex(mtx)
+            freeWinWatchEntry(entryPtr)
+            if doneAfter {
+                break
+            }
+            continue
+        }
+        let _ = unlockMutex(mtx)
+
+        if ok != 0 {
+            if bytesXfer == 0u32 {
+                watchQueuePush(q, e.watchId, watchKindRescanRequired, ptrAsConst::<U8>(e.rootPath), e.rootPathLen)
+            } else {
+                var off: USize = 0
+                let limit = bytesXfer as USize
+                while off + 12 <= limit {
+                    let rec = ptrByteAdd(e.buf, off as ISize)
+                    let nextOff = ptrReadMut::<U32>(ptrCast::<U8, U32>(rec)) as USize
+                    let action = ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrByteAdd(rec, 4)))
+                    let fnBytes = ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrByteAdd(rec, 8))) as USize
+                    if off + 12 + fnBytes <= limit {
+                        let widePtr = ptrAsConst::<U16>(ptrCast::<U8, U16>(ptrByteAdd(rec, 12)))
+                        let wideChars = fnBytes / 2
+                        var relBuf = RuntimeHostBuffer { data: nullPtr::<U8>(), length: 0, capacity: 0 }
+                        if wideToUtf8HostBuffer(widePtr, wideChars, addressOfMut::<RuntimeHostBuffer>(mut relBuf)) == statusOk {
+                            var accept = true
+                            if e.isFileWatch != 0 {
+                                accept = winBytesEqualInsensitive(
+                                    ptrAsConst::<U8>(relBuf.data),
+                                    relBuf.length,
+                                    ptrAsConst::<U8>(e.filterName),
+                                    e.filterNameLen,
+                                )
+                            }
+                            if accept {
+                                var fullLen: USize = 0
+                                let fullPath = winJoinPath(
+                                    ptrAsConst::<U8>(e.rootPath),
+                                    e.rootPathLen,
+                                    ptrAsConst::<U8>(relBuf.data),
+                                    relBuf.length,
+                                    mut fullLen,
+                                )
+                                if !isNull::<U8>(fullPath) {
+                                    watchQueuePush(q, e.watchId, winMapAction(action), ptrAsConst::<U8>(fullPath), fullLen)
+                                    freeBytes(fullPath)
+                                }
+                            }
+                            freeHostBufferData(relBuf.data)
+                        }
+                    }
+                    if nextOff == 0 {
+                        break
+                    }
+                    off += nextOff
+                }
+            }
+        }
+
+        // Re-arm ReadDirectoryChangesW under lock unless stopping/removing.
+        let _ = lockMutex(mtx)
+        w = ptrReadMut::<WinWatcher>(wPtr)
+        e = ptrReadMut::<WinWatchEntry>(entryPtr)
+        if w.stopping != 0 || e.removing != 0 {
+            unlinkWinEntryLocked(wPtr, entryPtr)
+            let doneAfter = w.stopping != 0 && w.activeInFlight <= 0
+            let _ = unlockMutex(mtx)
+            freeWinWatchEntry(entryPtr)
+            if doneAfter {
+                break
+            }
+        } else if armWinWatch(entryPtr) {
+            e.inFlight = 1
+            ptrWrite::<WinWatchEntry>(entryPtr, e)
+            w.activeInFlight += 1
+            ptrWrite::<WinWatcher>(wPtr, w)
+            let _ = unlockMutex(mtx)
+        } else {
+            unlinkWinEntryLocked(wPtr, entryPtr)
+            let _ = unlockMutex(mtx)
+            watchQueuePush(q, e.watchId, watchKindRescanRequired, ptrAsConst::<U8>(e.rootPath), e.rootPathLen)
+            freeWinWatchEntry(entryPtr)
+        }
+    }
+}
+
+pkg copy struct OsWatch {}
+
+impl WatchBackend for OsWatch {
+    fun watchCreate(outWatcher: CPointer<CPointer<U8>>) -> I32 {
+        if isNull::<CPointer<U8>>(outWatcher) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outWatcher, nullPtr::<U8>())
+        let iocp: CPointer<U8> = trust {
+            cWinWatchCreateIocp(ptrFromAddr::<U8>(winInvalidHandleAddr), nullPtr::<U8>(), 0u64, 1u32)
+        }
+        if !winHandleValid(iocp) {
+            return statusFromError(lastError())
+        }
+        let q = watchQueueCreate()
+        if isNull::<WatchEventQueue>(q) {
+            let _ = trust { cWinWatchCloseHandle(iocp) }
+            return statusOutOfMemory
+        }
+        var mtx = nullPtr::<U8>()
+        if createMutex(addressOfMut::<CPointer<U8>>(mut mtx)) != 0 {
+            watchQueueDestroy(q)
+            let _ = trust { cWinWatchCloseHandle(iocp) }
+            return statusOutOfMemory
+        }
+        let mem = allocBytes(64)
+        if isNull::<U8>(mem) {
+            let _ = destroyMutex(mtx)
+            watchQueueDestroy(q)
+            let _ = trust { cWinWatchCloseHandle(iocp) }
+            return statusOutOfMemory
+        }
+        let wPtr = ptrCast::<U8, WinWatcher>(mem)
+        ptrWrite::<WinWatcher>(wPtr, WinWatcher {
+            queue: q,
+            lock: mtx,
+            iocp: iocp,
+            threadHandle: 0u64,
+            nextId: 1u64,
+            stopping: 0,
+            activeInFlight: 0,
+            entries: nullPtr::<WinWatchEntry>(),
+        })
+        var tid: U64 = 0u64
+        let spawnRc = spawnUnit(
+            winWatchIocpThread as CFunction<fun(CPointer<U8>) -> Unit>,
+            mem,
+            addressOfMut::<U64>(mut tid),
+        )
+        if spawnRc != 0 {
+            let _ = destroyMutex(mtx)
+            watchQueueDestroy(q)
+            let _ = trust { cWinWatchCloseHandle(iocp) }
+            freeBytes(mem)
+            return statusSystemError
+        }
+        var w = ptrReadMut::<WinWatcher>(wPtr)
+        w.threadHandle = tid
+        ptrWrite::<WinWatcher>(wPtr, w)
+        ptrWrite::<CPointer<U8>>(outWatcher, mem)
+        return statusOk
+    }
+
+    fun watchAdd(
+        watcher: CPointer<U8>,
+        path: RuntimeBytes,
+        recursive: Bool,
+        outWatchId: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U8>(watcher) || isNull::<U64>(outWatchId) || path.length == 0 {
+            return statusInvalidArgument
+        }
+        ptrWrite::<U64>(outWatchId, 0u64)
+        var scratch: Array<U16, 260> = zeroWideScratch
+        let scratchPtr: CPointer<U16> = trust {
+            ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch))
+        }
+        let encoded = encodeWideText(path, scratchPtr)
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        let attrs: U32 = trust { cWinWatchGetAttrsW(ptrAsConst::<U16>(encoded.data)) }
+        if attrs == 4294967295u32 {
+            let err = lastError()
+            freeEncodedWide(encoded)
+            return statusFromError(err)
+        }
+        let isDir = (attrs & 16u32) != 0u32
+
+        var openDirBytes = path
+        var filterPtr = nullPtr::<U8>()
+        var filterLen: USize = 0
+        if !isDir {
+            // Split into parent directory + file basename for single-file watch.
+            var split: USize = path.length
+            var foundSep = false
+            while split > 0 {
+                split -= 1
+                let b = ptrRead::<U8>(constPtrAdd::<U8>(path.data, split))
+                if b == b'\\' || b == b'/' {
+                    foundSep = true
+                    break
+                }
+            }
+            if !foundSep {
+                freeEncodedWide(encoded)
+                return statusInvalidArgument
+            }
+            let dirLen: USize = if split == 0 { 1 } else { split }
+            openDirBytes = RuntimeBytes { data: path.data, length: dirLen }
+            filterLen = path.length - (split + 1)
+            filterPtr = winCopyBytes(constPtrAdd::<U8>(path.data, split + 1), filterLen)
+            if isNull::<U8>(filterPtr) {
+                freeEncodedWide(encoded)
+                return statusOutOfMemory
+            }
+        }
+        freeEncodedWide(encoded)
+
+        let dirEncoded = encodeWideText(openDirBytes, scratchPtr)
+        if dirEncoded.status != statusOk {
+            if !isNull::<U8>(filterPtr) { freeBytes(filterPtr) }
+            return dirEncoded.status
+        }
+        // FILE_LIST_DIRECTORY (1), SHARE R|W|D (7), OPEN_EXISTING (3), BACKUP_SEMANTICS|OVERLAPPED (0x42000000)
+        let dirHandle: CPointer<U8> = trust {
+            cWinWatchCreateFileW(
+                ptrAsConst::<U16>(dirEncoded.data),
+                1u32,
+                7u32,
+                nullPtr::<U8>(),
+                3u32,
+                0x42000000u32,
+                nullPtr::<U8>(),
+            )
+        }
+        let openErr = lastError()
+        freeEncodedWide(dirEncoded)
+        if !winHandleValid(dirHandle) {
+            if !isNull::<U8>(filterPtr) { freeBytes(filterPtr) }
+            return statusFromError(openErr)
+        }
+
+        let rootCopy = winCopyBytes(openDirBytes.data, openDirBytes.length)
+        let evBuf = allocBytes(winWatchBufBytes)
+        let entryMem = allocBytes(128)
+        if isNull::<U8>(rootCopy) || isNull::<U8>(evBuf) || isNull::<U8>(entryMem) {
+            let _ = trust { cWinWatchCloseHandle(dirHandle) }
+            if !isNull::<U8>(filterPtr) { freeBytes(filterPtr) }
+            if !isNull::<U8>(rootCopy) { freeBytes(rootCopy) }
+            if !isNull::<U8>(evBuf) { freeBytes(evBuf) }
+            if !isNull::<U8>(entryMem) { freeBytes(entryMem) }
+            return statusOutOfMemory
+        }
+        ptrWriteBytes(entryMem, 0, 128)
+
+        let wPtr = ptrCast::<U8, WinWatcher>(watcher)
+        let mtx = ptrReadMut::<WinWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<WinWatcher>(wPtr)
+        if w.stopping != 0 {
+            let _ = unlockMutex(mtx)
+            let _ = trust { cWinWatchCloseHandle(dirHandle) }
+            if !isNull::<U8>(filterPtr) { freeBytes(filterPtr) }
+            freeBytes(rootCopy)
+            freeBytes(evBuf)
+            freeBytes(entryMem)
+            return statusInvalidArgument
+        }
+        let watchId = w.nextId
+        w.nextId = watchId +% 1u64
+        let assoc: CPointer<U8> = trust {
+            cWinWatchCreateIocp(dirHandle, w.iocp, watchId, 0u32)
+        }
+        if !winHandleValid(assoc) {
+            let err = lastError()
+            let _ = unlockMutex(mtx)
+            let _ = trust { cWinWatchCloseHandle(dirHandle) }
+            if !isNull::<U8>(filterPtr) { freeBytes(filterPtr) }
+            freeBytes(rootCopy)
+            freeBytes(evBuf)
+            freeBytes(entryMem)
+            return statusFromError(err)
+        }
+        let entryPtr = ptrCast::<U8, WinWatchEntry>(entryMem)
+        ptrWrite::<WinWatchEntry>(entryPtr, WinWatchEntry {
+            ovl0: 0u64,
+            ovl1: 0u64,
+            ovl2: 0u64,
+            ovl3: 0u64,
+            watchId: watchId,
+            recursive: if isDir && recursive { 1 } else { 0 },
+            removing: 0,
+            inFlight: 1,
+            isFileWatch: if isDir { 0 } else { 1 },
+            dirHandle: dirHandle,
+            rootPath: rootCopy,
+            rootPathLen: openDirBytes.length,
+            filterName: filterPtr,
+            filterNameLen: filterLen,
+            buf: evBuf,
+            next: w.entries,
+        })
+        if !armWinWatch(entryPtr) {
+            let err = lastError()
+            let _ = unlockMutex(mtx)
+            freeWinWatchEntry(entryPtr)
+            return statusFromError(err)
+        }
+        w.entries = entryPtr
+        w.activeInFlight += 1
+        ptrWrite::<WinWatcher>(wPtr, w)
+        let _ = unlockMutex(mtx)
+
+        ptrWrite::<U64>(outWatchId, watchId)
+        return statusOk
+    }
+
+    fun watchRemove(watcher: CPointer<U8>, watchId: U64) -> I32 {
+        if isNull::<U8>(watcher) || watchId == 0u64 {
+            return statusInvalidArgument
+        }
+        let wPtr = ptrCast::<U8, WinWatcher>(watcher)
+        let mtx = ptrReadMut::<WinWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var cur = ptrReadMut::<WinWatcher>(wPtr).entries
+        var found = false
+        while !isNull::<WinWatchEntry>(cur) {
+            var item = ptrReadMut::<WinWatchEntry>(cur)
+            if item.watchId == watchId && item.removing == 0 {
+                item.removing = 1
+                ptrWrite::<WinWatchEntry>(cur, item)
+                let _ = trust { cWinWatchCancelIoEx(item.dirHandle, ptrCast::<WinWatchEntry, U8>(cur)) }
+                found = true
+                break
+            }
+            cur = item.next
+        }
+        let _ = unlockMutex(mtx)
+        return if found { statusOk } else { statusNotFound }
+    }
+
+    fun watchTryNext(watcher: CPointer<U8>, outEvent: CPointer<RuntimeWatchEvent>) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<WinWatcher>(ptrCast::<U8, WinWatcher>(watcher)).queue
+        return watchQueueTryPop(q, outEvent)
+    }
+
+    fun watchWaitNext(
+        watcher: CPointer<U8>,
+        timeoutNanos: U64,
+        outEvent: CPointer<RuntimeWatchEvent>,
+    ) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<WinWatcher>(ptrCast::<U8, WinWatcher>(watcher)).queue
+        return watchQueueWaitPop(q, timeoutNanos, outEvent)
+    }
+
+    fun watchRegisterWaiter(watcher: CPointer<U8>, wakerToken: U64) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<WinWatcher>(ptrCast::<U8, WinWatcher>(watcher)).queue
+        return watchQueueRegisterWaiter(q, wakerToken)
+    }
+
+    fun watchUnregisterWaiter(watcher: CPointer<U8>, wakerToken: U64) {
+        if isNull::<U8>(watcher) {
+            return
+        }
+        let q = ptrReadMut::<WinWatcher>(ptrCast::<U8, WinWatcher>(watcher)).queue
+        watchQueueUnregisterWaiter(q, wakerToken)
+    }
+
+    fun watchClose(watcher: CPointer<U8>) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let wPtr = ptrCast::<U8, WinWatcher>(watcher)
+        let mtx = ptrReadMut::<WinWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<WinWatcher>(wPtr)
+        w.stopping = 1
+        ptrWrite::<WinWatcher>(wPtr, w)
+        var cur = w.entries
+        while !isNull::<WinWatchEntry>(cur) {
+            var item = ptrReadMut::<WinWatchEntry>(cur)
+            item.removing = 1
+            ptrWrite::<WinWatchEntry>(cur, item)
+            let _ = trust { cWinWatchCancelIoEx(item.dirHandle, ptrCast::<WinWatchEntry, U8>(cur)) }
+            cur = item.next
+        }
+        let iocp = w.iocp
+        let tid = w.threadHandle
+        let q = w.queue
+        let _ = unlockMutex(mtx)
+
+        watchQueueClose(q)
+        let _ = trust { cWinWatchPostQueued(iocp, 0u32, 0u64, nullPtr::<U8>()) }
+        var joinOut: I32 = 0
+        if tid != 0u64 {
+            let _ = join(tid, addressOfMut::<I32>(mut joinOut))
+        }
+        let finalW = ptrReadMut::<WinWatcher>(wPtr)
+        var rem = finalW.entries
+        while !isNull::<WinWatchEntry>(rem) {
+            let next = ptrReadMut::<WinWatchEntry>(rem).next
+            freeWinWatchEntry(rem)
+            rem = next
+        }
+        let _ = trust { cWinWatchCloseHandle(iocp) }
+        let _ = destroyMutex(mtx)
+        watchQueueDestroy(q)
+        freeBytes(watcher)
+        return statusOk
+    }
+}

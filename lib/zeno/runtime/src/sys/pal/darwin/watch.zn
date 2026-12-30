@@ -1,0 +1,801 @@
+//! Darwin native filesystem watcher backend (`WatchBackend`) powered by `FSEvents` + GCD.
+//!
+//! Resolves `CoreServices.framework` symbols dynamically via `dlopen`/`dlsym` so `libzeno-runtime`
+//! continues to link solely against `libSystem` with zero extra framework linker flags.
+@!Os(Darwin)
+
+use core.ffi.{CConstPointer, CFunction, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, constPtrAdd, isNull,
+    isNullConst, nullConstPtr, nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrCast,
+    ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite, textAsPtr,
+}
+
+use runtime.sys.error.{lastError, statusFromError}
+use runtime.sys.fsCommon.zeroStatScratch
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.WatchBackend
+use runtime.sys.pal.posix.abi.{readModeFromStat, realpath}
+use runtime.sys.pal.posix.cpath.{encodePosixPath, freeEncodedPath, zeroPathScratch}
+use runtime.sys.status.{
+    statusInvalidArgument, statusNotFound, statusOk, statusOutOfMemory, statusSystemError,
+}
+use runtime.sys.sync.{createMutex, destroyMutex, lockMutex, unlockMutex}
+use runtime.sys.types.{RuntimeBytes, RuntimeWatchEvent}
+use runtime.sys.util.cStringLength
+use runtime.sys.watchCommon.{
+    WatchEventQueue, watchKindCreated, watchKindMetadata, watchKindModified, watchKindRemoved,
+    watchKindRenamed, watchKindRescanRequired, watchQueueClose, watchQueueCreate,
+    watchQueueDestroy, watchQueuePush, watchQueueRegisterWaiter, watchQueueTryPop,
+    watchQueueUnregisterWaiter, watchQueueWaitPop,
+}
+
+// libSystem dynamic loader, GCD, and stat symbols.
+@Export("dlopen")
+trust extern "C" fun cDarwinWatchDlopen(path: CConstPointer<U8>, mode: I32) -> CPointer<U8>
+
+@Export("dlsym")
+trust extern "C" fun cDarwinWatchDlsym(handle: CPointer<U8>, symbol: CConstPointer<U8>) -> CPointer<U8>
+
+@Export("dispatch_queue_create")
+trust extern "C" fun cDispatchQueueCreate(label: CConstPointer<U8>, attr: CPointer<U8>) -> CPointer<U8>
+
+@Export("dispatch_release")
+trust extern "C" fun cDispatchRelease(obj: CPointer<U8>)
+
+@Export("dispatch_sync_f")
+trust extern "C" fun cDispatchSyncF(
+    queue: CPointer<U8>,
+    ctx: CPointer<U8>,
+    work: CFunction<fun(CPointer<U8>) -> Unit>,
+)
+
+@Export("stat")
+trust extern "C" fun cDarwinWatchStat(path: CConstPointer<U8>, buf: CPointer<U8>) -> I32
+
+@Export("lstat")
+trust extern "C" fun cDarwinWatchLstat(path: CConstPointer<U8>, buf: CPointer<U8>) -> I32
+
+// Dynamic call adapters for CoreServices/CoreFoundation entry points.
+@Layout(C)
+copy struct DarwinFsFnSlot {
+    fnPtr: CPointer<U8>
+}
+
+@Layout(C)
+copy struct DarwinFsFnPair {
+    arg0: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+interface CfStringCreateWithBytesCall {
+    fun call(self, bytes: CConstPointer<U8>, numBytes: ISize, encoding: U32, isExternal: U8) -> CPointer<U8>
+}
+
+interface CfArrayCreateCall {
+    fun call(self, values: CPointer<CPointer<U8>>, numValues: ISize, callbacks: CPointer<U8>) -> CPointer<U8>
+}
+
+interface CfReleaseCall {
+    fun call(self)
+}
+
+interface FsEventStreamCreateCall {
+    fun call(
+        self,
+        move callback: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, CPointer<U8>, CConstPointer<U32>, CConstPointer<U64>) -> Unit>,
+        context: CPointer<U8>,
+        pathsToWatch: CPointer<U8>,
+        sinceWhen: U64,
+        latency: F64,
+        flags: U32,
+    ) -> CPointer<U8>
+}
+
+interface FsEventStreamSetQueueCall {
+    fun call(self, queue: CPointer<U8>)
+}
+
+interface FsEventStreamStartCall {
+    fun call(self) -> U8
+}
+
+interface FsEventStreamVoidCall {
+    fun call(self)
+}
+
+// Resolved CoreServices symbols (one-time lock-free init).
+static csInitState: U64 = 0u64
+static fnCfStringCreateWithBytes: U64 = 0u64
+static fnCfArrayCreate: U64 = 0u64
+static fnCfRelease: U64 = 0u64
+static symCfTypeArrayCallbacks: U64 = 0u64
+static fnFsStreamCreate: U64 = 0u64
+static fnFsStreamSetQueue: U64 = 0u64
+static fnFsStreamStart: U64 = 0u64
+static fnFsStreamStop: U64 = 0u64
+static fnFsStreamInvalidate: U64 = 0u64
+static fnFsStreamRelease: U64 = 0u64
+
+fun resolveCoreServices() -> Bool {
+    trust {
+        let statePtr = addressOfMut::<U64>(mut csInitState)
+        loop {
+            let st = atomicLoadU64(ptrAsConst::<U64>(statePtr))
+            if st == 2u64 {
+                return atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamCreate))) != 0u64
+            }
+            if st == 0u64 {
+                let (won, _) = atomicCompareExchangeU64(statePtr, 0u64, 1u64)
+                if won {
+                    let lib = cDarwinWatchDlopen(
+                        textAsPtr("/System/Library/Frameworks/CoreServices.framework/CoreServices\0"),
+                        1,
+                    )
+                    if !isNull::<U8>(lib) {
+                        let s1 = cDarwinWatchDlsym(lib, textAsPtr("CFStringCreateWithBytes\0"))
+                        let s2 = cDarwinWatchDlsym(lib, textAsPtr("CFArrayCreate\0"))
+                        let s3 = cDarwinWatchDlsym(lib, textAsPtr("CFRelease\0"))
+                        let s4 = cDarwinWatchDlsym(lib, textAsPtr("kCFTypeArrayCallBacks\0"))
+                        let s5 = cDarwinWatchDlsym(lib, textAsPtr("FSEventStreamCreate\0"))
+                        let s6 = cDarwinWatchDlsym(lib, textAsPtr("FSEventStreamSetDispatchQueue\0"))
+                        let s7 = cDarwinWatchDlsym(lib, textAsPtr("FSEventStreamStart\0"))
+                        let s8 = cDarwinWatchDlsym(lib, textAsPtr("FSEventStreamStop\0"))
+                        let s9 = cDarwinWatchDlsym(lib, textAsPtr("FSEventStreamInvalidate\0"))
+                        let s10 = cDarwinWatchDlsym(lib, textAsPtr("FSEventStreamRelease\0"))
+                        if !isNull::<U8>(s1) && !isNull::<U8>(s2) && !isNull::<U8>(s3) &&
+                            !isNull::<U8>(s5) && !isNull::<U8>(s6) && !isNull::<U8>(s7) &&
+                            !isNull::<U8>(s8) && !isNull::<U8>(s9) && !isNull::<U8>(s10) {
+                            atomicStoreU64(addressOfMut::<U64>(mut fnCfStringCreateWithBytes), ptrAddr::<U8>(s1) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnCfArrayCreate), ptrAddr::<U8>(s2) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnCfRelease), ptrAddr::<U8>(s3) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut symCfTypeArrayCallbacks), ptrAddr::<U8>(s4) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnFsStreamCreate), ptrAddr::<U8>(s5) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnFsStreamSetQueue), ptrAddr::<U8>(s6) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnFsStreamStart), ptrAddr::<U8>(s7) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnFsStreamStop), ptrAddr::<U8>(s8) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnFsStreamInvalidate), ptrAddr::<U8>(s9) as U64)
+                            atomicStoreU64(addressOfMut::<U64>(mut fnFsStreamRelease), ptrAddr::<U8>(s10) as U64)
+                        }
+                    }
+                    atomicStoreU64(statePtr, 2u64)
+                    return atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamCreate))) != 0u64
+                }
+            }
+        }
+    }
+}
+
+fun callCfStringCreate(bytes: CConstPointer<U8>, len: USize) -> CPointer<U8> {
+    let fnPtr: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnCfStringCreateWithBytes))) as USize)
+    }
+    return trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: nullPtr::<U8>(), vtable: vtable }
+        let invoker = pair as dyn CfStringCreateWithBytesCall
+        invoker.call(bytes, len as ISize, 0x08000100u32, 0u8)
+    }
+}
+
+fun callCfArrayCreate(values: CPointer<CPointer<U8>>, count: ISize) -> CPointer<U8> {
+    let fnPtr: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnCfArrayCreate))) as USize)
+    }
+    let cbs: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut symCfTypeArrayCallbacks))) as USize)
+    }
+    return trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: nullPtr::<U8>(), vtable: vtable }
+        let invoker = pair as dyn CfArrayCreateCall
+        invoker.call(values, count, cbs)
+    }
+}
+
+fun callCfRelease(obj: CPointer<U8>) {
+    if isNull::<U8>(obj) {
+        return
+    }
+    let fnPtr: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnCfRelease))) as USize)
+    }
+    trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: obj, vtable: vtable }
+        let invoker = pair as dyn CfReleaseCall
+        invoker.call()
+    }
+}
+
+fun callFsStreamCreate(
+    move cb: CFunction<fun(CPointer<U8>, CPointer<U8>, USize, CPointer<U8>, CConstPointer<U32>, CConstPointer<U64>) -> Unit>,
+    context: CPointer<U8>,
+    pathsArray: CPointer<U8>,
+    sinceWhen: U64,
+    latency: F64,
+    flags: U32,
+) -> CPointer<U8> {
+    let fnPtr: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamCreate))) as USize)
+    }
+    return trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: nullPtr::<U8>(), vtable: vtable }
+        let invoker = pair as dyn FsEventStreamCreateCall
+        invoker.call(move cb, context, pathsArray, sinceWhen, latency, flags)
+    }
+}
+
+fun callFsStreamSetQueue(stream: CPointer<U8>, q: CPointer<U8>) {
+    let fnPtr: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamSetQueue))) as USize)
+    }
+    trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: stream, vtable: vtable }
+        let invoker = pair as dyn FsEventStreamSetQueueCall
+        invoker.call(q)
+    }
+}
+
+fun callFsStreamStart(stream: CPointer<U8>) -> Bool {
+    let fnPtr: CPointer<U8> = trust {
+        ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamStart))) as USize)
+    }
+    let ok: U8 = trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: stream, vtable: vtable }
+        let invoker = pair as dyn FsEventStreamStartCall
+        invoker.call()
+    }
+    return ok != 0u8
+}
+
+fun callFsStreamVoid(fnWord: U64, stream: CPointer<U8>) {
+    if isNull::<U8>(stream) || fnWord == 0u64 {
+        return
+    }
+    let fnPtr = ptrFromAddr::<U8>(fnWord as USize)
+    trust {
+        var slot = DarwinFsFnSlot { fnPtr: fnPtr }
+        let vtable = ptrCast::<DarwinFsFnSlot, U8>(addressOfMut::<DarwinFsFnSlot>(mut slot))
+        let pair = DarwinFsFnPair { arg0: stream, vtable: vtable }
+        let invoker = pair as dyn FsEventStreamVoidCall
+        invoker.call()
+    }
+}
+
+@Abi(C) @NoAlloc @NoPanic
+fun darwinWatchBarrier(unused: CPointer<U8>) {
+    let _ = unused
+}
+
+@Layout(C)
+copy struct DarwinWatchEntry {
+    watchId: U64
+    recursive: I32
+    isDir: I32
+    rootPath: CPointer<U8>
+    rootPathLen: USize
+    stream: CPointer<U8>
+    queue: CPointer<WatchEventQueue>
+    next: CPointer<DarwinWatchEntry>
+}
+
+@Layout(C)
+copy struct DarwinWatcher {
+    queue: CPointer<WatchEventQueue>
+    lock: CPointer<U8>
+    dispatchQueue: CPointer<U8>
+    entries: CPointer<DarwinWatchEntry>
+    nextId: U64
+    closed: I32
+    reserved: I32
+}
+
+fun trimTrailingSlash(data: CConstPointer<U8>, len: USize) -> USize {
+    var cur = len
+    while cur > 1 && ptrRead::<U8>(constPtrAdd::<U8>(data, cur - 1)) == b'/' {
+        cur -= 1
+    }
+    return cur
+}
+
+fun bytesEqualRange(a: CConstPointer<U8>, aLen: USize, b: CConstPointer<U8>, bLen: USize) -> Bool {
+    if aLen != bLen {
+        return false
+    }
+    var i: USize = 0
+    while i < aLen {
+        if ptrRead::<U8>(constPtrAdd::<U8>(a, i)) != ptrRead::<U8>(constPtrAdd::<U8>(b, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fun darwinMatchesEntry(entry: DarwinWatchEntry, evPath: CConstPointer<U8>, evLenRaw: USize) -> Bool {
+    let evLen = trimTrailingSlash(evPath, evLenRaw)
+    let root = ptrAsConst::<U8>(entry.rootPath)
+    let rootLen = entry.rootPathLen
+    if entry.isDir == 0 {
+        return bytesEqualRange(root, rootLen, evPath, evLen)
+    }
+    if entry.recursive != 0 {
+        return true
+    }
+    if bytesEqualRange(root, rootLen, evPath, evLen) {
+        return true
+    }
+    // Non-recursive directory watch: allow direct children only (no extra `/` after root prefix).
+    if rootLen == 1 && ptrRead::<U8>(root) == b'/' {
+        if evLen <= 1 || ptrRead::<U8>(evPath) != b'/' {
+            return false
+        }
+        var i: USize = 1
+        while i < evLen {
+            if ptrRead::<U8>(constPtrAdd::<U8>(evPath, i)) == b'/' {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if evLen <= rootLen + 1 {
+        return false
+    }
+    if !bytesEqualRange(root, rootLen, evPath, rootLen) {
+        return false
+    }
+    if ptrRead::<U8>(constPtrAdd::<U8>(evPath, rootLen)) != b'/' {
+        return false
+    }
+    var i: USize = rootLen + 1
+    while i < evLen {
+        if ptrRead::<U8>(constPtrAdd::<U8>(evPath, i)) == b'/' {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fun darwinMapEventKind(flags: U32, pathCstr: CConstPointer<U8>) -> U32 {
+    // MustScanSubDirs (0x1) | UserDropped (0x2) | KernelDropped (0x4) | RootChanged (0x20)
+    if (flags & 0x27u32) != 0u32 {
+        return watchKindRescanRequired
+    }
+    // ItemRenamed (0x800)
+    if (flags & 0x800u32) != 0u32 {
+        return watchKindRenamed
+    }
+    let hasRemoved = (flags & 0x200u32) != 0u32
+    let hasCreated = (flags & 0x100u32) != 0u32
+    if hasRemoved && hasCreated {
+        var st: Array<U64, 32> = zeroStatScratch
+        let stPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 32>, U8>(addressOfMut::<Array<U64, 32>>(mut st))
+        }
+        let existsNow: Bool = trust { cDarwinWatchLstat(pathCstr, stPtr) == 0 }
+        return if existsNow { watchKindCreated } else { watchKindRemoved }
+    }
+    if hasRemoved {
+        return watchKindRemoved
+    }
+    if hasCreated {
+        return watchKindCreated
+    }
+    // ItemModified (0x1000)
+    if (flags & 0x1000u32) != 0u32 {
+        return watchKindModified
+    }
+    // ItemInodeMetaMod (0x400) | FinderInfoMod (0x2000) | ChangeOwner (0x4000) | XattrMod (0x8000)
+    if (flags & 0xE400u32) != 0u32 {
+        return watchKindMetadata
+    }
+    return 0u32
+}
+
+@Abi(C) @NoPanic
+fun darwinFsEventsCallback(
+    streamRef: CPointer<U8>,
+    clientInfo: CPointer<U8>,
+    numEvents: USize,
+    eventPaths: CPointer<U8>,
+    eventFlags: CConstPointer<U32>,
+    eventIds: CConstPointer<U64>,
+) {
+    let _ = streamRef
+    let _ = eventIds
+    if isNull::<U8>(clientInfo) || isNull::<U8>(eventPaths) || isNullConst::<U32>(eventFlags) {
+        return
+    }
+    let entry = ptrReadMut::<DarwinWatchEntry>(ptrCast::<U8, DarwinWatchEntry>(clientInfo))
+    let pathArray = ptrCast::<U8, CConstPointer<U8>>(eventPaths)
+    var i: USize = 0
+    while i < numEvents {
+        let cpath = ptrReadMut::<CConstPointer<U8>>(ptrAdd::<CConstPointer<U8>>(pathArray, i))
+        let flags = ptrRead::<U32>(constPtrAdd::<U32>(eventFlags, i))
+        if !isNullConst::<U8>(cpath) {
+            let kind = darwinMapEventKind(flags, cpath)
+            if kind != 0u32 {
+                let len = cStringLength(cpath)
+                if kind == watchKindRescanRequired || darwinMatchesEntry(entry, cpath, len) {
+                    watchQueuePush(entry.queue, entry.watchId, kind, cpath, trimTrailingSlash(cpath, len))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fun stopAndFreeDarwinEntry(entryPtr: CPointer<DarwinWatchEntry>, dispatchQueue: CPointer<U8>) {
+    if isNull::<DarwinWatchEntry>(entryPtr) {
+        return
+    }
+    let entry = ptrReadMut::<DarwinWatchEntry>(entryPtr)
+    if !isNull::<U8>(entry.stream) {
+        let stopFn: U64 = trust { atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamStop))) }
+        let invFn: U64 = trust { atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamInvalidate))) }
+        let relFn: U64 = trust { atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut fnFsStreamRelease))) }
+        callFsStreamVoid(stopFn, entry.stream)
+        callFsStreamVoid(invFn, entry.stream)
+        callFsStreamVoid(relFn, entry.stream)
+        if !isNull::<U8>(dispatchQueue) {
+            trust {
+                cDispatchSyncF(
+                    dispatchQueue,
+                    nullPtr::<U8>(),
+                    darwinWatchBarrier as CFunction<fun(CPointer<U8>) -> Unit>,
+                )
+            }
+        }
+    }
+    if !isNull::<U8>(entry.rootPath) {
+        freeBytes(entry.rootPath)
+    }
+    freeBytes(ptrFromAddr::<U8>(ptrAddr::<DarwinWatchEntry>(entryPtr)))
+}
+
+fun parentDirSliceLen(path: CConstPointer<U8>, len: USize) -> USize {
+    var i = len
+    while i > 0 {
+        i -= 1
+        if ptrRead::<U8>(constPtrAdd::<U8>(path, i)) == b'/' {
+            return if i == 0 { 1 } else { i }
+        }
+    }
+    return 0
+}
+
+pkg copy struct OsWatch {}
+
+impl WatchBackend for OsWatch {
+    fun watchCreate(outWatcher: CPointer<CPointer<U8>>) -> I32 {
+        if isNull::<CPointer<U8>>(outWatcher) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outWatcher, nullPtr::<U8>())
+        if !resolveCoreServices() {
+            return statusSystemError
+        }
+        let q = watchQueueCreate()
+        if isNull::<WatchEventQueue>(q) {
+            return statusOutOfMemory
+        }
+        var mtx = nullPtr::<U8>()
+        if createMutex(addressOfMut::<CPointer<U8>>(mut mtx)) != 0 {
+            watchQueueDestroy(q)
+            return statusOutOfMemory
+        }
+        let dq: CPointer<U8> = trust {
+            cDispatchQueueCreate(textAsPtr("zeno.fs.watch\0"), nullPtr::<U8>())
+        }
+        if isNull::<U8>(dq) {
+            let _ = destroyMutex(mtx)
+            watchQueueDestroy(q)
+            return statusOutOfMemory
+        }
+        let mem = allocBytes(64)
+        if isNull::<U8>(mem) {
+            trust { cDispatchRelease(dq) }
+            let _ = destroyMutex(mtx)
+            watchQueueDestroy(q)
+            return statusOutOfMemory
+        }
+        let w = ptrCast::<U8, DarwinWatcher>(mem)
+        ptrWrite::<DarwinWatcher>(w, DarwinWatcher {
+            queue: q,
+            lock: mtx,
+            dispatchQueue: dq,
+            entries: nullPtr::<DarwinWatchEntry>(),
+            nextId: 1u64,
+            closed: 0,
+            reserved: 0,
+        })
+        ptrWrite::<CPointer<U8>>(outWatcher, mem)
+        return statusOk
+    }
+
+    fun watchAdd(
+        watcher: CPointer<U8>,
+        path: RuntimeBytes,
+        recursive: Bool,
+        outWatchId: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U8>(watcher) || isNull::<U64>(outWatchId) || path.length == 0 {
+            return statusInvalidArgument
+        }
+        ptrWrite::<U64>(outWatchId, 0u64)
+        var scratch: Array<U8, 256> = zeroPathScratch
+        let scratchPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U8, 256>, U8>(addressOfMut::<Array<U8, 256>>(mut scratch))
+        }
+        let encoded = encodePosixPath(path, scratchPtr)
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        // Verify path exists and check whether it is a directory.
+        var st: Array<U64, 32> = zeroStatScratch
+        let stPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 32>, U8>(addressOfMut::<Array<U64, 32>>(mut st))
+        }
+        var statRc: I32 = trust { cDarwinWatchStat(ptrAsConst::<U8>(encoded.data), stPtr) }
+        if statRc != 0 {
+            statRc = trust { cDarwinWatchLstat(ptrAsConst::<U8>(encoded.data), stPtr) }
+        }
+        if statRc != 0 {
+            let err = lastError()
+            freeEncodedPath(encoded)
+            return statusFromError(err)
+        }
+        let mode = readModeFromStat(stPtr)
+        let isDir: I32 = if (mode & 61440u32) == 16384u32 { 1 } else { 0 }
+
+        // Canonicalize via realpath so `/var` -> `/private/var` matches FSEvents callback paths.
+        let resolvedBuf = allocBytes(4096)
+        if isNull::<U8>(resolvedBuf) {
+            freeEncodedPath(encoded)
+            return statusOutOfMemory
+        }
+        let rp = realpath(encoded.data, resolvedBuf)
+        var canonicalPtr: CConstPointer<U8> = nullConstPtr::<U8>()
+        var canonicalLen: USize = 0
+        if !isNull::<U8>(rp) {
+            canonicalPtr = ptrAsConst::<U8>(rp)
+            canonicalLen = trimTrailingSlash(canonicalPtr, cStringLength(canonicalPtr))
+        } else {
+            canonicalPtr = ptrAsConst::<U8>(encoded.data)
+            canonicalLen = trimTrailingSlash(canonicalPtr, path.length)
+        }
+        let rootCopy = allocBytes(canonicalLen + 1)
+        if isNull::<U8>(rootCopy) {
+            freeBytes(resolvedBuf)
+            freeEncodedPath(encoded)
+            return statusOutOfMemory
+        }
+        ptrCopyNonOverlapping::<U8>(canonicalPtr, rootCopy, canonicalLen)
+        ptrWrite::<U8>(ptrAdd::<U8>(rootCopy, canonicalLen), 0)
+        freeBytes(resolvedBuf)
+        freeEncodedPath(encoded)
+
+        // FSEvents watches directories; for a single file watch its parent directory and filter.
+        var watchDirPtr = ptrAsConst::<U8>(rootCopy)
+        var watchDirLen = canonicalLen
+        if isDir == 0 {
+            let parentLen = parentDirSliceLen(watchDirPtr, canonicalLen)
+            if parentLen > 0 {
+                watchDirLen = parentLen
+            }
+        }
+
+        let wPtr = ptrCast::<U8, DarwinWatcher>(watcher)
+        let wSnap = ptrReadMut::<DarwinWatcher>(wPtr)
+        let _ = lockMutex(wSnap.lock)
+        var w = ptrReadMut::<DarwinWatcher>(wPtr)
+        if w.closed != 0 {
+            let _ = unlockMutex(w.lock)
+            freeBytes(rootCopy)
+            return statusInvalidArgument
+        }
+        let watchId = w.nextId
+        w.nextId = watchId +% 1u64
+        ptrWrite::<DarwinWatcher>(wPtr, w)
+        let dq = w.dispatchQueue
+        let q = w.queue
+        let _ = unlockMutex(w.lock)
+
+        let entryMem = allocBytes(64)
+        if isNull::<U8>(entryMem) {
+            freeBytes(rootCopy)
+            return statusOutOfMemory
+        }
+        let entryPtr = ptrCast::<U8, DarwinWatchEntry>(entryMem)
+        ptrWrite::<DarwinWatchEntry>(entryPtr, DarwinWatchEntry {
+            watchId: watchId,
+            recursive: if recursive { 1 } else { 0 },
+            isDir: isDir,
+            rootPath: rootCopy,
+            rootPathLen: canonicalLen,
+            stream: nullPtr::<U8>(),
+            queue: q,
+            next: nullPtr::<DarwinWatchEntry>(),
+        })
+
+        let cfPath = callCfStringCreate(watchDirPtr, watchDirLen)
+        if isNull::<U8>(cfPath) {
+            freeBytes(rootCopy)
+            freeBytes(entryMem)
+            return statusOutOfMemory
+        }
+        var pathSlots: Array<CPointer<U8>, 1> = [cfPath]
+        let pathSlotsPtr: CPointer<CPointer<U8>> = trust {
+            ptrCast::<Array<CPointer<U8>, 1>, CPointer<U8>>(addressOfMut::<Array<CPointer<U8>, 1>>(mut pathSlots))
+        }
+        let cfArr = callCfArrayCreate(pathSlotsPtr, 1)
+        callCfRelease(cfPath)
+        if isNull::<U8>(cfArr) {
+            freeBytes(rootCopy)
+            freeBytes(entryMem)
+            return statusOutOfMemory
+        }
+
+        // FSEventStreamContext: { version=0, info=entryMem, retain=0, release=0, copyDesc=0 }
+        var ctxWords: Array<U64, 5> = [0u64, ptrAddr::<U8>(entryMem) as U64, 0u64, 0u64, 0u64]
+        let ctxPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 5>, U8>(addressOfMut::<Array<U64, 5>>(mut ctxWords))
+        }
+        // kFSEventStreamCreateFlagNoDefer (0x2) | kFSEventStreamCreateFlagFileEvents (0x10)
+        let stream = callFsStreamCreate(
+            darwinFsEventsCallback as CFunction<fun(CPointer<U8>, CPointer<U8>, USize, CPointer<U8>, CConstPointer<U32>, CConstPointer<U64>) -> Unit>,
+            ctxPtr,
+            cfArr,
+            18446744073709551615u64, // kFSEventStreamEventIdSinceNow
+            0.02,
+            0x12u32,
+        )
+        callCfRelease(cfArr)
+        if isNull::<U8>(stream) {
+            freeBytes(rootCopy)
+            freeBytes(entryMem)
+            return statusSystemError
+        }
+        var eVal = ptrReadMut::<DarwinWatchEntry>(entryPtr)
+        eVal.stream = stream
+        ptrWrite::<DarwinWatchEntry>(entryPtr, eVal)
+
+        callFsStreamSetQueue(stream, dq)
+        if !callFsStreamStart(stream) {
+            stopAndFreeDarwinEntry(entryPtr, dq)
+            return statusSystemError
+        }
+
+        let _ = lockMutex(wSnap.lock)
+        w = ptrReadMut::<DarwinWatcher>(wPtr)
+        if w.closed != 0 {
+            let _ = unlockMutex(w.lock)
+            stopAndFreeDarwinEntry(entryPtr, dq)
+            return statusInvalidArgument
+        }
+        var eLinked = ptrReadMut::<DarwinWatchEntry>(entryPtr)
+        eLinked.next = w.entries
+        ptrWrite::<DarwinWatchEntry>(entryPtr, eLinked)
+        w.entries = entryPtr
+        ptrWrite::<DarwinWatcher>(wPtr, w)
+        let _ = unlockMutex(w.lock)
+
+        ptrWrite::<U64>(outWatchId, watchId)
+        return statusOk
+    }
+
+    fun watchRemove(watcher: CPointer<U8>, watchId: U64) -> I32 {
+        if isNull::<U8>(watcher) || watchId == 0u64 {
+            return statusInvalidArgument
+        }
+        let wPtr = ptrCast::<U8, DarwinWatcher>(watcher)
+        let mtx = ptrReadMut::<DarwinWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<DarwinWatcher>(wPtr)
+        let dq = w.dispatchQueue
+        var prev = nullPtr::<DarwinWatchEntry>()
+        var cur = w.entries
+        var found = nullPtr::<DarwinWatchEntry>()
+        while !isNull::<DarwinWatchEntry>(cur) {
+            let item = ptrReadMut::<DarwinWatchEntry>(cur)
+            if item.watchId == watchId {
+                if isNull::<DarwinWatchEntry>(prev) {
+                    w.entries = item.next
+                    ptrWrite::<DarwinWatcher>(wPtr, w)
+                } else {
+                    var pVal = ptrReadMut::<DarwinWatchEntry>(prev)
+                    pVal.next = item.next
+                    ptrWrite::<DarwinWatchEntry>(prev, pVal)
+                }
+                found = cur
+                break
+            }
+            prev = cur
+            cur = item.next
+        }
+        let _ = unlockMutex(mtx)
+        if isNull::<DarwinWatchEntry>(found) {
+            return statusNotFound
+        }
+        stopAndFreeDarwinEntry(found, dq)
+        return statusOk
+    }
+
+    fun watchTryNext(watcher: CPointer<U8>, outEvent: CPointer<RuntimeWatchEvent>) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<DarwinWatcher>(ptrCast::<U8, DarwinWatcher>(watcher)).queue
+        return watchQueueTryPop(q, outEvent)
+    }
+
+    fun watchWaitNext(
+        watcher: CPointer<U8>,
+        timeoutNanos: U64,
+        outEvent: CPointer<RuntimeWatchEvent>,
+    ) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<DarwinWatcher>(ptrCast::<U8, DarwinWatcher>(watcher)).queue
+        return watchQueueWaitPop(q, timeoutNanos, outEvent)
+    }
+
+    fun watchRegisterWaiter(watcher: CPointer<U8>, wakerToken: U64) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<DarwinWatcher>(ptrCast::<U8, DarwinWatcher>(watcher)).queue
+        return watchQueueRegisterWaiter(q, wakerToken)
+    }
+
+    fun watchUnregisterWaiter(watcher: CPointer<U8>, wakerToken: U64) {
+        if isNull::<U8>(watcher) {
+            return
+        }
+        let q = ptrReadMut::<DarwinWatcher>(ptrCast::<U8, DarwinWatcher>(watcher)).queue
+        watchQueueUnregisterWaiter(q, wakerToken)
+    }
+
+    fun watchClose(watcher: CPointer<U8>) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let wPtr = ptrCast::<U8, DarwinWatcher>(watcher)
+        let mtx = ptrReadMut::<DarwinWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<DarwinWatcher>(wPtr)
+        w.closed = 1
+        let list = w.entries
+        w.entries = nullPtr::<DarwinWatchEntry>()
+        ptrWrite::<DarwinWatcher>(wPtr, w)
+        let dq = w.dispatchQueue
+        let q = w.queue
+        let _ = unlockMutex(mtx)
+
+        watchQueueClose(q)
+        var cur = list
+        while !isNull::<DarwinWatchEntry>(cur) {
+            let next = ptrReadMut::<DarwinWatchEntry>(cur).next
+            stopAndFreeDarwinEntry(cur, dq)
+            cur = next
+        }
+        trust { cDispatchRelease(dq) }
+        let _ = destroyMutex(mtx)
+        watchQueueDestroy(q)
+        freeBytes(watcher)
+        return statusOk
+    }
+}

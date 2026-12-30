@@ -550,6 +550,158 @@ void testSignalValidation() {
   assert(zeno_runtime_signal_raise(0) == ZENO_RUNTIME_HOST_INVALID_ARGUMENT);
 }
 
+void testD0HostExtensions(const std::string &temp_dir) {
+  // Allocator cache drain & host resource queries.
+  zeno_runtime_allocator_drain_thread_cache();
+  assert(zeno_runtime_os_available_parallelism() >= 1);
+  const size_t ps = zeno_runtime_os_page_size();
+  assert(ps >= 4096 && (ps & (ps - 1)) == 0);
+  zeno_runtime_memory_stats stats{};
+  assert(zeno_runtime_os_process_memory_info(&stats) == ZENO_RUNTIME_HOST_OK);
+  assert(stats.rss_bytes > 0);
+  assert(stats.peak_rss_bytes >= stats.rss_bytes);
+  const int32_t purged = zeno_runtime_os_release_unused_memory();
+  assert(purged == 0 || purged == 1);
+
+  // Anonymous & named shared memory.
+  void *anon_h = nullptr;
+  uint8_t *anon_base = nullptr;
+  assert(zeno_runtime_os_shm_create_anonymous(4096, &anon_h, &anon_base) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(anon_h != nullptr && anon_base != nullptr);
+  anon_base[0] = 0x5A;
+  anon_base[4095] = 0xA5;
+  assert(anon_base[0] == 0x5A && anon_base[4095] == 0xA5);
+  assert(zeno_runtime_os_shm_close(anon_h, 0) == ZENO_RUNTIME_HOST_OK);
+
+  const uint64_t self_pid = zeno_runtime_proc_process_id();
+  const std::string shm_name =
+      "/z_smk_" + std::to_string(self_pid % 1000000ULL);
+  (void)zeno_runtime_os_shm_unlink(
+      reinterpret_cast<const uint8_t *>(shm_name.data()), shm_name.size());
+  void *shm_w = nullptr;
+  uint8_t *shm_w_base = nullptr;
+  assert(zeno_runtime_os_shm_create(
+             reinterpret_cast<const uint8_t *>(shm_name.data()),
+             shm_name.size(), 4096, 1, &shm_w, &shm_w_base) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(shm_w != nullptr && shm_w_base != nullptr);
+  const char msg[] = "zeno-shm-d0";
+  std::memcpy(shm_w_base, msg, sizeof(msg));
+
+  void *shm_r = nullptr;
+  uint8_t *shm_r_base = nullptr;
+  assert(zeno_runtime_os_shm_open(
+             reinterpret_cast<const uint8_t *>(shm_name.data()),
+             shm_name.size(), 4096, 1, &shm_r, &shm_r_base) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(shm_r != nullptr && shm_r_base != nullptr);
+  assert(std::memcmp(shm_r_base, msg, sizeof(msg)) == 0);
+  assert(zeno_runtime_os_shm_close(shm_r, 0) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_os_shm_close(shm_w, 1) == ZENO_RUNTIME_HOST_OK);
+
+  // File locking (exclusive, non-blocking contention, shared, unlock).
+  const std::string lock_path = temp_dir + "/d0.lock";
+  zeno_runtime_file *f1 = nullptr;
+  zeno_runtime_file *f2 = nullptr;
+  assert(zeno_runtime_io_file_open_mode(
+             reinterpret_cast<const uint8_t *>(lock_path.data()),
+             lock_path.size(), 1 | 2 | 4, &f1) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_open_mode(
+             reinterpret_cast<const uint8_t *>(lock_path.data()),
+             lock_path.size(), 1 | 2, &f2) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_lock(f1, 2 | 4) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_lock(f2, 2 | 4) == ZENO_RUNTIME_HOST_WOULD_BLOCK);
+  assert(zeno_runtime_io_file_lock(f2, 1 | 4) == ZENO_RUNTIME_HOST_WOULD_BLOCK);
+  assert(zeno_runtime_io_file_unlock(f1) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_lock(f1, 1 | 4) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_lock(f2, 1 | 4) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_unlock(f2) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_unlock(f1) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_close(f2) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_io_file_close(f1) == ZENO_RUNTIME_HOST_OK);
+
+  // PID liveness probe.
+  int32_t alive = 0;
+  assert(zeno_runtime_proc_is_alive(self_pid, &alive) == ZENO_RUNTIME_HOST_OK);
+  assert(alive == 1);
+  assert(zeno_runtime_proc_is_alive(0, &alive) ==
+         ZENO_RUNTIME_HOST_INVALID_ARGUMENT);
+
+#ifndef _WIN32
+  // Process group launch (flag 64) + pid + killGroup.
+  const zeno_runtime_bytes grp_args[] = {bytes_of("-c"), bytes_of("sleep 10")};
+  const zeno_runtime_proc_command grp_cmd = {
+      ZENO_RUNTIME_HOST_OS_ABI_VERSION, 0, bytes_of("/bin/sh"), grp_args, 2,
+      bytes_of(""), nullptr, 0, 0, 0,
+  };
+  zeno_runtime_process *grp_proc = nullptr;
+  zeno_runtime_file *g_in = nullptr;
+  zeno_runtime_file *g_out = nullptr;
+  zeno_runtime_file *g_err = nullptr;
+  assert(zeno_runtime_proc_spawn(&grp_cmd, 16 | 32 | 64, &grp_proc, &g_in,
+                                 &g_out, &g_err) == ZENO_RUNTIME_HOST_OK);
+  const uint64_t child_pid = zeno_runtime_proc_pid(grp_proc);
+  assert(child_pid > 0 && child_pid != self_pid);
+  assert(zeno_runtime_proc_is_alive(child_pid, &alive) == ZENO_RUNTIME_HOST_OK);
+  assert(alive == 1);
+  assert(zeno_runtime_proc_kill_group(grp_proc, 9) == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_proc_exit_status_status grp_exit{};
+  assert(zeno_runtime_proc_wait(grp_proc, &grp_exit) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_proc_release(grp_proc) == ZENO_RUNTIME_HOST_OK);
+
+  // Graceful shutdown signal watcher via self-pipe + raise(SIGTERM).
+  assert(zeno_runtime_signal_shutdown_subscribe() == ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_signal_shutdown_reset();
+  assert(zeno_runtime_signal_shutdown_poll() == 0);
+  int32_t out_sig = 0;
+  assert(zeno_runtime_signal_shutdown_wait_timeout(0, &out_sig) ==
+         ZENO_RUNTIME_HOST_WOULD_BLOCK);
+  assert(zeno_runtime_signal_raise(15) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_signal_shutdown_wait_timeout(2'000'000'000ULL,
+                                                   &out_sig) ==
+         ZENO_RUNTIME_HOST_OK);
+  assert(out_sig == 15);
+  assert(zeno_runtime_signal_shutdown_poll() == 15);
+  zeno_runtime_signal_shutdown_reset();
+  assert(zeno_runtime_signal_shutdown_poll() == 0);
+  assert(zeno_runtime_signal_shutdown_unsubscribe() == ZENO_RUNTIME_HOST_OK);
+#endif
+
+  // Native FileWatcher smoke: create + wait for file creation event + remove + close.
+  const std::string watch_dir = temp_dir + "/watch_root";
+  assert(zeno_runtime_fs_create_dir(bytes_of(watch_dir)) == ZENO_RUNTIME_HOST_OK);
+  void *watcher = nullptr;
+  assert(zeno_runtime_fs_watch_create(&watcher) == ZENO_RUNTIME_HOST_OK);
+  assert(watcher != nullptr);
+  uint64_t wid = 0;
+  assert(zeno_runtime_fs_watch_add(
+             watcher, reinterpret_cast<const uint8_t *>(watch_dir.data()),
+             watch_dir.size(), 1, &wid) == ZENO_RUNTIME_HOST_OK);
+  assert(wid > 0);
+  // Brief pause so FSEvents/inotify stream is fully armed before creating file.
+  zeno_runtime_time_sleep_nanos(50'000'000ULL);
+  const std::string watched_file = watch_dir + "/hello.txt";
+  assert(zeno_runtime_fs_write_all(bytes_of(watched_file), bytes_of("abc")) ==
+         ZENO_RUNTIME_HOST_OK);
+  zeno_runtime_watch_event ev{};
+  bool saw_hello = false;
+  for (int attempt = 0; attempt < 20 && !saw_hello; ++attempt) {
+    int32_t wrc =
+        zeno_runtime_fs_watch_wait_next(watcher, 250'000'000ULL, &ev);
+    if (wrc == ZENO_RUNTIME_HOST_OK) {
+      std::string ev_path = buffer_string(ev.path);
+      if (ev.watch_id == wid && ev_path.find("hello.txt") != std::string::npos) {
+        saw_hello = true;
+      }
+      zeno_runtime_fs_watch_event_free(&ev);
+    }
+  }
+  assert(saw_hello);
+  assert(zeno_runtime_fs_watch_remove(watcher, wid) == ZENO_RUNTIME_HOST_OK);
+  assert(zeno_runtime_fs_watch_close(watcher) == ZENO_RUNTIME_HOST_OK);
+}
+
 } // namespace
 
 int main() {
@@ -570,6 +722,7 @@ int main() {
 #ifndef _WIN32
   testPosixProcesses();
 #endif
+  testD0HostExtensions(temp_dir);
   assert(zeno_runtime_fs_remove_dir_all(bytes_of(temp_dir)) == ZENO_RUNTIME_HOST_OK);
   std::printf("zeno runtime host extensions smoke test passed\n");
   return 0;

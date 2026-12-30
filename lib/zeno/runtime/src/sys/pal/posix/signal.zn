@@ -1,48 +1,233 @@
-//! POSIX soft-signal backend (`SignalBackend`).
+//! POSIX soft-signal and graceful shutdown watcher backend (`SignalBackend`).
 //!
-//! Sets signal dispositions with `signal` and raises signals with `raise`; only the
-//! default action and ignore dispositions are supported.
+//! Uses an async-signal-safe self-pipe (`O_CLOEXEC | O_NONBLOCK`) fed by a `sigaction(SA_RESTART)`
+//! handler and drained by a single lazy monitor thread, so signal delivery works regardless of
+//! when worker threads were spawned.
 @!Os(Darwin, Linux)
 
-use runtime.sys.error.{lastError, statusFromError}
+use core.ffi.{CConstPointer, CFunction, CPointer}
+use core.raw.{
+    addressOfMut, atomicLoadU64, atomicStoreU64, nullPtr, ptrAsConst, ptrCast, ptrWrite,
+}
+
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
 use runtime.sys.pal.contract.SignalBackend
-use runtime.sys.status.statusOk
+use runtime.sys.pal.posix.abi.{
+    applyCloseOnExec, installSignalHandler, lockLaunch, openPipe, pollTimeout, setFdNonBlock,
+    unlockLaunch,
+}
+use runtime.sys.pal.posix.abiTypes.{PosixIntPair, PosixPollFd}
+use runtime.sys.signalCommon.{
+    notifyShutdownSignal, shutdownDecSubscribers, shutdownIncSubscribers, shutdownLock,
+    shutdownPollCommon, shutdownRegisterWaiterCommon, shutdownResetCommon, shutdownUnlock,
+    shutdownUnregisterWaiterCommon, shutdownWaitTimeoutCommon,
+}
+use runtime.sys.status.{statusOk, statusOutOfMemory, statusSystemError}
+use runtime.sys.thread.{detachSelf, spawnUnit}
 
 /// Sets the disposition of `signalNumber` via libc `signal`.
-///
-/// `handler` is the libc sentinel `SIG_DFL` (`0`) or `SIG_IGN` (`1`). Returns the previous
-/// handler value, or `SIG_ERR` (all-ones `USize`) with `errno` set on failure.
 @Export("signal")
 trust extern "C" fun cSignal(signalNumber: I32, handler: USize) -> USize
 
-/// Raises `signalNumber` in the calling thread via libc `raise`.
-///
-/// Returns `0` on success or a nonzero value with `errno` set.
+/// Raises `signalNumber` in the calling process via libc `raise`.
 @Export("raise")
 trust extern "C" fun cRaise(signalNumber: I32) -> I32
+
+@Export("read")
+trust extern "C" fun cSigPipeRead(fd: I32, buf: CPointer<U8>, count: USize) -> ISize
+
+@Export("write")
+trust extern "C" fun cSigPipeWrite(fd: I32, buf: CConstPointer<U8>, count: USize) -> ISize
+
+@Export("close")
+trust extern "C" fun cSigPipeClose(fd: I32) -> I32
+
+/// Encoded self-pipe descriptors (`fd + 1`, `0` = unset).
+static sigPipeReadEnc: U64 = 0u64
+static sigPipeWriteEnc: U64 = 0u64
+static sigMonitorStarted: U64 = 0u64
+
+/// Async-signal-safe `SIGINT`/`SIGTERM` handler: writes one byte to the non-blocking self-pipe.
+@Abi(C) @NoAlloc @NoPanic
+fun posixShutdownSigHandler(sig: I32) {
+    let writeEnc: U64 = trust {
+        atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut sigPipeWriteEnc)))
+    }
+    if writeEnc == 0u64 {
+        return
+    }
+    let fd = I32.truncate(writeEnc -% 1u64)
+    var byteVal: U8 = U8.truncate(sig)
+    let ptr: CConstPointer<U8> = trust { ptrAsConst::<U8>(addressOfMut::<U8>(mut byteVal)) }
+    let _ = trust { cSigPipeWrite(fd, ptr, 1) }
+}
+
+/// Lazy single monitor thread: sleeps inside `poll` on the self-pipe read end until a signal arrives.
+@Abi(C) @NoPanic
+fun posixShutdownMonitorThread(unused: CPointer<U8>) {
+    let _ = unused
+    let _ = detachSelf()
+    let readEnc: U64 = trust {
+        atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut sigPipeReadEnc)))
+    }
+    if readEnc == 0u64 {
+        return
+    }
+    let fd = I32.truncate(readEnc -% 1u64)
+    loop {
+        var pfd = PosixPollFd { fd: fd, events: 1i16, revents: 0i16 }
+        let rc = pollTimeout(addressOfMut::<PosixPollFd>(mut pfd), 1, -1)
+        if rc < 0 {
+            if isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        if rc == 0 {
+            continue
+        }
+        var buf: Array<U8, 16> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let bufPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U8, 16>, U8>(addressOfMut::<Array<U8, 16>>(mut buf))
+        }
+        while true {
+            let n: ISize = trust { cSigPipeRead(fd, bufPtr, 16) }
+            if n <= 0 {
+                break
+            }
+            var i: USize = 0
+            let count = USize.truncate(n)
+            while i < count {
+                let sig = buf[i] as I32
+                if sig > 0 {
+                    notifyShutdownSignal(sig)
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Caller must hold `shutdownLock()`.
+fun ensurePosixShutdownPipeAndMonitor() -> I32 {
+    let started: U64 = trust {
+        atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut sigMonitorStarted)))
+    }
+    if started != 0u64 {
+        return statusOk
+    }
+    var pair = PosixIntPair { first: -1, second: -1 }
+    lockLaunch()
+    let pipeRc = openPipe(addressOfMut::<PosixIntPair>(mut pair))
+    if pipeRc == 0 {
+        let _ = applyCloseOnExec(pair.first)
+        let _ = applyCloseOnExec(pair.second)
+        let _ = setFdNonBlock(pair.first)
+        let _ = setFdNonBlock(pair.second)
+    }
+    unlockLaunch()
+    if pipeRc != 0 {
+        return statusSystemError
+    }
+    trust {
+        atomicStoreU64(addressOfMut::<U64>(mut sigPipeReadEnc), (pair.first as U64) +% 1u64)
+        atomicStoreU64(addressOfMut::<U64>(mut sigPipeWriteEnc), (pair.second as U64) +% 1u64)
+    }
+    var tid: U64 = 0u64
+    let spawnRc = spawnUnit(
+        posixShutdownMonitorThread as CFunction<fun(CPointer<U8>) -> Unit>,
+        nullPtr::<U8>(),
+        addressOfMut::<U64>(mut tid),
+    )
+    if spawnRc != 0 {
+        trust {
+            atomicStoreU64(addressOfMut::<U64>(mut sigPipeReadEnc), 0u64)
+            atomicStoreU64(addressOfMut::<U64>(mut sigPipeWriteEnc), 0u64)
+            let _ = cSigPipeClose(pair.first)
+            let _ = cSigPipeClose(pair.second)
+        }
+        return statusSystemError
+    }
+    trust {
+        atomicStoreU64(addressOfMut::<U64>(mut sigMonitorStarted), 1u64)
+    }
+    return statusOk
+}
 
 /// POSIX implementation of `SignalBackend`.
 pkg copy struct OsSignal {}
 
 impl SignalBackend for OsSignal {
-    /// Ignores `signalNumber` when `ignore` is `true` or restores the default action otherwise.
     fun setSignalDisposition(signalNumber: I32, ignore: Bool) -> I32 {
-        // `SIG_IGN` is 1 and `SIG_DFL` is 0 in libc.
         let handler: USize = if ignore { 1 } else { 0 }
         let previous: USize = trust { cSignal(signalNumber, handler) }
-        // `SIG_ERR` is the all-ones return value.
         if previous == 18446744073709551615 {
             return statusFromError(lastError())
         }
         return statusOk
     }
 
-    /// Raises `signalNumber` in the calling process; returns a status code.
     fun raiseSignal(signalNumber: I32) -> I32 {
         let rc: I32 = trust { cRaise(signalNumber) }
         if rc != 0 {
             return statusFromError(lastError())
         }
         return statusOk
+    }
+
+    fun shutdownSubscribe() -> I32 {
+        if !shutdownLock() {
+            return statusOutOfMemory
+        }
+        let pipeStatus = ensurePosixShutdownPipeAndMonitor()
+        if pipeStatus != statusOk {
+            shutdownUnlock()
+            return pipeStatus
+        }
+        let count = shutdownIncSubscribers()
+        if count == 1u64 {
+            let s1 = installSignalHandler(2, posixShutdownSigHandler as CFunction<fun(I32) -> Unit>)  // SIGINT
+            let s2 = installSignalHandler(15, posixShutdownSigHandler as CFunction<fun(I32) -> Unit>) // SIGTERM
+            if s1 != statusOk || s2 != statusOk {
+                let _ = shutdownDecSubscribers()
+                shutdownUnlock()
+                return if s1 != statusOk { s1 } else { s2 }
+            }
+        }
+        shutdownUnlock()
+        return statusOk
+    }
+
+    fun shutdownUnsubscribe() -> I32 {
+        if !shutdownLock() {
+            return statusOutOfMemory
+        }
+        let remaining = shutdownDecSubscribers()
+        if remaining == 0u64 {
+            let _ = OsSignal.setSignalDisposition(2, false)
+            let _ = OsSignal.setSignalDisposition(15, false)
+        }
+        shutdownUnlock()
+        return statusOk
+    }
+
+    fun shutdownPoll() -> I32 {
+        return shutdownPollCommon()
+    }
+
+    fun shutdownReset() {
+        shutdownResetCommon()
+    }
+
+    fun shutdownWaitTimeout(timeoutNanos: U64, outSignal: CPointer<I32>) -> I32 {
+        return shutdownWaitTimeoutCommon(timeoutNanos, outSignal)
+    }
+
+    fun shutdownRegisterWaiter(wakerToken: U64, outSignal: CPointer<I32>) -> I32 {
+        return shutdownRegisterWaiterCommon(wakerToken, outSignal)
+    }
+
+    fun shutdownUnregisterWaiter(wakerToken: U64) {
+        shutdownUnregisterWaiterCommon(wakerToken)
     }
 }

@@ -23,8 +23,8 @@ use runtime.sys.pal.windows.wide.{
 }
 use runtime.sys.procCommon.{
     hostOsAbiVersion, procAllocState, procExitCodeOffset, procExitedOffset, procFillExit,
-    procNativeOffset, procSignalOffset, procStateReadI32, procStateReadU64, procStateWriteI32,
-    procStateWriteU64, zeroProcScratch,
+    procGroupOffset, procNativeOffset, procPidOffset, procSignalOffset, procStateReadI32,
+    procStateReadU64, procStateWriteI32, procStateWriteU64, zeroProcScratch,
 }
 use runtime.sys.status.{
     statusInvalidArgument, statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied,
@@ -961,6 +961,21 @@ trust extern "C" fun cProcCreateFileW(
 @Export("TerminateProcess")
 trust extern "C" fun cTerminateProcess(handle: CPointer<U8>, exitCode: U32) -> I32
 
+@Export("CreateJobObjectW")
+trust extern "C" fun cCreateJobObjectW(attrs: CPointer<U8>, name: CConstPointer<U16>) -> CPointer<U8>
+
+@Export("AssignProcessToJobObject")
+trust extern "C" fun cAssignProcessToJobObject(job: CPointer<U8>, process: CPointer<U8>) -> I32
+
+@Export("TerminateJobObject")
+trust extern "C" fun cTerminateJobObject(job: CPointer<U8>, exitCode: U32) -> I32
+
+@Export("ResumeThread")
+trust extern "C" fun cResumeThread(thread: CPointer<U8>) -> U32
+
+@Export("OpenProcess")
+trust extern "C" fun cOpenProcess(desiredAccess: U32, inheritHandle: I32, processId: U32) -> CPointer<U8>
+
 /// Returns `true` when `handle` is neither null nor `INVALID_HANDLE_VALUE`.
 @Pure @NoAlloc @NoPanic @Total
 fun winIndexValid(handle: CPointer<U8>) -> Bool {
@@ -1089,17 +1104,18 @@ impl ProcBackend for OsProc {
         ptrWrite::<U64>(outStdin, 0)
         ptrWrite::<U64>(outStdout, 0)
         ptrWrite::<U64>(outStderr, 0)
-        // Only bits 0..5 are defined; reject unknown flags.
-        if (flags & (~63u32)) != 0 {
+        // Bits 0..6 are defined (`64` = new process group / Job Object); reject unknown flags.
+        if (flags & (~127u32)) != 0 {
             return statusInvalidArgument
         }
-        // Decode per-stream redirection flags: pipe bits 0..2, NUL bits 3..5.
+        // Decode per-stream redirection flags: pipe bits 0..2, NUL bits 3..5, group bit 6.
         let pipeStdin = (flags & 1u32) != 0
         let pipeStdout = (flags & 2u32) != 0
         let pipeStderr = (flags & 4u32) != 0
         let nullStdin = (flags & 8u32) != 0
         let nullStdout = (flags & 16u32) != 0
         let nullStderr = (flags & 32u32) != 0
+        let newProcessGroup = (flags & 64u32) != 0
         // A stream cannot be both piped and redirected to NUL.
         if (pipeStdin && nullStdin) || (pipeStdout && nullStdout) || (pipeStderr && nullStderr) {
             return statusInvalidArgument
@@ -1132,6 +1148,7 @@ impl ProcBackend for OsProc {
         var setupStatus = statusOk
         var launched = false
         var processHandle: CPointer<U8> = nullPtr::<U8>()
+        var jobHandle: CPointer<U8> = nullPtr::<U8>()
         // Setup runs in a breakable block so every failure reaches the shared cleanup below.
         while true {
             if winLooksLikePath(command.program) {
@@ -1336,6 +1353,11 @@ impl ProcBackend for OsProc {
                 // CREATE_UNICODE_ENVIRONMENT is required for a UTF-16 environment block.
                 creationFlags |= winCreateUnicodeEnvironment
             }
+            if newProcessGroup {
+                // CREATE_NEW_PROCESS_GROUP (0x200) | CREATE_SUSPENDED (0x4) so the child can be
+                // assigned to a Job Object before its main thread starts executing.
+                creationFlags |= 516u32
+            }
             if handleCount != 0 {
                 // Query the required attribute-list size, allocate it, then initialize it.
                 var size: USize = 0
@@ -1413,9 +1435,23 @@ impl ProcBackend for OsProc {
             let processValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrByteAdd(processInfoPtr, winProcessHandleOffset)))
             let threadValue = ptrReadMut::<U64>(ptrCast::<U8, U64>(ptrByteAdd(processInfoPtr, winThreadHandleOffset)))
             processHandle = ptrFromAddr::<U8>(processValue as USize)
+            if newProcessGroup {
+                let job: CPointer<U8> = trust { cCreateJobObjectW(nullPtr::<U8>(), nullConstPtr::<U16>()) }
+                if winIndexValid(job) {
+                    let assigned: I32 = trust { cAssignProcessToJobObject(job, processHandle) }
+                    if assigned != 0 {
+                        jobHandle = job
+                    } else {
+                        winCloseIfValid(job)
+                    }
+                }
+            }
             if threadValue != 0 {
-                // Close the primary thread handle immediately; only the process handle is kept.
                 let threadHandle = ptrFromAddr::<U8>(threadValue as USize)
+                if newProcessGroup {
+                    let _ = trust { cResumeThread(threadHandle) }
+                }
+                // Close the primary thread handle immediately; only the process handle is kept.
                 let _ = trust { cWinCloseHandle(threadHandle) }
             }
             break
@@ -1465,6 +1501,7 @@ impl ProcBackend for OsProc {
             // Terminate and reap the launched child if state allocation fails.
             let _ = trust { cTerminateProcess(processHandle, 1u32) }
             winCloseIfValid(processHandle)
+            winCloseIfValid(jobHandle)
             if pipeStdin {
                 winCloseIfValid(stdinWrite)
             }
@@ -1476,8 +1513,11 @@ impl ProcBackend for OsProc {
             }
             return statusOutOfMemory
         }
-        // Store the raw process handle and return encoded handles for the parent pipe ends.
+        // Store the raw process handle and optional Job Object handle.
         procStateWriteU64(state, procNativeOffset, encodeWindowsHandle(processHandle))
+        if winIndexValid(jobHandle) {
+            procStateWriteU64(state, procGroupOffset, encodeWindowsHandle(jobHandle))
+        }
         ptrWrite::<CPointer<U8>>(outProcess, state)
         if pipeStdin {
             ptrWrite::<U64>(outStdin, encodeWindowsHandle(stdinWrite))
@@ -1597,8 +1637,123 @@ impl ProcBackend for OsProc {
         return statusOk
     }
 
+    /// Returns the OS process identifier of `process`, or `0` if invalid.
+    fun childPid(process: CPointer<U8>) -> U64 {
+        if isNull::<U8>(process) {
+            return 0u64
+        }
+        let pid = procStateReadI32(process, procPidOffset)
+        if pid <= 0 {
+            return 0u64
+        }
+        return pid as U64
+    }
+
+    /// Terminates the child's Job Object (whole process tree) when launched with `newProcessGroup`,
+    /// or falls back to `killChild`.
+    fun killChildGroup(process: CPointer<U8>, signalNumber: I32) -> I32 {
+        if isNull::<U8>(process) || signalNumber < 0 || signalNumber > 64 {
+            return statusInvalidArgument
+        }
+        if signalNumber == 0 {
+            return OsProc.killChild(process, 0)
+        }
+        if signalNumber != 9 && signalNumber != 15 {
+            return statusInvalidArgument
+        }
+        let jobWord = procStateReadU64(process, procGroupOffset)
+        if jobWord != 0u64 {
+            let jobHandle = ptrFromAddr::<U8>(jobWord as USize)
+            let code: U32 = 128u32 + U32.truncate(signalNumber)
+            let ok: I32 = trust { cTerminateJobObject(jobHandle, code) }
+            if ok != 0 {
+                return statusOk
+            }
+        }
+        return OsProc.killChild(process, signalNumber)
+    }
+
+    /// Probes whether an arbitrary Windows PID is currently alive.
+    fun isPidAlive(pid: U64, outAlive: CPointer<I32>) -> I32 {
+        if isNull::<I32>(outAlive) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<I32>(outAlive, 0)
+        if pid == 0u64 || pid > 4294967295u64 {
+            return statusInvalidArgument
+        }
+        // SYNCHRONIZE (0x00100000) | PROCESS_QUERY_LIMITED_INFORMATION (0x00001000)
+        let handle: CPointer<U8> = trust { cOpenProcess(1052672u32, 0, U32.truncate(pid)) }
+        if !winIndexValid(handle) {
+            let err = lastError()
+            if err == 5 {
+                // ERROR_ACCESS_DENIED: process exists but cannot be opened.
+                ptrWrite::<I32>(outAlive, 1)
+                return statusOk
+            }
+            if err == 87 {
+                // ERROR_INVALID_PARAMETER: no process with that PID.
+                ptrWrite::<I32>(outAlive, 0)
+                return statusOk
+            }
+            return statusFromError(err)
+        }
+        var exitCode: U32 = 0u32
+        let ok: I32 = trust { cGetExitCodeProcess(handle, addressOfMut::<U32>(mut exitCode)) }
+        var alive: I32 = 0
+        if ok != 0 && exitCode == 259u32 {
+            // STILL_ACTIVE (259): confirm via non-blocking wait in case exit code itself was 259.
+            let waitRc: U32 = trust { cWinWaitForSingleObject(handle, 0u32) }
+            if waitRc == 258u32 {
+                alive = 1
+            }
+        }
+        winCloseIfValid(handle)
+        ptrWrite::<I32>(outAlive, alive)
+        return statusOk
+    }
+
+    /// Sends a termination or liveness probe to an arbitrary Windows PID.
+    fun signalPid(pid: U64, signalNumber: I32) -> I32 {
+        if pid == 0u64 || pid > 4294967295u64 || signalNumber < 0 || signalNumber > 64 {
+            return statusInvalidArgument
+        }
+        if signalNumber == 0 {
+            var alive: I32 = 0
+            let st = OsProc.isPidAlive(pid, addressOfMut::<I32>(mut alive))
+            if st != statusOk {
+                return st
+            }
+            return if alive != 0 { statusOk } else { statusNotFound }
+        }
+        if signalNumber != 9 && signalNumber != 15 {
+            return statusInvalidArgument
+        }
+        // PROCESS_TERMINATE (0x0001)
+        let handle: CPointer<U8> = trust { cOpenProcess(1u32, 0, U32.truncate(pid)) }
+        if !winIndexValid(handle) {
+            let err = lastError()
+            if err == 87 {
+                return statusNotFound
+            }
+            return statusFromError(err)
+        }
+        let code: U32 = 128u32 + U32.truncate(signalNumber)
+        let ok: I32 = trust { cTerminateProcess(handle, code) }
+        let termErr = if ok == 0 { lastError() } else { 0 }
+        winCloseIfValid(handle)
+        if ok == 0 {
+            return statusFromError(termErr)
+        }
+        return statusOk
+    }
+
     /// Closes the native process handle and frees the `ProcState` without waiting.
     fun abandonChild(process: CPointer<U8>) {
+        let jobWord = procStateReadU64(process, procGroupOffset)
+        if jobWord != 0u64 {
+            winCloseIfValid(ptrFromAddr::<U8>(jobWord as USize))
+        }
         winCloseIfValid(ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize))
         freeBytes(process)
     }
@@ -1621,6 +1776,10 @@ impl ProcBackend for OsProc {
             if status != statusOk {
                 return status
             }
+        }
+        let jobWord = procStateReadU64(process, procGroupOffset)
+        if jobWord != 0u64 {
+            winCloseIfValid(ptrFromAddr::<U8>(jobWord as USize))
         }
         let handle = ptrFromAddr::<U8>(procStateReadU64(process, procNativeOffset) as USize)
         winCloseIfValid(handle)

@@ -4,9 +4,10 @@
 //! layout, condvar timing, and `struct stat` offsets from the shared POSIX backend.
 @!Os(Darwin)
 
-use core.ffi.{CConstPointer, CPointer}
+use core.ffi.{CConstPointer, CFunction, CPointer}
 use core.raw.{
-    addressOfMut, isNull, nullPtr, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite, ptrWriteBytes,
+    addressOfMut, isNull, isNullConst, nullPtr, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite,
+    ptrWriteBytes,
 }
 
 use runtime.sys.heap.{allocBytes, freeBytes}
@@ -18,7 +19,7 @@ use runtime.sys.status.{
     statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied, statusSystemError,
     statusWouldBlock,
 }
-use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer}
+use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer, RuntimeMemoryStats}
 use runtime.sys.util.{cStringLength, copyToHostBuffer, validateUtf8Text, zeroHostBuffer}
 
 /// Largest `I64` second value accepted in deadline arithmetic (`2^63 - 1`).
@@ -153,6 +154,48 @@ trust extern "C" fun cUnlockLaunch(lock: CPointer<U32>)
 /// `-1` with `errno` set. Descriptors are not close-on-exec.
 @Export("pipe")
 trust extern "C" fun cPipeDarwin(fds: CPointer<PosixIntPair>) -> I32
+
+@Export("sysconf")
+trust extern "C" fun cSysconfDarwin(name: I32) -> I64
+
+@Export("shm_open")
+trust extern "C" fun cShmOpenDarwin(
+    name: CConstPointer<U8>,
+    oflag: I32,
+    pad0: I32, pad1: I32, pad2: I32, pad3: I32, pad4: I32, pad5: I32,
+    mode: I32,
+) -> I32
+
+@Export("shm_unlink")
+trust extern "C" fun cShmUnlinkDarwin(name: CConstPointer<U8>) -> I32
+
+@Export("task_self_trap")
+trust extern "C" fun cTaskSelfTrap() -> U32
+
+@Export("task_info")
+trust extern "C" fun cTaskInfoDarwin(
+    targetTask: U32,
+    flavor: I32,
+    taskInfoOut: CPointer<U8>,
+    taskInfoOutCnt: CPointer<U32>,
+) -> I32
+
+@Export("malloc_zone_pressure_relief")
+trust extern "C" fun cMallocZonePressureRelief(zone: CPointer<U8>, goal: USize) -> USize
+
+@Export("sigaction")
+trust extern "C" fun cSigactionDarwin(
+    sig: I32,
+    act: CConstPointer<U8>,
+    oldAct: CPointer<U8>,
+) -> I32
+
+@Layout(C)
+copy struct DarwinSigAction {
+    handler: CFunction<fun(I32) -> Unit>
+    mask: U32
+    flags: I32
+}
 
 /// Returns the calling thread's current `errno` value, or `0` if the slot is unavailable.
 fun currentErrno() -> I32 {
@@ -547,5 +590,112 @@ impl PosixAbi for OsAbi {
     /// `F_DUPFD_CLOEXEC` is `67`; returns the new descriptor or `-1` with `errno` set.
     fun duplicatePipeEnd(fd: I32) -> I32 {
         return trust { cFcntlDarwin(fd, 67, 0, 0, 0, 0, 0, 0, 3) } // F_DUPFD_CLOEXEC
+    }
+
+    /// Returns Darwin `MAP_SHARED | MAP_ANON` (`0x1001`).
+    fun mmapSharedAnonymous() -> I32 {
+        return 0x1001
+    }
+
+    /// Returns Darwin `O_NONBLOCK` (`0x4`).
+    fun openNonBlock() -> I32 {
+        return 0x4
+    }
+
+    /// Enables `O_NONBLOCK` on `fd` via `F_GETFL`/`F_SETFL`.
+    fun setFdNonBlock(fd: I32) -> I32 {
+        let cur: I32 = trust { cFcntlDarwin(fd, 3, 0, 0, 0, 0, 0, 0, 0) }
+        if cur < 0 {
+            return -1
+        }
+        return trust { cFcntlDarwin(fd, 4, 0, 0, 0, 0, 0, 0, cur | 4) }
+    }
+
+    /// Opens or creates a Darwin POSIX shared memory descriptor and marks it close-on-exec.
+    fun shmOpenPrivate(name: CConstPointer<U8>, flags: I32, mode: I32) -> I32 {
+        let fd: I32 = trust { cShmOpenDarwin(name, flags, 0, 0, 0, 0, 0, 0, mode) }
+        if fd >= 0 {
+            let _ = OsAbi.applyCloseOnExec(fd)
+        }
+        return fd
+    }
+
+    /// Unlinks a Darwin POSIX shared memory object.
+    fun shmUnlinkRaw(name: CConstPointer<U8>) -> I32 {
+        return trust { cShmUnlinkDarwin(name) }
+    }
+
+    /// Returns online CPU count via `sysconf(_SC_NPROCESSORS_ONLN = 58)`.
+    fun availableParallelism() -> USize {
+        let n: I64 = trust { cSysconfDarwin(58) }
+        if n <= 0 {
+            return 1
+        }
+        return USize.truncate(n)
+    }
+
+    /// Returns virtual page size via `sysconf(_SC_PAGESIZE = 29)`.
+    fun pageSize() -> USize {
+        let n: I64 = trust { cSysconfDarwin(29) }
+        if n <= 0 {
+            return 4096
+        }
+        return USize.truncate(n)
+    }
+
+    /// Queries `MACH_TASK_BASIC_INFO` (flavor 20, count 12) for the current task.
+    fun processMemoryInfo(outStats: CPointer<RuntimeMemoryStats>) -> I32 {
+        if isNull::<RuntimeMemoryStats>(outStats) {
+            return statusInvalidArgument
+        }
+        var info: Array<U64, 6> = [0, 0, 0, 0, 0, 0]
+        var count: U32 = 12u32
+        let infoPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 6>, U8>(addressOfMut::<Array<U64, 6>>(mut info))
+        }
+        let task: U32 = trust { cTaskSelfTrap() }
+        let kr: I32 = trust { cTaskInfoDarwin(task, 20, infoPtr, addressOfMut::<U32>(mut count)) }
+        if kr != 0 {
+            return statusSystemError
+        }
+        let virt = info[0]
+        let rss = info[1]
+        var peak = info[2]
+        if peak < rss {
+            peak = rss
+        }
+        ptrWrite::<RuntimeMemoryStats>(outStats, RuntimeMemoryStats {
+            rssBytes: rss,
+            virtualBytes: virt,
+            peakRssBytes: peak,
+        })
+        return statusOk
+    }
+
+    /// Triggers Darwin `malloc_zone_pressure_relief(NULL, 0)` across all malloc zones.
+    fun releaseHostAllocator() -> I32 {
+        let _ = trust { cMallocZonePressureRelief(nullPtr::<U8>(), 0) }
+        return 1
+    }
+
+    /// Installs `handler` with `SA_RESTART` (0x2) on Darwin.
+    fun installSignalHandler(signalNumber: I32, move handler: CFunction<fun(I32) -> Unit>) -> I32 {
+        var act = DarwinSigAction { handler: move handler, mask: 0u32, flags: 2 }
+        let actPtr = ptrAsConst::<U8>(ptrCast::<DarwinSigAction, U8>(addressOfMut::<DarwinSigAction>(mut act)))
+        let rc: I32 = trust { cSigactionDarwin(signalNumber, actPtr, nullPtr::<U8>()) }
+        if rc != 0 {
+            return OsAbi.statusFromErrno(currentErrno())
+        }
+        return statusOk
+    }
+
+    /// Returns Darwin `SIGUSR1` (`30`).
+    fun signalUsr1() -> I32 {
+        return 30
+    }
+
+    /// Returns Darwin `SIGUSR2` (`31`).
+    fun signalUsr2() -> I32 {
+        return 31
     }
 }

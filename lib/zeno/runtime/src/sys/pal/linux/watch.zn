@@ -1,0 +1,701 @@
+//! Linux native filesystem watcher backend (`WatchBackend`) powered by `inotify` + `eventfd`.
+@!Os(Linux)
+
+use core.ffi.{CConstPointer, CFunction, CPointer}
+use core.raw.{
+    addressOfMut, constPtrAdd, isNull, isNullConst, nullPtr, ptrAdd, ptrAddr, ptrAsConst,
+    ptrByteAdd, ptrCast, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite,
+}
+
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.fsCommon.zeroStatScratch
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.WatchBackend
+use runtime.sys.pal.posix.abi.{direntNameOffset, pollTimeout, readModeFromStat}
+use runtime.sys.pal.posix.abiTypes.PosixPollFd
+use runtime.sys.pal.posix.cpath.{encodePosixPath, freeEncodedPath, zeroPathScratch}
+use runtime.sys.status.{
+    statusInvalidArgument, statusNotFound, statusOk, statusOutOfMemory, statusSystemError,
+}
+use runtime.sys.sync.{createMutex, destroyMutex, lockMutex, unlockMutex}
+use runtime.sys.thread.{join, spawnUnit}
+use runtime.sys.types.{RuntimeBytes, RuntimeWatchEvent}
+use runtime.sys.util.cStringLength
+use runtime.sys.watchCommon.{
+    WatchEventQueue, watchKindCreated, watchKindMetadata, watchKindModified, watchKindRemoved,
+    watchKindRenamed, watchKindRescanRequired, watchQueueClose, watchQueueCreate,
+    watchQueueDestroy, watchQueuePush, watchQueueRegisterWaiter, watchQueueTryPop,
+    watchQueueUnregisterWaiter, watchQueueWaitPop,
+}
+
+@Export("inotify_init1")
+trust extern "C" fun cInotifyInit1(flags: I32) -> I32
+
+@Export("inotify_add_watch")
+trust extern "C" fun cInotifyAddWatch(fd: I32, path: CConstPointer<U8>, mask: U32) -> I32
+
+@Export("inotify_rm_watch")
+trust extern "C" fun cInotifyRmWatch(fd: I32, wd: I32) -> I32
+
+@Export("eventfd")
+trust extern "C" fun cLinuxWatchEventfd(initval: U32, flags: I32) -> I32
+
+@Export("read")
+trust extern "C" fun cLinuxWatchRead(fd: I32, buf: CPointer<U8>, count: USize) -> ISize
+
+@Export("write")
+trust extern "C" fun cLinuxWatchWrite(fd: I32, buf: CConstPointer<U8>, count: USize) -> ISize
+
+@Export("close")
+trust extern "C" fun cLinuxWatchClose(fd: I32) -> I32
+
+@Export("opendir")
+trust extern "C" fun cLinuxWatchOpendir(path: CConstPointer<U8>) -> CPointer<U8>
+
+@Export("readdir")
+trust extern "C" fun cLinuxWatchReaddir(dir: CPointer<U8>) -> CPointer<U8>
+
+@Export("closedir")
+trust extern "C" fun cLinuxWatchClosedir(dir: CPointer<U8>) -> I32
+
+@Export("lstat")
+trust extern "C" fun cLinuxWatchLstat(path: CConstPointer<U8>, buf: CPointer<U8>) -> I32
+
+// IN_NONBLOCK (0x800) | IN_CLOEXEC (0x80000)
+const inotifyInitFlags: I32 = 0x80800
+// IN_MODIFY(0x2) | IN_ATTRIB(0x4) | IN_CLOSE_WRITE(0x8) | IN_MOVED_FROM(0x40) |
+// IN_MOVED_TO(0x80) | IN_CREATE(0x100) | IN_DELETE(0x200) | IN_DELETE_SELF(0x400) | IN_MOVE_SELF(0x800)
+const inotifyWatchMask: U32 = 0x0FCEu32
+
+@Layout(C)
+copy struct LinuxWatchEntry {
+    wd: I32
+    recursive: I32
+    rootWatchId: U64
+    path: CPointer<U8>
+    pathLen: USize
+    next: CPointer<LinuxWatchEntry>
+}
+
+@Layout(C)
+copy struct LinuxWatcher {
+    queue: CPointer<WatchEventQueue>
+    lock: CPointer<U8>
+    inotifyFd: I32
+    wakeFd: I32
+    stopping: I32
+    reserved: I32
+    threadHandle: U64
+    nextId: U64
+    entries: CPointer<LinuxWatchEntry>
+}
+
+@Layout(C)
+copy struct DirWalkNode {
+    path: CPointer<U8>
+    len: USize
+    next: CPointer<DirWalkNode>
+}
+
+fun dupCString(data: CConstPointer<U8>, len: USize) -> CPointer<U8> {
+    let mem = allocBytes(len + 1)
+    if isNull::<U8>(mem) {
+        return nullPtr::<U8>()
+    }
+    if len > 0 {
+        ptrCopyNonOverlapping::<U8>(data, mem, len)
+    }
+    ptrWrite::<U8>(ptrAdd::<U8>(mem, len), 0)
+    return mem
+}
+
+fun joinPathPair(
+    base: CConstPointer<U8>,
+    baseLen: USize,
+    name: CConstPointer<U8>,
+    nameLen: USize,
+    mut outLen: USize,
+) -> CPointer<U8> {
+    let needSlash = baseLen > 0 && ptrRead::<U8>(constPtrAdd::<U8>(base, baseLen - 1)) != b'/'
+    let sepLen: USize = if needSlash { 1 } else { 0 }
+    let total = baseLen + sepLen + nameLen
+    let mem = allocBytes(total + 1)
+    if isNull::<U8>(mem) {
+        outLen = 0
+        return nullPtr::<U8>()
+    }
+    if baseLen > 0 {
+        ptrCopyNonOverlapping::<U8>(base, mem, baseLen)
+    }
+    if needSlash {
+        ptrWrite::<U8>(ptrAdd::<U8>(mem, baseLen), b'/')
+    }
+    if nameLen > 0 {
+        ptrCopyNonOverlapping::<U8>(name, ptrAdd::<U8>(mem, baseLen + sepLen), nameLen)
+    }
+    ptrWrite::<U8>(ptrAdd::<U8>(mem, total), 0)
+    outLen = total
+    return mem
+}
+
+fun isDotOrDotDot(name: CConstPointer<U8>, len: USize) -> Bool {
+    if len == 1 {
+        return ptrRead::<U8>(name) == b'.'
+    }
+    if len == 2 {
+        return ptrRead::<U8>(name) == b'.' && ptrRead::<U8>(constPtrAdd::<U8>(name, 1)) == b'.'
+    }
+    return false
+}
+
+/// Caller must hold `w.lock`. Registers one path on `inotifyFd` under `rootWatchId`.
+fun addSingleWatchLocked(
+    wPtr: CPointer<LinuxWatcher>,
+    cpath: CConstPointer<U8>,
+    pathLen: USize,
+    rootWatchId: U64,
+    recursive: I32,
+) -> I32 {
+    var w = ptrReadMut::<LinuxWatcher>(wPtr)
+    let wd: I32 = trust { cInotifyAddWatch(w.inotifyFd, cpath, inotifyWatchMask) }
+    if wd < 0 {
+        return statusFromError(lastError())
+    }
+    // Avoid duplicating (wd, rootWatchId) pair.
+    var cur = w.entries
+    while !isNull::<LinuxWatchEntry>(cur) {
+        let item = ptrReadMut::<LinuxWatchEntry>(cur)
+        if item.wd == wd && item.rootWatchId == rootWatchId {
+            return statusOk
+        }
+        cur = item.next
+    }
+    let pathCopy = dupCString(cpath, pathLen)
+    if isNull::<U8>(pathCopy) {
+        return statusOutOfMemory
+    }
+    let entryMem = allocBytes(48)
+    if isNull::<U8>(entryMem) {
+        freeBytes(pathCopy)
+        return statusOutOfMemory
+    }
+    let entryPtr = ptrCast::<U8, LinuxWatchEntry>(entryMem)
+    ptrWrite::<LinuxWatchEntry>(entryPtr, LinuxWatchEntry {
+        wd: wd,
+        recursive: recursive,
+        rootWatchId: rootWatchId,
+        path: pathCopy,
+        pathLen: pathLen,
+        next: w.entries,
+    })
+    w.entries = entryPtr
+    ptrWrite::<LinuxWatcher>(wPtr, w)
+    return statusOk
+}
+
+/// Caller must hold `w.lock`. Adds `rootPath` and, when `recursive`, walks subdirectories.
+fun addTreeWatchesLocked(
+    wPtr: CPointer<LinuxWatcher>,
+    rootCpath: CConstPointer<U8>,
+    rootLen: USize,
+    rootWatchId: U64,
+    recursive: Bool,
+) -> I32 {
+    let firstStatus = addSingleWatchLocked(
+        wPtr,
+        rootCpath,
+        rootLen,
+        rootWatchId,
+        if recursive { 1 } else { 0 },
+    )
+    if firstStatus != statusOk || !recursive {
+        return firstStatus
+    }
+    // Iterative stack of subdirectories to watch (skipping symlinks to avoid cycles).
+    var stack = nullPtr::<DirWalkNode>()
+    let firstCopy = dupCString(rootCpath, rootLen)
+    if isNull::<U8>(firstCopy) {
+        return statusOk
+    }
+    let firstNodeMem = allocBytes(24)
+    if isNull::<U8>(firstNodeMem) {
+        freeBytes(firstCopy)
+        return statusOk
+    }
+    let firstNode = ptrCast::<U8, DirWalkNode>(firstNodeMem)
+    ptrWrite::<DirWalkNode>(firstNode, DirWalkNode {
+        path: firstCopy,
+        len: rootLen,
+        next: nullPtr::<DirWalkNode>(),
+    })
+    stack = firstNode
+
+    var st: Array<U64, 32> = zeroStatScratch
+    let stPtr: CPointer<U8> = trust {
+        ptrCast::<Array<U64, 32>, U8>(addressOfMut::<Array<U64, 32>>(mut st))
+    }
+    let nameOff = direntNameOffset()
+
+    while !isNull::<DirWalkNode>(stack) {
+        let node = ptrReadMut::<DirWalkNode>(stack)
+        let nodePtr = stack
+        stack = node.next
+        freeBytes(ptrFromAddr::<U8>(ptrAddr::<DirWalkNode>(nodePtr)))
+
+        let dir: CPointer<U8> = trust { cLinuxWatchOpendir(ptrAsConst::<U8>(node.path)) }
+        if !isNull::<U8>(dir) {
+            loop {
+                let ent: CPointer<U8> = trust { cLinuxWatchReaddir(dir) }
+                if isNull::<U8>(ent) {
+                    break
+                }
+                let namePtr = ptrAsConst::<U8>(ptrByteAdd(ent, nameOff as ISize))
+                let nameLen = cStringLength(namePtr)
+                if nameLen > 0 && !isDotOrDotDot(namePtr, nameLen) {
+                    var childLen: USize = 0
+                    let childPath = joinPathPair(
+                        ptrAsConst::<U8>(node.path),
+                        node.len,
+                        namePtr,
+                        nameLen,
+                        mut childLen,
+                    )
+                    if !isNull::<U8>(childPath) {
+                        let rc: I32 = trust { cLinuxWatchLstat(ptrAsConst::<U8>(childPath), stPtr) }
+                        if rc == 0 && (readModeFromStat(stPtr) & 61440u32) == 16384u32 {
+                            let _ = addSingleWatchLocked(
+                                wPtr,
+                                ptrAsConst::<U8>(childPath),
+                                childLen,
+                                rootWatchId,
+                                1,
+                            )
+                            let childNodeMem = allocBytes(24)
+                            if !isNull::<U8>(childNodeMem) {
+                                let childNode = ptrCast::<U8, DirWalkNode>(childNodeMem)
+                                ptrWrite::<DirWalkNode>(childNode, DirWalkNode {
+                                    path: childPath,
+                                    len: childLen,
+                                    next: stack,
+                                })
+                                stack = childNode
+                            } else {
+                                freeBytes(childPath)
+                            }
+                        } else {
+                            freeBytes(childPath)
+                        }
+                    }
+                }
+            }
+            let _ = trust { cLinuxWatchClosedir(dir) }
+        }
+        freeBytes(node.path)
+    }
+    return statusOk
+}
+
+fun linuxMapInotifyKind(mask: U32) -> U32 {
+    // IN_Q_OVERFLOW (0x4000)
+    if (mask & 0x4000u32) != 0u32 {
+        return watchKindRescanRequired
+    }
+    // IN_MOVED_FROM (0x40) | IN_MOVED_TO (0x80) | IN_MOVE_SELF (0x800)
+    if (mask & 0x8C0u32) != 0u32 {
+        return watchKindRenamed
+    }
+    // IN_DELETE (0x200) | IN_DELETE_SELF (0x400)
+    if (mask & 0x600u32) != 0u32 {
+        return watchKindRemoved
+    }
+    // IN_CREATE (0x100)
+    if (mask & 0x100u32) != 0u32 {
+        return watchKindCreated
+    }
+    // IN_MODIFY (0x2) | IN_CLOSE_WRITE (0x8)
+    if (mask & 0xAu32) != 0u32 {
+        return watchKindModified
+    }
+    // IN_ATTRIB (0x4)
+    if (mask & 0x4u32) != 0u32 {
+        return watchKindMetadata
+    }
+    return 0u32
+}
+
+@Abi(C) @NoPanic
+fun linuxWatchMonitorThread(arg: CPointer<U8>) {
+    if isNull::<U8>(arg) {
+        return
+    }
+    let wPtr = ptrCast::<U8, LinuxWatcher>(arg)
+    let init = ptrReadMut::<LinuxWatcher>(wPtr)
+    let inotifyFd = init.inotifyFd
+    let wakeFd = init.wakeFd
+    let mtx = init.lock
+    let q = init.queue
+
+    let bufSize: USize = 8192
+    let buf = allocBytes(bufSize)
+    if isNull::<U8>(buf) {
+        return
+    }
+
+    loop {
+        var fds: Array<PosixPollFd, 2> = [
+            PosixPollFd { fd: inotifyFd, events: 1i16, revents: 0i16 },
+            PosixPollFd { fd: wakeFd, events: 1i16, revents: 0i16 },
+        ]
+        let fdsPtr: CPointer<PosixPollFd> = trust {
+            ptrCast::<Array<PosixPollFd, 2>, PosixPollFd>(addressOfMut::<Array<PosixPollFd, 2>>(mut fds))
+        }
+        let rc = pollTimeout(fdsPtr, 2, -1)
+        if rc < 0 {
+            if isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        let _ = lockMutex(mtx)
+        let stopNow = ptrReadMut::<LinuxWatcher>(wPtr).stopping != 0
+        let _ = unlockMutex(mtx)
+        if stopNow {
+            break
+        }
+        if (fds[1].revents & 1i16) != 0i16 {
+            var drainVal: U64 = 0u64
+            let _ = trust {
+                cLinuxWatchRead(wakeFd, ptrCast::<U64, U8>(addressOfMut::<U64>(mut drainVal)), 8)
+            }
+        }
+        if (fds[0].revents & 1i16) == 0i16 {
+            continue
+        }
+        while true {
+            let n: ISize = trust { cLinuxWatchRead(inotifyFd, buf, bufSize) }
+            if n <= 0 {
+                break
+            }
+            let total = USize.truncate(n)
+            var off: USize = 0
+            while off + 16 <= total {
+                let evBase = ptrByteAdd(buf, off as ISize)
+                let wd = ptrReadMut::<I32>(ptrCast::<U8, I32>(evBase))
+                let mask = ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrByteAdd(evBase, 4)))
+                let nameFieldLen = ptrReadMut::<U32>(ptrCast::<U8, U32>(ptrByteAdd(evBase, 12))) as USize
+                let step = 16 + nameFieldLen
+                if off + step > total {
+                    break
+                }
+                let kind = linuxMapInotifyKind(mask)
+                if kind == watchKindRescanRequired {
+                    watchQueuePush(q, 0u64, watchKindRescanRequired, ptrAsConst::<U8>(buf), 0)
+                } else if kind != 0u32 {
+                    var namePtr: CConstPointer<U8> = ptrAsConst::<U8>(ptrByteAdd(evBase, 16))
+                    var nameLen: USize = 0
+                    if nameFieldLen > 0 {
+                        nameLen = cStringLength(namePtr)
+                        if nameLen > nameFieldLen {
+                            nameLen = nameFieldLen
+                        }
+                    }
+                    let isNewDir = (mask & 0x40000000u32) != 0u32 && (mask & 0x180u32) != 0u32
+                    var matchedWatchId: U64 = 0u64
+                    var fullPath = nullPtr::<U8>()
+                    var fullPathLen: USize = 0
+
+                    let _ = lockMutex(mtx)
+                    var cur = ptrReadMut::<LinuxWatcher>(wPtr).entries
+                    while !isNull::<LinuxWatchEntry>(cur) {
+                        let item = ptrReadMut::<LinuxWatchEntry>(cur)
+                        if item.wd == wd {
+                            matchedWatchId = item.rootWatchId
+                            if nameLen > 0 {
+                                fullPath = joinPathPair(
+                                    ptrAsConst::<U8>(item.path),
+                                    item.pathLen,
+                                    namePtr,
+                                    nameLen,
+                                    mut fullPathLen,
+                                )
+                            } else {
+                                fullPath = dupCString(ptrAsConst::<U8>(item.path), item.pathLen)
+                                fullPathLen = item.pathLen
+                            }
+                            if isNewDir && item.recursive != 0 && !isNull::<U8>(fullPath) {
+                                let _ = addTreeWatchesLocked(
+                                    wPtr,
+                                    ptrAsConst::<U8>(fullPath),
+                                    fullPathLen,
+                                    item.rootWatchId,
+                                    true,
+                                )
+                            }
+                            break
+                        }
+                        cur = item.next
+                    }
+                    let _ = unlockMutex(mtx)
+
+                    if matchedWatchId != 0u64 {
+                        if !isNull::<U8>(fullPath) {
+                            watchQueuePush(q, matchedWatchId, kind, ptrAsConst::<U8>(fullPath), fullPathLen)
+                            freeBytes(fullPath)
+                        } else {
+                            watchQueuePush(q, matchedWatchId, kind, namePtr, 0)
+                        }
+                    }
+                }
+                off += step
+            }
+        }
+    }
+    freeBytes(buf)
+}
+
+pkg copy struct OsWatch {}
+
+impl WatchBackend for OsWatch {
+    fun watchCreate(outWatcher: CPointer<CPointer<U8>>) -> I32 {
+        if isNull::<CPointer<U8>>(outWatcher) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outWatcher, nullPtr::<U8>())
+        let inotifyFd: I32 = trust { cInotifyInit1(inotifyInitFlags) }
+        if inotifyFd < 0 {
+            return statusFromError(lastError())
+        }
+        let wakeFd: I32 = trust { cLinuxWatchEventfd(0u32, inotifyInitFlags) }
+        if wakeFd < 0 {
+            let err = lastError()
+            let _ = trust { cLinuxWatchClose(inotifyFd) }
+            return statusFromError(err)
+        }
+        let q = watchQueueCreate()
+        if isNull::<WatchEventQueue>(q) {
+            let _ = trust { cLinuxWatchClose(wakeFd) }
+            let _ = trust { cLinuxWatchClose(inotifyFd) }
+            return statusOutOfMemory
+        }
+        var mtx = nullPtr::<U8>()
+        if createMutex(addressOfMut::<CPointer<U8>>(mut mtx)) != 0 {
+            watchQueueDestroy(q)
+            let _ = trust { cLinuxWatchClose(wakeFd) }
+            let _ = trust { cLinuxWatchClose(inotifyFd) }
+            return statusOutOfMemory
+        }
+        let mem = allocBytes(64)
+        if isNull::<U8>(mem) {
+            let _ = destroyMutex(mtx)
+            watchQueueDestroy(q)
+            let _ = trust { cLinuxWatchClose(wakeFd) }
+            let _ = trust { cLinuxWatchClose(inotifyFd) }
+            return statusOutOfMemory
+        }
+        let wPtr = ptrCast::<U8, LinuxWatcher>(mem)
+        ptrWrite::<LinuxWatcher>(wPtr, LinuxWatcher {
+            queue: q,
+            lock: mtx,
+            inotifyFd: inotifyFd,
+            wakeFd: wakeFd,
+            stopping: 0,
+            reserved: 0,
+            threadHandle: 0u64,
+            nextId: 1u64,
+            entries: nullPtr::<LinuxWatchEntry>(),
+        })
+        var tid: U64 = 0u64
+        let spawnRc = spawnUnit(
+            linuxWatchMonitorThread as CFunction<fun(CPointer<U8>) -> Unit>,
+            mem,
+            addressOfMut::<U64>(mut tid),
+        )
+        if spawnRc != 0 {
+            let _ = destroyMutex(mtx)
+            watchQueueDestroy(q)
+            let _ = trust { cLinuxWatchClose(wakeFd) }
+            let _ = trust { cLinuxWatchClose(inotifyFd) }
+            freeBytes(mem)
+            return statusSystemError
+        }
+        var w = ptrReadMut::<LinuxWatcher>(wPtr)
+        w.threadHandle = tid
+        ptrWrite::<LinuxWatcher>(wPtr, w)
+        ptrWrite::<CPointer<U8>>(outWatcher, mem)
+        return statusOk
+    }
+
+    fun watchAdd(
+        watcher: CPointer<U8>,
+        path: RuntimeBytes,
+        recursive: Bool,
+        outWatchId: CPointer<U64>,
+    ) -> I32 {
+        if isNull::<U8>(watcher) || isNull::<U64>(outWatchId) || path.length == 0 {
+            return statusInvalidArgument
+        }
+        ptrWrite::<U64>(outWatchId, 0u64)
+        var scratch: Array<U8, 256> = zeroPathScratch
+        let scratchPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U8, 256>, U8>(addressOfMut::<Array<U8, 256>>(mut scratch))
+        }
+        let encoded = encodePosixPath(path, scratchPtr)
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        let wPtr = ptrCast::<U8, LinuxWatcher>(watcher)
+        let mtx = ptrReadMut::<LinuxWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<LinuxWatcher>(wPtr)
+        if w.stopping != 0 {
+            let _ = unlockMutex(mtx)
+            freeEncodedPath(encoded)
+            return statusInvalidArgument
+        }
+        let watchId = w.nextId
+        w.nextId = watchId +% 1u64
+        ptrWrite::<LinuxWatcher>(wPtr, w)
+        let status = addTreeWatchesLocked(
+            wPtr,
+            ptrAsConst::<U8>(encoded.data),
+            path.length,
+            watchId,
+            recursive,
+        )
+        let _ = unlockMutex(mtx)
+        freeEncodedPath(encoded)
+        if status != statusOk {
+            return status
+        }
+        ptrWrite::<U64>(outWatchId, watchId)
+        return statusOk
+    }
+
+    fun watchRemove(watcher: CPointer<U8>, watchId: U64) -> I32 {
+        if isNull::<U8>(watcher) || watchId == 0u64 {
+            return statusInvalidArgument
+        }
+        let wPtr = ptrCast::<U8, LinuxWatcher>(watcher)
+        let mtx = ptrReadMut::<LinuxWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<LinuxWatcher>(wPtr)
+        let inotifyFd = w.inotifyFd
+        var prev = nullPtr::<LinuxWatchEntry>()
+        var cur = w.entries
+        var removedAny = false
+        while !isNull::<LinuxWatchEntry>(cur) {
+            let item = ptrReadMut::<LinuxWatchEntry>(cur)
+            if item.rootWatchId == watchId {
+                removedAny = true
+                let next = item.next
+                if isNull::<LinuxWatchEntry>(prev) {
+                    w.entries = next
+                    ptrWrite::<LinuxWatcher>(wPtr, w)
+                } else {
+                    var pVal = ptrReadMut::<LinuxWatchEntry>(prev)
+                    pVal.next = next
+                    ptrWrite::<LinuxWatchEntry>(prev, pVal)
+                }
+                // Only call inotify_rm_watch if no other active watch shares `item.wd`.
+                var shared = false
+                var scan = ptrReadMut::<LinuxWatcher>(wPtr).entries
+                while !isNull::<LinuxWatchEntry>(scan) {
+                    let sItem = ptrReadMut::<LinuxWatchEntry>(scan)
+                    if sItem.wd == item.wd {
+                        shared = true
+                        break
+                    }
+                    scan = sItem.next
+                }
+                if !shared {
+                    let _ = trust { cInotifyRmWatch(inotifyFd, item.wd) }
+                }
+                freeBytes(item.path)
+                freeBytes(ptrFromAddr::<U8>(ptrAddr::<LinuxWatchEntry>(cur)))
+                cur = next
+            } else {
+                prev = cur
+                cur = item.next
+            }
+        }
+        let _ = unlockMutex(mtx)
+        return if removedAny { statusOk } else { statusNotFound }
+    }
+
+    fun watchTryNext(watcher: CPointer<U8>, outEvent: CPointer<RuntimeWatchEvent>) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<LinuxWatcher>(ptrCast::<U8, LinuxWatcher>(watcher)).queue
+        return watchQueueTryPop(q, outEvent)
+    }
+
+    fun watchWaitNext(
+        watcher: CPointer<U8>,
+        timeoutNanos: U64,
+        outEvent: CPointer<RuntimeWatchEvent>,
+    ) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<LinuxWatcher>(ptrCast::<U8, LinuxWatcher>(watcher)).queue
+        return watchQueueWaitPop(q, timeoutNanos, outEvent)
+    }
+
+    fun watchRegisterWaiter(watcher: CPointer<U8>, wakerToken: U64) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let q = ptrReadMut::<LinuxWatcher>(ptrCast::<U8, LinuxWatcher>(watcher)).queue
+        return watchQueueRegisterWaiter(q, wakerToken)
+    }
+
+    fun watchUnregisterWaiter(watcher: CPointer<U8>, wakerToken: U64) {
+        if isNull::<U8>(watcher) {
+            return
+        }
+        let q = ptrReadMut::<LinuxWatcher>(ptrCast::<U8, LinuxWatcher>(watcher)).queue
+        watchQueueUnregisterWaiter(q, wakerToken)
+    }
+
+    fun watchClose(watcher: CPointer<U8>) -> I32 {
+        if isNull::<U8>(watcher) {
+            return statusInvalidArgument
+        }
+        let wPtr = ptrCast::<U8, LinuxWatcher>(watcher)
+        let mtx = ptrReadMut::<LinuxWatcher>(wPtr).lock
+        let _ = lockMutex(mtx)
+        var w = ptrReadMut::<LinuxWatcher>(wPtr)
+        w.stopping = 1
+        ptrWrite::<LinuxWatcher>(wPtr, w)
+        let wakeFd = w.wakeFd
+        let tid = w.threadHandle
+        let q = w.queue
+        let _ = unlockMutex(mtx)
+
+        watchQueueClose(q)
+        var one: U64 = 1u64
+        let _ = trust {
+            cLinuxWatchWrite(wakeFd, ptrAsConst::<U8>(ptrCast::<U64, U8>(addressOfMut::<U64>(mut one))), 8)
+        }
+        var joinOut: I32 = 0
+        if tid != 0u64 {
+            let _ = join(tid, addressOfMut::<I32>(mut joinOut))
+        }
+        let finalW = ptrReadMut::<LinuxWatcher>(wPtr)
+        var cur = finalW.entries
+        while !isNull::<LinuxWatchEntry>(cur) {
+            let item = ptrReadMut::<LinuxWatchEntry>(cur)
+            let next = item.next
+            freeBytes(item.path)
+            freeBytes(ptrFromAddr::<U8>(ptrAddr::<LinuxWatchEntry>(cur)))
+            cur = next
+        }
+        let _ = trust { cLinuxWatchClose(finalW.inotifyFd) }
+        let _ = trust { cLinuxWatchClose(finalW.wakeFd) }
+        let _ = destroyMutex(mtx)
+        watchQueueDestroy(q)
+        freeBytes(watcher)
+        return statusOk
+    }
+}

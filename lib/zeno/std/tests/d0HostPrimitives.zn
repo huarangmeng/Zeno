@@ -1,0 +1,284 @@
+use std.fs.{FileWatcher, WatchEventKind, writeText}
+use std.io.{File, IoError, OpenOptions}
+use std.os.{
+    SharedMemory, availableParallelism, drainThreadAllocatorCache, pageSize, processMemoryInfo,
+    releaseUnusedMemory,
+}
+use std.path.PathBuf
+use std.process.{Command, isAlive, processId, tryIsAlive}
+use std.signal.{ShutdownSignal, SignalKind, raise}
+use std.task.{Executor, sleepNanos, spawn, timeoutNanos}
+use std.temp.TempDir
+use std.time.{Duration, sleep}
+
+example fileLocksExclusiveSharedAndContention {
+    let dir = match TempDir.create("zeno-d0-flock") {
+        Ok(d) => move d
+        Err(_) => panic("failed to create temp dir")
+    }
+    let path = PathBuf.from(dir.path()).join("lock.bin")
+    let rwCreate = OpenOptions {
+        read: true, write: true, create: true, truncate: false, append: false, createNew: false,
+    }
+    let f1 = match File.openWith(path.asText(), rwCreate) {
+        Ok(f) => move f
+        Err(_) => panic("open f1 failed")
+    }
+    let f2 = match File.openWith(path.asText(), rwCreate) {
+        Ok(f) => move f
+        Err(_) => panic("open f2 failed")
+    }
+
+    expect f1.tryLockExclusive() == Ok(true)
+    expect f2.tryLockExclusive() == Ok(false)
+    expect f2.tryLockShared() == Ok(false)
+    expect f1.unlock() == Ok(())
+
+    expect f1.tryLockShared() == Ok(true)
+    expect f2.tryLockShared() == Ok(true)
+    expect f2.unlock() == Ok(())
+    expect f1.unlock() == Ok(())
+
+    expect f2.lockExclusive() == Ok(())
+    expect f1.tryLockExclusive() == Ok(false)
+    expect f2.unlock() == Ok(())
+    expect f1.tryLockExclusive() == Ok(true)
+    expect f1.unlock() == Ok(())
+
+    expect (move f2).close() == Ok(())
+    expect (move f1).close() == Ok(())
+}
+
+example osResourceIntrospectionAndMemoryPurge {
+    expect availableParallelism() >= 1
+    let ps = pageSize()
+    expect ps >= 4096
+    expect (ps & (ps - 1)) == 0
+
+    let stats = match processMemoryInfo() {
+        Ok(s) => s
+        Err(_) => panic("processMemoryInfo failed")
+    }
+    expect stats.rssBytes > 0u64
+    expect stats.peakRssBytes >= stats.rssBytes
+
+    drainThreadAllocatorCache()
+    let _ = releaseUnusedMemory()
+}
+
+example sharedMemoryAnonymousAndNamedCrossMapping {
+    var anon = match SharedMemory.createAnonymous(4096) {
+        Ok(s) => move s
+        Err(_) => panic("createAnonymous failed")
+    }
+    expect anon.len() == 4096
+    expect !anon.isEmpty()
+    expect anon.name().isEmpty()
+    expect !anon.isReadOnly()
+    var anonMut = anon.asMutBytes()
+    anonMut[0] = 0x42u8
+    anonMut[4095] = 0x99u8
+    let anonView = anon.asBytes()
+    expect anonView.at(0) == 0x42u8
+    expect anonView.at(4095) == 0x99u8
+    expect (move anon).close() == Ok(())
+
+    var writer = match SharedMemory.createUnique("d0shm", 4096) {
+        Ok(s) => move s
+        Err(_) => panic("createUnique failed")
+    }
+    let shmName = String.from(writer.name())
+    expect shmName.len() > 0 && shmName.len() <= 30
+
+    var wBytes = writer.asMutBytes()
+    wBytes[0] = b'Z'
+    wBytes[1] = b'E'
+    wBytes[2] = b'N'
+    wBytes[3] = b'O'
+
+    var reader = match SharedMemory.openReadOnly(shmName.view(), 4096) {
+        Ok(s) => move s
+        Err(_) => panic("openReadOnly failed")
+    }
+    expect reader.isReadOnly()
+    expect reader.tryAsMutBytes() is Err(IoError.PermissionDenied)
+    let rBytes = reader.asBytes()
+    expect rBytes.at(0) == b'Z'
+    expect rBytes.at(1) == b'E'
+    expect rBytes.at(2) == b'N'
+    expect rBytes.at(3) == b'O'
+
+    // Unlink early while mappings stay usable (crash-safe hygiene).
+    expect writer.unlink() == Ok(())
+    var wBytes2 = writer.asMutBytes()
+    wBytes2[4] = b'!'
+    expect reader.asBytes().at(4) == b'!'
+
+    expect (move reader).close() == Ok(())
+    expect (move writer).close() == Ok(())
+}
+
+example processIsAliveChecksSelfAndInvalidPid {
+    let selfPid = processId()
+    expect selfPid > 0u64
+    expect isAlive(selfPid)
+    expect tryIsAlive(selfPid) == Ok(true)
+    expect !isAlive(0u64)
+}
+
+@Os(Darwin, Linux)
+example processGroupLaunchAndKillGroup {
+    var cmd = Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("sleep 10")
+    cmd.newProcessGroup()
+    var child = match cmd.spawnDetached() {
+        Ok(c) => move c
+        Err(_) => panic("spawnDetached failed")
+    }
+    let cid = child.id()
+    expect cid > 0u64
+    expect isAlive(cid)
+    expect child.killGroup() == Ok(())
+    let exit = match child.wait() {
+        Ok(st) => st
+        Err(_) => panic("wait failed")
+    }
+    expect !exit.success()
+    expect child.release() == Ok(())
+}
+
+@Os(Darwin, Linux)
+async fun raiseTermAfterDelay() -> Unit {
+    await sleepNanos(15000000u64)
+    let _ = raise(15)
+}
+
+@Os(Darwin, Linux)
+async fun awaitShutdownWithAsyncTrigger() -> SignalKind {
+    let sig = match ShutdownSignal.subscribe() {
+        Ok(s) => move s
+        Err(_) => panic("subscribe failed")
+    }
+    sig.reset()
+    let triggerTask = spawn(raiseTermAfterDelay())
+    let kind = match await timeoutNanos(3000000000u64, sig.wait()) {
+        Ok(k) => k
+        Err(_) => panic("timed out waiting for shutdown signal")
+    }
+    let _ = await triggerTask
+    sig.reset()
+    if !((move sig).unsubscribe() is Ok(_)) {
+        panic("unsubscribe failed")
+    }
+    return kind
+}
+
+@Os(Darwin, Linux)
+example shutdownSignalSyncAndAsyncDelivery {
+    let sig = match ShutdownSignal.subscribe() {
+        Ok(s) => move s
+        Err(_) => panic("subscribe failed")
+    }
+    sig.reset()
+    expect !sig.isTriggered()
+    expect sig.tryTriggered() == None
+    expect sig.waitTimeout(0u64) == Ok(None)
+    expect raise(15) == Ok(())
+    let received = match sig.waitTimeout(2000000000u64) {
+        Ok(Some(k)) => k
+        _ => panic("expected SIGTERM")
+    }
+    expect received == SignalKind.Terminate
+    expect sig.isTriggered()
+    sig.reset()
+    expect !sig.isTriggered()
+    expect (move sig).unsubscribe() == Ok(())
+
+    let exec = match Executor.withWorkerCount(2) {
+        Ok(e) => move e
+        Err(_) => panic("Executor.withWorkerCount failed")
+    }
+    let asyncKind = exec.run(awaitShutdownWithAsyncTrigger())
+    expect asyncKind == Ok(SignalKind.Terminate)
+}
+
+async fun writeWatchTargetLater(move targetFile: PathBuf) -> Unit {
+    await sleepNanos(80000000u64)
+    let _ = writeText(targetFile.asText(), "hello-async-watch")
+}
+
+async fun awaitFileWatcherAsyncEvent(move watchDir: String) -> Bool {
+    let watcher = match FileWatcher.new() {
+        Ok(w) => move w
+        Err(_) => panic("FileWatcher.new failed")
+    }
+    let wid = match watcher.watch(watchDir.view(), true) {
+        Ok(id) => id
+        Err(_) => panic("FileWatcher.watch failed")
+    }
+    let targetFile = PathBuf.from(watchDir.view()).join("async_hit.txt")
+    let writer = spawn(writeWatchTargetLater(move targetFile))
+    var saw = false
+    var attempts: USize = 0
+    while attempts < 20 && !saw {
+        match await timeoutNanos(300000000u64, watcher.nextEvent()) {
+            Ok(Ok(ev)) => {
+                if ev.watchId == wid && ev.path.view().contains("async_hit.txt") {
+                    saw = true
+                }
+            }
+            _ => {}
+        }
+        attempts += 1
+    }
+    let _ = await writer
+    if !(watcher.unwatch(wid) is Ok(_)) {
+        panic("unwatch failed")
+    }
+    (move watcher).close()
+    return saw
+}
+
+example fileWatcherSyncAndAsyncNotification {
+    let dir = match TempDir.create("zeno-d0-watch") {
+        Ok(d) => move d
+        Err(_) => panic("TempDir.create failed")
+    }
+    let watcher = match FileWatcher.new() {
+        Ok(w) => move w
+        Err(_) => panic("FileWatcher.new failed")
+    }
+    let wid = match watcher.watch(dir.path(), true) {
+        Ok(id) => id
+        Err(_) => panic("FileWatcher.watch failed")
+    }
+    expect wid > 0u64
+    let _ = sleep(Duration { nanos: 60000000u64 })
+    let fileA = PathBuf.from(dir.path()).join("sync_hit.txt")
+    expect writeText(fileA.asText(), "v1") == Ok(())
+    var sawSync = false
+    var tries: USize = 0
+    while tries < 20 && !sawSync {
+        match watcher.nextEventTimeout(250000000u64) {
+            Ok(Some(ev)) => {
+                if ev.watchId == wid && ev.path.view().contains("sync_hit.txt") {
+                    expect ev.kind != WatchEventKind.RescanRequired
+                    sawSync = true
+                }
+            }
+            _ => {}
+        }
+        tries += 1
+    }
+    expect sawSync
+    expect watcher.unwatch(wid) == Ok(())
+    (move watcher).close()
+
+    let exec = match Executor.withWorkerCount(2) {
+        Ok(e) => move e
+        Err(_) => panic("Executor.withWorkerCount failed")
+    }
+    let sawAsync = exec.run(awaitFileWatcherAsyncEvent(String.from(dir.path())))
+    expect sawAsync == Ok(true)
+}

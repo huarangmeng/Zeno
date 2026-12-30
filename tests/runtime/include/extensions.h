@@ -11,6 +11,8 @@ extern "C" {
 /* Memory mapping protection bits: 1=read, 2=write, 4=execute. */
 ZENO_RUNTIME_API void *zeno_runtime_allocator_allocate_zeroed(size_t size, size_t alignment)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.allocateZeroed");
+ZENO_RUNTIME_API void zeno_runtime_allocator_drain_thread_cache(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.drainThreadCache");
 ZENO_RUNTIME_API void *zeno_runtime_memory_map(size_t size, int32_t protection)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.alloc.mapMemory");
 ZENO_RUNTIME_API int32_t zeno_runtime_memory_protect(void *base, size_t size, int32_t protection)
@@ -41,6 +43,11 @@ ZENO_RUNTIME_API int32_t zeno_runtime_io_file_truncate(zeno_runtime_file *file, 
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileTruncate");
 ZENO_RUNTIME_API int32_t zeno_runtime_io_file_sync(zeno_runtime_file *file)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileSync");
+/* fileLock flags: 1=shared, 2=exclusive, 4=nonBlocking. */
+ZENO_RUNTIME_API int32_t zeno_runtime_io_file_lock(zeno_runtime_file *file, uint32_t flags)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileLock");
+ZENO_RUNTIME_API int32_t zeno_runtime_io_file_unlock(zeno_runtime_file *file)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.io.fileUnlock");
 
 typedef struct zeno_runtime_poll_item {
   void *handle;
@@ -107,6 +114,38 @@ ZENO_RUNTIME_API int32_t zeno_runtime_fs_temp_directory(zeno_runtime_host_buffer
 ZENO_RUNTIME_API int32_t zeno_runtime_fs_sync_dir_parts(
     const uint8_t *path_data, size_t path_length)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.syncDir");
+
+typedef struct zeno_runtime_watch_event {
+  uint64_t watch_id;
+  uint32_t kind;
+  uint32_t reserved;
+  zeno_runtime_host_buffer path;
+} zeno_runtime_watch_event;
+
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_create(void **out_watcher)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchCreate");
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_add(
+    void *watcher, const uint8_t *path_data, size_t path_length,
+    int32_t recursive, uint64_t *out_watch_id)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchAdd");
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_remove(void *watcher, uint64_t watch_id)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchRemove");
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_try_next(
+    void *watcher, zeno_runtime_watch_event *out_event)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchTryNext");
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_wait_next(
+    void *watcher, uint64_t timeout_nanos, zeno_runtime_watch_event *out_event)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchWaitNext");
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_register_waiter(
+    void *watcher, uint64_t waker_token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchRegisterWaiter");
+ZENO_RUNTIME_API void zeno_runtime_fs_watch_unregister_waiter(
+    void *watcher, uint64_t waker_token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchUnregisterWaiter");
+ZENO_RUNTIME_API void zeno_runtime_fs_watch_event_free(zeno_runtime_watch_event *event)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchEventFree");
+ZENO_RUNTIME_API int32_t zeno_runtime_fs_watch_close(void *watcher)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.fs.watchClose");
 
 ZENO_RUNTIME_API int32_t zeno_runtime_env_set_var_parts(
     const uint8_t *name_data, size_t name_length,
@@ -196,7 +235,7 @@ typedef struct zeno_runtime_proc_exit_status_status {
   int32_t reserved;
 } zeno_runtime_proc_exit_status_status;
 
-/* Spawn flags: 1=stdin pipe, 2=stdout pipe, 4=stderr pipe, 8/16/32=null. */
+/* Spawn flags: 1=stdin pipe, 2=stdout pipe, 4=stderr pipe, 8/16/32=null, 64=newProcessGroup. */
 ZENO_RUNTIME_API int32_t zeno_runtime_proc_spawn(
     const zeno_runtime_proc_command *command, uint32_t flags,
     zeno_runtime_process **out_process, zeno_runtime_file **out_stdin,
@@ -214,11 +253,51 @@ ZENO_RUNTIME_API int32_t zeno_runtime_proc_try_wait(
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.tryWait");
 ZENO_RUNTIME_API int32_t zeno_runtime_proc_kill(zeno_runtime_process *process, int32_t signal_number)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.kill");
+ZENO_RUNTIME_API uint64_t zeno_runtime_proc_pid(zeno_runtime_process *process)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.pid");
+ZENO_RUNTIME_API int32_t zeno_runtime_proc_kill_group(
+    zeno_runtime_process *process, int32_t signal_number)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.killGroup");
+ZENO_RUNTIME_API int32_t zeno_runtime_proc_is_alive(uint64_t pid, int32_t *out_alive)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.isAlive");
+ZENO_RUNTIME_API int32_t zeno_runtime_proc_signal_pid(uint64_t pid, int32_t signal_number)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.signalPid");
 ZENO_RUNTIME_API int32_t zeno_runtime_proc_release(zeno_runtime_process *process)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.release");
 /* Transfers sole ownership; the child may continue running. */
 ZENO_RUNTIME_API void zeno_runtime_proc_abandon(zeno_runtime_process *process)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.proc.abandon");
+
+typedef struct zeno_runtime_memory_stats {
+  uint64_t rss_bytes;
+  uint64_t virtual_bytes;
+  uint64_t peak_rss_bytes;
+} zeno_runtime_memory_stats;
+
+ZENO_RUNTIME_API size_t zeno_runtime_os_available_parallelism(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.availableParallelism");
+ZENO_RUNTIME_API size_t zeno_runtime_os_page_size(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.pageSize");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_process_memory_info(zeno_runtime_memory_stats *out_stats)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.processMemoryInfo");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_release_unused_memory(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.releaseUnusedMemory");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_shm_create(
+    const uint8_t *name_data, size_t name_length, size_t size, int32_t exclusive,
+    void **out_handle, uint8_t **out_base)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.shmCreate");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_shm_create_anonymous(
+    size_t size, void **out_handle, uint8_t **out_base)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.shmCreateAnonymous");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_shm_open(
+    const uint8_t *name_data, size_t name_length, size_t size, int32_t read_only,
+    void **out_handle, uint8_t **out_base)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.shmOpen");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_shm_unlink(
+    const uint8_t *name_data, size_t name_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.shmUnlink");
+ZENO_RUNTIME_API int32_t zeno_runtime_os_shm_close(void *handle, int32_t unlink_on_close)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.os.shmClose");
 
 ZENO_RUNTIME_API int32_t zeno_runtime_signal_set_default(int32_t signal_number)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.setDefault");
@@ -226,6 +305,22 @@ ZENO_RUNTIME_API int32_t zeno_runtime_signal_set_ignore(int32_t signal_number)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.setIgnore");
 ZENO_RUNTIME_API int32_t zeno_runtime_signal_raise(int32_t signal_number)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.raise");
+ZENO_RUNTIME_API int32_t zeno_runtime_signal_shutdown_subscribe(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownSubscribe");
+ZENO_RUNTIME_API int32_t zeno_runtime_signal_shutdown_unsubscribe(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownUnsubscribe");
+ZENO_RUNTIME_API int32_t zeno_runtime_signal_shutdown_poll(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownPoll");
+ZENO_RUNTIME_API void zeno_runtime_signal_shutdown_reset(void)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownReset");
+ZENO_RUNTIME_API int32_t zeno_runtime_signal_shutdown_wait_timeout(
+    uint64_t timeout_nanos, int32_t *out_signal)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownWaitTimeout");
+ZENO_RUNTIME_API int32_t zeno_runtime_signal_shutdown_register_waiter(
+    uint64_t waker_token, int32_t *out_signal)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownRegisterWaiter");
+ZENO_RUNTIME_API void zeno_runtime_signal_shutdown_unregister_waiter(uint64_t waker_token)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.signal.shutdownUnregisterWaiter");
 
 #ifdef __cplusplus
 }

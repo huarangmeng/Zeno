@@ -9,10 +9,14 @@
 //! MutexGuard.unlock(move guard)
 //! ```
 
+use alloc.deque.VecDeque
+use alloc.shared.Shared
+use alloc.vec.Vec
 use core.alloc.{GlobalAllocator, Layout}
-use core.format.{Debug, FormatError, FormatSink}
 use core.ffi.{CFunction, CPointer}
-use core.mem.{alignOf, sizeOf}
+use core.format.{Debug, FormatError, FormatSink}
+use core.future.{Context, Future, Poll}
+use core.mem.{alignOf, sizeOf, swap}
 use core.panic.oom
 use core.raw.{addressOfMut, isNull, nullPtr, ptrAddr, ptrFromAddr, ptrWrite, trapNow}
 use runtime.alloc.runtimeAllocatorAllocate
@@ -24,6 +28,8 @@ use runtime.sync.{
     semaphoreDestroy, semaphorePostCall, semaphoreTryWaitCall, semaphoreWaitCall,
     semaphoreWaitTimeoutCall,
 }
+use runtime.task.taskWake
+use runtime.time.timeMonotonicNanos
 
 /// Mutual-exclusion lock protecting `T`.
 ///
@@ -676,3 +682,1195 @@ impl Barrier {
 }
 
 trust impl Sync for Barrier {}
+
+// =========================================================================
+// Bounded & Weighted MPMC Channel (`Channel<T>`)
+// =========================================================================
+
+@NoAlloc @NoPanic
+fun syncMonotonicNanos() -> U64 {
+    var now: U64 = 0u64
+    let _ = timeMonotonicNanos(addressOfMut::<U64>(mut now))
+    return now
+}
+
+fun wakeTokenList(tokens: Vec<U64>) {
+    for i in 0..tokens.len() {
+        let tok = tokens.at(i)
+        if tok != 0u64 {
+            let _ = taskWake(tok)
+        }
+    }
+}
+
+/// Error returned when sending a value into a [Channel] cannot proceed.
+/// Returns ownership of the unsent value back to the caller.
+pub enum ChannelSendError<T> {
+    /// Non-blocking or timed send could not fit within item capacity or weight budget.
+    Full(T)
+    /// The channel has been closed.
+    Closed(T)
+    /// Item weight alone exceeds the channel's configured `maxWeight` (would block forever).
+    WeightExceeded(T)
+}
+
+/// Error returned when receiving from a [Channel] fails.
+@Derive(Eq)
+pub copy enum ChannelRecvError {
+    /// Non-blocking or timed receive found no buffered item.
+    Empty
+    /// The channel is closed and all buffered items have been drained.
+    Closed
+}
+
+impl Debug for ChannelRecvError {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        match self {
+            .Empty => return sink.writeText("Empty")
+            .Closed => return sink.writeText("Closed")
+        }
+    }
+}
+
+struct ChannelEntry<T> {
+    value: T
+    weight: U64
+}
+
+copy struct ChannelWaiter {
+    id: U64
+    wakerToken: U64
+}
+
+struct ChannelInner<T> {
+    queue: VecDeque<ChannelEntry<T>>
+    capacity: USize
+    maxWeight: U64
+    currentWeight: U64
+    closed: Bool
+    nextWaiterId: U64
+    sendWaiters: Vec<ChannelWaiter>
+    recvWaiters: Vec<ChannelWaiter>
+}
+
+struct ChannelState<T> {
+    inner: Mutex<ChannelInner<T>>
+    notFull: Condvar
+    notEmpty: Condvar
+}
+
+/// Multi-producer, multi-consumer bounded channel supporting both item-count and custom-weight
+/// (e.g. byte-budget) backpressure across synchronous threads and asynchronous tasks.
+pub struct Channel<T> {
+    state: Shared<ChannelState<T>>
+}
+
+trust impl<T: Send> Send for Channel<T> {}
+trust impl<T: Send> Sync for Channel<T> {}
+
+/// Zero-coroutine future returned by [Channel.sendAsync] / [Channel.sendWeightedAsync].
+pub struct ChannelSendFuture<T> {
+    state: Shared<ChannelState<T>>
+    pending: Option<T>
+    weight: U64
+    waiterId: U64
+    completed: Bool
+}
+
+/// Zero-coroutine future returned by [Channel.recvAsync].
+pub struct ChannelRecvFuture<T> {
+    state: Shared<ChannelState<T>>
+    waiterId: U64
+    completed: Bool
+}
+
+fun channelFitsLocked<T>(inner: ChannelInner<T>, weight: U64) -> Bool {
+    if inner.queue.len() >= inner.capacity {
+        return false
+    }
+    if inner.maxWeight > 0u64 {
+        if weight > inner.maxWeight - inner.currentWeight {
+            return false
+        }
+    }
+    return true
+}
+
+fun upsertChannelWaiter(mut list: Vec<ChannelWaiter>, id: U64, token: U64) {
+    for i in 0..list.len() {
+        if list.at(i).id == id {
+            let _ = list.replaceAt(i, ChannelWaiter { id: id, wakerToken: token })
+            return
+        }
+    }
+    list.push(ChannelWaiter { id: id, wakerToken: token })
+}
+
+fun removeChannelWaiter(mut list: Vec<ChannelWaiter>, id: U64) -> Bool {
+    for i in 0..list.len() {
+        if list.at(i).id == id {
+            let _ = list.removeAt(i)
+            return true
+        }
+    }
+    return false
+}
+
+fun popOneChannelWaiter(mut list: Vec<ChannelWaiter>) -> U64 {
+    if list.isEmpty() {
+        return 0u64
+    }
+    return list.removeAt(0).wakerToken
+}
+
+fun drainChannelWaiters(mut list: Vec<ChannelWaiter>) -> Vec<U64> {
+    var out = Vec::<U64>.withCapacity(list.len())
+    for i in 0..list.len() {
+        out.push(list.at(i).wakerToken)
+    }
+    list.clear()
+    return move out
+}
+
+impl<T> Channel<T> {
+    /// Creates a bounded channel holding at most `capacity` items (unbounded weight).
+    pub fun withCapacity(capacity: USize) -> Channel<T>
+        requires capacity > 0
+    {
+        return Channel::<T>.withLimits(capacity, 0u64)
+    }
+
+    /// Creates a bounded channel enforcing both item-count `capacity` and cumulative weight
+    /// budget `maxWeight` (`0` disables weight limiting).
+    pub fun withLimits(capacity: USize, maxWeight: U64) -> Channel<T>
+        requires capacity > 0
+    {
+        let cap: USize = if capacity == 0 { 1 } else { capacity }
+        let notFull = match Condvar.new() {
+            Ok(cv) => move cv
+            Err(_) => { trust { trapNow() } }
+        }
+        let notEmpty = match Condvar.new() {
+            Ok(cv) => move cv
+            Err(_) => { trust { trapNow() } }
+        }
+        let state = Shared.new(ChannelState<T> {
+            inner: Mutex.new(ChannelInner<T> {
+                queue: VecDeque::<ChannelEntry<T>>.empty(),
+                capacity: cap,
+                maxWeight: maxWeight,
+                currentWeight: 0u64,
+                closed: false,
+                nextWaiterId: 1u64,
+                sendWaiters: Vec::<ChannelWaiter>.empty(),
+                recvWaiters: Vec::<ChannelWaiter>.empty(),
+            }),
+            notFull: move notFull,
+            notEmpty: move notEmpty,
+        })
+        return Channel { state: move state }
+    }
+
+    /// Clones a shared handle referencing the same underlying channel.
+    pub fun share(self) -> Channel<T> {
+        return Channel { state: self.state.clone() }
+    }
+
+    /// Alias for [Channel.share].
+    pub fun clone(self) -> Channel<T> {
+        return self.share()
+    }
+
+    /// Attempts to enqueue `value` with default weight `1` without blocking.
+    @NoBlock
+    pub fun trySend(self, move value: T) -> Result<Unit, ChannelSendError<T>> {
+        return self.trySendWeighted(move value, 1u64)
+    }
+
+    /// Attempts to enqueue `value` with custom `weight` without blocking.
+    @NoBlock
+    pub fun trySendWeighted(self, move value: T, weight: U64) -> Result<Unit, ChannelSendError<T>> {
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return Err(.Closed(move value))
+        }
+        if guard.value.maxWeight > 0u64 && weight > guard.value.maxWeight {
+            MutexGuard.unlock(move guard)
+            return Err(.WeightExceeded(move value))
+        }
+        if !channelFitsLocked(guard.value, weight) {
+            MutexGuard.unlock(move guard)
+            return Err(.Full(move value))
+        }
+        guard.value.queue.pushBack(ChannelEntry<T> { value: move value, weight: weight })
+        guard.value.currentWeight +%= weight
+        let wakeTok = popOneChannelWaiter(mut guard.value.recvWaiters)
+        let _ = self.state.notEmpty.notifyOne()
+        MutexGuard.unlock(move guard)
+        if wakeTok != 0u64 {
+            let _ = taskWake(wakeTok)
+        }
+        return Ok(())
+    }
+
+    /// Blocks the current thread until `value` (weight `1`) can be enqueued or the channel closes.
+    pub fun send(self, move value: T) -> Result<Unit, ChannelSendError<T>> {
+        return self.sendWeighted(move value, 1u64)
+    }
+
+    /// Blocks the current thread until `value` with custom `weight` can be enqueued or closed.
+    pub fun sendWeighted(self, move value: T, weight: U64) -> Result<Unit, ChannelSendError<T>> {
+        var guard = self.state.inner.lock()
+        if guard.value.maxWeight > 0u64 && weight > guard.value.maxWeight {
+            MutexGuard.unlock(move guard)
+            return Err(.WeightExceeded(move value))
+        }
+        while !guard.value.closed && !channelFitsLocked(guard.value, weight) {
+            let _ = self.state.notFull.wait(mut guard)
+        }
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return Err(.Closed(move value))
+        }
+        guard.value.queue.pushBack(ChannelEntry<T> { value: move value, weight: weight })
+        guard.value.currentWeight +%= weight
+        let wakeTok = popOneChannelWaiter(mut guard.value.recvWaiters)
+        let _ = self.state.notEmpty.notifyOne()
+        MutexGuard.unlock(move guard)
+        if wakeTok != 0u64 {
+            let _ = taskWake(wakeTok)
+        }
+        return Ok(())
+    }
+
+    /// Blocks up to `timeoutNanos` to enqueue `value` (weight `1`), returning `Full(value)` on timeout.
+    pub fun sendTimeout(self, move value: T, timeoutNanos: U64) -> Result<Unit, ChannelSendError<T>> {
+        return self.sendWeightedTimeout(move value, 1u64, timeoutNanos)
+    }
+
+    /// Blocks up to `timeoutNanos` to enqueue `value` with custom `weight`.
+    pub fun sendWeightedTimeout(
+        self,
+        move value: T,
+        weight: U64,
+        timeoutNanos: U64,
+    ) -> Result<Unit, ChannelSendError<T>> {
+        let start = syncMonotonicNanos()
+        var guard = self.state.inner.lock()
+        if guard.value.maxWeight > 0u64 && weight > guard.value.maxWeight {
+            MutexGuard.unlock(move guard)
+            return Err(.WeightExceeded(move value))
+        }
+        while !guard.value.closed && !channelFitsLocked(guard.value, weight) {
+            let elapsed = syncMonotonicNanos() -% start
+            if elapsed >= timeoutNanos {
+                MutexGuard.unlock(move guard)
+                return Err(.Full(move value))
+            }
+            let remaining = timeoutNanos -% elapsed
+            let _ = self.state.notFull.waitTimeout(mut guard, remaining)
+        }
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return Err(.Closed(move value))
+        }
+        guard.value.queue.pushBack(ChannelEntry<T> { value: move value, weight: weight })
+        guard.value.currentWeight +%= weight
+        let wakeTok = popOneChannelWaiter(mut guard.value.recvWaiters)
+        let _ = self.state.notEmpty.notifyOne()
+        MutexGuard.unlock(move guard)
+        if wakeTok != 0u64 {
+            let _ = taskWake(wakeTok)
+        }
+        return Ok(())
+    }
+
+    /// Returns a zero-coroutine [Future] that sends `value` with weight `1`.
+    pub fun sendAsync(self, move value: T) -> ChannelSendFuture<T> {
+        return self.sendWeightedAsync(move value, 1u64)
+    }
+
+    /// Returns a zero-coroutine [Future] that sends `value` with custom `weight`.
+    pub fun sendWeightedAsync(self, move value: T, weight: U64) -> ChannelSendFuture<T> {
+        return ChannelSendFuture<T> {
+            state: self.state.clone(),
+            pending: Some(move value),
+            weight: weight,
+            waiterId: 0u64,
+            completed: false,
+        }
+    }
+
+    /// Attempts to dequeue the next item without blocking.
+    @NoBlock
+    pub fun tryRecv(self) -> Result<T, ChannelRecvError> {
+        var guard = self.state.inner.lock()
+        match guard.value.queue.popFront() {
+            Some(entry) => {
+                let ChannelEntry { value, weight } = move entry
+                guard.value.currentWeight -%= weight
+                let wakeAll = guard.value.maxWeight > 0u64
+                var wakeTokens = Vec::<U64>.empty()
+                if wakeAll {
+                    wakeTokens = drainChannelWaiters(mut guard.value.sendWaiters)
+                    let _ = self.state.notFull.notifyAll()
+                } else {
+                    let tok = popOneChannelWaiter(mut guard.value.sendWaiters)
+                    if tok != 0u64 {
+                        wakeTokens.push(tok)
+                    }
+                    let _ = self.state.notFull.notifyOne()
+                }
+                MutexGuard.unlock(move guard)
+                wakeTokenList(wakeTokens)
+                return Ok(move value)
+            }
+            None => {
+                let isClosed = guard.value.closed
+                MutexGuard.unlock(move guard)
+                return if isClosed { Err(.Closed) } else { Err(.Empty) }
+            }
+        }
+    }
+
+    /// Blocks the current thread until an item is available or the channel closes and drains.
+    pub fun recv(self) -> Result<T, ChannelRecvError> {
+        var guard = self.state.inner.lock()
+        while guard.value.queue.isEmpty() && !guard.value.closed {
+            let _ = self.state.notEmpty.wait(mut guard)
+        }
+        match guard.value.queue.popFront() {
+            Some(entry) => {
+                let ChannelEntry { value, weight } = move entry
+                guard.value.currentWeight -%= weight
+                let wakeAll = guard.value.maxWeight > 0u64
+                var wakeTokens = Vec::<U64>.empty()
+                if wakeAll {
+                    wakeTokens = drainChannelWaiters(mut guard.value.sendWaiters)
+                    let _ = self.state.notFull.notifyAll()
+                } else {
+                    let tok = popOneChannelWaiter(mut guard.value.sendWaiters)
+                    if tok != 0u64 {
+                        wakeTokens.push(tok)
+                    }
+                    let _ = self.state.notFull.notifyOne()
+                }
+                MutexGuard.unlock(move guard)
+                wakeTokenList(wakeTokens)
+                return Ok(move value)
+            }
+            None => {
+                MutexGuard.unlock(move guard)
+                return Err(.Closed)
+            }
+        }
+    }
+
+    /// Blocks up to `timeoutNanos` for an item; returns `Err(.Empty)` on timeout.
+    pub fun recvTimeout(self, timeoutNanos: U64) -> Result<T, ChannelRecvError> {
+        let start = syncMonotonicNanos()
+        var guard = self.state.inner.lock()
+        while guard.value.queue.isEmpty() && !guard.value.closed {
+            let elapsed = syncMonotonicNanos() -% start
+            if elapsed >= timeoutNanos {
+                MutexGuard.unlock(move guard)
+                return Err(.Empty)
+            }
+            let remaining = timeoutNanos -% elapsed
+            let _ = self.state.notEmpty.waitTimeout(mut guard, remaining)
+        }
+        match guard.value.queue.popFront() {
+            Some(entry) => {
+                let ChannelEntry { value, weight } = move entry
+                guard.value.currentWeight -%= weight
+                let wakeAll = guard.value.maxWeight > 0u64
+                var wakeTokens = Vec::<U64>.empty()
+                if wakeAll {
+                    wakeTokens = drainChannelWaiters(mut guard.value.sendWaiters)
+                    let _ = self.state.notFull.notifyAll()
+                } else {
+                    let tok = popOneChannelWaiter(mut guard.value.sendWaiters)
+                    if tok != 0u64 {
+                        wakeTokens.push(tok)
+                    }
+                    let _ = self.state.notFull.notifyOne()
+                }
+                MutexGuard.unlock(move guard)
+                wakeTokenList(wakeTokens)
+                return Ok(move value)
+            }
+            None => {
+                let isClosed = guard.value.closed
+                MutexGuard.unlock(move guard)
+                return if isClosed { Err(.Closed) } else { Err(.Empty) }
+            }
+        }
+    }
+
+    /// Returns a zero-coroutine [Future] resolving to the next received item or [ChannelRecvError.Closed].
+    pub fun recvAsync(self) -> ChannelRecvFuture<T> {
+        return ChannelRecvFuture<T> {
+            state: self.state.clone(),
+            waiterId: 0u64,
+            completed: false,
+        }
+    }
+
+    /// Closes the channel, waking all blocked and suspended senders and receivers.
+    /// Already-buffered items remain receivable until drained.
+    pub fun close(self) {
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return
+        }
+        guard.value.closed = true
+        let sendWakers = drainChannelWaiters(mut guard.value.sendWaiters)
+        let recvWakers = drainChannelWaiters(mut guard.value.recvWaiters)
+        let _ = self.state.notFull.notifyAll()
+        let _ = self.state.notEmpty.notifyAll()
+        MutexGuard.unlock(move guard)
+        wakeTokenList(sendWakers)
+        wakeTokenList(recvWakers)
+    }
+
+    /// Returns `true` if [Channel.close] has been called.
+    pub fun isClosed(self) -> Bool {
+        let guard = self.state.inner.lock()
+        return guard.value.closed
+    }
+
+    /// Returns the number of items currently buffered in the channel.
+    pub fun len(self) -> USize {
+        let guard = self.state.inner.lock()
+        return guard.value.queue.len()
+    }
+
+    /// Returns `true` if no items are currently buffered.
+    pub fun isEmpty(self) -> Bool {
+        return self.len() == 0
+    }
+
+    /// Returns the total weight of currently buffered items.
+    pub fun weight(self) -> U64 {
+        let guard = self.state.inner.lock()
+        return guard.value.currentWeight
+    }
+
+    /// Returns the configured item capacity.
+    pub fun capacity(self) -> USize {
+        let guard = self.state.inner.lock()
+        return guard.value.capacity
+    }
+
+    /// Returns the configured maximum weight (`0` = unlimited).
+    pub fun maxWeight(self) -> U64 {
+        let guard = self.state.inner.lock()
+        return guard.value.maxWeight
+    }
+}
+
+impl<T> ChannelSendFuture<T> {
+    destroy {
+        if !self.completed && self.waiterId != 0u64 {
+            var guard = self.state.inner.lock()
+            let wasQueued = removeChannelWaiter(mut guard.value.sendWaiters, self.waiterId)
+            var relayTok: U64 = 0u64
+            if !wasQueued && !guard.value.closed && guard.value.queue.len() < guard.value.capacity {
+                relayTok = popOneChannelWaiter(mut guard.value.sendWaiters)
+                let _ = self.state.notFull.notifyOne()
+            }
+            MutexGuard.unlock(move guard)
+            if relayTok != 0u64 {
+                let _ = taskWake(relayTok)
+            }
+        }
+    }
+}
+
+impl<T> Future<Result<Unit, ChannelSendError<T>>> for ChannelSendFuture<T> {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<Unit, ChannelSendError<T>>> {
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            if self.waiterId != 0u64 {
+                let _ = removeChannelWaiter(mut guard.value.sendWaiters, self.waiterId)
+            }
+            MutexGuard.unlock(move guard)
+            self.completed = true
+            var slot: Option<T> = None
+            swap(mut self.pending, mut slot)
+            match move slot {
+                Some(v) => {
+                    let res: Result<Unit, ChannelSendError<T>> = Err(.Closed(move v))
+                    return .Ready(move res)
+                }
+                None => {
+                    panic("ChannelSendFuture polled after completion")
+                    return .Pending
+                }
+            }
+        } else if guard.value.maxWeight > 0u64 && self.weight > guard.value.maxWeight {
+            MutexGuard.unlock(move guard)
+            self.completed = true
+            var slot: Option<T> = None
+            swap(mut self.pending, mut slot)
+            match move slot {
+                Some(v) => {
+                    let res: Result<Unit, ChannelSendError<T>> = Err(.WeightExceeded(move v))
+                    return .Ready(move res)
+                }
+                None => {
+                    panic("ChannelSendFuture polled after completion")
+                    return .Pending
+                }
+            }
+        } else if channelFitsLocked(guard.value, self.weight) {
+            if self.waiterId != 0u64 {
+                let _ = removeChannelWaiter(mut guard.value.sendWaiters, self.waiterId)
+            }
+            var slot: Option<T> = None
+            swap(mut self.pending, mut slot)
+            match move slot {
+                Some(v) => {
+                    guard.value.queue.pushBack(ChannelEntry<T> { value: move v, weight: self.weight })
+                    guard.value.currentWeight +%= self.weight
+                    let wakeTok = popOneChannelWaiter(mut guard.value.recvWaiters)
+                    let _ = self.state.notEmpty.notifyOne()
+                    MutexGuard.unlock(move guard)
+                    self.completed = true
+                    if wakeTok != 0u64 {
+                        let _ = taskWake(wakeTok)
+                    }
+                    let ok: Result<Unit, ChannelSendError<T>> = Ok(())
+                    return .Ready(move ok)
+                }
+                None => {
+                    MutexGuard.unlock(move guard)
+                    panic("ChannelSendFuture polled after completion")
+                    return .Pending
+                }
+            }
+        } else {
+            if self.waiterId == 0u64 {
+                self.waiterId = guard.value.nextWaiterId
+                guard.value.nextWaiterId +%= 1u64
+            }
+            upsertChannelWaiter(mut guard.value.sendWaiters, self.waiterId, cx.waker().id())
+            MutexGuard.unlock(move guard)
+            return .Pending
+        }
+    }
+}
+
+impl<T> ChannelRecvFuture<T> {
+    destroy {
+        if !self.completed && self.waiterId != 0u64 {
+            var guard = self.state.inner.lock()
+            let wasQueued = removeChannelWaiter(mut guard.value.recvWaiters, self.waiterId)
+            var relayTok: U64 = 0u64
+            if !wasQueued && !guard.value.queue.isEmpty() {
+                // We were woken for an item we did not consume; relay to the next receiver.
+                relayTok = popOneChannelWaiter(mut guard.value.recvWaiters)
+                let _ = self.state.notEmpty.notifyOne()
+            }
+            MutexGuard.unlock(move guard)
+            if relayTok != 0u64 {
+                let _ = taskWake(relayTok)
+            }
+        }
+    }
+}
+
+impl<T> Future<Result<T, ChannelRecvError>> for ChannelRecvFuture<T> {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<T, ChannelRecvError>> {
+        var guard = self.state.inner.lock()
+        match guard.value.queue.popFront() {
+            Some(entry) => {
+                if self.waiterId != 0u64 {
+                    let _ = removeChannelWaiter(mut guard.value.recvWaiters, self.waiterId)
+                }
+                let ChannelEntry { value, weight } = move entry
+                guard.value.currentWeight -%= weight
+                let wakeAll = guard.value.maxWeight > 0u64
+                var wakeTokens = Vec::<U64>.empty()
+                if wakeAll {
+                    wakeTokens = drainChannelWaiters(mut guard.value.sendWaiters)
+                    let _ = self.state.notFull.notifyAll()
+                } else {
+                    let tok = popOneChannelWaiter(mut guard.value.sendWaiters)
+                    if tok != 0u64 {
+                        wakeTokens.push(tok)
+                    }
+                    let _ = self.state.notFull.notifyOne()
+                }
+                MutexGuard.unlock(move guard)
+                self.completed = true
+                wakeTokenList(wakeTokens)
+                let ok: Result<T, ChannelRecvError> = Ok(move value)
+                return .Ready(move ok)
+            }
+            None => {
+                if guard.value.closed {
+                    if self.waiterId != 0u64 {
+                        let _ = removeChannelWaiter(mut guard.value.recvWaiters, self.waiterId)
+                    }
+                    MutexGuard.unlock(move guard)
+                    self.completed = true
+                    let err: Result<T, ChannelRecvError> = Err(.Closed)
+                    return .Ready(move err)
+                }
+                if self.waiterId == 0u64 {
+                    self.waiterId = guard.value.nextWaiterId
+                    guard.value.nextWaiterId +%= 1u64
+                }
+                upsertChannelWaiter(mut guard.value.recvWaiters, self.waiterId, cx.waker().id())
+                MutexGuard.unlock(move guard)
+                return .Pending
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Fair Weighted Async Semaphore (`AsyncSemaphore` & `SemaphorePermit`)
+// =========================================================================
+
+/// Error returned when acquiring permits from an [AsyncSemaphore] fails.
+@Derive(Eq)
+pub copy enum SemaphoreError {
+    /// The semaphore has been closed.
+    Closed
+    /// Requested permits exceed the semaphore's configured maximum capacity.
+    ExceedsCapacity
+    /// Requested permit count was zero.
+    InvalidPermits
+}
+
+impl Debug for SemaphoreError {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        match self {
+            .Closed => return sink.writeText("Closed")
+            .ExceedsCapacity => return sink.writeText("ExceedsCapacity")
+            .InvalidPermits => return sink.writeText("InvalidPermits")
+        }
+    }
+}
+
+copy struct SemWaiter {
+    id: U64
+    permits: U64
+    wakerToken: U64
+}
+
+copy struct SemGranted {
+    id: U64
+    permits: U64
+}
+
+struct AsyncSemaphoreInner {
+    available: U64
+    maxPermits: U64
+    closed: Bool
+    nextWaiterId: U64
+    waiters: VecDeque<SemWaiter>
+    granted: Vec<SemGranted>
+}
+
+struct AsyncSemaphoreState {
+    inner: Mutex<AsyncSemaphoreInner>
+    cond: Condvar
+}
+
+/// Fair FIFO multi-permit / weighted semaphore usable from both async tasks and blocking threads.
+///
+/// Permits are held as RAII [SemaphorePermit] tokens whose destructors automatically return
+/// permits and relay wakeups to waiting tasks even when futures are dropped or cancelled.
+pub struct AsyncSemaphore {
+    state: Shared<AsyncSemaphoreState>
+}
+
+trust impl Send for AsyncSemaphore {}
+trust impl Sync for AsyncSemaphore {}
+
+/// RAII lease representing `permits` acquired from an [AsyncSemaphore].
+pub struct SemaphorePermit {
+    state: Shared<AsyncSemaphoreState>
+    count: U64
+}
+
+trust impl Send for SemaphorePermit {}
+
+/// Zero-coroutine future returned by [AsyncSemaphore.acquire].
+pub struct AcquirePermitFuture {
+    state: Shared<AsyncSemaphoreState>
+    permits: U64
+    waiterId: U64
+    completed: Bool
+}
+
+fun dispatchSemWaitersLocked(
+    mut inner: AsyncSemaphoreInner,
+    cond: Condvar,
+    mut toWake: Vec<U64>,
+) {
+    var wokeSync = false
+    while !inner.waiters.isEmpty() {
+        let front = inner.waiters.at(0)
+        if inner.available < front.permits {
+            break
+        }
+        let popped = match inner.waiters.popFront() {
+            Some(w) => w
+            None => break
+        }
+        inner.available -%= popped.permits
+        inner.granted.push(SemGranted { id: popped.id, permits: popped.permits })
+        if popped.wakerToken != 0u64 {
+            toWake.push(popped.wakerToken)
+        } else {
+            wokeSync = true
+        }
+    }
+    if wokeSync {
+        let _ = cond.notifyAll()
+    }
+}
+
+fun releaseSemPermitsLocked(
+    mut inner: AsyncSemaphoreInner,
+    cond: Condvar,
+    permits: U64,
+    mut toWake: Vec<U64>,
+) {
+    if permits == 0u64 {
+        return
+    }
+    let nextAvail = inner.available +% permits
+    if nextAvail < inner.available || nextAvail > inner.maxPermits {
+        inner.available = inner.maxPermits
+    } else {
+        inner.available = nextAvail
+    }
+    if !inner.closed {
+        dispatchSemWaitersLocked(mut inner, cond, mut toWake)
+    }
+}
+
+fun takeGrantedLocked(mut granted: Vec<SemGranted>, id: U64) -> Option<U64> {
+    for i in 0..granted.len() {
+        if granted.at(i).id == id {
+            let entry = granted.removeAt(i)
+            return Some(entry.permits)
+        }
+    }
+    return None
+}
+
+fun removeSemWaiterLocked(mut waiters: VecDeque<SemWaiter>, id: U64) -> Bool {
+    let n = waiters.len()
+    var found = false
+    var i: USize = 0
+    while i < n {
+        match waiters.popFront() {
+            Some(w) => {
+                if w.id == id {
+                    found = true
+                } else {
+                    waiters.pushBack(w)
+                }
+            }
+            None => break
+        }
+        i += 1
+    }
+    return found
+}
+
+fun updateSemWaiterTokenLocked(mut waiters: VecDeque<SemWaiter>, id: U64, token: U64) {
+    for i in 0..waiters.len() {
+        let w = waiters.at(i)
+        if w.id == id {
+            let _ = waiters.replaceAt(i, SemWaiter { id: w.id, permits: w.permits, wakerToken: token })
+            return
+        }
+    }
+}
+
+impl AsyncSemaphore {
+    /// Creates a new semaphore with `permits` initial and maximum permits.
+    pub fun new(permits: U64) -> AsyncSemaphore {
+        let cond = match Condvar.new() {
+            Ok(cv) => move cv
+            Err(_) => { trust { trapNow() } }
+        }
+        return AsyncSemaphore {
+            state: Shared.new(AsyncSemaphoreState {
+                inner: Mutex.new(AsyncSemaphoreInner {
+                    available: permits,
+                    maxPermits: permits,
+                    closed: false,
+                    nextWaiterId: 1u64,
+                    waiters: VecDeque::<SemWaiter>.empty(),
+                    granted: Vec::<SemGranted>.empty(),
+                }),
+                cond: move cond,
+            }),
+        }
+    }
+
+    /// Clones a shared handle pointing to the same semaphore.
+    pub fun share(self) -> AsyncSemaphore {
+        return AsyncSemaphore { state: self.state.clone() }
+    }
+
+    /// Alias for [AsyncSemaphore.share].
+    pub fun clone(self) -> AsyncSemaphore {
+        return self.share()
+    }
+
+    /// Returns the number of currently available permits.
+    pub fun availablePermits(self) -> U64 {
+        let guard = self.state.inner.lock()
+        return guard.value.available
+    }
+
+    /// Returns the maximum permit capacity.
+    pub fun maxPermits(self) -> U64 {
+        let guard = self.state.inner.lock()
+        return guard.value.maxPermits
+    }
+
+    /// Returns `true` if [AsyncSemaphore.close] has been called.
+    pub fun isClosed(self) -> Bool {
+        let guard = self.state.inner.lock()
+        return guard.value.closed
+    }
+
+    /// Permanently adds `n` permits to the semaphore's capacity and wakes waiting tasks.
+    pub fun addPermits(self, n: U64) {
+        if n == 0u64 {
+            return
+        }
+        var toWake = Vec::<U64>.empty()
+        var guard = self.state.inner.lock()
+        guard.value.maxPermits +%= n
+        releaseSemPermitsLocked(mut guard.value, self.state.cond, n, mut toWake)
+        MutexGuard.unlock(move guard)
+        wakeTokenList(toWake)
+    }
+
+    /// Attempts to acquire `permits` immediately without blocking or bypassing queued FIFO waiters.
+    @NoBlock
+    pub fun tryAcquire(self, permits: U64) -> Result<Option<SemaphorePermit>, SemaphoreError> {
+        if permits == 0u64 {
+            return Err(.InvalidPermits)
+        }
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return Err(.Closed)
+        }
+        if permits > guard.value.maxPermits {
+            MutexGuard.unlock(move guard)
+            return Err(.ExceedsCapacity)
+        }
+        if !guard.value.waiters.isEmpty() || guard.value.available < permits {
+            MutexGuard.unlock(move guard)
+            return Ok(None)
+        }
+        guard.value.available -%= permits
+        MutexGuard.unlock(move guard)
+        return Ok(Some(SemaphorePermit { state: self.state.clone(), count: permits }))
+    }
+
+    /// Returns a zero-coroutine [Future] that fairly acquires `permits` in FIFO order.
+    pub fun acquire(self, permits: U64) -> AcquirePermitFuture {
+        return AcquirePermitFuture {
+            state: self.state.clone(),
+            permits: permits,
+            waiterId: 0u64,
+            completed: false,
+        }
+    }
+
+    /// Blocks the current thread in FIFO order until `permits` are acquired or the semaphore closes.
+    pub fun acquireBlocking(self, permits: U64) -> Result<SemaphorePermit, SemaphoreError> {
+        if permits == 0u64 {
+            return Err(.InvalidPermits)
+        }
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return Err(.Closed)
+        }
+        if permits > guard.value.maxPermits {
+            MutexGuard.unlock(move guard)
+            return Err(.ExceedsCapacity)
+        }
+        if guard.value.waiters.isEmpty() && guard.value.available >= permits {
+            guard.value.available -%= permits
+            MutexGuard.unlock(move guard)
+            return Ok(SemaphorePermit { state: self.state.clone(), count: permits })
+        }
+        let wid = guard.value.nextWaiterId
+        guard.value.nextWaiterId +%= 1u64
+        guard.value.waiters.pushBack(SemWaiter { id: wid, permits: permits, wakerToken: 0u64 })
+        while true {
+            match takeGrantedLocked(mut guard.value.granted, wid) {
+                Some(got) => {
+                    MutexGuard.unlock(move guard)
+                    return Ok(SemaphorePermit { state: self.state.clone(), count: got })
+                }
+                None => {}
+            }
+            if guard.value.closed {
+                let _ = removeSemWaiterLocked(mut guard.value.waiters, wid)
+                MutexGuard.unlock(move guard)
+                return Err(.Closed)
+            }
+            let _ = self.state.cond.wait(mut guard)
+        }
+        return Err(.Closed)
+    }
+
+    /// Blocks up to `timeoutNanos` in FIFO order to acquire `permits`; returns `Ok(None)` on timeout.
+    pub fun acquireTimeout(
+        self,
+        permits: U64,
+        timeoutNanos: U64,
+    ) -> Result<Option<SemaphorePermit>, SemaphoreError> {
+        if permits == 0u64 {
+            return Err(.InvalidPermits)
+        }
+        let start = syncMonotonicNanos()
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return Err(.Closed)
+        }
+        if permits > guard.value.maxPermits {
+            MutexGuard.unlock(move guard)
+            return Err(.ExceedsCapacity)
+        }
+        if guard.value.waiters.isEmpty() && guard.value.available >= permits {
+            guard.value.available -%= permits
+            MutexGuard.unlock(move guard)
+            return Ok(Some(SemaphorePermit { state: self.state.clone(), count: permits }))
+        }
+        if timeoutNanos == 0u64 {
+            MutexGuard.unlock(move guard)
+            return Ok(None)
+        }
+        let wid = guard.value.nextWaiterId
+        guard.value.nextWaiterId +%= 1u64
+        guard.value.waiters.pushBack(SemWaiter { id: wid, permits: permits, wakerToken: 0u64 })
+        while true {
+            match takeGrantedLocked(mut guard.value.granted, wid) {
+                Some(got) => {
+                    MutexGuard.unlock(move guard)
+                    return Ok(Some(SemaphorePermit { state: self.state.clone(), count: got }))
+                }
+                None => {}
+            }
+            if guard.value.closed {
+                let _ = removeSemWaiterLocked(mut guard.value.waiters, wid)
+                MutexGuard.unlock(move guard)
+                return Err(.Closed)
+            }
+            let elapsed = syncMonotonicNanos() -% start
+            if elapsed >= timeoutNanos {
+                var toWake = Vec::<U64>.empty()
+                if removeSemWaiterLocked(mut guard.value.waiters, wid) {
+                    dispatchSemWaitersLocked(mut guard.value, self.state.cond, mut toWake)
+                } else {
+                    match takeGrantedLocked(mut guard.value.granted, wid) {
+                        Some(got) => {
+                            MutexGuard.unlock(move guard)
+                            return Ok(Some(SemaphorePermit { state: self.state.clone(), count: got }))
+                        }
+                        None => {}
+                    }
+                }
+                MutexGuard.unlock(move guard)
+                wakeTokenList(toWake)
+                return Ok(None)
+            }
+            let remaining = timeoutNanos -% elapsed
+            let _ = self.state.cond.waitTimeout(mut guard, remaining)
+        }
+        return Ok(None)
+    }
+
+    /// Closes the semaphore and wakes all pending async and blocking waiters with [SemaphoreError.Closed].
+    pub fun close(self) {
+        var toWake = Vec::<U64>.empty()
+        var guard = self.state.inner.lock()
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            return
+        }
+        guard.value.closed = true
+        while !guard.value.waiters.isEmpty() {
+            match guard.value.waiters.popFront() {
+                Some(w) => {
+                    if w.wakerToken != 0u64 {
+                        toWake.push(w.wakerToken)
+                    }
+                }
+                None => break
+            }
+        }
+        let _ = self.state.cond.notifyAll()
+        MutexGuard.unlock(move guard)
+        wakeTokenList(toWake)
+    }
+}
+
+impl SemaphorePermit {
+    /// Returns the number of permits owned by this lease.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun permits(self) -> U64 {
+        return self.count
+    }
+
+    /// Splits off `n` permits into a separate [SemaphorePermit], returning `None` if `n == 0`
+    /// or `n > self.permits()`.
+    pub fun split(mut self, n: U64) -> Option<SemaphorePermit> {
+        if n == 0u64 || n > self.count {
+            return None
+        }
+        self.count -%= n
+        return Some(SemaphorePermit { state: self.state.clone(), count: n })
+    }
+
+    /// Merges permits from `other` into `self` if both belong to the same semaphore.
+    /// Returns `false` (leaving `other` to release on drop) if they belong to different semaphores.
+    pub fun merge(mut self, move other: SemaphorePermit) -> Bool {
+        var src = move other
+        if self.state.dataPointer() != src.state.dataPointer() {
+            return false
+        }
+        self.count +%= src.count
+        src.count = 0u64
+        return true
+    }
+
+    /// Consumes this lease without returning its permits back to the semaphore.
+    @NoAlloc @NoPanic
+    pub fun forget(move self) -> U64 {
+        var p = move self
+        let n = p.count
+        p.count = 0u64
+        return n
+    }
+
+    /// Explicitly releases all held permits back to the semaphore immediately.
+    pub fun release(move self) {
+        let _ = move self
+    }
+
+    destroy {
+        if self.count > 0u64 {
+            var toWake = Vec::<U64>.empty()
+            var guard = self.state.inner.lock()
+            releaseSemPermitsLocked(mut guard.value, self.state.cond, self.count, mut toWake)
+            MutexGuard.unlock(move guard)
+            wakeTokenList(toWake)
+        }
+    }
+}
+
+impl AcquirePermitFuture {
+    destroy {
+        if !self.completed && self.waiterId != 0u64 {
+            var toWake = Vec::<U64>.empty()
+            var guard = self.state.inner.lock()
+            match takeGrantedLocked(mut guard.value.granted, self.waiterId) {
+                Some(got) => {
+                    // Permits were already handed to this dropped/cancelled future; relay immediately!
+                    releaseSemPermitsLocked(mut guard.value, self.state.cond, got, mut toWake)
+                }
+                None => {
+                    if removeSemWaiterLocked(mut guard.value.waiters, self.waiterId) {
+                        // Removing a large front waiter may unblock smaller waiters behind it.
+                        if !guard.value.closed {
+                            dispatchSemWaitersLocked(mut guard.value, self.state.cond, mut toWake)
+                        }
+                    }
+                }
+            }
+            MutexGuard.unlock(move guard)
+            wakeTokenList(toWake)
+        }
+    }
+}
+
+impl Future<Result<SemaphorePermit, SemaphoreError>> for AcquirePermitFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<SemaphorePermit, SemaphoreError>> {
+        if self.completed {
+            let err: Result<SemaphorePermit, SemaphoreError> = Err(.Closed)
+            return .Ready(move err)
+        }
+        if self.permits == 0u64 {
+            self.completed = true
+            let err: Result<SemaphorePermit, SemaphoreError> = Err(.InvalidPermits)
+            return .Ready(move err)
+        }
+        var guard = self.state.inner.lock()
+        if self.waiterId != 0u64 {
+            match takeGrantedLocked(mut guard.value.granted, self.waiterId) {
+                Some(got) => {
+                    MutexGuard.unlock(move guard)
+                    self.completed = true
+                    let ok: Result<SemaphorePermit, SemaphoreError> =
+                        Ok(SemaphorePermit { state: self.state.clone(), count: got })
+                    return .Ready(move ok)
+                }
+                None => {}
+            }
+            if guard.value.closed {
+                let _ = removeSemWaiterLocked(mut guard.value.waiters, self.waiterId)
+                MutexGuard.unlock(move guard)
+                self.completed = true
+                let err: Result<SemaphorePermit, SemaphoreError> = Err(.Closed)
+                return .Ready(move err)
+            }
+            updateSemWaiterTokenLocked(mut guard.value.waiters, self.waiterId, cx.waker().id())
+            MutexGuard.unlock(move guard)
+            return .Pending
+        }
+
+        // First poll.
+        if guard.value.closed {
+            MutexGuard.unlock(move guard)
+            self.completed = true
+            let err: Result<SemaphorePermit, SemaphoreError> = Err(.Closed)
+            return .Ready(move err)
+        }
+        if self.permits > guard.value.maxPermits {
+            MutexGuard.unlock(move guard)
+            self.completed = true
+            let err: Result<SemaphorePermit, SemaphoreError> = Err(.ExceedsCapacity)
+            return .Ready(move err)
+        }
+        if guard.value.waiters.isEmpty() && guard.value.available >= self.permits {
+            guard.value.available -%= self.permits
+            MutexGuard.unlock(move guard)
+            self.completed = true
+            let ok: Result<SemaphorePermit, SemaphoreError> =
+                Ok(SemaphorePermit { state: self.state.clone(), count: self.permits })
+            return .Ready(move ok)
+        }
+        let wid = guard.value.nextWaiterId
+        guard.value.nextWaiterId +%= 1u64
+        guard.value.waiters.pushBack(SemWaiter {
+            id: wid,
+            permits: self.permits,
+            wakerToken: cx.waker().id(),
+        })
+        self.waiterId = wid
+        MutexGuard.unlock(move guard)
+        return .Pending
+    }
+}

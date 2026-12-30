@@ -1,0 +1,395 @@
+//! Windows host resource inspection, allocator reclamation, and shared memory backend (`OsBackend`).
+@!Os(Windows)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, isNull, isNullConst,
+    nullConstPtr, nullPtr, ptrAddr, ptrAsConst, ptrCast, ptrFromAddr, ptrReadMut, ptrWrite,
+    textAsPtr,
+}
+
+use runtime.sys.error.{lastError, statusFromError}
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.OsBackend
+use runtime.sys.pal.windows.wide.{encodeWideText, freeEncodedWide, zeroWideScratch}
+use runtime.sys.status.{
+    statusAlreadyExists, statusInvalidArgument, statusOk, statusOutOfMemory, statusSystemError,
+}
+use runtime.sys.types.{RuntimeBytes, RuntimeMemoryStats}
+
+@Export("GetSystemInfo")
+trust extern "C" fun cWinGetSystemInfo(info: CPointer<U8>)
+
+@Export("GetCurrentProcess")
+trust extern "C" fun cWinOsCurrentProcess() -> CPointer<U8>
+
+@Export("GetModuleHandleA")
+trust extern "C" fun cWinGetModuleHandleA(moduleName: CConstPointer<U8>) -> CPointer<U8>
+
+@Export("GetProcAddress")
+trust extern "C" fun cWinOsGetProcAddress(module: CPointer<U8>, procName: CConstPointer<U8>) -> CPointer<U8>
+
+@Export("GetProcessHeap")
+trust extern "C" fun cWinGetProcessHeap() -> CPointer<U8>
+
+@Export("HeapCompact")
+trust extern "C" fun cWinHeapCompact(heap: CPointer<U8>, flags: U32) -> USize
+
+@Export("CreateFileMappingW")
+trust extern "C" fun cWinCreateFileMappingW(
+    file: CPointer<U8>,
+    attrs: CPointer<U8>,
+    protect: U32,
+    maxSizeHigh: U32,
+    maxSizeLow: U32,
+    name: CConstPointer<U16>,
+) -> CPointer<U8>
+
+@Export("OpenFileMappingW")
+trust extern "C" fun cWinOpenFileMappingW(
+    desiredAccess: U32,
+    inheritHandle: I32,
+    name: CConstPointer<U16>,
+) -> CPointer<U8>
+
+@Export("MapViewOfFile")
+trust extern "C" fun cWinMapViewOfFile(
+    mapping: CPointer<U8>,
+    desiredAccess: U32,
+    offsetHigh: U32,
+    offsetLow: U32,
+    bytesToMap: USize,
+) -> CPointer<U8>
+
+@Export("UnmapViewOfFile")
+trust extern "C" fun cWinUnmapViewOfFile(base: CConstPointer<U8>) -> I32
+
+@Export("CloseHandle")
+trust extern "C" fun cWinOsCloseHandle(handle: CPointer<U8>) -> I32
+
+@Layout(C)
+copy struct WinOsFnSlot {
+    fnPtr: CPointer<U8>
+}
+
+@Layout(C)
+copy struct WinOsFnPair {
+    arg0: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+interface WinGetProcessMemCall {
+    fun call(self, counters: CPointer<U8>, cb: U32) -> I32
+}
+
+static winMemInfoInitState: U64 = 0u64
+static winMemInfoFnAddr: U64 = 0u64
+
+fun resolveWinGetProcessMemoryInfo() -> CPointer<U8> {
+    trust {
+        let statePtr = addressOfMut::<U64>(mut winMemInfoInitState)
+        loop {
+            let st = atomicLoadU64(ptrAsConst::<U64>(statePtr))
+            if st == 2u64 {
+                return ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut winMemInfoFnAddr))) as USize)
+            }
+            if st == 0u64 {
+                let (ok, _) = atomicCompareExchangeU64(statePtr, 0u64, 1u64)
+                if ok {
+                    let k32 = cWinGetModuleHandleA(textAsPtr("kernel32.dll\0"))
+                    var sym = nullPtr::<U8>()
+                    if !isNull::<U8>(k32) {
+                        sym = cWinOsGetProcAddress(k32, textAsPtr("K32GetProcessMemoryInfo\0"))
+                    }
+                    atomicStoreU64(addressOfMut::<U64>(mut winMemInfoFnAddr), ptrAddr::<U8>(sym) as U64)
+                    atomicStoreU64(statePtr, 2u64)
+                    return sym
+                }
+            }
+        }
+    }
+}
+
+@Layout(C)
+copy struct WinShmHandle {
+    base: CPointer<U8>
+    mapping: CPointer<U8>
+    size: USize
+}
+
+const winShmHandleSize: USize = 24
+const winInvalidHandleAddr: USize = 18446744073709551615
+
+pkg copy struct OsOs {}
+
+impl OsBackend for OsOs {
+    fun availableParallelism() -> USize {
+        var info: Array<U64, 6> = [0, 0, 0, 0, 0, 0]
+        let ptr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 6>, U8>(addressOfMut::<Array<U64, 6>>(mut info))
+        }
+        trust { cWinGetSystemInfo(ptr) }
+        // SYSTEM_INFO.dwNumberOfProcessors is U32 at offset 32 (low 32 bits of word 4).
+        let count = (info[4] & 4294967295u64) as USize
+        return if count == 0 { 1 } else { count }
+    }
+
+    fun pageSize() -> USize {
+        var info: Array<U64, 6> = [0, 0, 0, 0, 0, 0]
+        let ptr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 6>, U8>(addressOfMut::<Array<U64, 6>>(mut info))
+        }
+        trust { cWinGetSystemInfo(ptr) }
+        // SYSTEM_INFO.dwPageSize is U32 at offset 4 (high 32 bits of word 0).
+        let size = (info[0] >> 32) as USize
+        return if size == 0 { 4096 } else { size }
+    }
+
+    fun processMemoryInfo(outStats: CPointer<RuntimeMemoryStats>) -> I32 {
+        if isNull::<RuntimeMemoryStats>(outStats) {
+            return statusInvalidArgument
+        }
+        let fnPtr = resolveWinGetProcessMemoryInfo()
+        if isNull::<U8>(fnPtr) {
+            return statusSystemError
+        }
+        // PROCESS_MEMORY_COUNTERS_EX is 80 bytes on x64 (10 x U64).
+        var counters: Array<U64, 10> = [80u64, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let countersPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 10>, U8>(addressOfMut::<Array<U64, 10>>(mut counters))
+        }
+        let ok: I32 = trust {
+            var slot = WinOsFnSlot { fnPtr: fnPtr }
+            let vtable = ptrCast::<WinOsFnSlot, U8>(addressOfMut::<WinOsFnSlot>(mut slot))
+            let pair = WinOsFnPair { arg0: cWinOsCurrentProcess(), vtable: vtable }
+            let invoker = pair as dyn WinGetProcessMemCall
+            invoker.call(countersPtr, 80u32)
+        }
+        if ok == 0 {
+            return statusFromError(lastError())
+        }
+        let peak = counters[1]
+        let rss = counters[2]
+        let privBytes = counters[9]
+        ptrWrite::<RuntimeMemoryStats>(outStats, RuntimeMemoryStats {
+            rssBytes: rss,
+            virtualBytes: if privBytes > 0u64 { privBytes } else { rss },
+            peakRssBytes: if peak >= rss { peak } else { rss },
+        })
+        return statusOk
+    }
+
+    fun releaseHostAllocator() -> I32 {
+        let heap: CPointer<U8> = trust { cWinGetProcessHeap() }
+        if isNull::<U8>(heap) {
+            return 0
+        }
+        let _ = trust { cWinHeapCompact(heap, 0u32) }
+        return 1
+    }
+
+    fun shmCreate(
+        name: RuntimeBytes,
+        size: USize,
+        exclusive: Bool,
+        outHandle: CPointer<CPointer<U8>>,
+        outBase: CPointer<CPointer<U8>>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outHandle) || isNull::<CPointer<U8>>(outBase) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outHandle, nullPtr::<U8>())
+        ptrWrite::<CPointer<U8>>(outBase, nullPtr::<U8>())
+        if name.length == 0 || size == 0 {
+            return statusInvalidArgument
+        }
+        var scratch: Array<U16, 260> = zeroWideScratch
+        let scratchPtr: CPointer<U16> = trust {
+            ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch))
+        }
+        let encoded = encodeWideText(name, scratchPtr)
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        let sizeU64 = size as U64
+        let sizeHigh = U32.truncate(sizeU64 >> 32)
+        let sizeLow = U32.truncate(sizeU64)
+        let mapping: CPointer<U8> = trust {
+            cWinCreateFileMappingW(
+                ptrFromAddr::<U8>(winInvalidHandleAddr),
+                nullPtr::<U8>(),
+                4u32, // PAGE_READWRITE
+                sizeHigh,
+                sizeLow,
+                ptrAsConst::<U16>(encoded.data),
+            )
+        }
+        let err = lastError()
+        freeEncodedWide(encoded)
+        if isNull::<U8>(mapping) {
+            return statusFromError(err)
+        }
+        // ERROR_ALREADY_EXISTS (183)
+        if exclusive && err == 183 {
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusAlreadyExists
+        }
+        let base: CPointer<U8> = trust {
+            cWinMapViewOfFile(mapping, 0xF001Fu32, 0u32, 0u32, size)
+        }
+        if isNull::<U8>(base) {
+            let mapErr = lastError()
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusFromError(mapErr)
+        }
+        let handleMem = allocBytes(winShmHandleSize)
+        if isNull::<U8>(handleMem) {
+            let _ = trust { cWinUnmapViewOfFile(ptrAsConst::<U8>(base)) }
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusOutOfMemory
+        }
+        ptrWrite::<WinShmHandle>(ptrCast::<U8, WinShmHandle>(handleMem), WinShmHandle {
+            base: base,
+            mapping: mapping,
+            size: size,
+        })
+        ptrWrite::<CPointer<U8>>(outHandle, handleMem)
+        ptrWrite::<CPointer<U8>>(outBase, base)
+        return statusOk
+    }
+
+    fun shmCreateAnonymous(
+        size: USize,
+        outHandle: CPointer<CPointer<U8>>,
+        outBase: CPointer<CPointer<U8>>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outHandle) || isNull::<CPointer<U8>>(outBase) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outHandle, nullPtr::<U8>())
+        ptrWrite::<CPointer<U8>>(outBase, nullPtr::<U8>())
+        if size == 0 {
+            return statusInvalidArgument
+        }
+        let sizeU64 = size as U64
+        let sizeHigh = U32.truncate(sizeU64 >> 32)
+        let sizeLow = U32.truncate(sizeU64)
+        let mapping: CPointer<U8> = trust {
+            cWinCreateFileMappingW(
+                ptrFromAddr::<U8>(winInvalidHandleAddr),
+                nullPtr::<U8>(),
+                4u32,
+                sizeHigh,
+                sizeLow,
+                nullConstPtr::<U16>(),
+            )
+        }
+        if isNull::<U8>(mapping) {
+            return statusFromError(lastError())
+        }
+        let base: CPointer<U8> = trust {
+            cWinMapViewOfFile(mapping, 0xF001Fu32, 0u32, 0u32, size)
+        }
+        if isNull::<U8>(base) {
+            let mapErr = lastError()
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusFromError(mapErr)
+        }
+        let handleMem = allocBytes(winShmHandleSize)
+        if isNull::<U8>(handleMem) {
+            let _ = trust { cWinUnmapViewOfFile(ptrAsConst::<U8>(base)) }
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusOutOfMemory
+        }
+        ptrWrite::<WinShmHandle>(ptrCast::<U8, WinShmHandle>(handleMem), WinShmHandle {
+            base: base,
+            mapping: mapping,
+            size: size,
+        })
+        ptrWrite::<CPointer<U8>>(outHandle, handleMem)
+        ptrWrite::<CPointer<U8>>(outBase, base)
+        return statusOk
+    }
+
+    fun shmOpen(
+        name: RuntimeBytes,
+        size: USize,
+        readOnly: Bool,
+        outHandle: CPointer<CPointer<U8>>,
+        outBase: CPointer<CPointer<U8>>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outHandle) || isNull::<CPointer<U8>>(outBase) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outHandle, nullPtr::<U8>())
+        ptrWrite::<CPointer<U8>>(outBase, nullPtr::<U8>())
+        if name.length == 0 || size == 0 {
+            return statusInvalidArgument
+        }
+        var scratch: Array<U16, 260> = zeroWideScratch
+        let scratchPtr: CPointer<U16> = trust {
+            ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch))
+        }
+        let encoded = encodeWideText(name, scratchPtr)
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        let access: U32 = if readOnly { 4u32 } else { 0xF001Fu32 }
+        let mapping: CPointer<U8> = trust {
+            cWinOpenFileMappingW(access, 0, ptrAsConst::<U16>(encoded.data))
+        }
+        let err = lastError()
+        freeEncodedWide(encoded)
+        if isNull::<U8>(mapping) {
+            return statusFromError(err)
+        }
+        let base: CPointer<U8> = trust {
+            cWinMapViewOfFile(mapping, access, 0u32, 0u32, size)
+        }
+        if isNull::<U8>(base) {
+            let mapErr = lastError()
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusFromError(mapErr)
+        }
+        let handleMem = allocBytes(winShmHandleSize)
+        if isNull::<U8>(handleMem) {
+            let _ = trust { cWinUnmapViewOfFile(ptrAsConst::<U8>(base)) }
+            let _ = trust { cWinOsCloseHandle(mapping) }
+            return statusOutOfMemory
+        }
+        ptrWrite::<WinShmHandle>(ptrCast::<U8, WinShmHandle>(handleMem), WinShmHandle {
+            base: base,
+            mapping: mapping,
+            size: size,
+        })
+        ptrWrite::<CPointer<U8>>(outHandle, handleMem)
+        ptrWrite::<CPointer<U8>>(outBase, base)
+        return statusOk
+    }
+
+    fun shmUnlink(name: RuntimeBytes) -> I32 {
+        let _ = name
+        // Windows section objects are reference-counted by the kernel and freed on last CloseHandle.
+        return statusOk
+    }
+
+    fun shmClose(handle: CPointer<U8>, unlinkOnClose: Bool) -> I32 {
+        let _ = unlinkOnClose
+        if isNull::<U8>(handle) {
+            return statusInvalidArgument
+        }
+        let rec = ptrReadMut::<WinShmHandle>(ptrCast::<U8, WinShmHandle>(handle))
+        var status = statusOk
+        if !isNull::<U8>(rec.base) {
+            let unmapOk: I32 = trust { cWinUnmapViewOfFile(ptrAsConst::<U8>(rec.base)) }
+            if unmapOk == 0 {
+                status = statusFromError(lastError())
+            }
+        }
+        if !isNull::<U8>(rec.mapping) {
+            let _ = trust { cWinOsCloseHandle(rec.mapping) }
+        }
+        freeBytes(handle)
+        return status
+    }
+}

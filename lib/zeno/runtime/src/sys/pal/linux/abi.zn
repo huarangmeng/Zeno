@@ -4,10 +4,11 @@
 //! signal and pipe syscall wrappers, and condvar attribute setup from the shared backend.
 @!Os(Linux)
 
-use core.ffi.{CConstPointer, CPointer}
+use core.ffi.{CConstPointer, CFunction, CPointer}
 use core.raw.{
-    addressOfMut, isNull, nullPtr, ptrAdd, ptrAsConst, ptrCast, ptrReadMut, ptrWrite,
-    ptrWriteBytes, textAsPtr,
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, isNull, isNullConst,
+    nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrAsMut, ptrCast, ptrFromAddr, ptrRead, ptrReadMut,
+    ptrWrite, ptrWriteBytes, textAsPtr,
 }
 
 use runtime.sys.heap.{allocBytes, freeBytes}
@@ -19,7 +20,7 @@ use runtime.sys.status.{
     statusNotFound, statusOk, statusOutOfMemory, statusPermissionDenied, statusSystemError,
     statusWouldBlock,
 }
-use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer}
+use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer, RuntimeMemoryStats}
 use runtime.sys.util.{copyToHostBuffer, validateUtf8Text, zeroHostBuffer}
 
 /// Size in bytes of Linux `pthread_cond_t` storage.
@@ -150,6 +151,141 @@ trust extern "C" fun cCopyFileRange(
 /// descriptors in `fds`; returns `0` or `-1` with `errno` set.
 @Export("pipe2")
 trust extern "C" fun cPipe2Linux(fds: CPointer<PosixIntPair>, flags: I32) -> I32
+
+@Export("sysconf")
+trust extern "C" fun cSysconfLinux(name: I32) -> I64
+
+@Export("unlink")
+trust extern "C" fun cUnlinkLinux(path: CConstPointer<U8>) -> I32
+
+@Export("read")
+trust extern "C" fun cReadLinuxAbi(fd: I32, buf: CPointer<U8>, count: USize) -> ISize
+
+@Export("close")
+trust extern "C" fun cCloseLinuxAbi(fd: I32) -> I32
+
+@Export("getrusage")
+trust extern "C" fun cGetrusageLinux(who: I32, usage: CPointer<U8>) -> I32
+
+@Export("sigaction")
+trust extern "C" fun cSigactionLinux(
+    sig: I32,
+    act: CConstPointer<U8>,
+    oldAct: CPointer<U8>,
+) -> I32
+
+@Export("dlsym")
+trust extern "C" fun cDlsymLinux(handle: CPointer<U8>, symbol: CConstPointer<U8>) -> CPointer<U8>
+
+@Layout(C)
+copy struct LinuxFnSlot {
+    fnPtr: CPointer<U8>
+}
+
+@Layout(C)
+copy struct LinuxFnPair {
+    arg0: CPointer<U8>
+    vtable: CPointer<U8>
+}
+
+interface LinuxMallocTrimCall {
+    fun call(self) -> I32
+}
+
+static linuxTrimInitState: U64 = 0u64
+static linuxTrimFnAddr: U64 = 0u64
+
+fun resolveLinuxMallocTrim() -> CPointer<U8> {
+    trust {
+        let statePtr = addressOfMut::<U64>(mut linuxTrimInitState)
+        loop {
+            let st = atomicLoadU64(ptrAsConst::<U64>(statePtr))
+            if st == 2u64 {
+                return ptrFromAddr::<U8>(atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut linuxTrimFnAddr))) as USize)
+            }
+            if st == 0u64 {
+                let (ok, _) = atomicCompareExchangeU64(statePtr, 0u64, 1u64)
+                if ok {
+                    let sym = cDlsymLinux(nullPtr::<U8>(), textAsPtr("malloc_trim\0"))
+                    atomicStoreU64(addressOfMut::<U64>(mut linuxTrimFnAddr), ptrAddr::<U8>(sym) as U64)
+                    atomicStoreU64(statePtr, 2u64)
+                    return sym
+                }
+            }
+        }
+    }
+}
+
+/// Builds `/dev/shm/<name>` into `buf` (capacity 256) without linking `-lrt`.
+/// Strips one leading `/` and rejects embedded `/` or `..` traversal.
+fun buildLinuxShmPath(name: CConstPointer<U8>, buf: CPointer<U8>) -> Bool {
+    if isNullConst::<U8>(name) {
+        return false
+    }
+    var srcIdx: USize = 0
+    if ptrRead::<U8>(name) == 47u8 {
+        srcIdx = 1
+    }
+    // Write "/dev/shm/" (9 bytes).
+    let prefix = textAsPtr("/dev/shm/")
+    var dstIdx: USize = 0
+    while dstIdx < 9 {
+        let b = ptrRead::<U8>(ptrAsConst::<U8>(ptrAdd::<U8>(ptrAsMut::<U8>(prefix), dstIdx)))
+        ptrWrite::<U8>(ptrAdd::<U8>(buf, dstIdx), b)
+        dstIdx += 1
+    }
+    var nameLen: USize = 0
+    var dotCount: USize = 0
+    while true {
+        let ch = ptrRead::<U8>(ptrAsConst::<U8>(ptrAdd::<U8>(ptrAsMut::<U8>(name), srcIdx)))
+        if ch == 0u8 {
+            break
+        }
+        if ch == 47u8 || dstIdx >= 254 {
+            return false
+        }
+        if ch == 46u8 {
+            dotCount += 1
+        }
+        ptrWrite::<U8>(ptrAdd::<U8>(buf, dstIdx), ch)
+        dstIdx += 1
+        srcIdx += 1
+        nameLen += 1
+    }
+    if nameLen == 0 || (dotCount == nameLen && (nameLen == 1 || nameLen == 2)) {
+        return false
+    }
+    ptrWrite::<U8>(ptrAdd::<U8>(buf, dstIdx), 0u8)
+    return true
+}
+
+fun parseDecimalU64At(buf: CPointer<U8>, len: USize, mut pos: USize) -> Option<U64> {
+    while pos < len {
+        let b = ptrReadMut::<U8>(ptrAdd::<U8>(buf, pos))
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            break
+        }
+        pos += 1
+    }
+    if pos >= len {
+        return None
+    }
+    var val: U64 = 0u64
+    var digits: USize = 0
+    while pos < len {
+        let b = ptrReadMut::<U8>(ptrAdd::<U8>(buf, pos))
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        val = val *% 10u64 +% ((b - 48u8) as U64)
+        digits += 1
+        pos += 1
+    }
+    if digits == 0 {
+        return None
+    }
+    return Some(val)
+}
 
 /// Returns the calling thread's current `errno` value, or `0` if the slot is unavailable.
 fun currentErrno() -> I32 {
@@ -540,5 +676,220 @@ impl PosixAbi for OsAbi {
     /// `F_DUPFD_CLOEXEC` is `1030`; returns the new descriptor or `-1` with `errno` set.
     fun duplicatePipeEnd(fd: I32) -> I32 {
         return trust { cFcntlLinux(fd, 1030, 3) } // F_DUPFD_CLOEXEC
+    }
+
+    /// Returns Linux `MAP_SHARED | MAP_ANONYMOUS` (`0x21`).
+    fun mmapSharedAnonymous() -> I32 {
+        return 0x21
+    }
+
+    /// Returns Linux `O_NONBLOCK` (`0x800`).
+    fun openNonBlock() -> I32 {
+        return 0x800
+    }
+
+    /// Enables `O_NONBLOCK` on `fd` via `F_GETFL`/`F_SETFL`.
+    fun setFdNonBlock(fd: I32) -> I32 {
+        let cur: I32 = trust { cFcntlLinux(fd, 3, 0) }
+        if cur < 0 {
+            return -1
+        }
+        return trust { cFcntlLinux(fd, 4, cur | 0x800) }
+    }
+
+    /// Opens or creates `/dev/shm/<name>` with `O_CLOEXEC` without requiring `-lrt`.
+    fun shmOpenPrivate(name: CConstPointer<U8>, flags: I32, mode: I32) -> I32 {
+        var pathBuf: Array<U8, 256> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let bufPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U8, 256>, U8>(addressOfMut::<Array<U8, 256>>(mut pathBuf))
+        }
+        if !buildLinuxShmPath(name, bufPtr) {
+            let slot = OsAbi.errnoLocation()
+            if !isNull::<I32>(slot) {
+                ptrWrite::<I32>(slot, 22) // EINVAL
+            }
+            return -1
+        }
+        return OsAbi.openPrivate(bufPtr, flags, mode)
+    }
+
+    /// Unlinks `/dev/shm/<name>` without requiring `-lrt`.
+    fun shmUnlinkRaw(name: CConstPointer<U8>) -> I32 {
+        var pathBuf: Array<U8, 256> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let bufPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U8, 256>, U8>(addressOfMut::<Array<U8, 256>>(mut pathBuf))
+        }
+        if !buildLinuxShmPath(name, bufPtr) {
+            let slot = OsAbi.errnoLocation()
+            if !isNull::<I32>(slot) {
+                ptrWrite::<I32>(slot, 22) // EINVAL
+            }
+            return -1
+        }
+        return trust { cUnlinkLinux(ptrAsConst::<U8>(bufPtr)) }
+    }
+
+    /// Returns online CPU count via `sysconf(_SC_NPROCESSORS_ONLN = 84)`.
+    fun availableParallelism() -> USize {
+        let n: I64 = trust { cSysconfLinux(84) }
+        if n <= 0 {
+            return 1
+        }
+        return USize.truncate(n)
+    }
+
+    /// Returns virtual page size via `sysconf(_SC_PAGESIZE = 30)`.
+    fun pageSize() -> USize {
+        let n: I64 = trust { cSysconfLinux(30) }
+        if n <= 0 {
+            return 4096
+        }
+        return USize.truncate(n)
+    }
+
+    /// Reads `/proc/self/statm` and `getrusage(RUSAGE_SELF)` for current and peak RSS.
+    fun processMemoryInfo(outStats: CPointer<RuntimeMemoryStats>) -> I32 {
+        if isNull::<RuntimeMemoryStats>(outStats) {
+            return statusInvalidArgument
+        }
+        let pSize = OsAbi.pageSize() as U64
+        let fd = OsAbi.openPrivate(ptrAsMut::<U8>(textAsPtr("/proc/self/statm\0")), 0, 0)
+        if fd < 0 {
+            return OsAbi.statusFromErrno(currentErrno())
+        }
+        var statmBuf: Array<U8, 128> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let bufPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U8, 128>, U8>(addressOfMut::<Array<U8, 128>>(mut statmBuf))
+        }
+        let n: ISize = trust { cReadLinuxAbi(fd, bufPtr, 127) }
+        let _ = trust { cCloseLinuxAbi(fd) }
+        if n <= 0 {
+            return statusSystemError
+        }
+        let len = USize.truncate(n)
+        var pos: USize = 0
+        let virtPages = match parseDecimalU64At(bufPtr, len, mut pos) {
+            Some(v) => v
+            None => return statusSystemError
+        }
+        let rssPages = match parseDecimalU64At(bufPtr, len, mut pos) {
+            Some(v) => v
+            None => return statusSystemError
+        }
+        let virt = virtPages *% pSize
+        let rss = rssPages *% pSize
+        var peak = rss
+        var ruBuf: Array<U64, 20> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let ruPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 20>, U8>(addressOfMut::<Array<U64, 20>>(mut ruBuf))
+        }
+        let ruRc: I32 = trust { cGetrusageLinux(0, ruPtr) }
+        if ruRc == 0 {
+            // Linux `ru_maxrss` at offset 32 (word 4) is in KiB.
+            let ruPeak = ruBuf[4] *% 1024u64
+            if ruPeak > peak {
+                peak = ruPeak
+            }
+        }
+        ptrWrite::<RuntimeMemoryStats>(outStats, RuntimeMemoryStats {
+            rssBytes: rss,
+            virtualBytes: virt,
+            peakRssBytes: peak,
+        })
+        return statusOk
+    }
+
+    /// Calls `malloc_trim(0)` via dynamic `dlsym` when available (safe on both glibc and musl).
+    fun releaseHostAllocator() -> I32 {
+        let fnPtr = resolveLinuxMallocTrim()
+        if isNull::<U8>(fnPtr) {
+            return 0
+        }
+        let rc: I32 = trust {
+            var slot = LinuxFnSlot { fnPtr: fnPtr }
+            let vtable = ptrCast::<LinuxFnSlot, U8>(addressOfMut::<LinuxFnSlot>(mut slot))
+            let pair = LinuxFnPair { arg0: nullPtr::<U8>(), vtable: vtable }
+            let invoker = pair as dyn LinuxMallocTrimCall
+            invoker.call()
+        }
+        return if rc != 0 { 1 } else { 0 }
+    }
+
+    /// Installs `handler` with `SA_RESTART` (`0x10000000`) via Linux `sigaction`.
+    fun installSignalHandler(signalNumber: I32, move handler: CFunction<fun(I32) -> Unit>) -> I32 {
+        var actBuf: Array<U64, 20> = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let actPtr: CPointer<U8> = trust {
+            ptrCast::<Array<U64, 20>, U8>(addressOfMut::<Array<U64, 20>>(mut actBuf))
+        }
+        ptrWrite::<CFunction<fun(I32) -> Unit>>(
+            ptrCast::<U8, CFunction<fun(I32) -> Unit>>(actPtr),
+            move handler,
+        )
+        // Linux `sa_flags` is at byte offset 136 (`0x10000000` = SA_RESTART).
+        ptrWrite::<I32>(ptrCast::<U8, I32>(ptrAdd::<U8>(actPtr, 136)), 0x10000000)
+        let rc: I32 = trust { cSigactionLinux(signalNumber, ptrAsConst::<U8>(actPtr), nullPtr::<U8>()) }
+        if rc != 0 {
+            return OsAbi.statusFromErrno(currentErrno())
+        }
+        return statusOk
+    }
+
+    /// Returns Linux `SIGUSR1` (`10`).
+    fun signalUsr1() -> I32 {
+        return 10
+    }
+
+    /// Returns Linux `SIGUSR2` (`12`).
+    fun signalUsr2() -> I32 {
+        return 12
     }
 }

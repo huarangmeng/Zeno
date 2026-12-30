@@ -71,6 +71,7 @@ EXPECTED_SYMBOLS=(
     runtime.alloc.allocateZeroed
     runtime.alloc.deallocate
     runtime.alloc.deallocatePages
+    runtime.alloc.drainThreadCache
     runtime.alloc.mapMemory
     runtime.alloc.protectMemory
     runtime.alloc.reallocate
@@ -111,18 +112,29 @@ EXPECTED_SYMBOLS=(
     runtime.fs.tempDir
     runtime.fs.tempDirectory
     runtime.fs.tempFile
+    runtime.fs.watchAdd
+    runtime.fs.watchClose
+    runtime.fs.watchCreate
+    runtime.fs.watchEventFree
+    runtime.fs.watchRegisterWaiter
+    runtime.fs.watchRemove
+    runtime.fs.watchTryNext
+    runtime.fs.watchUnregisterWaiter
+    runtime.fs.watchWaitNext
     runtime.fs.writeAll
     runtime.fs.writeAtomic
     runtime.io.bufferFree
     runtime.io.fileClose
     runtime.io.fileCreate
     runtime.io.fileFlush
+    runtime.io.fileLock
     runtime.io.fileOpen
     runtime.io.fileOpenMode
     runtime.io.fileRead
     runtime.io.fileSeek
     runtime.io.fileSync
     runtime.io.fileTruncate
+    runtime.io.fileUnlock
     runtime.io.fileWrite
     runtime.io.poll
     runtime.io.pollWithScratch
@@ -179,18 +191,31 @@ EXPECTED_SYMBOLS=(
     runtime.net.socketWaitReady
     runtime.net.socketWrite
     runtime.net.socketWriteVectored
+    runtime.os.availableParallelism
+    runtime.os.pageSize
+    runtime.os.processMemoryInfo
+    runtime.os.releaseUnusedMemory
+    runtime.os.shmClose
+    runtime.os.shmCreate
+    runtime.os.shmCreateAnonymous
+    runtime.os.shmOpen
+    runtime.os.shmUnlink
     runtime.panic.abort
     runtime.panic.captureStack
     runtime.panic.oomAbort
     runtime.panic.oomTrap
     runtime.panic.trap
     runtime.proc.exit
+    runtime.proc.isAlive
     runtime.proc.kill
+    runtime.proc.killGroup
+    runtime.proc.pid
     runtime.proc.processId
     runtime.proc.abandon
     runtime.proc.release
     runtime.proc.resultFree
     runtime.proc.run
+    runtime.proc.signalPid
     runtime.proc.spawn
     runtime.proc.tryWait
     runtime.proc.wait
@@ -200,6 +225,13 @@ EXPECTED_SYMBOLS=(
     runtime.signal.raise
     runtime.signal.setDefault
     runtime.signal.setIgnore
+    runtime.signal.shutdownPoll
+    runtime.signal.shutdownRegisterWaiter
+    runtime.signal.shutdownReset
+    runtime.signal.shutdownSubscribe
+    runtime.signal.shutdownUnregisterWaiter
+    runtime.signal.shutdownUnsubscribe
+    runtime.signal.shutdownWaitTimeout
     runtime.sync.atomicU64CompareExchange
     runtime.sync.atomicU64Exchange
     runtime.sync.atomicU64FetchAdd

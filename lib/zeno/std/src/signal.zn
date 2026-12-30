@@ -1,6 +1,13 @@
-//! Process signal disposition and raising.
+//! Process signal disposition, raising, and graceful shutdown notification ([ShutdownSignal]).
 
-use runtime.signal.{signalRaise, signalSetDefault, signalSetIgnore}
+use core.format.{Debug, FormatError, FormatSink}
+use core.future.{Context, Future, Poll}
+use core.raw.addressOfMut
+use runtime.signal.{
+    signalRaise, signalSetDefault, signalSetIgnore, signalShutdownPoll,
+    signalShutdownRegisterWaiter, signalShutdownReset, signalShutdownSubscribe,
+    signalShutdownUnregisterWaiter, signalShutdownUnsubscribe, signalShutdownWaitTimeout,
+}
 use std.io.{IoError, hostIoError}
 
 /// Restores the default host disposition for `signalNumber`.
@@ -28,4 +35,178 @@ pub fun raise(signalNumber: I32) -> Result<Unit, IoError> {
         return Err(hostIoError(status))
     }
     return Ok(())
+}
+
+/// Normalized graceful shutdown signal delivered to [ShutdownSignal].
+@Derive(Eq)
+pub copy enum SignalKind {
+    /// Interactive interrupt (`SIGINT` / Ctrl-C).
+    Interrupt
+    /// Graceful termination request (`SIGTERM` / Ctrl-Break / console close).
+    Terminate
+    /// Any other signal code observed by the runtime watcher.
+    Other(I32)
+}
+
+impl Debug for SignalKind {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        match self {
+            .Interrupt => return sink.writeText("Interrupt")
+            .Terminate => return sink.writeText("Terminate")
+            .Other(code) => {
+                sink.writeText("Other(")?
+                code.debug(mut sink)?
+                return sink.writeText(")")
+            }
+        }
+    }
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun signalKindFromCode(code: I32) -> SignalKind {
+    if code == 2 {
+        return .Interrupt
+    }
+    if code == 15 {
+        return .Terminate
+    }
+    return .Other(code)
+}
+
+/// RAII subscription to process graceful-shutdown signals (`SIGINT`/`SIGTERM` or Windows
+/// console control events).
+///
+/// Signal capture runs safely via an async-signal-safe self-pipe (POSIX) or console control
+/// handler (Windows), and integrates with both blocking waits and zero-coroutine async `Future`s.
+pub struct ShutdownSignal {
+    subscribed: Bool
+}
+
+/// Zero-coroutine future returned by [ShutdownSignal.wait] that resolves when a shutdown
+/// signal has been received.
+pub struct ShutdownFuture {
+    wakerToken: U64
+    completed: Bool
+}
+
+impl ShutdownSignal {
+    /// Subscribes to graceful shutdown signals (`SIGINT`/`SIGTERM`).
+    /// Multiple active subscriptions are reference-counted; the default OS disposition is
+    /// restored when the last [ShutdownSignal] is dropped or unsubscribed.
+    pub fun subscribe() -> Result<ShutdownSignal, IoError> {
+        let status: I32 = signalShutdownSubscribe()
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(ShutdownSignal { subscribed: true })
+    }
+
+    /// Returns the received shutdown signal without blocking, or `None` if none has arrived.
+    @NoAlloc @NoBlock @NoPanic
+    pub fun tryTriggered(self) -> Option<SignalKind> {
+        let code: I32 = signalShutdownPoll()
+        if code == 0 {
+            return None
+        }
+        return Some(signalKindFromCode(code))
+    }
+
+    /// Returns `true` if a shutdown signal has been recorded.
+    @NoAlloc @NoBlock @NoPanic
+    pub fun isTriggered(self) -> Bool {
+        return signalShutdownPoll() != 0
+    }
+
+    /// Clears any previously recorded shutdown signal state.
+    @NoAlloc @NoBlock @NoPanic
+    pub fun reset(self) {
+        signalShutdownReset()
+    }
+
+    /// Blocks the current thread indefinitely until a shutdown signal is received.
+    pub fun waitBlocking(self) -> Result<SignalKind, IoError> {
+        var code: I32 = 0
+        let status: I32 = signalShutdownWaitTimeout(
+            18446744073709551615u64,
+            addressOfMut::<I32>(mut code),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(signalKindFromCode(code))
+    }
+
+    /// Blocks up to `timeoutNanos` for a shutdown signal; returns `Ok(None)` on timeout.
+    pub fun waitTimeout(self, timeoutNanos: U64) -> Result<Option<SignalKind>, IoError> {
+        var code: I32 = 0
+        let status: I32 = signalShutdownWaitTimeout(timeoutNanos, addressOfMut::<I32>(mut code))
+        if status == 12 {
+            return Ok(None)
+        }
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(Some(signalKindFromCode(code)))
+    }
+
+    /// Returns a zero-coroutine [Future] that resolves with the received [SignalKind].
+    pub fun wait(self) -> ShutdownFuture {
+        return ShutdownFuture { wakerToken: 0u64, completed: false }
+    }
+
+    /// Explicitly unsubscribes and consumes this handle, reporting any OS error.
+    pub fun unsubscribe(move self) -> Result<Unit, IoError> {
+        var sig = move self
+        if !sig.subscribed {
+            return Ok(())
+        }
+        sig.subscribed = false
+        let status: I32 = signalShutdownUnsubscribe()
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(())
+    }
+
+    destroy {
+        if self.subscribed {
+            let _ = signalShutdownUnsubscribe()
+        }
+    }
+}
+
+impl ShutdownFuture {
+    destroy {
+        if !self.completed && self.wakerToken != 0u64 {
+            signalShutdownUnregisterWaiter(self.wakerToken)
+        }
+    }
+}
+
+impl Future<SignalKind> for ShutdownFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<SignalKind> {
+        let fast: I32 = signalShutdownPoll()
+        if fast != 0 {
+            if self.wakerToken != 0u64 {
+                signalShutdownUnregisterWaiter(self.wakerToken)
+                self.wakerToken = 0u64
+            }
+            self.completed = true
+            return .Ready(signalKindFromCode(fast))
+        }
+        let token = cx.waker().id()
+        if self.wakerToken != 0u64 && self.wakerToken != token {
+            signalShutdownUnregisterWaiter(self.wakerToken)
+            self.wakerToken = 0u64
+        }
+        var outSig: I32 = 0
+        let status: I32 = signalShutdownRegisterWaiter(token, addressOfMut::<I32>(mut outSig))
+        if status == 0 && outSig != 0 {
+            self.wakerToken = 0u64
+            self.completed = true
+            return .Ready(signalKindFromCode(outSig))
+        }
+        self.wakerToken = token
+        return .Pending
+    }
 }

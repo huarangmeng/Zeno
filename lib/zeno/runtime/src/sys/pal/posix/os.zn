@@ -1,0 +1,322 @@
+//! POSIX host resource inspection, allocator reclamation, and shared memory backend (`OsBackend`).
+@!Os(Darwin, Linux)
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, isNullConst, nullPtr, ptrAdd, ptrAddr, ptrAsConst, ptrAsMut, ptrCast,
+    ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrReadMut, ptrWrite,
+}
+
+use runtime.sys.error.{isInterruptedError, lastError, statusFromError}
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.pal.contract.OsBackend
+use runtime.sys.pal.posix.abi
+use runtime.sys.pal.posix.abi.{
+    mmapSharedAnonymous, openCreate, openExclusive, shmOpenPrivate, shmUnlinkRaw,
+}
+use runtime.sys.status.{
+    statusInvalidArgument, statusOk, statusOutOfMemory, statusSystemError,
+}
+use runtime.sys.types.{RuntimeBytes, RuntimeMemoryStats}
+
+const maxUsize: USize = 18446744073709551615
+/// POSIX file creation mode `0600` (owner read/write only) for shared memory segments.
+const shmMode0600: I32 = 384
+
+@Export("ftruncate")
+trust extern "C" fun cOsFtruncate(fd: I32, length: I64) -> I32
+
+@Export("close")
+trust extern "C" fun cOsClose(fd: I32) -> I32
+
+@Export("mmap")
+trust extern "C" fun cOsMmap(
+    hint: CPointer<U8>, size: USize, protection: I32, flags: I32, fd: I32, offset: I64,
+) -> CPointer<U8>
+
+@Export("munmap")
+trust extern "C" fun cOsMunmap(base: CPointer<U8>, size: USize) -> I32
+
+@Layout(C)
+copy struct PosixShmHandle {
+    base: CPointer<U8>
+    size: USize
+    nameBuf: CPointer<U8>
+    owned: I32
+    reserved: I32
+}
+
+const shmHandleSize: USize = 32
+
+/// Normalizes a shared memory name into a heap-owned NUL-terminated buffer starting with `/`.
+/// Rejects empty names, embedded NUL/slash after the leading `/`, `.` / `..`, and names > 240 bytes.
+fun allocNormalizedShmName(name: RuntimeBytes) -> CPointer<U8> {
+    if name.length == 0 || isNullConst::<U8>(name.data) || name.length > 240 {
+        return nullPtr::<U8>()
+    }
+    let hasLeadingSlash = ptrRead::<U8>(name.data) == 47u8
+    let startIdx: USize = if hasLeadingSlash { 1 } else { 0 }
+    if startIdx >= name.length {
+        return nullPtr::<U8>()
+    }
+    let coreLen = name.length - startIdx
+    var dotCount: USize = 0
+    var i: USize = startIdx
+    while i < name.length {
+        let b = ptrRead::<U8>(ptrAsConst::<U8>(ptrAdd::<U8>(ptrAsMut::<U8>(name.data), i)))
+        if b == 0u8 || b == 47u8 {
+            return nullPtr::<U8>()
+        }
+        if b == 46u8 {
+            dotCount += 1
+        }
+        i += 1
+    }
+    if dotCount == coreLen && (coreLen == 1 || coreLen == 2) {
+        return nullPtr::<U8>()
+    }
+    let outLen = coreLen + 1
+    let buf = allocBytes(outLen + 1)
+    if isNull::<U8>(buf) {
+        return nullPtr::<U8>()
+    }
+    ptrWrite::<U8>(buf, 47u8)
+    let srcPtr = ptrAsConst::<U8>(ptrAdd::<U8>(ptrAsMut::<U8>(name.data), startIdx))
+    ptrCopyNonOverlapping::<U8>(srcPtr, ptrAdd::<U8>(buf, 1), coreLen)
+    ptrWrite::<U8>(ptrAdd::<U8>(buf, outLen), 0u8)
+    return buf
+}
+
+pkg copy struct OsOs {}
+
+impl OsBackend for OsOs {
+    fun availableParallelism() -> USize {
+        return abi.availableParallelism()
+    }
+
+    fun pageSize() -> USize {
+        return abi.pageSize()
+    }
+
+    fun processMemoryInfo(outStats: CPointer<RuntimeMemoryStats>) -> I32 {
+        return abi.processMemoryInfo(outStats)
+    }
+
+    fun releaseHostAllocator() -> I32 {
+        return abi.releaseHostAllocator()
+    }
+
+    fun shmCreate(
+        name: RuntimeBytes,
+        size: USize,
+        exclusive: Bool,
+        outHandle: CPointer<CPointer<U8>>,
+        outBase: CPointer<CPointer<U8>>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outHandle) || isNull::<CPointer<U8>>(outBase) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outHandle, nullPtr::<U8>())
+        ptrWrite::<CPointer<U8>>(outBase, nullPtr::<U8>())
+        if size == 0 || size > 9223372036854775807 {
+            return statusInvalidArgument
+        }
+        let normName = allocNormalizedShmName(name)
+        if isNull::<U8>(normName) {
+            return statusInvalidArgument
+        }
+        // O_RDWR (2) | O_CREAT | optional O_EXCL
+        var oflag: I32 = 2 | openCreate()
+        if exclusive {
+            oflag |= openExclusive()
+        }
+        var fd: I32 = -1
+        while true {
+            fd = shmOpenPrivate(ptrAsConst::<U8>(normName), oflag, shmMode0600)
+            if fd < 0 && isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        if fd < 0 {
+            let err = lastError()
+            freeBytes(normName)
+            return statusFromError(err)
+        }
+        var truncRc: I32 = -1
+        while true {
+            truncRc = trust { cOsFtruncate(fd, I64.truncate(size)) }
+            if truncRc != 0 && isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        if truncRc != 0 {
+            let err = lastError()
+            let _ = trust { cOsClose(fd) }
+            if exclusive {
+                let _ = shmUnlinkRaw(ptrAsConst::<U8>(normName))
+            }
+            freeBytes(normName)
+            return statusFromError(err)
+        }
+        // PROT_READ | PROT_WRITE = 3, MAP_SHARED = 1
+        let base: CPointer<U8> = trust { cOsMmap(nullPtr::<U8>(), size, 3, 1, fd, 0) }
+        let mapErr = if ptrAddr::<U8>(base) == maxUsize { lastError() } else { 0 }
+        let _ = trust { cOsClose(fd) }
+        if ptrAddr::<U8>(base) == maxUsize || isNull::<U8>(base) {
+            if exclusive {
+                let _ = shmUnlinkRaw(ptrAsConst::<U8>(normName))
+            }
+            freeBytes(normName)
+            return if mapErr != 0 { statusFromError(mapErr) } else { statusSystemError }
+        }
+        let handleMem = allocBytes(shmHandleSize)
+        if isNull::<U8>(handleMem) {
+            let _ = trust { cOsMunmap(base, size) }
+            if exclusive {
+                let _ = shmUnlinkRaw(ptrAsConst::<U8>(normName))
+            }
+            freeBytes(normName)
+            return statusOutOfMemory
+        }
+        ptrWrite::<PosixShmHandle>(ptrCast::<U8, PosixShmHandle>(handleMem), PosixShmHandle {
+            base: base,
+            size: size,
+            nameBuf: normName,
+            owned: 1,
+            reserved: 0,
+        })
+        ptrWrite::<CPointer<U8>>(outHandle, handleMem)
+        ptrWrite::<CPointer<U8>>(outBase, base)
+        return statusOk
+    }
+
+    fun shmCreateAnonymous(
+        size: USize,
+        outHandle: CPointer<CPointer<U8>>,
+        outBase: CPointer<CPointer<U8>>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outHandle) || isNull::<CPointer<U8>>(outBase) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outHandle, nullPtr::<U8>())
+        ptrWrite::<CPointer<U8>>(outBase, nullPtr::<U8>())
+        if size == 0 || size > 9223372036854775807 {
+            return statusInvalidArgument
+        }
+        let base: CPointer<U8> = trust {
+            cOsMmap(nullPtr::<U8>(), size, 3, mmapSharedAnonymous(), -1, 0)
+        }
+        if ptrAddr::<U8>(base) == maxUsize || isNull::<U8>(base) {
+            return statusFromError(lastError())
+        }
+        let handleMem = allocBytes(shmHandleSize)
+        if isNull::<U8>(handleMem) {
+            let _ = trust { cOsMunmap(base, size) }
+            return statusOutOfMemory
+        }
+        ptrWrite::<PosixShmHandle>(ptrCast::<U8, PosixShmHandle>(handleMem), PosixShmHandle {
+            base: base,
+            size: size,
+            nameBuf: nullPtr::<U8>(),
+            owned: 0,
+            reserved: 0,
+        })
+        ptrWrite::<CPointer<U8>>(outHandle, handleMem)
+        ptrWrite::<CPointer<U8>>(outBase, base)
+        return statusOk
+    }
+
+    fun shmOpen(
+        name: RuntimeBytes,
+        size: USize,
+        readOnly: Bool,
+        outHandle: CPointer<CPointer<U8>>,
+        outBase: CPointer<CPointer<U8>>,
+    ) -> I32 {
+        if isNull::<CPointer<U8>>(outHandle) || isNull::<CPointer<U8>>(outBase) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CPointer<U8>>(outHandle, nullPtr::<U8>())
+        ptrWrite::<CPointer<U8>>(outBase, nullPtr::<U8>())
+        if size == 0 || size > 9223372036854775807 {
+            return statusInvalidArgument
+        }
+        let normName = allocNormalizedShmName(name)
+        if isNull::<U8>(normName) {
+            return statusInvalidArgument
+        }
+        let oflag: I32 = if readOnly { 0 } else { 2 }
+        var fd: I32 = -1
+        while true {
+            fd = shmOpenPrivate(ptrAsConst::<U8>(normName), oflag, 0)
+            if fd < 0 && isInterruptedError(lastError()) {
+                continue
+            }
+            break
+        }
+        freeBytes(normName)
+        if fd < 0 {
+            return statusFromError(lastError())
+        }
+        let prot: I32 = if readOnly { 1 } else { 3 }
+        let base: CPointer<U8> = trust { cOsMmap(nullPtr::<U8>(), size, prot, 1, fd, 0) }
+        let mapErr = if ptrAddr::<U8>(base) == maxUsize { lastError() } else { 0 }
+        let _ = trust { cOsClose(fd) }
+        if ptrAddr::<U8>(base) == maxUsize || isNull::<U8>(base) {
+            return if mapErr != 0 { statusFromError(mapErr) } else { statusSystemError }
+        }
+        let handleMem = allocBytes(shmHandleSize)
+        if isNull::<U8>(handleMem) {
+            let _ = trust { cOsMunmap(base, size) }
+            return statusOutOfMemory
+        }
+        ptrWrite::<PosixShmHandle>(ptrCast::<U8, PosixShmHandle>(handleMem), PosixShmHandle {
+            base: base,
+            size: size,
+            nameBuf: nullPtr::<U8>(),
+            owned: 0,
+            reserved: 0,
+        })
+        ptrWrite::<CPointer<U8>>(outHandle, handleMem)
+        ptrWrite::<CPointer<U8>>(outBase, base)
+        return statusOk
+    }
+
+    fun shmUnlink(name: RuntimeBytes) -> I32 {
+        let normName = allocNormalizedShmName(name)
+        if isNull::<U8>(normName) {
+            return statusInvalidArgument
+        }
+        let rc = shmUnlinkRaw(ptrAsConst::<U8>(normName))
+        let err = if rc != 0 { lastError() } else { 0 }
+        freeBytes(normName)
+        if rc != 0 {
+            return statusFromError(err)
+        }
+        return statusOk
+    }
+
+    fun shmClose(handle: CPointer<U8>, unlinkOnClose: Bool) -> I32 {
+        if isNull::<U8>(handle) {
+            return statusInvalidArgument
+        }
+        let rec = ptrReadMut::<PosixShmHandle>(ptrCast::<U8, PosixShmHandle>(handle))
+        var status = statusOk
+        if !isNull::<U8>(rec.base) && rec.size > 0 {
+            let rc: I32 = trust { cOsMunmap(rec.base, rec.size) }
+            if rc != 0 {
+                status = statusFromError(lastError())
+            }
+        }
+        if !isNull::<U8>(rec.nameBuf) {
+            if unlinkOnClose && rec.owned != 0 {
+                let _ = shmUnlinkRaw(ptrAsConst::<U8>(rec.nameBuf))
+            }
+            freeBytes(rec.nameBuf)
+        }
+        freeBytes(handle)
+        return status
+    }
+}

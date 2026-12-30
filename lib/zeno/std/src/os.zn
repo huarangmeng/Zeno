@@ -1,7 +1,19 @@
-//! Owned OS handles with checked and best-effort closing.
+//! Host OS handles, resource introspection, allocator reclamation, and cross-process [SharedMemory].
 
+use core.ffi.CPointer
 use core.format.{Debug, FormatError, FormatSink}
-use std.io.File
+use core.raw.{
+    addressOfMut, isNull, mutSliceFromRawParts, nullPtr, ptrAsConst, sliceFromRawParts, textAsPtr,
+}
+use runtime.alloc.runtimeAllocatorDrainThreadCache
+use runtime.os.{
+    osAvailableParallelism, osPageSize, osProcessMemoryInfo, osReleaseUnusedMemory, osShmClose,
+    osShmCreate, osShmCreateAnonymous, osShmOpen, osShmUnlink,
+}
+use runtime.proc.procProcessId
+use runtime.random.randomU64
+use runtime.sys.types.RuntimeMemoryStats
+use std.io.{File, IoError, hostIoError}
 
 /// Uniquely owned opaque OS handle. Currently accepts handles from synchronous [File] objects.
 pub struct Handle {
@@ -44,4 +56,373 @@ pub fun closeChecked(move handle: Handle) -> Result<Unit, Error> {
 @NoAlloc @NoPanic
 pub fun closeBestEffort(move handle: Handle) {
     let _ = (move handle.file).close()
+}
+
+/// Returns the number of online logical CPUs available to the current process (always at least `1`).
+@NoAlloc @NoPanic
+pub fun availableParallelism() -> USize {
+    let n = osAvailableParallelism()
+    return if n == 0 { 1 } else { n }
+}
+
+/// Returns the operating system virtual memory page size in bytes.
+@NoAlloc @NoPanic
+pub fun pageSize() -> USize {
+    return osPageSize()
+}
+
+/// Process memory footprint snapshot returned by [processMemoryInfo].
+@Derive(Eq)
+pub copy struct MemoryStats {
+    /// Current physical resident set size (RSS) in bytes.
+    pub rssBytes: U64
+    /// Current virtual address space / private committed size in bytes.
+    pub virtualBytes: U64
+    /// Peak resident set size observed for the current process in bytes.
+    pub peakRssBytes: U64
+}
+
+impl Debug for MemoryStats {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        sink.writeText("MemoryStats(rss=")?
+        self.rssBytes.debug(mut sink)?
+        sink.writeText(", virtual=")?
+        self.virtualBytes.debug(mut sink)?
+        sink.writeText(", peakRss=")?
+        self.peakRssBytes.debug(mut sink)?
+        return sink.writeText(")")
+    }
+}
+
+/// Queries the current process's real physical and virtual memory footprint from the OS.
+@NoPanic
+pub fun processMemoryInfo() -> Result<MemoryStats, IoError> {
+    var raw = RuntimeMemoryStats { rssBytes: 0u64, virtualBytes: 0u64, peakRssBytes: 0u64 }
+    let status: I32 = osProcessMemoryInfo(addressOfMut::<RuntimeMemoryStats>(mut raw))
+    if status != 0 {
+        return Err(hostIoError(status))
+    }
+    return Ok(MemoryStats {
+        rssBytes: raw.rssBytes,
+        virtualBytes: raw.virtualBytes,
+        peakRssBytes: raw.peakRssBytes,
+    })
+}
+
+/// Drains the calling thread's small-block allocator cache without invoking host page reclamation.
+@NoAlloc @NoPanic
+pub fun drainThreadAllocatorCache() {
+    runtimeAllocatorDrainThreadCache()
+}
+
+/// Drains the calling thread's allocator cache and asks the host allocator to return unused
+/// pages back to the OS (`malloc_zone_pressure_relief` / `malloc_trim` / `HeapCompact`).
+/// Returns `true` if a host-level purge was attempted.
+@NoAlloc @NoPanic
+pub fun releaseUnusedMemory() -> Bool {
+    return osReleaseUnusedMemory() != 0
+}
+
+/// RAII handle to a cross-process shared memory mapping.
+///
+/// Automatically unmaps on drop (and unlinks the POSIX name if created with owner cleanup).
+/// Borrowed byte views from [SharedMemory.asBytes] / [SharedMemory.asMutBytes] are statically
+/// tied to `self`'s lifetime.
+pub struct SharedMemory {
+    handle: CPointer<U8>
+    base: CPointer<U8>
+    size: USize
+    nameText: String
+    unlinkOnDrop: Bool
+    readOnly: Bool
+}
+
+trust impl Send for SharedMemory {}
+
+fun appendHex8(mut dst: Buffer, val: U64) {
+    let bytes = "0123456789abcdef".asBytes()
+    var shift: U32 = 28u32
+    var i: USize = 0
+    while i < 8 {
+        let nibble = ((val >> (shift as U64)) & 15u64) as USize
+        dst.push(bytes.at(nibble))
+        if shift >= 4u32 {
+            shift -= 4u32
+        }
+        i += 1
+    }
+}
+
+impl SharedMemory {
+    /// Exclusively creates a new named shared memory segment of `size` bytes.
+    /// Fails with [IoError.AlreadyExists] if `name` already exists. Unlinks on drop by default.
+    pub fun create(name: Text, size: USize) -> Result<SharedMemory, IoError> {
+        var handle = nullPtr::<U8>()
+        var base = nullPtr::<U8>()
+        let status: I32 = osShmCreate(
+            textAsPtr(name),
+            name.len(),
+            size,
+            1,
+            addressOfMut::<CPointer<U8>>(mut handle),
+            addressOfMut::<CPointer<U8>>(mut base),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(SharedMemory {
+            handle: handle,
+            base: base,
+            size: size,
+            nameText: String.from(name),
+            unlinkOnDrop: true,
+            readOnly: false,
+        })
+    }
+
+    /// Creates or opens a named shared memory segment of `size` bytes without failing on collision.
+    /// Does not unlink on drop unless [SharedMemory.unlink] is called explicitly.
+    pub fun createOrOpen(name: Text, size: USize) -> Result<SharedMemory, IoError> {
+        var handle = nullPtr::<U8>()
+        var base = nullPtr::<U8>()
+        let status: I32 = osShmCreate(
+            textAsPtr(name),
+            name.len(),
+            size,
+            0,
+            addressOfMut::<CPointer<U8>>(mut handle),
+            addressOfMut::<CPointer<U8>>(mut base),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(SharedMemory {
+            handle: handle,
+            base: base,
+            size: size,
+            nameText: String.from(name),
+            unlinkOnDrop: false,
+            readOnly: false,
+        })
+    }
+
+    /// Creates a uniquely named shared memory segment sized for macOS's 31-byte POSIX SHM limit.
+    /// `prefix` is truncated to at most 8 ASCII-safe bytes; retries automatically on collisions.
+    pub fun createUnique(prefix: Text, size: USize) -> Result<SharedMemory, IoError> {
+        let pid = procProcessId()
+        var attempt: USize = 0
+        while attempt < 32 {
+            var rnd: U64 = 0u64
+            let _ = randomU64(addressOfMut::<U64>(mut rnd))
+            var candidateBuf = Buffer.withCapacity(30)
+            candidateBuf.push(b'/')
+            let pBytes = prefix.asBytes()
+            var pCount: USize = 0
+            for i in 0..pBytes.len() {
+                if pCount >= 8 {
+                    break
+                }
+                let b = pBytes.at(i)
+                if b >= 33u8 && b <= 126u8 && b != b'/' {
+                    candidateBuf.push(b)
+                    pCount += 1
+                }
+            }
+            if pCount == 0 {
+                candidateBuf.push(b'z')
+            }
+            candidateBuf.push(b'_')
+            appendHex8(mut candidateBuf, pid)
+            candidateBuf.push(b'_')
+            appendHex8(mut candidateBuf, rnd ^ (attempt as U64))
+            let candidate = match String.fromUtf8(move candidateBuf) {
+                Ok(s) => move s
+                Err(_) => return Err(.InvalidUtf8)
+            }
+            match SharedMemory.create(candidate.view(), size) {
+                Ok(shm) => return Ok(move shm)
+                Err(.AlreadyExists) => {
+                    attempt += 1
+                    continue
+                }
+                Err(e) => return Err(e)
+            }
+        }
+        return Err(.AlreadyExists)
+    }
+
+    /// Creates an anonymous shared memory mapping of `size` bytes (no filesystem/SHM namespace entry).
+    pub fun createAnonymous(size: USize) -> Result<SharedMemory, IoError> {
+        var handle = nullPtr::<U8>()
+        var base = nullPtr::<U8>()
+        let status: I32 = osShmCreateAnonymous(
+            size,
+            addressOfMut::<CPointer<U8>>(mut handle),
+            addressOfMut::<CPointer<U8>>(mut base),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(SharedMemory {
+            handle: handle,
+            base: base,
+            size: size,
+            nameText: String.empty(),
+            unlinkOnDrop: false,
+            readOnly: false,
+        })
+    }
+
+    /// Opens an existing named shared memory segment of `size` bytes for reading and writing.
+    pub fun open(name: Text, size: USize) -> Result<SharedMemory, IoError> {
+        var handle = nullPtr::<U8>()
+        var base = nullPtr::<U8>()
+        let status: I32 = osShmOpen(
+            textAsPtr(name),
+            name.len(),
+            size,
+            0,
+            addressOfMut::<CPointer<U8>>(mut handle),
+            addressOfMut::<CPointer<U8>>(mut base),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(SharedMemory {
+            handle: handle,
+            base: base,
+            size: size,
+            nameText: String.from(name),
+            unlinkOnDrop: false,
+            readOnly: false,
+        })
+    }
+
+    /// Opens an existing named shared memory segment of `size` bytes read-only.
+    pub fun openReadOnly(name: Text, size: USize) -> Result<SharedMemory, IoError> {
+        var handle = nullPtr::<U8>()
+        var base = nullPtr::<U8>()
+        let status: I32 = osShmOpen(
+            textAsPtr(name),
+            name.len(),
+            size,
+            1,
+            addressOfMut::<CPointer<U8>>(mut handle),
+            addressOfMut::<CPointer<U8>>(mut base),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(SharedMemory {
+            handle: handle,
+            base: base,
+            size: size,
+            nameText: String.from(name),
+            unlinkOnDrop: false,
+            readOnly: true,
+        })
+    }
+
+    /// Unlinks a named shared memory object from the host namespace (`Ok(())` on Windows).
+    pub fun unlinkName(name: Text) -> Result<Unit, IoError> {
+        let status: I32 = osShmUnlink(textAsPtr(name), name.len())
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(())
+    }
+
+    /// Returns the mapped segment length in bytes.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun len(self) -> USize {
+        return self.size
+    }
+
+    /// Returns `true` if the segment length is zero.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isEmpty(self) -> Bool {
+        return self.size == 0
+    }
+
+    /// Returns the segment name (empty for anonymous mappings).
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun name(self) -> Text from self {
+        return self.nameText.view()
+    }
+
+    /// Returns `true` if this mapping was opened read-only.
+    @Pure @NoAlloc @NoPanic @Total
+    pub fun isReadOnly(self) -> Bool {
+        return self.readOnly
+    }
+
+    /// Borrows the entire shared memory region as a read-only byte slice.
+    @NoAlloc @NoPanic
+    pub fun asBytes(self) -> Bytes from self {
+        return trust { sliceFromRawParts::<U8>(ptrAsConst::<U8>(self.base), self.size) }
+    }
+
+    /// Borrows the entire shared memory region as a mutable byte slice.
+    /// Panics if the mapping was opened read-only; use [SharedMemory.tryAsMutBytes] to check.
+    @NoAlloc
+    pub fun asMutBytes(mut self) -> MutBytes from self {
+        if self.readOnly {
+            panic("SharedMemory.asMutBytes called on a read-only mapping")
+        }
+        return trust { mutSliceFromRawParts::<U8>(self.base, self.size) }
+    }
+
+    /// Borrows the shared memory region as a mutable byte slice, returning
+    /// [IoError.PermissionDenied] if opened read-only.
+    @NoAlloc @NoPanic
+    pub fun tryAsMutBytes(mut self) -> Result<MutBytes, IoError> from self {
+        if self.readOnly {
+            return Err(.PermissionDenied)
+        }
+        let view: MutBytes = trust { mutSliceFromRawParts::<U8>(self.base, self.size) }
+        return Ok(move view)
+    }
+
+    /// Unlinks the segment name from the host namespace immediately while keeping this mapping
+    /// valid. Calling this right after the peer process opens the segment prevents leaked entries
+    /// if either process crashes.
+    pub fun unlink(mut self) -> Result<Unit, IoError> {
+        if self.nameText.isEmpty() {
+            return Ok(())
+        }
+        self.unlinkOnDrop = false
+        return SharedMemory.unlinkName(self.nameText.view())
+    }
+
+    /// Disables automatic unlinking on drop (e.g. when handing a named segment to another process).
+    @NoAlloc @NoPanic
+    pub fun keepOnDrop(mut self) {
+        self.unlinkOnDrop = false
+    }
+
+    /// Explicitly unmaps and closes the shared memory handle, reporting any OS error.
+    pub fun close(move self) -> Result<Unit, IoError> {
+        var shm = move self
+        let h = shm.handle
+        let doUnlink: I32 = if shm.unlinkOnDrop { 1 } else { 0 }
+        shm.handle = nullPtr::<U8>()
+        shm.base = nullPtr::<U8>()
+        shm.size = 0
+        shm.unlinkOnDrop = false
+        if isNull::<U8>(h) {
+            return Ok(())
+        }
+        let status: I32 = osShmClose(h, doUnlink)
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(())
+    }
+
+    destroy {
+        if !isNull::<U8>(self.handle) {
+            let doUnlink: I32 = if self.unlinkOnDrop { 1 } else { 0 }
+            let _ = osShmClose(self.handle, doUnlink)
+        }
+    }
 }

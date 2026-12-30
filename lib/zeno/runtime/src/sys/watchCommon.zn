@@ -1,0 +1,381 @@
+//! Shared bounded ring-buffer event queue and async/sync wakeup engine for `FileWatcher`.
+//!
+//! Used uniformly by Darwin (`FSEvents`), Linux (`inotify`), and Windows (`ReadDirectoryChangesW`)
+//! watcher backends. Caps queued events at `watchQueueCapacity` and collapses overflow into a
+//! single `watchKindRescanRequired` event so memory stays strictly bounded.
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, isNull, isNullConst, nullPtr, ptrAdd, ptrAddr, ptrCast, ptrFromAddr, ptrReadMut,
+    ptrWrite,
+}
+
+use runtime.sys.heap.{allocBytes, freeBytes}
+use runtime.sys.mem.freeHostBufferData
+use runtime.sys.status.{
+    statusClosed, statusInvalidArgument, statusOk, statusOutOfMemory, statusWouldBlock,
+}
+use runtime.sys.sync.{
+    broadcastCondvar, createCondvar, createMutex, deadlineAfter, destroyCondvar, destroyMutex,
+    lockMutex, signalCondvar, unlockMutex, waitCondvar, waitCondvarUntil,
+}
+use runtime.sys.types.{RuntimeHostBuffer, RuntimeWatchEvent}
+use runtime.sys.util.{copyToHostBuffer, zeroHostBuffer}
+use runtime.task.taskWake
+
+pkg const watchKindCreated: U32 = 1u32
+pkg const watchKindModified: U32 = 2u32
+pkg const watchKindRemoved: U32 = 3u32
+pkg const watchKindRenamed: U32 = 4u32
+pkg const watchKindMetadata: U32 = 5u32
+pkg const watchKindRescanRequired: U32 = 6u32
+
+const watchQueueCapacity: USize = 4096
+const watchEventSize: USize = 40 // watchId(8) + kind(4) + reserved(4) + RuntimeHostBuffer(24)
+
+@Layout(C)
+pkg copy struct WatchEventQueue {
+    mutex: CPointer<U8>
+    cond: CPointer<U8>
+    slots: CPointer<RuntimeWatchEvent>
+    head: USize
+    len: USize
+    closed: I32
+    overflowPending: I32
+    overflowWatchId: U64
+    waiters: CPointer<U64>
+    waitersLen: USize
+    waitersCap: USize
+}
+
+pkg fun zeroWatchEvent() -> RuntimeWatchEvent {
+    return RuntimeWatchEvent {
+        watchId: 0u64,
+        kind: 0u32,
+        reserved: 0u32,
+        path: zeroHostBuffer(),
+    }
+}
+
+pkg fun watchQueueCreate() -> CPointer<WatchEventQueue> {
+    let mem = allocBytes(88)
+    if isNull::<U8>(mem) {
+        return nullPtr::<WatchEventQueue>()
+    }
+    var mtx = nullPtr::<U8>()
+    if createMutex(addressOfMut::<CPointer<U8>>(mut mtx)) != 0 {
+        freeBytes(mem)
+        return nullPtr::<WatchEventQueue>()
+    }
+    var cv = nullPtr::<U8>()
+    if createCondvar(addressOfMut::<CPointer<U8>>(mut cv)) != 0 {
+        let _ = destroyMutex(mtx)
+        freeBytes(mem)
+        return nullPtr::<WatchEventQueue>()
+    }
+    let slotsMem = allocBytes(watchQueueCapacity * watchEventSize)
+    if isNull::<U8>(slotsMem) {
+        let _ = destroyCondvar(cv)
+        let _ = destroyMutex(mtx)
+        freeBytes(mem)
+        return nullPtr::<WatchEventQueue>()
+    }
+    let q = ptrCast::<U8, WatchEventQueue>(mem)
+    ptrWrite::<WatchEventQueue>(q, WatchEventQueue {
+        mutex: mtx,
+        cond: cv,
+        slots: ptrCast::<U8, RuntimeWatchEvent>(slotsMem),
+        head: 0,
+        len: 0,
+        closed: 0,
+        overflowPending: 0,
+        overflowWatchId: 0u64,
+        waiters: nullPtr::<U64>(),
+        waitersLen: 0,
+        waitersCap: 0,
+    })
+    return q
+}
+
+fun wakeQueueWaitersLocked(q: CPointer<WatchEventQueue>, mut outPtr: CPointer<U64>, mut outLen: USize) {
+    var st = ptrReadMut::<WatchEventQueue>(q)
+    outPtr = st.waiters
+    outLen = st.waitersLen
+    st.waiters = nullPtr::<U64>()
+    st.waitersLen = 0
+    st.waitersCap = 0
+    ptrWrite::<WatchEventQueue>(q, st)
+}
+
+fun fireWaiters(waiters: CPointer<U64>, len: USize) {
+    if isNull::<U64>(waiters) {
+        return
+    }
+    var i: USize = 0
+    while i < len {
+        let tok = ptrReadMut::<U64>(ptrAdd::<U64>(waiters, i))
+        if tok != 0u64 {
+            let _ = taskWake(tok)
+        }
+        i += 1
+    }
+    freeBytes(ptrFromAddr::<U8>(ptrAddr::<U64>(waiters)))
+}
+
+/// Pushes an event into `q` (copying `pathData[0..pathLen]` into a host buffer) and wakes waiters.
+pkg fun watchQueuePush(
+    q: CPointer<WatchEventQueue>,
+    watchId: U64,
+    kind: U32,
+    pathData: CConstPointer<U8>,
+    pathLen: USize,
+) {
+    if isNull::<WatchEventQueue>(q) {
+        return
+    }
+    var pathBuf = zeroHostBuffer()
+    if pathLen > 0 && !isNullConst::<U8>(pathData) {
+        if copyToHostBuffer(pathData, pathLen, addressOfMut::<RuntimeHostBuffer>(mut pathBuf)) != statusOk {
+            pathBuf = zeroHostBuffer()
+        }
+    }
+    let stInit = ptrReadMut::<WatchEventQueue>(q)
+    let mtx = stInit.mutex
+    let _ = lockMutex(mtx)
+    var st = ptrReadMut::<WatchEventQueue>(q)
+    if st.closed != 0 {
+        let _ = unlockMutex(mtx)
+        freeHostBufferData(pathBuf.data)
+        return
+    }
+    if st.len >= watchQueueCapacity {
+        // Queue full: collapse into RescanRequired instead of growing unboundedly.
+        freeHostBufferData(pathBuf.data)
+        st.overflowPending = 1
+        st.overflowWatchId = watchId
+        ptrWrite::<WatchEventQueue>(q, st)
+    } else {
+        let idx = (st.head + st.len) % watchQueueCapacity
+        ptrWrite::<RuntimeWatchEvent>(ptrAdd::<RuntimeWatchEvent>(st.slots, idx), RuntimeWatchEvent {
+            watchId: watchId,
+            kind: kind,
+            reserved: 0u32,
+            path: pathBuf,
+        })
+        st.len += 1
+        ptrWrite::<WatchEventQueue>(q, st)
+    }
+    let _ = signalCondvar(st.cond)
+    var wPtr = nullPtr::<U64>()
+    var wLen: USize = 0
+    wakeQueueWaitersLocked(q, mut wPtr, mut wLen)
+    let _ = unlockMutex(mtx)
+    fireWaiters(wPtr, wLen)
+}
+
+/// Caller must hold `q.mutex`. Pops next event or returns `statusWouldBlock`/`statusClosed`.
+fun watchQueuePopLocked(q: CPointer<WatchEventQueue>, outEvent: CPointer<RuntimeWatchEvent>) -> I32 {
+    var st = ptrReadMut::<WatchEventQueue>(q)
+    if st.len > 0 {
+        let ev = ptrReadMut::<RuntimeWatchEvent>(ptrAdd::<RuntimeWatchEvent>(st.slots, st.head))
+        st.head = (st.head + 1) % watchQueueCapacity
+        st.len -= 1
+        ptrWrite::<WatchEventQueue>(q, st)
+        ptrWrite::<RuntimeWatchEvent>(outEvent, ev)
+        return statusOk
+    }
+    if st.overflowPending != 0 {
+        let wid = st.overflowWatchId
+        st.overflowPending = 0
+        st.overflowWatchId = 0u64
+        ptrWrite::<WatchEventQueue>(q, st)
+        ptrWrite::<RuntimeWatchEvent>(outEvent, RuntimeWatchEvent {
+            watchId: wid,
+            kind: watchKindRescanRequired,
+            reserved: 0u32,
+            path: zeroHostBuffer(),
+        })
+        return statusOk
+    }
+    if st.closed != 0 {
+        return statusClosed
+    }
+    return statusWouldBlock
+}
+
+pkg fun watchQueueTryPop(q: CPointer<WatchEventQueue>, outEvent: CPointer<RuntimeWatchEvent>) -> I32 {
+    if isNull::<WatchEventQueue>(q) || isNull::<RuntimeWatchEvent>(outEvent) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<RuntimeWatchEvent>(outEvent, zeroWatchEvent())
+    let mtx = ptrReadMut::<WatchEventQueue>(q).mutex
+    let _ = lockMutex(mtx)
+    let rc = watchQueuePopLocked(q, outEvent)
+    let _ = unlockMutex(mtx)
+    return rc
+}
+
+pkg fun watchQueueWaitPop(
+    q: CPointer<WatchEventQueue>,
+    timeoutNanos: U64,
+    outEvent: CPointer<RuntimeWatchEvent>,
+) -> I32 {
+    if isNull::<WatchEventQueue>(q) || isNull::<RuntimeWatchEvent>(outEvent) {
+        return statusInvalidArgument
+    }
+    ptrWrite::<RuntimeWatchEvent>(outEvent, zeroWatchEvent())
+    let initSt = ptrReadMut::<WatchEventQueue>(q)
+    let mtx = initSt.mutex
+    let cv = initSt.cond
+    let _ = lockMutex(mtx)
+    var rc = watchQueuePopLocked(q, outEvent)
+    if rc == statusWouldBlock && timeoutNanos > 0u64 {
+        let infinite = timeoutNanos == 18446744073709551615u64
+        if infinite {
+            while rc == statusWouldBlock {
+                let _ = waitCondvar(cv, mtx)
+                rc = watchQueuePopLocked(q, outEvent)
+            }
+        } else {
+            var ms = timeoutNanos / 1000000u64
+            if (timeoutNanos % 1000000u64) != 0u64 {
+                ms += 1u64
+            }
+            match deadlineAfter(ms) {
+                Some(dl) => {
+                    while rc == statusWouldBlock {
+                        let wrc = waitCondvarUntil(cv, mtx, dl)
+                        rc = watchQueuePopLocked(q, outEvent)
+                        if wrc != 0 {
+                            break
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let _ = unlockMutex(mtx)
+    return rc
+}
+
+pkg fun watchQueueRegisterWaiter(q: CPointer<WatchEventQueue>, wakerToken: U64) -> I32 {
+    if isNull::<WatchEventQueue>(q) {
+        return statusInvalidArgument
+    }
+    let mtx = ptrReadMut::<WatchEventQueue>(q).mutex
+    let _ = lockMutex(mtx)
+    var st = ptrReadMut::<WatchEventQueue>(q)
+    if st.len > 0 || st.overflowPending != 0 || st.closed != 0 {
+        let _ = unlockMutex(mtx)
+        return statusOk
+    }
+    if wakerToken == 0u64 {
+        let _ = unlockMutex(mtx)
+        return statusWouldBlock
+    }
+    var exists = false
+    if !isNull::<U64>(st.waiters) {
+        var i: USize = 0
+        while i < st.waitersLen {
+            if ptrReadMut::<U64>(ptrAdd::<U64>(st.waiters, i)) == wakerToken {
+                exists = true
+                break
+            }
+            i += 1
+        }
+    }
+    if !exists {
+        if st.waitersLen >= st.waitersCap {
+            let newCap: USize = if st.waitersCap == 0 { 8 } else { st.waitersCap * 2 }
+            let mem = allocBytes(newCap * 8)
+            if isNull::<U8>(mem) {
+                let _ = unlockMutex(mtx)
+                return statusOutOfMemory
+            }
+            let newTable = ptrCast::<U8, U64>(mem)
+            if !isNull::<U64>(st.waiters) {
+                var i: USize = 0
+                while i < st.waitersLen {
+                    ptrWrite::<U64>(ptrAdd::<U64>(newTable, i), ptrReadMut::<U64>(ptrAdd::<U64>(st.waiters, i)))
+                    i += 1
+                }
+                freeBytes(ptrFromAddr::<U8>(ptrAddr::<U64>(st.waiters)))
+            }
+            st.waiters = newTable
+            st.waitersCap = newCap
+        }
+        ptrWrite::<U64>(ptrAdd::<U64>(st.waiters, st.waitersLen), wakerToken)
+        st.waitersLen += 1
+        ptrWrite::<WatchEventQueue>(q, st)
+    }
+    let _ = unlockMutex(mtx)
+    return statusWouldBlock
+}
+
+pkg fun watchQueueUnregisterWaiter(q: CPointer<WatchEventQueue>, wakerToken: U64) {
+    if isNull::<WatchEventQueue>(q) || wakerToken == 0u64 {
+        return
+    }
+    let mtx = ptrReadMut::<WatchEventQueue>(q).mutex
+    let _ = lockMutex(mtx)
+    var st = ptrReadMut::<WatchEventQueue>(q)
+    if !isNull::<U64>(st.waiters) && st.waitersLen > 0 {
+        var i: USize = 0
+        while i < st.waitersLen {
+            if ptrReadMut::<U64>(ptrAdd::<U64>(st.waiters, i)) == wakerToken {
+                let last = st.waitersLen - 1
+                if i != last {
+                    ptrWrite::<U64>(ptrAdd::<U64>(st.waiters, i), ptrReadMut::<U64>(ptrAdd::<U64>(st.waiters, last)))
+                }
+                st.waitersLen = last
+                ptrWrite::<WatchEventQueue>(q, st)
+                break
+            }
+            i += 1
+        }
+    }
+    let _ = unlockMutex(mtx)
+}
+
+pkg fun watchQueueClose(q: CPointer<WatchEventQueue>) {
+    if isNull::<WatchEventQueue>(q) {
+        return
+    }
+    let mtx = ptrReadMut::<WatchEventQueue>(q).mutex
+    let _ = lockMutex(mtx)
+    var st = ptrReadMut::<WatchEventQueue>(q)
+    st.closed = 1
+    ptrWrite::<WatchEventQueue>(q, st)
+    let _ = broadcastCondvar(st.cond)
+    var wPtr = nullPtr::<U64>()
+    var wLen: USize = 0
+    wakeQueueWaitersLocked(q, mut wPtr, mut wLen)
+    let _ = unlockMutex(mtx)
+    fireWaiters(wPtr, wLen)
+}
+
+/// Frees all queued event buffers, sync handles, and the `WatchEventQueue` itself.
+/// Caller must ensure no producer threads can call `watchQueuePush` anymore.
+pkg fun watchQueueDestroy(q: CPointer<WatchEventQueue>) {
+    if isNull::<WatchEventQueue>(q) {
+        return
+    }
+    let st = ptrReadMut::<WatchEventQueue>(q)
+    var i: USize = 0
+    while i < st.len {
+        let idx = (st.head + i) % watchQueueCapacity
+        let ev = ptrReadMut::<RuntimeWatchEvent>(ptrAdd::<RuntimeWatchEvent>(st.slots, idx))
+        freeHostBufferData(ev.path.data)
+        i += 1
+    }
+    if !isNull::<RuntimeWatchEvent>(st.slots) {
+        freeBytes(ptrFromAddr::<U8>(ptrAddr::<RuntimeWatchEvent>(st.slots)))
+    }
+    if !isNull::<U64>(st.waiters) {
+        freeBytes(ptrFromAddr::<U8>(ptrAddr::<U64>(st.waiters)))
+    }
+    let _ = destroyCondvar(st.cond)
+    let _ = destroyMutex(st.mutex)
+    freeBytes(ptrFromAddr::<U8>(ptrAddr::<WatchEventQueue>(q)))
+}

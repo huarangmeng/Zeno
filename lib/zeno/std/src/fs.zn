@@ -2,21 +2,26 @@
 //!
 //! Path arguments must be valid UTF-8 without embedded NUL bytes.
 
+use alloc.shared.Shared
 use core.ffi.CPointer
 use core.format.{Debug, FormatError, FormatSink}
+use core.future.{Context, Future, Poll}
 use core.raw.{
     addressOfMut, isNull, mutSliceAsPtr, mutSliceFromRawParts, nullPtr, ptrAdd, ptrAsConst,
     ptrCast, ptrReadMut, sliceAsPtr, sliceFromRawParts, textAsPtr,
 }
 use runtime.fs.{
     fsCanonicalize, fsChmod, fsCopyFile, fsCreateDir, fsCreateDirAll, fsDirListFree, fsExists,
-    fsHardLink, fsMetadata, fsReadDir, fsReadDirNames, fsReadLink, fsRemoveDirAll, fsRemoveFile, fsRename,
-    fsRenameNoReplace, fsSetTimes, fsStat, fsSymlink, fsSyncDir, fsTempDir, fsTempDirectory,
-    fsTempFile, fsWriteAll, fsWriteAtomic,
+    fsHardLink, fsMetadata, fsReadDir, fsReadDirNames, fsReadLink, fsRemoveDirAll, fsRemoveFile,
+    fsRename, fsRenameNoReplace, fsSetTimes, fsStat, fsSymlink, fsSyncDir, fsTempDir,
+    fsTempDirectory, fsTempFile, fsWatchAdd, fsWatchClose, fsWatchCreate, fsWatchEventFree,
+    fsWatchRegisterWaiter, fsWatchRemove, fsWatchTryNext, fsWatchUnregisterWaiter, fsWatchWaitNext,
+    fsWriteAll, fsWriteAtomic,
 }
 use runtime.io.hostBufferFree
 use runtime.sys.types.{
     RuntimeDirEntry, RuntimeDirList, RuntimeFileMetadata, RuntimeFileStat, RuntimeHostBuffer,
+    RuntimeWatchEvent,
 }
 use std.io.{IoError, OwnedFile, SeekWhence, hostIoError}
 use std.path.PathBuf
@@ -665,4 +670,279 @@ pub fun tempDirectory() -> Result<String, IoError> {
 /// Synchronizes directory entry updates in `path` to persistent storage.
 pub fun syncDir(path: Text) -> Result<Unit, IoError> {
     return ioStatus(fsSyncDir(textAsPtr(path), path.len()))
+}
+
+/// Identifier returned by [FileWatcher.watch] and passed to [FileWatcher.unwatch].
+pub type WatchId = U64
+
+/// Kind of native filesystem change reported by [FileWatcher].
+@Derive(Eq)
+pub copy enum WatchEventKind {
+    /// A file or directory was created.
+    Created
+    /// File contents were modified.
+    Modified
+    /// A file or directory was removed.
+    Removed
+    /// A file or directory was renamed or moved.
+    Renamed
+    /// File metadata (permissions, attributes, timestamps) changed.
+    Metadata
+    /// The OS watcher queue overflowed or the watched root changed; callers should rescan.
+    RescanRequired
+}
+
+impl Debug for WatchEventKind {
+    fun debug<S: FormatSink>(self, mut sink: S) -> Result<Unit, FormatError> {
+        match self {
+            .Created => return sink.writeText("Created")
+            .Modified => return sink.writeText("Modified")
+            .Removed => return sink.writeText("Removed")
+            .Renamed => return sink.writeText("Renamed")
+            .Metadata => return sink.writeText("Metadata")
+            .RescanRequired => return sink.writeText("RescanRequired")
+        }
+    }
+}
+
+/// Filesystem change notification yielded by [FileWatcher].
+pub struct WatchEvent {
+    /// Registration identifier produced by [FileWatcher.watch].
+    pub watchId: WatchId
+    /// Affected path (may be empty for global [WatchEventKind.RescanRequired]).
+    pub path: String
+    /// Kind of observed change.
+    pub kind: WatchEventKind
+}
+
+@Pure @NoAlloc @NoPanic @Total
+fun watchKindFromRaw(code: U32) -> WatchEventKind {
+    match code {
+        1u32 => return .Created
+        2u32 => return .Modified
+        3u32 => return .Removed
+        4u32 => return .Renamed
+        5u32 => return .Metadata
+        _ => return .RescanRequired
+    }
+}
+
+fun emptyRuntimeWatchEvent() -> RuntimeWatchEvent {
+    return RuntimeWatchEvent {
+        watchId: 0u64,
+        kind: 0u32,
+        reserved: 0u32,
+        path: emptyHostBuffer(),
+    }
+}
+
+fun decodeWatchEvent(mut raw: RuntimeWatchEvent) -> Result<WatchEvent, IoError> {
+    let wid = raw.watchId
+    let kind = watchKindFromRaw(raw.kind)
+    var path = String.empty()
+    if raw.path.length > 0 {
+        let bytesRes = copyHostBuffer(raw.path)
+        fsWatchEventFree(addressOfMut::<RuntimeWatchEvent>(mut raw))
+        match move bytesRes {
+            Ok(buf) => {
+                path = decodeUtf8(move buf)?
+            }
+            Err(e) => return Err(e)
+        }
+    } else {
+        fsWatchEventFree(addressOfMut::<RuntimeWatchEvent>(mut raw))
+    }
+    return Ok(WatchEvent { watchId: wid, path: move path, kind: kind })
+}
+
+struct WatcherState {
+    raw: CPointer<U8>
+}
+
+impl WatcherState {
+    destroy {
+        if !isNull::<U8>(self.raw) {
+            let _ = fsWatchClose(self.raw)
+        }
+    }
+}
+
+trust impl Send for WatcherState {}
+trust impl Sync for WatcherState {}
+
+/// Platform-native filesystem watcher (`FSEvents` on macOS, `inotify` on Linux,
+/// `ReadDirectoryChangesW` on Windows).
+///
+/// Supports both blocking/non-blocking consumption and zero-coroutine async `await` via
+/// [FileWatcher.nextEvent].
+pub struct FileWatcher {
+    state: Shared<WatcherState>
+}
+
+/// Zero-coroutine future returned by [FileWatcher.nextEvent].
+pub struct WatchNextEventFuture {
+    state: Shared<WatcherState>
+    wakerToken: U64
+    completed: Bool
+}
+
+impl FileWatcher {
+    /// Creates a new native filesystem watcher.
+    pub fun new() -> Result<FileWatcher, IoError> {
+        var raw = nullPtr::<U8>()
+        let status: I32 = fsWatchCreate(addressOfMut::<CPointer<U8>>(mut raw))
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        if isNull::<U8>(raw) {
+            return Err(.Other)
+        }
+        return Ok(FileWatcher { state: Shared.new(WatcherState { raw: raw }) })
+    }
+
+    /// Registers `path` with the watcher (recursively when `recursive` is true) and returns its
+    /// [WatchId].
+    pub fun watch(self, path: Text, recursive: Bool) -> Result<WatchId, IoError> {
+        var wid: U64 = 0u64
+        let recFlag: I32 = if recursive { 1 } else { 0 }
+        let status: I32 = fsWatchAdd(
+            self.state.raw,
+            textAsPtr(path),
+            path.len(),
+            recFlag,
+            addressOfMut::<U64>(mut wid),
+        )
+        if status != 0 {
+            return Err(hostIoError(status))
+        }
+        return Ok(wid)
+    }
+
+    /// Unregisters a previously registered [WatchId].
+    pub fun unwatch(self, id: WatchId) -> Result<Unit, IoError> {
+        return ioStatus(fsWatchRemove(self.state.raw, id))
+    }
+
+    /// Pops the next queued filesystem event without blocking, or returns `Ok(None)`.
+    @NoBlock
+    pub fun tryNextEvent(self) -> Result<Option<WatchEvent>, IoError> {
+        var raw = emptyRuntimeWatchEvent()
+        let status: I32 = fsWatchTryNext(self.state.raw, addressOfMut::<RuntimeWatchEvent>(mut raw))
+        if status == 12 {
+            return Ok(None)
+        }
+        if status != 0 {
+            fsWatchEventFree(addressOfMut::<RuntimeWatchEvent>(mut raw))
+            return Err(hostIoError(status))
+        }
+        let ev = decodeWatchEvent(mut raw)?
+        return Ok(Some(move ev))
+    }
+
+    /// Blocks until the next filesystem event arrives.
+    pub fun nextEventBlocking(self) -> Result<WatchEvent, IoError> {
+        var raw = emptyRuntimeWatchEvent()
+        let status: I32 = fsWatchWaitNext(
+            self.state.raw,
+            18446744073709551615u64,
+            addressOfMut::<RuntimeWatchEvent>(mut raw),
+        )
+        if status != 0 {
+            fsWatchEventFree(addressOfMut::<RuntimeWatchEvent>(mut raw))
+            return Err(hostIoError(status))
+        }
+        return decodeWatchEvent(mut raw)
+    }
+
+    /// Blocks up to `timeoutNanos` for the next filesystem event; returns `Ok(None)` on timeout.
+    pub fun nextEventTimeout(self, timeoutNanos: U64) -> Result<Option<WatchEvent>, IoError> {
+        var raw = emptyRuntimeWatchEvent()
+        let status: I32 = fsWatchWaitNext(
+            self.state.raw,
+            timeoutNanos,
+            addressOfMut::<RuntimeWatchEvent>(mut raw),
+        )
+        if status == 12 {
+            return Ok(None)
+        }
+        if status != 0 {
+            fsWatchEventFree(addressOfMut::<RuntimeWatchEvent>(mut raw))
+            return Err(hostIoError(status))
+        }
+        let ev = decodeWatchEvent(mut raw)?
+        return Ok(Some(move ev))
+    }
+
+    /// Returns a zero-coroutine [Future] resolving to the next filesystem event.
+    pub fun nextEvent(self) -> WatchNextEventFuture {
+        return WatchNextEventFuture {
+            state: self.state.clone(),
+            wakerToken: 0u64,
+            completed: false,
+        }
+    }
+
+    /// Consumes the watcher handle, releasing native OS watcher resources once no in-flight
+    /// futures reference it.
+    pub fun close(move self) {
+        let _ = move self
+    }
+}
+
+impl WatchNextEventFuture {
+    destroy {
+        if !self.completed && self.wakerToken != 0u64 {
+            fsWatchUnregisterWaiter(self.state.raw, self.wakerToken)
+        }
+    }
+}
+
+impl Future<Result<WatchEvent, IoError>> for WatchNextEventFuture {
+    fun poll(mut self, mut cx: Context) -> Poll<Result<WatchEvent, IoError>> {
+        if self.completed {
+            let err: Result<WatchEvent, IoError> = Err(.Closed)
+            return .Ready(move err)
+        }
+        while true {
+            var raw = emptyRuntimeWatchEvent()
+            let st: I32 = fsWatchTryNext(self.state.raw, addressOfMut::<RuntimeWatchEvent>(mut raw))
+            if st == 0 {
+                if self.wakerToken != 0u64 {
+                    fsWatchUnregisterWaiter(self.state.raw, self.wakerToken)
+                    self.wakerToken = 0u64
+                }
+                self.completed = true
+                return .Ready(decodeWatchEvent(mut raw))
+            }
+            if st != 12 {
+                fsWatchEventFree(addressOfMut::<RuntimeWatchEvent>(mut raw))
+                if self.wakerToken != 0u64 {
+                    fsWatchUnregisterWaiter(self.state.raw, self.wakerToken)
+                    self.wakerToken = 0u64
+                }
+                self.completed = true
+                let err: Result<WatchEvent, IoError> = Err(hostIoError(st))
+                return .Ready(move err)
+            }
+            let token = cx.waker().id()
+            if self.wakerToken != 0u64 && self.wakerToken != token {
+                fsWatchUnregisterWaiter(self.state.raw, self.wakerToken)
+                self.wakerToken = 0u64
+            }
+            let reg: I32 = fsWatchRegisterWaiter(self.state.raw, token)
+            if reg == 0 {
+                // Event or close raced with registration; retry immediately.
+                continue
+            }
+            if reg != 12 {
+                self.completed = true
+                let err: Result<WatchEvent, IoError> = Err(hostIoError(reg))
+                return .Ready(move err)
+            }
+            self.wakerToken = token
+            return .Pending
+        }
+        let fallback: Result<WatchEvent, IoError> = Err(.Closed)
+        return .Ready(move fallback)
+    }
 }

@@ -1,0 +1,387 @@
+use alloc.shared.Shared
+use core.future.{Context, Future, Poll}
+use std.sync.{
+    AsyncSemaphore, Atomic, Channel, ChannelRecvError, ChannelSendError, SemaphoreError,
+}
+use std.task.{
+    CancellationToken, CancelledError, Either, Executor, select2, sleepNanos, spawn, timeoutNanos,
+    withCancellation,
+}
+
+struct DropCounterPending {
+    drops: Shared<Atomic<U64>>
+}
+
+impl DropCounterPending {
+    destroy {
+        let _ = self.drops.fetchAdd(1u64)
+    }
+}
+
+impl Future<U64> for DropCounterPending {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        return .Pending
+    }
+}
+
+struct ImmediateReady {
+    val: U64
+}
+
+impl Future<U64> for ImmediateReady {
+    fun poll(mut self, mut cx: Context) -> Poll<U64> {
+        let _ = cx
+        return .Ready(self.val)
+    }
+}
+
+example channelSyncWeightedBackpressureAndCloseDrain {
+    let ch = Channel::<U64>.withLimits(4, 100u64)
+    expect ch.capacity() == 4
+    expect ch.maxWeight() == 100u64
+    expect ch.isEmpty()
+    expect ch.weight() == 0u64
+    expect !ch.isClosed()
+
+    // Exceeds total weight budget immediately fails instead of blocking forever.
+    var rejected1: U64 = 0u64
+    match ch.trySendWeighted(999u64, 101u64) {
+        Err(.WeightExceeded(v)) => { rejected1 = v }
+        _ => panic("expected WeightExceeded")
+    }
+    expect rejected1 == 999u64
+
+    var rejected2: U64 = 0u64
+    match ch.sendWeighted(888u64, 150u64) {
+        Err(.WeightExceeded(v)) => { rejected2 = v }
+        _ => panic("expected WeightExceeded on blocking send")
+    }
+    expect rejected2 == 888u64
+
+    expect ch.trySendWeighted(10u64, 60u64) is Ok(_)
+    expect ch.trySendWeighted(20u64, 40u64) is Ok(_)
+    expect ch.len() == 2
+    expect ch.weight() == 100u64
+
+    // Weight full despite item count < capacity.
+    var fullVal1: U64 = 0u64
+    match ch.trySendWeighted(30u64, 1u64) {
+        Err(.Full(v)) => { fullVal1 = v }
+        _ => panic("expected Full on weight limit")
+    }
+    expect fullVal1 == 30u64
+
+    var fullVal2: U64 = 0u64
+    match ch.sendWeightedTimeout(31u64, 1u64, 5000000u64) {
+        Err(.Full(v)) => { fullVal2 = v }
+        _ => panic("expected Full on sendTimeout")
+    }
+    expect fullVal2 == 31u64
+
+    // Pop frees weight.
+    expect ch.tryRecv() == Ok(10u64)
+    expect ch.weight() == 40u64
+    expect ch.trySendWeighted(30u64, 50u64) is Ok(_)
+    expect ch.weight() == 90u64
+
+    // Closing preserves already buffered items, then reports Closed.
+    ch.close()
+    expect ch.isClosed()
+    var closedVal: U64 = 0u64
+    match ch.trySend(40u64) {
+        Err(.Closed(v)) => { closedVal = v }
+        _ => panic("expected Closed after close")
+    }
+    expect closedVal == 40u64
+    expect ch.recv() == Ok(20u64)
+    expect ch.recv() == Ok(30u64)
+    expect ch.tryRecv() == Err(ChannelRecvError.Closed)
+    expect ch.recv() == Err(ChannelRecvError.Closed)
+    expect ch.weight() == 0u64
+}
+
+async fun channelProducerTask(move ch: Channel<U64>, start: U64, endInclusive: U64) -> Unit {
+    var i = start
+    while i <= endInclusive {
+        let w: U64 = (i % 4u64) + 1u64
+        match await ch.sendWeightedAsync(i, w) {
+            Ok(_) => {}
+            Err(_) => panic("producer send failed")
+        }
+        i += 1u64
+    }
+}
+
+async fun channelConsumerTask(move ch: Channel<U64>) -> U64 {
+    var sum: U64 = 0u64
+    while true {
+        match await ch.recvAsync() {
+            Ok(v) => { sum += v }
+            Err(.Closed) => break
+            Err(_) => {}
+        }
+    }
+    return sum
+}
+
+async fun runChannelAsyncStress() -> U64 {
+    let ch = Channel::<U64>.withLimits(3, 12u64)
+    let p1 = spawn(channelProducerTask(ch.share(), 1u64, 32u64))
+    let p2 = spawn(channelProducerTask(ch.share(), 33u64, 64u64))
+    let c1 = spawn(channelConsumerTask(ch.share()))
+    let c2 = spawn(channelConsumerTask(ch.share()))
+
+    let _ = await p1
+    let _ = await p2
+    ch.close()
+    let s1 = match await c1 {
+        Ok(v) => v
+        Err(_) => panic("c1 failed")
+    }
+    let s2 = match await c2 {
+        Ok(v) => v
+        Err(_) => panic("c2 failed")
+    }
+    return s1 + s2
+}
+
+example channelAsyncMultiProducerMultiConsumer {
+    let exec = match Executor.withWorkerCount(4) {
+        Ok(e) => move e
+        Err(_) => panic("Executor.withWorkerCount failed")
+    }
+    let total = exec.run(runChannelAsyncStress())
+    // Sum of 1..=64 = 64 * 65 / 2 = 2080
+    expect total == Ok(2080u64)
+}
+
+example asyncSemaphoreSyncAndPermitOperations {
+    let sem = AsyncSemaphore.new(4u64)
+    expect sem.availablePermits() == 4u64
+    expect sem.maxPermits() == 4u64
+    expect sem.tryAcquire(0u64) is Err(SemaphoreError.InvalidPermits)
+    expect sem.tryAcquire(5u64) is Err(SemaphoreError.ExceedsCapacity)
+
+    var p1 = match sem.tryAcquire(3u64) {
+        Ok(Some(p)) => move p
+        _ => panic("tryAcquire(3) failed")
+    }
+    expect p1.permits() == 3u64
+    expect sem.availablePermits() == 1u64
+    expect sem.tryAcquire(2u64) is Ok(None)
+
+    let splitOpt = p1.split(1u64)
+    let p2 = match move splitOpt {
+        Some(p) => move p
+        None => panic("split failed")
+    }
+    expect p1.permits() == 2u64
+    expect p2.permits() == 1u64
+    expect p1.merge(move p2)
+    expect p1.permits() == 3u64
+
+    (move p1).release()
+    expect sem.availablePermits() == 4u64
+
+    sem.addPermits(2u64)
+    expect sem.maxPermits() == 6u64
+    expect sem.availablePermits() == 6u64
+
+    sem.close()
+    expect sem.isClosed()
+    expect sem.tryAcquire(1u64) is Err(SemaphoreError.Closed)
+}
+
+async fun semBigWaiterTask(move sem: AsyncSemaphore, move tok: CancellationToken) -> Bool {
+    match await withCancellation(tok, sem.acquire(4u64)) {
+        Err(.Cancelled) => return true
+        Ok(_) => return false
+    }
+}
+
+async fun semSmallWaiterTask(move sem: AsyncSemaphore) -> Bool {
+    match await timeoutNanos(2000000000u64, sem.acquire(2u64)) {
+        Ok(Ok(permit)) => {
+            let ok = permit.permits() == 2u64
+            (move permit).release()
+            return ok
+        }
+        _ => return false
+    }
+}
+
+async fun runSemaphoreCancelRelayCheck() -> Bool {
+    let sem = AsyncSemaphore.new(4u64)
+    var hold = match sem.tryAcquire(4u64) {
+        Ok(Some(p)) => move p
+        _ => panic("initial acquire failed")
+    }
+    let cancelBig = CancellationToken.new()
+    let bigWaiter = spawn(semBigWaiterTask(sem.share(), cancelBig.clone()))
+
+    // Ensure bigWaiter enters FIFO queue first.
+    await sleepNanos(15000000u64)
+
+    let smallWaiter = spawn(semSmallWaiterTask(sem.share()))
+
+    // Let smallWaiter queue behind bigWaiter.
+    await sleepNanos(15000000u64)
+
+    // Release 2 permits: FIFO keeps them for bigWaiter(4), so smallWaiter(2) is still waiting.
+    let half = match hold.split(2u64) {
+        Some(p) => move p
+        None => panic("split failed")
+    }
+    (move half).release()
+
+    // Cancelling bigWaiter MUST unblock smallWaiter immediately (no head-of-line deadlock!).
+    cancelBig.cancel()
+    let bigCancelled = match await bigWaiter {
+        Ok(v) => v
+        Err(_) => false
+    }
+    let smallGot = match await smallWaiter {
+        Ok(v) => v
+        Err(_) => false
+    }
+    (move hold).release()
+    return bigCancelled && smallGot && sem.availablePermits() == 4u64
+}
+
+example asyncSemaphoreCancellationRelaysToNextFifoWaiter {
+    let exec = match Executor.withWorkerCount(4) {
+        Ok(e) => move e
+        Err(_) => panic("Executor.withWorkerCount failed")
+    }
+    expect exec.run(runSemaphoreCancelRelayCheck()) == Ok(true)
+}
+
+example cancellationTokenChildCascadeAndDetachOnDrop {
+    let root = CancellationToken.new()
+    let child1 = root.child()
+    let grand1 = child1.child()
+    let child2 = root.child()
+
+    expect !root.isCancelled()
+    expect !child1.isCancelled()
+    expect !grand1.isCancelled()
+    expect !child2.isCancelled()
+
+    // Cancelling a child cascades downwards only, never upwards or to siblings.
+    child1.cancel()
+    expect child1.isCancelled()
+    expect grand1.isCancelled()
+    expect !root.isCancelled()
+    expect !child2.isCancelled()
+
+    // Create and drop 1000 ephemeral children to verify cycle-free cleanup under live root.
+    var i: USize = 0
+    while i < 1000 {
+        let ephemeral = root.child()
+        expect !ephemeral.isCancelled()
+        i += 1
+    }
+
+    // Cancelling root cascades to surviving children.
+    root.cancel()
+    expect root.isCancelled()
+    expect child2.isCancelled()
+
+    // Child created from already-cancelled parent starts cancelled immediately.
+    let lateChild = root.child()
+    expect lateChild.isCancelled()
+}
+
+async fun cancelTokenAfterDelay(move tok: CancellationToken) -> Unit {
+    await sleepNanos(15000000u64)
+    tok.cancel()
+}
+
+async fun awaitCancelledPending(
+    move tok: CancellationToken,
+    move drops: Shared<Atomic<U64>>,
+) -> Result<U64, CancelledError> {
+    return await withCancellation(move tok, DropCounterPending { drops: move drops })
+}
+
+async fun awaitSelectLeftPending(move drops: Shared<Atomic<U64>>) -> Either<U64, U64> {
+    return await select2(
+        ImmediateReady { val: 7u64 },
+        DropCounterPending { drops: move drops },
+    )
+}
+
+async fun awaitSelectRightPending(move drops: Shared<Atomic<U64>>) -> Either<U64, U64> {
+    return await select2(
+        DropCounterPending { drops: move drops },
+        ImmediateReady { val: 99u64 },
+    )
+}
+
+async fun runWithCancellationAndSelect2Checks() -> Bool {
+    // 1. withCancellation completes normally when future finishes first.
+    let tok1 = CancellationToken.new()
+    let okRes = await withCancellation(tok1, ImmediateReady { val: 42u64 })
+    match okRes {
+        Ok(v) => {
+            if v != 42u64 {
+                return false
+            }
+        }
+        Err(_) => return false
+    }
+
+    // 2. withCancellation cancels pending future and drops it cleanly when its frame exits.
+    let tok2 = CancellationToken.new()
+    let drops = Shared.new(Atomic.new(0u64))
+    let killer = spawn(cancelTokenAfterDelay(tok2.clone()))
+    let cancelledRes = await awaitCancelledPending(move tok2, drops.clone())
+    let _ = await killer
+    if cancelledRes != Err(CancelledError.Cancelled) {
+        return false
+    }
+    if drops.load() != 1u64 {
+        return false
+    }
+
+    // 3. select2 returns Left when first wins and drops second cleanly.
+    let drops2 = Shared.new(Atomic.new(0u64))
+    let selLeft = await awaitSelectLeftPending(drops2.clone())
+    match selLeft {
+        .Left(v) => {
+            if v != 7u64 {
+                return false
+            }
+        }
+        .Right(_) => return false
+    }
+    if drops2.load() != 1u64 {
+        return false
+    }
+
+    // 4. select2 returns Right when second wins and drops first cleanly.
+    let drops3 = Shared.new(Atomic.new(0u64))
+    let selRight = await awaitSelectRightPending(drops3.clone())
+    match selRight {
+        .Right(v) => {
+            if v != 99u64 {
+                return false
+            }
+        }
+        .Left(_) => return false
+    }
+    if drops3.load() != 1u64 {
+        return false
+    }
+
+    return true
+}
+
+example withCancellationAndSelect2Behavior {
+    let exec = match Executor.withWorkerCount(2) {
+        Ok(e) => move e
+        Err(_) => panic("Executor.withWorkerCount failed")
+    }
+    expect exec.run(runWithCancellationAndSelect2Checks()) == Ok(true)
+}
