@@ -1,35 +1,44 @@
 //! Multi-path control-flow VC explorer (`match`, `if`, blocks, statements, `while`, `for`).
 
 use compiler.ast.{
-    AssignOperator, AstArena, BlockId, IfExpr, LoopClauseKind, MatchExpr, NodeId, StmtId, TypeId,
-    noBlock, noNode, noPattern, noStmt,
+    AccessMode, AssignOperator, AstArena, BlockId, IfExpr, LoopClauseKind, MatchExpr, NodeId,
+    StmtId, TypeId, noBlock, noNode, noPattern, noStmt,
 }
 use compiler.diag.Span
 use compiler.hir.noHirDecl
 use compiler.sema.annotations.renderContractExpr
 use compiler.verify.vcIr.{
-    ObligationKind, ProofStatus, TrustEntry, VcCmpOp, VcIntWidth, VcPropId, VcTermId,
-    VerificationReport, isUnsignedWidth, noVcTerm,
+    ObligationKind, ProofStatus, TrustEntry, VcArena, VcCmpOp, VcCollectionKind, VcIntWidth,
+    VcPropId, VcTermId, VerificationReport, isUnsignedWidth, noVcProp, noVcTerm,
 }
 use compiler.verify.vcState.{
-    FnVerifyEnv, HirMethodTable, PathState, VarBinding, blockContainsBreak, cloneBindings,
-    clonePathState, extractSingleExprFromBlock, isBooleanPropExpr, isLocalParamName, listHasName,
-    lookupBinding, lookupLocalWidth, recordObligation, rootPlaceName, setBindingDeclId,
-    unwrapParensAndAccess, updateBindingTerm, vcWidthForAstType, writeAllowedByFrame,
+    ClosureSummary, FnVerifyEnv, HirMethodTable, MutexGuardInfo, PathState, ProphecyBorrow,
+    VarBinding, blockContainsBreak, cloneBindings, clonePathState, extractArrayLenFromAstType,
+    extractMutexInnerTypeName, extractNamedTypeLeafFromAst, extractSingleExprFromBlock,
+    isBooleanPropExpr, isLocalParamName,
+    leafSegment, listHasName, lookupBinding, lookupLocalWidth, lookupMutexGuard,
+    lookupProphecyBorrow, recordObligation, rootPlaceName, setBindingDeclId,
+    setBindingMutexInner, setBindingTypeParamName, unwrapParensAndAccess, updateBindingTerm,
+    vcCollectionKindForAstType, vcWidthForAstType, writeAllowedByFrame,
 }
+use compiler.verify.vcHirTable.isSoundPurePrivateHelperExpr
 use compiler.verify.vcLower.{
-    collectIsPatternBindings, lowerExprToVcProp, lowerExprToVcTerm, patternVariantName,
+    collectIsPatternBindings, lowerExprToVcProp, lowerExprToVcTerm, parseEnsuresClauseToVcProp,
+    patternVariantName,
 }
 use compiler.verify.vcSummaries.{
     applyTryExprAssumptions, injectCallEnsures, injectCallEnsuresRetDecl,
-    injectReadOnlyCallsEnsuresInExpr,
+    injectReadOnlyCallsEnsuresInExpr, injectStructInvariantsForTerm,
 }
 use compiler.verify.vcPathFlow.{
     bumpParentAggregateBindings, collectLoopMutationsInBlock, compactPathStates,
-    havocLoopModifiedVars, havocMutatedInExpr, linkDirectFieldToParent, pushStateBounded,
-    pushStateBoundedWithCap,
+    havocLoopModifiedVars, havocMutatedInExpr, havocVarRoot, linkDirectFieldToParent,
+    pushStateBounded, pushStateBoundedWithCap,
 }
-use compiler.verify.vcChecks.{checkExprObligations, checkUnsignedAddOverflow, verifyReturnExit}
+use compiler.verify.vcChecks.{
+    checkExprObligations, checkUnsignedAddOverflow, simplifyProvedNoWrapTerm,
+    verifyMutexGuardInvariants, verifyReturnExit,
+}
 use compiler.verify.vcTheories.{injectGhostCollectionAxioms, injectSpecFnFuelAxioms}
 use compiler.verify.vcInfer.{applyInferredLoopInvariants, inferSoundWhileLoopInvariants}
 
@@ -576,6 +585,85 @@ pub fun verifyBlock(
     return true
 }
 
+/// P2-3: Returns `true` if `nodeId` contains an `await` suspension point.
+fun exprContainsAwait(ast: AstArena, nodeId: NodeId, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 20 { return false }
+    match ast.exprs.at(nodeId).kind {
+        .Await(_) => return true
+        .Paren(op) | .Try(op) => return exprContainsAwait(ast, op.operand, depth + 1)
+        .Unary(u) => return exprContainsAwait(ast, u.operand, depth + 1)
+        .Cast(c) => return exprContainsAwait(ast, c.operand, depth + 1)
+        .Field(f) => return exprContainsAwait(ast, f.object, depth + 1)
+        .Binary(b) => return exprContainsAwait(ast, b.left, depth + 1) || exprContainsAwait(ast, b.right, depth + 1)
+        .Call(c) => {
+            if exprContainsAwait(ast, c.callee, depth + 1) { return true }
+            for ai in 0..c.arguments.len() {
+                if exprContainsAwait(ast, c.arguments.at(ai), depth + 1) { return true }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fun isSharedConcurrencyTypeName(nm: Text) -> Bool {
+    return nm == "Mutex" || nm == "Shared" || nm == "Atomic" || nm == "RwLock" ||
+        nm == "Channel" || nm == "Sender" || nm == "Receiver" || nm == "Condvar" ||
+        nm == "Semaphore" || nm == "Barrier"
+}
+
+/// P2-3: Across an async `await` suspension point, concurrently running tasks may observe or mutate
+/// shared state (`Mutex`, `Shared`, `Atomic`, `RwLock`, non-exclusive shared `&self`).
+/// Exclusive `mut self` on plain non-shared structs is guaranteed unaliased by Zeno ownership.
+/// Holding an unreleased `MutexGuard` across `await` is rejected immediately (`mutex-guard-across-await`).
+fun havocSharedAcrossAwait(
+    ast: AstArena,
+    span: Span,
+    paramNames: Vec<String>,
+    mut env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    mut state: PathState,
+    mut report: VerificationReport,
+) {
+    // 1. Holding any unreleased `MutexGuard` across an `await` suspension point can deadlock!
+    for gi in 0..state.activeGuards.len() {
+        let g = state.activeGuards.at(gi)
+        if !g.released {
+            let deadGoal = report.arena.addBoolProp(false)
+            recordObligation(
+                mut report, env, .TypeInvariantExit, span, "mutex-guard-across-await",
+                state.assumptions, deadGoal, Some(.Refuted), "mutex-guard-across-await", true,
+            )
+        }
+    }
+    // 2. Havoc shared `&self` (non-exclusive) or shared interior-mutable owner types across `await`,
+    //    re-assuming `Self`'s type invariants on resumption.
+    if env.takesSelf && (!env.selfIsMut || isSharedConcurrencyTypeName(env.ownerTypeName.view())) {
+        havocVarRoot(mut env, hirTable, mut state, mut report.arena, "self")
+        if env.typeInvariants.len() > 0 {
+            for ti in 0..env.typeInvariants.len() {
+                let invP = lowerExprToVcProp(
+                    ast, env.typeInvariants.at(ti).0, env, hirTable, state.bindings, state.bindings, noVcTerm, mut report.arena, 0,
+                )
+                state.assumptions.push(invP)
+            }
+        }
+    }
+    // 3. Havoc all shared concurrency parameters/locals (`Mutex`, `Shared`, `Atomic`, `RwLock`, etc.).
+    for pi in 0..paramNames.len() {
+        let pn = paramNames.at(pi).view()
+        if pn == "self" { continue }
+        match lookupBinding(state.bindings, pn) {
+            Some(pb) => {
+                if pb.mutexInnerTypeName.len() > 0 || isSharedConcurrencyTypeName(pb.typeParamName.view()) {
+                    havocVarRoot(mut env, hirTable, mut state, mut report.arena, pn)
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 pub fun verifySingleStmt(
     ast: AstArena,
     stId: StmtId,
@@ -614,15 +702,180 @@ pub fun verifySingleStmt(
                         if w == .MathInt && initTerm != noVcTerm {
                             w = report.arena.term(initTerm).width
                         }
+                        var colK: VcCollectionKind = if binding.hasType { vcCollectionKindForAstType(ast, binding.typeId) } else { .None }
+                        if colK == .None && initTerm != noVcTerm {
+                            colK = report.arena.termCollectionKind(initTerm)
+                        }
                         env.nextVersion += 1
                         let varTerm = report.arena.addVar(env.nextLocalId, env.nextVersion, ident.name.view(), w)
+                        if colK != .None {
+                            report.arena.setTermCollectionKind(varTerm, colK)
+                        }
                         env.nextLocalId += 1
                         boundVarTerm = varTerm
                         boundVarName = String.from(ident.name.view())
                         boundVarWidth = w
                         updateBindingTerm(mut state.bindings, ident.name.view(), env.nextVersion, varTerm, w)
                         if initTerm != noVcTerm {
-                            state.assumptions.push(report.arena.addCmp(.Eq, varTerm, initTerm))
+                            let effInit = simplifyProvedNoWrapTerm(initTerm, env, state, mut report.arena, 0)
+                            state.assumptions.push(report.arena.addCmp(.Eq, varTerm, effInit))
+                        }
+                        // Fixed-size `Array<T, N>` length assumption: `.len(varTerm) == N`!
+                        if binding.hasType {
+                            match extractArrayLenFromAstType(ast, binding.typeId) {
+                                Some(arrLen) => {
+                                    var lenA = Vec::<VcTermId>.withCapacity(1)
+                                    lenA.push(varTerm)
+                                    let lt = report.arena.addCall(".len", move lenA, .USize)
+                                    let nt = report.arena.addConstInt(arrLen, .MathInt)
+                                    state.assumptions.push(report.arena.addCmp(.Eq, lt, nt))
+                                }
+                                None => {}
+                            }
+                            let mtxTy = extractMutexInnerTypeName(ast, binding.typeId)
+                            if mtxTy.len() > 0 {
+                                setBindingMutexInner(mut state.bindings, ident.name.view(), mtxTy.view())
+                            }
+                        }
+                        // P2-3: Track `Mutex.new(val)` inner type & `m.lock()` MutexGuard acquisition!
+                        if !binding.isSpec && cleanInitExpr != noNode && cleanInitExpr < ast.exprs.len() {
+                            match ast.exprs.at(cleanInitExpr).kind {
+                                .Call(mCall) => {
+                                    let mcTxt = renderContractExpr(ast, mCall.callee)
+                                    let mcLeaf = leafSegment(mcTxt.view())
+                                    if (mcLeaf == "new" || mcLeaf == "tryNew") && mcTxt.view().contains("Mutex") && mCall.arguments.len() == 1 {
+                                        let a0 = unwrapParensAndAccess(ast, mCall.arguments.at(0))
+                                        if a0 != noNode && a0 < ast.exprs.len() {
+                                            match ast.exprs.at(a0).kind {
+                                                .StructLiteral(sLit) => {
+                                                    let sn = extractNamedTypeLeafFromAst(ast, sLit.typeId)
+                                                    if sn.len() > 0 {
+                                                        setBindingMutexInner(mut state.bindings, ident.name.view(), sn.view())
+                                                    }
+                                                }
+                                                .Name(vId) => {
+                                                    match lookupBinding(preBindings, vId.name.view()) {
+                                                        Some(vb) => {
+                                                            if vb.typeParamName.len() > 0 {
+                                                                setBindingMutexInner(mut state.bindings, ident.name.view(), vb.typeParamName.view())
+                                                            }
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    } else if mcLeaf == "lock" && mCall.callee != noNode && mCall.callee < ast.exprs.len() {
+                                        match ast.exprs.at(mCall.callee).kind {
+                                            .Field(f) => {
+                                                let mKey = renderContractExpr(ast, f.object)
+                                                match lookupBinding(preBindings, mKey.view()) {
+                                                    Some(mb) => {
+                                                        if mb.mutexInnerTypeName.len() > 0 {
+                                                            let innerNm = String.from(mb.mutexInnerTypeName.view())
+                                                            state.activeGuards.push(MutexGuardInfo {
+                                                                guardVar: String.from(ident.name.view()),
+                                                                innerTypeName: String.from(innerNm.view()),
+                                                                released: false,
+                                                            })
+                                                            var gvKey = String.from(ident.name.view())
+                                                            gvKey.push(".value")
+                                                            let gvTerm = report.arena.addField(varTerm, "value", .Opaque)
+                                                            updateBindingTerm(mut state.bindings, gvKey.view(), env.nextVersion, gvTerm, .Opaque)
+                                                            injectStructInvariantsForTerm(
+                                                                noHirDecl, innerNm.view(), gvTerm, hirTable,
+                                                                mut state.assumptions, mut report.arena,
+                                                            )
+                                                        }
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        // P1-2 `&mut` Prophecy borrow capture: `var r = mut self.x` or `var r = v.atMut(i)`
+                        if !binding.isSpec && binding.initializer != noNode && binding.initializer < ast.exprs.len() {
+                            match ast.exprs.at(binding.initializer).kind {
+                                .Access(acc) => {
+                                    if acc.access == AccessMode.Mut {
+                                        let oPath = renderContractExpr(ast, acc.place)
+                                        let oRoot = rootPlaceName(ast, acc.place)
+                                        if oPath.len() > 0 && oRoot.len() > 0 {
+                                            state.prophecies.push(ProphecyBorrow {
+                                                borrowVar: String.from(ident.name.view()),
+                                                ownerPath: move oPath,
+                                                ownerRoot: move oRoot,
+                                                isIndexElem: false,
+                                                indexTerm: noVcTerm,
+                                            })
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if cleanInitExpr != noNode && cleanInitExpr < ast.exprs.len() {
+                                match ast.exprs.at(cleanInitExpr).kind {
+                                    .Call(icall) => {
+                                        if icall.arguments.len() == 1 && icall.callee != noNode && icall.callee < ast.exprs.len() {
+                                            match ast.exprs.at(icall.callee).kind {
+                                                .Field(f) => {
+                                                    if f.name.name.view() == "atMut" {
+                                                        let oPath = renderContractExpr(ast, f.object)
+                                                        let oRoot = rootPlaceName(ast, f.object)
+                                                        let idxT = lowerExprToVcTerm(
+                                                            ast, icall.arguments.at(0), env, hirTable, preBindings, entryBindings, noVcTerm, mut report.arena, 0,
+                                                        )
+                                                        if oPath.len() > 0 && oRoot.len() > 0 && idxT != noVcTerm {
+                                                            state.prophecies.push(ProphecyBorrow {
+                                                                borrowVar: String.from(ident.name.view()),
+                                                                ownerPath: move oPath,
+                                                                ownerRoot: move oRoot,
+                                                                isIndexElem: true,
+                                                                indexTerm: idxT,
+                                                            })
+                                                        }
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    // P1-3 Pure closure summary capture: `let f = |a: I64| a + 1`
+                                    .Closure(cl) => {
+                                        var clBody = cl.body
+                                        if clBody != noNode && clBody < ast.exprs.len() {
+                                            match ast.exprs.at(clBody).kind {
+                                                .Block(bRef) => {
+                                                    let single = extractSingleExprFromBlock(ast, bRef.block)
+                                                    if single != noNode { clBody = single }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        if clBody != noNode && isSoundPurePrivateHelperExpr(ast, clBody, 0) {
+                                            let bTxt = renderContractExpr(ast, clBody)
+                                            if bTxt.len() > 0 && bTxt.len() <= 80 {
+                                                var cpNames = Vec::<String>.withCapacity(cl.parameters.len())
+                                                for cpi in 0..cl.parameters.len() {
+                                                    cpNames.push(String.from(cl.parameters.at(cpi).name.name.view()))
+                                                }
+                                                state.closures.push(ClosureSummary {
+                                                    varName: String.from(ident.name.view()),
+                                                    paramNames: move cpNames,
+                                                    bodyText: move bTxt,
+                                                })
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         if isBooleanPropExpr(ast, cleanInitExpr) {
                             injectReadOnlyCallsEnsuresInExpr(
@@ -639,6 +892,9 @@ pub fun verifySingleStmt(
                 }
                 if !binding.isSpec {
                     havocMutatedInExpr(ast, binding.initializer, mut env, hirTable, mut state, mut report.arena)
+                    if exprContainsAwait(ast, binding.initializer, 0) {
+                        havocSharedAcrossAwait(ast, st.span, paramNames, mut env, hirTable, mut state, mut report)
+                    }
                     if isTryInit {
                         match ast.exprs.at(cleanInitExpr).kind {
                             .Try(tryOp) => {
@@ -665,16 +921,68 @@ pub fun verifySingleStmt(
             let preBindings = cloneBindings(state.bindings)
             let targetRoot = rootPlaceName(ast, assign.target)
             let targetFull = renderContractExpr(ast, assign.target)
-            // V2 Frame check: if `writes` is declared and target is a parameter, verify it is allowed!
-            if env.hasExplicitWrites && isLocalParamName(paramNames, targetRoot.view()) {
-                let allowed = writeAllowedByFrame(env.writeRules, targetRoot.view(), targetFull.view())
-                let frameGoal = report.arena.addBoolProp(allowed)
-                let forceSt: Option<ProofStatus> = if allowed { Some(.Proved) } else { Some(.Refuted) }
-                let ruleName: Text = if allowed { "writes-frame-allowed" } else { "writes-frame-violation" }
-                recordObligation(
-                    mut report, env, .FrameWrite, st.span, targetFull.view(),
-                    state.assumptions, frameGoal, forceSt, ruleName, true,
-                )
+            // V2 / P1-2 Frame check: if `writes` is declared and target (or its Prophecy owner!) is a parameter, verify it!
+            var effFrameRoot = String.from(targetRoot.view())
+            var effFramePath = String.from(targetFull.view())
+            var matchedProphecyIdx: Option<USize> = lookupProphecyBorrow(state.prophecies, targetRoot.view())
+            match matchedProphecyIdx {
+                Some(pIdx) => {
+                    let pb = state.prophecies.at(pIdx)
+                    effFrameRoot = String.from(pb.ownerRoot.view())
+                    if targetFull.view() == targetRoot.view() {
+                        effFramePath = String.from(pb.ownerPath.view())
+                    } else if targetFull.view().startsWith(targetRoot.view()) {
+                        effFramePath = String.from(pb.ownerPath.view())
+                        effFramePath.push(targetFull.view().dropFirst(targetRoot.len()))
+                    }
+                }
+                None => {}
+            }
+            if env.hasExplicitWrites && isLocalParamName(paramNames, effFrameRoot.view()) {
+                var checkedRangeWrite = false
+                if assign.target != noNode && assign.target < ast.exprs.len() {
+                    match ast.exprs.at(assign.target).kind {
+                        .Index(idxAssign) => {
+                            let basePath = renderContractExpr(ast, idxAssign.object)
+                            let idxTerm = lowerExprToVcTerm(
+                                ast, idxAssign.index, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0,
+                            )
+                            for wi in 0..env.writeRules.len() {
+                                let wr = env.writeRules.at(wi)
+                                if !wr.isEmpty && wr.hasRange && wr.fullPath.view() == basePath.view() && idxTerm != noVcTerm {
+                                    checkedRangeWrite = true
+                                    var loClause = String.from("result >= (")
+                                    loClause.push(wr.rangeStartText.view())
+                                    loClause.pushChar(')')
+                                    var hiClause = String.from(if wr.rangeInclusive { "result <= (" } else { "result < (" })
+                                    hiClause.push(wr.rangeEndText.view())
+                                    hiClause.pushChar(')')
+                                    let loP = parseEnsuresClauseToVcProp(loClause.view(), hirTable, state.bindings, entryBindings, idxTerm, mut report.arena)
+                                    let hiP = parseEnsuresClauseToVcProp(hiClause.view(), hirTable, state.bindings, entryBindings, idxTerm, mut report.arena)
+                                    if loP != noVcProp && hiP != noVcProp {
+                                        let rangeGoal = report.arena.addPropBin(.And, loP, hiP)
+                                        recordObligation(
+                                            mut report, env, .FrameWrite, st.span, effFramePath.view(),
+                                            state.assumptions, rangeGoal, None, "", true,
+                                        )
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !checkedRangeWrite {
+                    let allowed = writeAllowedByFrame(env.writeRules, effFrameRoot.view(), effFramePath.view())
+                    let frameGoal = report.arena.addBoolProp(allowed)
+                    let forceSt: Option<ProofStatus> = if allowed { Some(.Proved) } else { Some(.Refuted) }
+                    let ruleName: Text = if allowed { "writes-frame-allowed" } else { "writes-frame-violation" }
+                    recordObligation(
+                        mut report, env, .FrameWrite, st.span, effFramePath.view(),
+                        state.assumptions, frameGoal, forceSt, ruleName, true,
+                    )
+                }
             }
             // Update SSA binding for assigned variable or field path (`self.count`).
             var assignedVarTerm = noVcTerm
@@ -707,22 +1015,37 @@ pub fun verifySingleStmt(
                     valTerm != noVcTerm && isUnsignedWidth(width) {
                     checkUnsignedAddOverflow(oldTerm, valTerm, width, st.span, env, state, mut report)
                 }
-                let rhsTerm: VcTermId = if assign.op == AssignOperator.Assign {
+                var rhsTerm: VcTermId = if assign.op == AssignOperator.Assign {
                     valTerm
-                } else if assign.op == .Add || assign.op == .AddWrapping {
+                } else if assign.op == .Add {
                     if oldTerm != noVcTerm {
                         report.arena.addBinary(.Add, oldTerm, valTerm, width)
                     } else {
                         valTerm
                     }
-                } else if assign.op == .Subtract || assign.op == .SubtractWrapping {
+                } else if assign.op == .AddWrapping {
+                    if oldTerm != noVcTerm {
+                        report.arena.addBinary(.AddWrap, oldTerm, valTerm, width)
+                    } else {
+                        valTerm
+                    }
+                } else if assign.op == .Subtract {
                     if oldTerm != noVcTerm {
                         report.arena.addBinary(.Sub, oldTerm, valTerm, width)
                     } else {
                         valTerm
                     }
+                } else if assign.op == .SubtractWrapping {
+                    if oldTerm != noVcTerm {
+                        report.arena.addBinary(.SubWrap, oldTerm, valTerm, width)
+                    } else {
+                        valTerm
+                    }
                 } else {
                     valTerm
+                }
+                if rhsTerm != noVcTerm {
+                    rhsTerm = simplifyProvedNoWrapTerm(rhsTerm, env, state, mut report.arena, 0)
                 }
                 if isFieldPath {
                     bumpParentAggregateBindings(mut env, hirTable, mut state, mut report.arena, bindKey)
@@ -741,6 +1064,29 @@ pub fun verifySingleStmt(
                 if rhsTerm != noVcTerm && !isTryAssign {
                     state.assumptions.push(report.arena.addCmp(.Eq, newVar, rhsTerm))
                 }
+                // P1-2 `&mut` Prophecy write-back: propagate update through mutable borrow back to exclusive owner!
+                match matchedProphecyIdx {
+                    Some(pIdx) => {
+                        let pb = state.prophecies.at(pIdx)
+                        let pbOwnerPath = String.from(pb.ownerPath.view())
+                        let pbIsIdx = pb.isIndexElem
+                        let pbIdxTerm = pb.indexTerm
+                        if pbIsIdx && pbIdxTerm != noVcTerm {
+                            match lookupBinding(state.bindings, pbOwnerPath.view()) {
+                                Some(ob) => {
+                                    let elemTerm = report.arena.addIndex(ob.termId, pbIdxTerm, width)
+                                    state.assumptions.push(report.arena.addCmp(.Eq, elemTerm, newVar))
+                                }
+                                None => {}
+                            }
+                        } else if targetFull.view() == targetRoot.view() {
+                            bumpParentAggregateBindings(mut env, hirTable, mut state, mut report.arena, pbOwnerPath.view())
+                            updateBindingTerm(mut state.bindings, pbOwnerPath.view(), env.nextVersion, newVar, width)
+                            linkDirectFieldToParent(state.bindings, pbOwnerPath.view(), newVar, width, mut state.assumptions, mut report.arena)
+                        }
+                    }
+                    None => {}
+                }
                 if assign.op == AssignOperator.Assign && isBooleanPropExpr(ast, cleanAssignVal) {
                     let valProp = lowerExprToVcProp(
                         ast, cleanAssignVal, env, hirTable, preBindings, entryBindings, noVcTerm, mut report.arena, 0,
@@ -750,6 +1096,9 @@ pub fun verifySingleStmt(
                 }
             }
             havocMutatedInExpr(ast, assign.value, mut env, hirTable, mut state, mut report.arena)
+            if exprContainsAwait(ast, assign.value, 0) {
+                havocSharedAcrossAwait(ast, st.span, paramNames, mut env, hirTable, mut state, mut report)
+            }
             if assign.op == AssignOperator.Assign {
                 let cleanAssignVal2 = unwrapParensAndAccess(ast, assign.value)
                 if cleanAssignVal2 != noNode && cleanAssignVal2 < ast.exprs.len() &&
@@ -930,6 +1279,19 @@ pub fun verifySingleStmt(
         }
         .For(f) => {
             checkExprObligations(ast, f.iterable, mut env, hirTable, state, entryBindings, mut report, 0)
+            // P0-1 soundness fix: verify `for` loop invariant Initialization BEFORE havoc on entry state!
+            var forInvs = Vec::<(NodeId, Span)>.withCapacity(f.clauses.len())
+            for ci in 0..f.clauses.len() {
+                let cl = f.clauses.at(ci)
+                if cl.kind == LoopClauseKind.Invariant {
+                    forInvs.push((cl.expr, cl.span))
+                    let initGoal = lowerExprToVcProp(ast, cl.expr, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    recordObligation(
+                        mut report, env, .LoopInvariantInit, cl.span, "for-init",
+                        state.assumptions, initGoal, None, "", true,
+                    )
+                }
+            }
             var modified = Vec::<String>.withCapacity(4)
             var nonLenPres = Vec::<String>.withCapacity(4)
             collectLoopMutationsInBlock(ast, f.body, env, hirTable, mut modified, mut nonLenPres)
@@ -962,26 +1324,70 @@ pub fun verifySingleStmt(
                     _ => {}
                 }
             }
-            for ci in 0..f.clauses.len() {
-                let cl = f.clauses.at(ci)
-                if cl.kind == LoopClauseKind.Invariant {
-                    let invGoal = lowerExprToVcProp(ast, cl.expr, env, hirTable, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            for ii in 0..forInvs.len() {
+                let invProp = lowerExprToVcProp(ast, forInvs.at(ii).0, env, hirTable, bodyState.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                bodyState.assumptions.push(invProp)
+            }
+            var forBodyExits = Vec::<PathState>.withCapacity(4)
+            verifyBlockMulti(
+                ast, f.body, paramNames, mut env, hirTable, move bodyState, entryBindings, mut report, mut forBodyExits, depth + 1,
+            )
+            // P0-1 soundness fix: verify `for` loop invariant Preservation on EVERY continuing back-edge!
+            for bi in 0..forBodyExits.len() {
+                let exitSt = forBodyExits.at(bi)
+                for ii in 0..forInvs.len() {
+                    let presGoal = lowerExprToVcProp(ast, forInvs.at(ii).0, env, hirTable, exitSt.bindings, entryBindings, noVcTerm, mut report.arena, 0)
                     recordObligation(
-                        mut report, env, .LoopInvariantInit, cl.span, "for-invariant",
-                        bodyState.assumptions, invGoal, None, "", true,
+                        mut report, env, .LoopInvariantPreservation, forInvs.at(ii).1, "for-preserve",
+                        exitSt.assumptions, presGoal, None, "", true,
                     )
-                    bodyState.assumptions.push(invGoal)
                 }
             }
-            let _ = verifyBlock(ast, f.body, paramNames, mut env, hirTable, mut bodyState, entryBindings, mut report, depth + 1)
-            // After loop exit: havoc any variables modified or mutated inside the loop body.
+            // After loop exit: havoc modified vars and carry verified invariants to post-loop state.
             havocLoopModifiedVars(modified, nonLenPres, mut env, hirTable, mut state, mut report.arena)
+            for ii in 0..forInvs.len() {
+                let postInv = lowerExprToVcProp(ast, forInvs.at(ii).0, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                state.assumptions.push(postInv)
+            }
         }
         .Expression(op) => {
             if op.operand != noNode && op.operand < ast.exprs.len() {
                 checkExprObligations(ast, op.operand, mut env, hirTable, state, entryBindings, mut report, 0)
                 let preBindings = cloneBindings(state.bindings)
+                // P2-3: `MutexGuard.unlock(move g)` verifies protected `T` invariants on `g.value` and releases guard!
+                let cleanOp0 = unwrapParensAndAccess(ast, op.operand)
+                if cleanOp0 != noNode && cleanOp0 < ast.exprs.len() {
+                    match ast.exprs.at(cleanOp0).kind {
+                        .Call(uCall) => {
+                            let ucTxt = renderContractExpr(ast, uCall.callee)
+                            let ucLeaf = leafSegment(ucTxt.view())
+                            if ucLeaf == "unlock" && ucTxt.view().contains("MutexGuard") && uCall.arguments.len() == 1 {
+                                let gArg = unwrapParensAndAccess(ast, uCall.arguments.at(0))
+                                let gName = rootPlaceName(ast, gArg)
+                                match lookupMutexGuard(state.activeGuards, gName.view()) {
+                                    Some(gi) => {
+                                        let gInfo = state.activeGuards.at(gi)
+                                        if !gInfo.released && gInfo.innerTypeName.len() > 0 {
+                                            verifyMutexGuardInvariants(
+                                                gInfo.guardVar.view(), gInfo.innerTypeName.view(),
+                                                st.span, "mutex-unlock", env, hirTable,
+                                                state.bindings, state.assumptions, mut report,
+                                            )
+                                            var gMut = state.activeGuards.atMut(gi)
+                                            gMut.released = true
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 havocMutatedInExpr(ast, op.operand, mut env, hirTable, mut state, mut report.arena)
+                if exprContainsAwait(ast, op.operand, 0) {
+                    havocSharedAcrossAwait(ast, st.span, paramNames, mut env, hirTable, mut state, mut report)
+                }
                 let cleanOp = unwrapParensAndAccess(ast, op.operand)
                 if cleanOp != noNode && cleanOp < ast.exprs.len() && (ast.exprs.at(cleanOp).kind is .Try(_)) {
                     match ast.exprs.at(cleanOp).kind {

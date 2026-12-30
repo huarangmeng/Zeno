@@ -2,7 +2,8 @@
 
 use core.char.parseI64
 use compiler.ast.{
-    AstArena, BlockId, LiteralKind, NodeId, TypeId, UnaryOperator, noBlock, noNode, noStmt, noType,
+    AstArena, BlockId, GenericArgumentKind, LiteralKind, NodeId, TypeId, UnaryOperator, noBlock,
+    noNode, noStmt, noType,
 }
 use compiler.diag.{FileId, Span}
 use compiler.hir.{HirDeclId, HirFnId, HirModule, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType}
@@ -10,8 +11,9 @@ use compiler.verify.solver.{
     SolveOutcome, diagnoseObligationHint, solveObligationDeterministic, suggestClauseForObligation,
 }
 use compiler.verify.vcIr.{
-    CompileAction, Obligation, ObligationKind, ProofStatus, VcArena, VcIntWidth, VcPropId,
-    VcTermId, VerificationReport, computeObligationHash, formatVcProp, isIntegerWidth, noVcTerm,
+    CompileAction, Obligation, ObligationKind, ProofStatus, VcArena, VcCollectionKind, VcIntWidth,
+    VcPropId, VcTermId, VerificationReport, computeObligationHash, formatVcProp, isIntegerWidth,
+    noVcTerm,
 }
 
 pub struct VarBinding {
@@ -21,12 +23,41 @@ pub struct VarBinding {
     pub width: VcIntWidth
     pub termId: VcTermId
     pub declId: HirDeclId
+    pub typeParamName: String
+    pub mutexInnerTypeName: String
+}
+
+/// P2-3: Active `MutexGuard<T>` holding exclusive lock on inner protected type `T`.
+pub struct MutexGuardInfo {
+    pub guardVar: String
+    pub innerTypeName: String
+    pub released: Bool
 }
 
 pub struct WriteRule {
     pub isEmpty: Bool
     pub rootName: String
     pub fullPath: String
+    pub hasRange: Bool
+    pub rangeStartText: String
+    pub rangeEndText: String
+    pub rangeInclusive: Bool
+}
+
+/// P1-2 `&mut` Prophecy borrow tracking (`curr` / `final` value pair mapped back to exclusive owner).
+pub struct ProphecyBorrow {
+    pub borrowVar: String
+    pub ownerPath: String
+    pub ownerRoot: String
+    pub isIndexElem: Bool
+    pub indexTerm: VcTermId
+}
+
+/// P1-3 Pure closure contract summary bound to a local closure variable.
+pub struct ClosureSummary {
+    pub varName: String
+    pub paramNames: Vec<String>
+    pub bodyText: String
 }
 
 pub copy struct ResolvedCallInfo {
@@ -46,6 +77,8 @@ pub struct HirFnSummary {
     pub paramNames: Vec<String>
     pub requiresClauses: Vec<String>
     pub ensuresClauses: Vec<String>
+    pub hasWrites: Bool
+    pub writeRules: Vec<WriteRule>
 }
 
 pub struct StructInvariantSummary {
@@ -121,7 +154,10 @@ pub struct FnVerifyEnv {
     pub fnName: String
     pub ownerTypeName: String
     pub ownerDeclId: HirDeclId
+    pub paramNames: Vec<String>
+    pub genericBounds: Vec<(String, String)>
     pub takesSelf: Bool
+    pub selfIsMut: Bool
     pub returnsSelfType: Bool
     pub returnDeclId: HirDeclId
     pub returnTypeName: String
@@ -150,6 +186,50 @@ pub struct PathState {
     pub bindings: Vec<VarBinding>
     pub assumptions: Vec<VcPropId>
     pub pathTag: String
+    pub prophecies: Vec<ProphecyBorrow>
+    pub closures: Vec<ClosureSummary>
+    pub activeGuards: Vec<MutexGuardInfo>
+}
+
+pub fun cloneMutexGuards(src: Vec<MutexGuardInfo>) -> Vec<MutexGuardInfo> {
+    var out = Vec::<MutexGuardInfo>.withCapacity(src.len())
+    for i in 0..src.len() {
+        let g = src.at(i)
+        out.push(MutexGuardInfo {
+            guardVar: String.from(g.guardVar.view()),
+            innerTypeName: String.from(g.innerTypeName.view()),
+            released: g.released,
+        })
+    }
+    return move out
+}
+
+pub fun cloneProphecies(src: Vec<ProphecyBorrow>) -> Vec<ProphecyBorrow> {
+    var out = Vec::<ProphecyBorrow>.withCapacity(src.len())
+    for i in 0..src.len() {
+        let p = src.at(i)
+        out.push(ProphecyBorrow {
+            borrowVar: String.from(p.borrowVar.view()),
+            ownerPath: String.from(p.ownerPath.view()),
+            ownerRoot: String.from(p.ownerRoot.view()),
+            isIndexElem: p.isIndexElem,
+            indexTerm: p.indexTerm,
+        })
+    }
+    return move out
+}
+
+pub fun cloneClosures(src: Vec<ClosureSummary>) -> Vec<ClosureSummary> {
+    var out = Vec::<ClosureSummary>.withCapacity(src.len())
+    for i in 0..src.len() {
+        let c = src.at(i)
+        out.push(ClosureSummary {
+            varName: String.from(c.varName.view()),
+            paramNames: cloneStrings(c.paramNames),
+            bodyText: String.from(c.bodyText.view()),
+        })
+    }
+    return move out
 }
 
 pub fun cloneBindings(src: Vec<VarBinding>) -> Vec<VarBinding> {
@@ -163,6 +243,8 @@ pub fun cloneBindings(src: Vec<VarBinding>) -> Vec<VarBinding> {
             width: b.width,
             termId: b.termId,
             declId: b.declId,
+            typeParamName: String.from(b.typeParamName.view()),
+            mutexInnerTypeName: String.from(b.mutexInnerTypeName.view()),
         })
     }
     return move out
@@ -185,7 +267,112 @@ pub fun clonePathState(src: PathState) -> PathState {
         bindings: cloneBindings(src.bindings),
         assumptions: clonePropIds(src.assumptions),
         pathTag: String.from(src.pathTag.view()),
+        prophecies: cloneProphecies(src.prophecies),
+        closures: cloneClosures(src.closures),
+        activeGuards: cloneMutexGuards(src.activeGuards),
     }
+}
+
+/// Extracts compile-time constant length `N` from AST type `Array<T, N>`.
+pub fun extractArrayLenFromAstType(ast: AstArena, tyId: TypeId) -> Option<I64> {
+    if tyId == noType || tyId >= ast.types.len() { return None }
+    match ast.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 && nt.path.at(nt.path.len() - 1).name.view() == "Array" && nt.arguments.len() == 2 {
+                let lenArg = nt.arguments.at(1)
+                if lenArg.kind == GenericArgumentKind.Literal && lenArg.literal.kind == LiteralKind.Integer {
+                    return Some(lenArg.literal.integerValue as I64)
+                }
+                if lenArg.kind == GenericArgumentKind.ConstExpression &&
+                    lenArg.expression != noNode && lenArg.expression < ast.exprs.len() {
+                    match ast.exprs.at(lenArg.expression).kind {
+                        .Literal(lit) => {
+                            if lit.kind == LiteralKind.Integer {
+                                return Some(lit.integerValue as I64)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return None
+}
+
+/// Extracts leaf type name from an AST `Named` type node.
+pub fun extractNamedTypeLeafFromAst(ast: AstArena, tyId: TypeId) -> String {
+    if tyId == noType || tyId >= ast.types.len() { return String.empty() }
+    match ast.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 {
+                return String.from(nt.path.at(nt.path.len() - 1).name.view())
+            }
+        }
+        _ => {}
+    }
+    return String.empty()
+}
+
+/// P2-3: Extracts inner type leaf name `T` from AST type `Mutex<T>` or `MutexGuard<T>`.
+pub fun extractMutexInnerTypeName(ast: AstArena, tyId: TypeId) -> String {
+    if tyId == noType || tyId >= ast.types.len() { return String.empty() }
+    match ast.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 && nt.arguments.len() >= 1 {
+                let leaf = nt.path.at(nt.path.len() - 1).name.view()
+                if leaf == "Mutex" || leaf == "MutexGuard" {
+                    let arg0 = nt.arguments.at(0)
+                    if arg0.kind == GenericArgumentKind.Type && arg0.typeId != noType && arg0.typeId < ast.types.len() {
+                        match ast.typeNode(arg0.typeId).kind {
+                            .Named(innerNt) => {
+                                if innerNt.path.len() > 0 {
+                                    return String.from(innerNt.path.at(innerNt.path.len() - 1).name.view())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return String.empty()
+}
+
+pub fun vcCollectionKindForTypeName(nm: Text) -> VcCollectionKind {
+    if nm == "SpecSeq" { return .SpecSeq }
+    if nm == "SpecMap" { return .SpecMap }
+    if nm == "SpecSet" { return .SpecSet }
+    return .None
+}
+
+pub fun vcCollectionKindForAstType(ast: AstArena, tyId: TypeId) -> VcCollectionKind {
+    if tyId == noType || tyId >= ast.types.len() {
+        return .None
+    }
+    match ast.typeNode(tyId).kind {
+        .Named(nt) => {
+            if nt.path.len() > 0 {
+                return vcCollectionKindForTypeName(nt.path.at(nt.path.len() - 1).name.view())
+            }
+        }
+        _ => {}
+    }
+    return .None
+}
+
+pub fun vcCollectionKindForHirType(hir: HirModule, tyId: HirTypeId) -> VcCollectionKind {
+    if tyId == noHirType || (tyId as USize) >= hir.types.len() {
+        return .None
+    }
+    let ty = hir.types.at(tyId as USize)
+    if ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        return vcCollectionKindForTypeName(hir.decls.at(ty.declId as USize).name.view())
+    }
+    return .None
 }
 
 pub fun vcWidthForAstType(ast: AstArena, tyId: TypeId) -> VcIntWidth {
@@ -253,6 +440,8 @@ pub fun lookupBinding(bindings: Vec<VarBinding>, name: Text) -> Option<VarBindin
                 width: b.width,
                 termId: b.termId,
                 declId: b.declId,
+                typeParamName: String.from(b.typeParamName.view()),
+                mutexInnerTypeName: String.from(b.mutexInnerTypeName.view()),
             })
         }
     }
@@ -281,7 +470,33 @@ pub fun updateBindingTerm(mut bindings: Vec<VarBinding>, name: Text, newVersion:
         width: width,
         termId: newTerm,
         declId: noHirDecl,
+        typeParamName: String.empty(),
+        mutexInnerTypeName: String.empty(),
     })
+}
+
+pub fun setBindingMutexInner(mut bindings: Vec<VarBinding>, name: Text, innerTypeName: Text) {
+    if innerTypeName.len() == 0 { return }
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings.at(i).name.view() == name {
+            var b = bindings.atMut(i)
+            b.mutexInnerTypeName = String.from(innerTypeName)
+            return
+        }
+    }
+}
+
+pub fun lookupMutexGuard(guards: Vec<MutexGuardInfo>, guardVar: Text) -> Option<USize> {
+    var i = guards.len()
+    while i > 0 {
+        i -= 1
+        if guards.at(i).guardVar.view() == guardVar {
+            return Some(i)
+        }
+    }
+    return None
 }
 
 pub fun setBindingDeclId(mut bindings: Vec<VarBinding>, name: Text, declId: HirDeclId) {
@@ -295,6 +510,73 @@ pub fun setBindingDeclId(mut bindings: Vec<VarBinding>, name: Text, declId: HirD
             return
         }
     }
+}
+
+pub fun setBindingTypeParamName(mut bindings: Vec<VarBinding>, name: Text, tpName: Text) {
+    if tpName.len() == 0 { return }
+    var i = bindings.len()
+    while i > 0 {
+        i -= 1
+        if bindings.at(i).name.view() == name {
+            var b = bindings.atMut(i)
+            b.typeParamName = String.from(tpName)
+            return
+        }
+    }
+}
+
+/// P1-3: Looks up an interface contract for a generic type-parameter receiver `T: SomeInterface`
+/// or `dyn SomeInterface` calling `methodName`.
+pub fun lookupInterfaceContractForGenericType(
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    typeParamOrIface: Text,
+    methodName: Text,
+) -> Option<USize> {
+    if typeParamOrIface.len() == 0 || methodName.len() == 0 { return None }
+    // Direct interface match (e.g. `dyn Scorer`)
+    for i in 0..hirTable.interfaceContracts.len() {
+        let ic = hirTable.interfaceContracts.at(i)
+        if ic.interfaceName.view() == typeParamOrIface && ic.methodName.view() == methodName {
+            return Some(i)
+        }
+    }
+    // Generic bound lookup (`T: Scorer` -> `Scorer.methodName`)
+    for bi in 0..env.genericBounds.len() {
+        let gb = env.genericBounds.at(bi)
+        if gb.0.view() == typeParamOrIface {
+            let ifaceNm = gb.1.view()
+            for i in 0..hirTable.interfaceContracts.len() {
+                let ic = hirTable.interfaceContracts.at(i)
+                if ic.interfaceName.view() == ifaceNm && ic.methodName.view() == methodName {
+                    return Some(i)
+                }
+            }
+        }
+    }
+    return None
+}
+
+pub fun lookupProphecyBorrow(prophecies: Vec<ProphecyBorrow>, borrowVar: Text) -> Option<USize> {
+    var i = prophecies.len()
+    while i > 0 {
+        i -= 1
+        if prophecies.at(i).borrowVar.view() == borrowVar {
+            return Some(i)
+        }
+    }
+    return None
+}
+
+pub fun lookupClosureSummary(closures: Vec<ClosureSummary>, varName: Text) -> Option<USize> {
+    var i = closures.len()
+    while i > 0 {
+        i -= 1
+        if closures.at(i).varName.view() == varName {
+            return Some(i)
+        }
+    }
+    return None
 }
 
 pub fun lookupLocalWidth(env: FnVerifyEnv, name: Text) -> VcIntWidth {
@@ -414,8 +696,13 @@ pub fun writeAllowedByFrame(rules: Vec<WriteRule>, targetRoot: Text, targetFull:
         if r.fullPath.view() == targetRoot || r.fullPath.view() == targetFull {
             return true
         }
-        if r.rootName.view() == targetRoot && targetFull.startsWith(r.fullPath.view()) {
-            return true
+        // P0-1 soundness fix: require `.` or `[` path boundary so `writes self.a` NEVER matches `self.ab`!
+        if r.rootName.view() == targetRoot && targetFull.len() > r.fullPath.len() &&
+            targetFull.startsWith(r.fullPath.view()) {
+            let nextB = targetFull.byteAt(r.fullPath.len())
+            if nextB == b'.' || nextB == b'[' {
+                return true
+            }
         }
         // Abstract group (e.g. `self.contents`) covers private fields of `self`.
         if r.rootName.view() == targetRoot && r.fullPath.view().endsWith(".contents") {

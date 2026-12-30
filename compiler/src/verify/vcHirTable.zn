@@ -4,8 +4,8 @@
 //! purely from HIR signatures, contracts, and single-statement bodies (zero hardcoded method lists).
 
 use compiler.ast.{
-    AstArena, BlockId, ContractClause, ContractClauseKind, FunctionDecl, NodeId, Visibility,
-    noBlock, noNode, noType,
+    AccessMode, AstArena, BinaryOperator, BlockId, ContractClause, ContractClauseKind,
+    FunctionDecl, NodeId, Visibility, noBlock, noNode, noType,
 }
 use compiler.diag.{FileId, Span}
 use compiler.hir.{
@@ -438,6 +438,41 @@ fun extractSpecFnBodyText(ast: AstArena, fnDecl: FunctionDecl) -> String {
     return renderSpecExpr(ast, bodyExpr, 0)
 }
 
+/// P0-1 soundness check for private helper summary inference:
+/// Only allows strictly pure, call-free, non-wrapping, side-effect-free single expressions
+/// (checked arithmetic `+`/`-`/`*` panics on overflow rather than wrapping, so partial correctness
+/// `result == <expr>` is mathematically sound whenever the function returns normally).
+pub fun isSoundPurePrivateHelperExpr(ast: AstArena, exprId: NodeId, depth: USize) -> Bool {
+    if exprId == noNode || exprId >= ast.exprs.len() || depth > 12 { return false }
+    match ast.exprs.at(exprId).kind {
+        .Literal(_) | .Name(_) => return true
+        .Paren(p) => return isSoundPurePrivateHelperExpr(ast, p.operand, depth + 1)
+        .Field(f) => return isSoundPurePrivateHelperExpr(ast, f.object, depth + 1)
+        .Unary(u) => return isSoundPurePrivateHelperExpr(ast, u.operand, depth + 1)
+        .Binary(b) => {
+            // Reject wrapping arithmetic (`+%`, `-%`, `*%`) and shifts/division that could disagree with linear equality!
+            if b.op == BinaryOperator.AddWrapping || b.op == BinaryOperator.SubtractWrapping ||
+                b.op == BinaryOperator.MultiplyWrapping || b.op == BinaryOperator.ShiftLeft ||
+                b.op == BinaryOperator.ShiftRight {
+                return false
+            }
+            return isSoundPurePrivateHelperExpr(ast, b.left, depth + 1) &&
+                isSoundPurePrivateHelperExpr(ast, b.right, depth + 1)
+        }
+        _ => return false
+    }
+}
+
+fun hasAnyMutParam(fnDecl: FunctionDecl) -> Bool {
+    for pi in 0..fnDecl.signature.parameters.len() {
+        let acc = fnDecl.signature.parameters.at(pi).access
+        if acc == AccessMode.Mut || acc == AccessMode.Move {
+            return true
+        }
+    }
+    return false
+}
+
 fun collectSpecFnsAndInterfaceContracts(
     package: ResolvedPackage,
     mut specFns: Vec<SpecFnSummary>,
@@ -475,17 +510,15 @@ fun collectSpecFnsAndInterfaceContracts(
                             })
                         }
                     } else if fnDecl.visibility == Visibility.Private &&
-                        fnDecl.contracts.len() == 0 && fnDecl.hasBody && fnDecl.body != noBlock {
-                        // V5d lightweight private helper summary inference:
-                        // for small single-return pure-looking helpers, synthesize `result == <expr>`.
-                        let bodyTxt = extractSpecFnBodyText(arena, fnDecl)
-                        if bodyTxt.len() > 0 && bodyTxt.len() <= 64 &&
-                            !bodyTxt.view().contains("if ") && !bodyTxt.view().contains("match ") &&
-                            !bodyTxt.view().contains("{{") && !bodyTxt.view().contains("?") {
-                            let fnNm = fnDecl.signature.name.name.view()
-                            var callPat = String.from(fnNm)
-                            callPat.pushChar('(')
-                            if !bodyTxt.view().contains(callPat.view()) {
+                        fnDecl.contracts.len() == 0 && fnDecl.hasBody && fnDecl.body != noBlock &&
+                        !hasAnyMutParam(fnDecl) {
+                        // V5d / P0-1 sound private helper summary inference:
+                        // strictly AST-verified pure, call-free, non-wrapping single-return expression.
+                        let bodyNode = extractSingleReturnOrExprFromBlock(arena, fnDecl.body)
+                        if bodyNode != noNode && isSoundPurePrivateHelperExpr(arena, bodyNode, 0) {
+                            let bodyTxt = renderSpecExpr(arena, bodyNode, 0)
+                            if bodyTxt.len() > 0 && bodyTxt.len() <= 64 {
+                                let fnNm = fnDecl.signature.name.name.view()
                                 var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
                                 for pi in 0..fnDecl.signature.parameters.len() {
                                     let p = fnDecl.signature.parameters.at(pi)
@@ -684,6 +717,8 @@ pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMeth
         fnNames.push(String.from(baseName))
         var requiresClauses = Vec::<String>.withCapacity(0)
         var ensuresClauses = Vec::<String>.withCapacity(0)
+        var fnHasWrites = false
+        var fnWriteRules = Vec::<WriteRule>.withCapacity(0)
         for ai in 0..hf.annotations.len() {
             let ann = hf.annotations.at(ai)
             if ann.kind == HirAnnotationKind.Requires {
@@ -696,9 +731,43 @@ pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMeth
                     let argTxt = ann.arguments.at(k).view()
                     if argTxt.len() > 0 { ensuresClauses.push(String.from(argTxt)) }
                 }
+            } else if ann.kind == HirAnnotationKind.Writes {
+                fnHasWrites = true
+                for k in 0..ann.arguments.len() {
+                    let rawW = ann.arguments.at(k).view().trim()
+                    if rawW.len() == 0 || rawW == "nothing" || rawW == "()" {
+                        fnWriteRules.push(WriteRule {
+                            isEmpty: true,
+                            rootName: String.empty(),
+                            fullPath: String.empty(),
+                            hasRange: false,
+                            rangeStartText: String.empty(),
+                            rangeEndText: String.empty(),
+                            rangeInclusive: false,
+                        })
+                    } else {
+                        var rootEnd = rawW.len()
+                        for bi in 0..rawW.len() {
+                            let b = rawW.byteAt(bi)
+                            if b == b'.' || b == b'[' {
+                                rootEnd = bi
+                                break
+                            }
+                        }
+                        fnWriteRules.push(WriteRule {
+                            isEmpty: false,
+                            rootName: String.from(rawW.slice(0, rootEnd)),
+                            fullPath: String.from(rawW),
+                            hasRange: false,
+                            rangeStartText: String.empty(),
+                            rangeEndText: String.empty(),
+                            rangeInclusive: false,
+                        })
+                    }
+                }
             }
         }
-        let needParamNames = ensuresClauses.len() > 0 || requiresClauses.len() > 0
+        let needParamNames = ensuresClauses.len() > 0 || requiresClauses.len() > 0 || fnHasWrites
         var pNames = Vec::<String>.withCapacity(if needParamNames { hf.params.len() } else { 0 })
         if needParamNames {
             for pi in 0..hf.params.len() {
@@ -720,6 +789,8 @@ pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMeth
             paramNames: move pNames,
             requiresClauses: move requiresClauses,
             ensuresClauses: move ensuresClauses,
+            hasWrites: fnHasWrites,
+            writeRules: move fnWriteRules,
         })
         let ro = hirFnReceiverIsReadOnly(hf)
         let pl = hirFnPreservesSelfLen(hf)
@@ -915,12 +986,27 @@ pub fun buildWriteRules(ast: AstArena, clauses: Vec<ContractClause>) -> (Bool, V
                         isEmpty: true,
                         rootName: String.empty(),
                         fullPath: String.from("()"),
+                        hasRange: false,
+                        rangeStartText: String.empty(),
+                        rangeEndText: String.empty(),
+                        rangeInclusive: false,
                     })
                 } else {
+                    var effPlace = wt.place
+                    if wt.hasRange && effPlace != noNode && effPlace < ast.exprs.len() {
+                        match ast.exprs.at(effPlace).kind {
+                            .Index(idxExpr) => { effPlace = idxExpr.object }
+                            _ => {}
+                        }
+                    }
                     rules.push(WriteRule {
                         isEmpty: false,
-                        rootName: rootPlaceName(ast, wt.place),
-                        fullPath: renderContractExpr(ast, wt.place),
+                        rootName: rootPlaceName(ast, effPlace),
+                        fullPath: renderContractExpr(ast, effPlace),
+                        hasRange: wt.hasRange,
+                        rangeStartText: if wt.hasRange && wt.rangeStart != noNode { renderContractExpr(ast, wt.rangeStart) } else { String.empty() },
+                        rangeEndText: if wt.hasRange && wt.rangeEnd != noNode { renderContractExpr(ast, wt.rangeEnd) } else { String.empty() },
+                        rangeInclusive: wt.rangeInclusive,
                     })
                 }
             }

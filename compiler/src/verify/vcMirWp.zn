@@ -10,7 +10,8 @@
 //! - Verifies MIR-level checked arithmetic, division-by-zero, `.Index` bounds, and postconditions.
 
 use compiler.hir.{
-    HirAnnotationKind, HirBinaryOp, HirConstKind, HirModule, HirUnaryOp, noHirDecl, noHirFn,
+    HirAccessMode, HirAnnotationKind, HirBinaryOp, HirConstKind, HirModule, HirTypeKind,
+    HirUnaryOp, noHirDecl, noHirFn,
 }
 use compiler.index.noInternStr
 use compiler.manifest.zeroSpan
@@ -28,9 +29,12 @@ use compiler.verify.vcIr.{
     tallyVerificationReport,
 }
 use compiler.verify.vcState.{
-    HirMethodTable, VarBinding, stripMonoSuffix, updateBindingTerm, vcWidthForHirType,
+    GetterFieldMapping, HirFnSummary, HirMethodTable, InterfaceMethodContract, ResolvedCallInfo,
+    ResolvedEnumInit, SpecFnSummary, StructInvariantSummary, VarBinding, stripMonoSuffix,
+    updateBindingTerm, vcWidthForHirType,
 }
 use compiler.verify.vcLower.parseEnsuresClauseToVcProp
+use compiler.diag.FileId
 
 /// Returns `true` iff two MIR places are mathematically disjoint under Zeno's ownership rules:
 /// - Distinct locals never mutably alias.
@@ -238,9 +242,12 @@ fun mirRvalueToTerm(mf: MirFunction, hir: HirModule, st: MirStmt, mut arena: VcA
                 let rt = mirOperandToTerm(mf, hir, mf.operandAt(bp.rhs), mut arena)
                 let bop = st.binaryOp()
                 match bop {
-                    .Add | .AddWrapping => return arena.addBinary(.Add, lt, rt, destW)
-                    .Subtract | .SubtractWrapping => return arena.addBinary(.Sub, lt, rt, destW)
-                    .Multiply | .MultiplyWrapping => return arena.addBinary(.Mul, lt, rt, destW)
+                    .Add => return arena.addBinary(.Add, lt, rt, destW)
+                    .AddWrapping => return arena.addBinary(.AddWrap, lt, rt, destW)
+                    .Subtract => return arena.addBinary(.Sub, lt, rt, destW)
+                    .SubtractWrapping => return arena.addBinary(.SubWrap, lt, rt, destW)
+                    .Multiply => return arena.addBinary(.Mul, lt, rt, destW)
+                    .MultiplyWrapping => return arena.addBinary(.MulWrap, lt, rt, destW)
                     .Divide => return arena.addBinary(.Div, lt, rt, destW)
                     .Remainder => return arena.addBinary(.Mod, lt, rt, destW)
                     .BitAnd => return arena.addBinary(.BitAnd, lt, rt, destW)
@@ -325,7 +332,7 @@ fun substTermByKey(
             if nl == t.lhs { return termId }
             return arena.addUnary(t.kind, nl, t.width)
         }
-        .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+        .Add | .Sub | .Mul | .AddWrap | .SubWrap | .MulWrap | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
             let nl = substTermByKey(mut arena, t.lhs, targetKey, replacement, depth + 1)
             let nr = substTermByKey(mut arena, t.rhs, targetKey, replacement, depth + 1)
             if nl == t.lhs && nr == t.rhs { return termId }
@@ -402,12 +409,331 @@ fun substPropByKey(
     }
 }
 
+/// P1-1 Sound `old(...)` elimination at function entry: after backward WP reaches the pre-state,
+/// every immutable `Old(t)` snapshot resolves to its pre-state term `t`.
+fun eraseOldInTerm(mut arena: VcArena, termId: VcTermId, depth: USize) -> VcTermId {
+    if termId == noVcTerm || (termId as USize) >= arena.terms.len() || depth > 48 {
+        return termId
+    }
+    let t = arena.terms.at(termId as USize)
+    match t.kind {
+        .Old => return eraseOldInTerm(mut arena, t.lhs, depth + 1)
+        .ConstInt | .ConstBool | .Var | .Result => return termId
+        .Field => {
+            let nl = eraseOldInTerm(mut arena, t.lhs, depth + 1)
+            if nl == t.lhs { return termId }
+            return arena.addField(nl, t.name.view(), t.width)
+        }
+        .Index => {
+            let nl = eraseOldInTerm(mut arena, t.lhs, depth + 1)
+            let nr = eraseOldInTerm(mut arena, t.rhs, depth + 1)
+            if nl == t.lhs && nr == t.rhs { return termId }
+            return arena.addIndex(nl, nr, t.width)
+        }
+        .Neg | .BitNot | .ToMathInt | .Narrow => {
+            let nl = eraseOldInTerm(mut arena, t.lhs, depth + 1)
+            if nl == t.lhs { return termId }
+            return arena.addUnary(t.kind, nl, t.width)
+        }
+        .Add | .Sub | .Mul | .AddWrap | .SubWrap | .MulWrap | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            let nl = eraseOldInTerm(mut arena, t.lhs, depth + 1)
+            let nr = eraseOldInTerm(mut arena, t.rhs, depth + 1)
+            if nl == t.lhs && nr == t.rhs { return termId }
+            return arena.addBinary(t.kind, nl, nr, t.width)
+        }
+        .Call => {
+            var changed = false
+            var newArgs = Vec::<VcTermId>.withCapacity(t.args.len())
+            for i in 0..t.args.len() {
+                let oa = t.args.at(i)
+                let na = eraseOldInTerm(mut arena, oa, depth + 1)
+                if na != oa { changed = true }
+                newArgs.push(na)
+            }
+            if !changed { return termId }
+            return arena.addCall(t.name.view(), move newArgs, t.width)
+        }
+    }
+    return termId
+}
+
+fun eraseOldInProp(mut arena: VcArena, propId: VcPropId, depth: USize) -> VcPropId {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 48 {
+        return propId
+    }
+    let p = arena.props.at(propId as USize)
+    match p.kind {
+        .BoolConst => return propId
+        .Pred => {
+            let nl = eraseOldInTerm(mut arena, p.lhsTerm, depth + 1)
+            if nl == p.lhsTerm { return propId }
+            return arena.addPred(nl)
+        }
+        .Cmp => {
+            let nl = eraseOldInTerm(mut arena, p.lhsTerm, depth + 1)
+            let nr = eraseOldInTerm(mut arena, p.rhsTerm, depth + 1)
+            if nl == p.lhsTerm && nr == p.rhsTerm { return propId }
+            return arena.addCmp(p.cmpOp, nl, nr)
+        }
+        .Not => {
+            let nl = eraseOldInProp(mut arena, p.lhsProp, depth + 1)
+            if nl == p.lhsProp { return propId }
+            return arena.addNot(nl)
+        }
+        .And | .Or | .Implies | .Iff => {
+            let nl = eraseOldInProp(mut arena, p.lhsProp, depth + 1)
+            let nr = eraseOldInProp(mut arena, p.rhsProp, depth + 1)
+            if nl == p.lhsProp && nr == p.rhsProp { return propId }
+            return arena.addPropBin(p.kind, nl, nr)
+        }
+        .IsVariant => {
+            let nl = eraseOldInTerm(mut arena, p.lhsTerm, depth + 1)
+            if nl == p.lhsTerm { return propId }
+            return arena.addIsVariant(nl, p.variantName.view())
+        }
+        _ => return propId
+    }
+}
+
+struct MirLoopCutInfo {
+    hasCut: Bool
+    invProp: VcPropId
+    modifiedKeys: Vec<String>
+    modifiedWidths: Vec<VcIntWidth>
+}
+
+fun emptyMirHirMethodTable() -> HirMethodTable {
+    return HirMethodTable {
+        fnNames: Vec::<String>.withCapacity(0),
+        fnSummaries: Vec::<HirFnSummary>.withCapacity(0),
+        structInvariants: Vec::<StructInvariantSummary>.withCapacity(0),
+        getterFields: Vec::<GetterFieldMapping>.withCapacity(0),
+        readOnlyNames: Vec::<String>.withCapacity(0),
+        lenPreservingNames: Vec::<String>.withCapacity(0),
+        idxLtLenNames: Vec::<String>.withCapacity(0),
+        retWidthNames: Vec::<String>.withCapacity(0),
+        retWidths: Vec::<VcIntWidth>.withCapacity(0),
+        enumVariantNames: Vec::<String>.withCapacity(0),
+        callFileIds: Vec::<FileId>.withCapacity(0),
+        calls: Vec::<ResolvedCallInfo>.withCapacity(0),
+        enumInitFileIds: Vec::<FileId>.withCapacity(0),
+        enumInits: Vec::<ResolvedEnumInit>.withCapacity(0),
+        specFns: Vec::<SpecFnSummary>.withCapacity(0),
+        interfaceContracts: Vec::<InterfaceMethodContract>.withCapacity(0),
+        contractSummaryDigest: String.empty(),
+    }
+}
+
+fun pushUniqueMirKey(mut keys: Vec<String>, mut widths: Vec<VcIntWidth>, key: Text, w: VcIntWidth) {
+    for i in 0..keys.len() {
+        if keys.at(i).view() == key { return }
+    }
+    keys.push(String.from(key))
+    widths.push(w)
+}
+
+fun mirBlockSuccessors(mf: MirFunction, bbIdx: USize) -> Vec<MirBlockId> {
+    var out = Vec::<MirBlockId>.withCapacity(2)
+    if bbIdx >= mf.blocks.len() { return move out }
+    let term = mf.blocks.at(bbIdx).terminator
+    match term.kind {
+        .Goto | .Call | .Drop => {
+            if term.next != noMirBlock { out.push(term.next) }
+        }
+        .SwitchInt => {
+            if (term.payloadId as USize) < mf.switchPayloads.len() {
+                let sw = mf.switchPayload(term.payloadId)
+                for ti in 0..(sw.targetLen as USize) {
+                    let tgt = mf.switchTargets.at((sw.targetStart as USize) + ti).target
+                    if tgt != noMirBlock { out.push(tgt) }
+                }
+                if sw.otherwise != noMirBlock { out.push(sw.otherwise) }
+            }
+        }
+        _ => {}
+    }
+    return move out
+}
+
+fun dfsDetectBackEdges(
+    mf: MirFunction,
+    bbId: MirBlockId,
+    mut color: Vec<U8>,
+    mut backTails: Vec<MirBlockId>,
+    mut backHeaders: Vec<MirBlockId>,
+    depth: USize,
+) {
+    if bbId == noMirBlock || (bbId as USize) >= mf.blocks.len() || depth > 256 { return }
+    let idx = bbId as USize
+    let _ = color.replaceAt(idx, 1)
+    let succs = mirBlockSuccessors(mf, idx)
+    for si in 0..succs.len() {
+        let s = succs.at(si)
+        if (s as USize) >= mf.blocks.len() { continue }
+        let c = color.at(s as USize)
+        if c == 1 {
+            backTails.push(bbId)
+            backHeaders.push(s)
+        } else if c == 0 {
+            dfsDetectBackEdges(mf, s, mut color, mut backTails, mut backHeaders, depth + 1)
+        }
+    }
+    let _ = color.replaceAt(idx, 2)
+}
+
+fun collectNaturalLoopBlocks(mf: MirFunction, header: MirBlockId, tail: MirBlockId) -> Vec<Bool> {
+    let n = mf.blocks.len()
+    var inLoop = Vec::<Bool>.withCapacity(n)
+    for _ in 0..n { inLoop.push(false) }
+    if (header as USize) >= n || (tail as USize) >= n { return move inLoop }
+    let _ = inLoop.replaceAt(header as USize, true)
+    let _ = inLoop.replaceAt(tail as USize, true)
+    var work = Vec::<MirBlockId>.withCapacity(16)
+    if tail != header { work.push(tail) }
+    while work.len() > 0 {
+        let cur = work.at(work.len() - 1)
+        let _ = work.pop()
+        for bi in 0..n {
+            if inLoop.at(bi) { continue }
+            let succs = mirBlockSuccessors(mf, bi)
+            var reachesCur = false
+            for si in 0..succs.len() {
+                if succs.at(si) == cur {
+                    reachesCur = true
+                    break
+                }
+            }
+            if reachesCur {
+                let _ = inLoop.replaceAt(bi, true)
+                work.push(U32.truncate(bi as U64))
+            }
+        }
+    }
+    return move inLoop
+}
+
+/// P1-1: Computes Loop-Cut invariants on MIR loop headers so cyclic CFGs become strict DAGs
+/// for linear-size `O(|V| + |E|)` Single-Formula WP!
+fun buildMirLoopCutInfos(mf: MirFunction, hir: HirModule, mut arena: VcArena) -> Vec<MirLoopCutInfo> {
+    let n = mf.blocks.len()
+    var infos = Vec::<MirLoopCutInfo>.withCapacity(n)
+    var color = Vec::<U8>.withCapacity(n)
+    for _ in 0..n {
+        infos.push(MirLoopCutInfo {
+            hasCut: false,
+            invProp: noVcProp,
+            modifiedKeys: Vec::<String>.withCapacity(0),
+            modifiedWidths: Vec::<VcIntWidth>.withCapacity(0),
+        })
+        color.push(0)
+    }
+    if n == 0 || mf.entryBlock == noMirBlock { return move infos }
+    var backTails = Vec::<MirBlockId>.withCapacity(4)
+    var backHeaders = Vec::<MirBlockId>.withCapacity(4)
+    dfsDetectBackEdges(mf, mf.entryBlock, mut color, mut backTails, mut backHeaders, 0)
+    for ei in 0..backHeaders.len() {
+        let hdr = backHeaders.at(ei)
+        let tail = backTails.at(ei)
+        let hIdx = hdr as USize
+        if hIdx >= n || infos.at(hIdx).hasCut { continue }
+        let inLoop = collectNaturalLoopBlocks(mf, hdr, tail)
+        var modKeys = Vec::<String>.withCapacity(4)
+        var modWidths = Vec::<VcIntWidth>.withCapacity(4)
+        for bi in 0..n {
+            if !inLoop.at(bi) { continue }
+            let bb = mf.blocks.at(bi)
+            for si in 0..bb.statements.len() {
+                let st = bb.statements.at(si)
+                if st.kind == .Assign {
+                    let dk = mirPlaceCanonicalKey(mf, hir, st.destination)
+                    let dw = mirPlaceWidth(mf, hir, st.destination)
+                    pushUniqueMirKey(mut modKeys, mut modWidths, dk.view(), dw)
+                }
+            }
+            if bb.terminator.kind == .Call && (bb.terminator.payloadId as USize) < mf.callPayloads.len() {
+                let cp = mf.callPayload(bb.terminator.payloadId)
+                if cp.hasDestination {
+                    let dk = mirPlaceCanonicalKey(mf, hir, cp.destination)
+                    let dw = mirPlaceWidth(mf, hir, cp.destination)
+                    pushUniqueMirKey(mut modKeys, mut modWidths, dk.view(), dw)
+                }
+            }
+        }
+        // Inspect header block for a standard counted-loop guard `cmp = (i < B)` driving `SwitchInt(cmp)`.
+        let hbb = mf.blocks.at(hIdx)
+        if hbb.terminator.kind == .SwitchInt && (hbb.terminator.payloadId as USize) < mf.switchPayloads.len() {
+            let sw = mf.switchPayload(hbb.terminator.payloadId)
+            let discrOp = mf.operandAt(sw.discriminant)
+            if discrOp.kind == .Copy || discrOp.kind == .Move {
+                let discrLocal = discrOp.place.local
+                var si = hbb.statements.len()
+                while si > 0 {
+                    si -= 1
+                    let st = hbb.statements.at(si)
+                    if st.kind == .Assign && st.destination.local == discrLocal && st.rvalueKind == .Binary &&
+                        (st.payloadId as USize) < mf.binaryPayloads.len() {
+                        let bop = st.binaryOp()
+                        if bop == .Less || bop == .Greater {
+                            let bp = mf.binaryPayload(st.payloadId)
+                            let lt = mirOperandToTerm(mf, hir, mf.operandAt(bp.lhs), mut arena)
+                            let rt = mirOperandToTerm(mf, hir, mf.operandAt(bp.rhs), mut arena)
+                            if lt != noVcTerm && rt != noVcTerm {
+                                let invP = arena.addCmp(if bop == .Less { VcCmpOp.Le } else { VcCmpOp.Ge }, lt, rt)
+                                let _ = infos.replaceAt(hIdx, MirLoopCutInfo {
+                                    hasCut: true,
+                                    invProp: invP,
+                                    modifiedKeys: move modKeys,
+                                    modifiedWidths: move modWidths,
+                                })
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return move infos
+}
+
+/// P1-2: Collects MIR `&mut` Prophecy borrow pairs `(borrowLocal -> targetPlaceKey)` from `.Borrow(.BorrowMutable)` statements.
+fun collectMirProphecyBorrows(mf: MirFunction, hir: HirModule) -> Vec<(MirLocalId, String)> {
+    var out = Vec::<(MirLocalId, String)>.withCapacity(4)
+    for bi in 0..mf.blocks.len() {
+        let bb = mf.blocks.at(bi)
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            if st.kind == .Assign && st.rvalueKind == .Borrow &&
+                st.borrowAccess() == HirAccessMode.BorrowMutable &&
+                (st.payloadId as USize) < mf.placePayloads.len() {
+                let targetPl = mf.placePayload(st.payloadId)
+                let targetKey = mirPlaceCanonicalKey(mf, hir, targetPl)
+                out.push((st.destination.local, move targetKey))
+            }
+        }
+    }
+    return move out
+}
+
+fun resolveMirProphecyKey(prophecies: Vec<(MirLocalId, String)>, localId: MirLocalId) -> Option<String> {
+    for i in 0..prophecies.len() {
+        if prophecies.at(i).0 == localId {
+            return Some(String.from(prophecies.at(i).1.view()))
+        }
+    }
+    return None
+}
+
 /// Computes memoized Single-Formula Weakest Precondition `wp(bb)` over the MIR CFG.
-/// Every basic block is visited AT MOST ONCE (cycles return `true` conservatively for loop-cut
-/// acyclic WP, and diamond merges build one compact `(cond ==> wpT) && (!cond ==> wpE)` formula).
+/// Every basic block is visited AT MOST ONCE (`O(|V| + |E|)` formula size).
+/// Loop back-edges to Loop-Cut headers check inductive preservation (`invProp`), turning
+/// cyclic CFGs into strict DAGs; diamond merges build compact `(cond ==> wpT) && (!cond ==> wpE)`.
 fun computeMirBlockWp(
     mf: MirFunction,
     hir: HirModule,
+    hirTable: HirMethodTable,
+    loopCuts: Vec<MirLoopCutInfo>,
+    prophecies: Vec<(MirLocalId, String)>,
     bbId: MirBlockId,
     exitPost: VcPropId,
     mut memoWp: Vec<VcPropId>,
@@ -424,7 +750,10 @@ fun computeMirBlockWp(
         return memoWp.at(idx)
     }
     if visiting.at(idx) {
-        // Loop back-edge detected: return conservative unknown sentinel so cyclic CFGs never diverge.
+        // P1-1 Loop-Cut back-edge: check inductive preservation of `loopCuts[idx].invProp`!
+        if idx < loopCuts.len() && loopCuts.at(idx).hasCut && loopCuts.at(idx).invProp != noVcProp {
+            return loopCuts.at(idx).invProp
+        }
         return noVcProp
     }
     let _ = visiting.replaceAt(idx, true)
@@ -436,14 +765,14 @@ fun computeMirBlockWp(
             wp = exitPost
         }
         .Goto => {
-            wp = computeMirBlockWp(mf, hir, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+            wp = computeMirBlockWp(mf, hir, hirTable, loopCuts, prophecies, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
         }
         .SwitchInt => {
             if (bb.terminator.payloadId as USize) < mf.switchPayloads.len() {
                 let sw = mf.switchPayload(bb.terminator.payloadId)
                 let discrOp = mf.operandAt(sw.discriminant)
                 let discrTerm = mirOperandToTerm(mf, hir, discrOp, mut arena)
-                let otherWp = computeMirBlockWp(mf, hir, sw.otherwise, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+                let otherWp = computeMirBlockWp(mf, hir, hirTable, loopCuts, prophecies, sw.otherwise, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
                 if otherWp == noVcProp {
                     wp = noVcProp
                 } else {
@@ -453,7 +782,7 @@ fun computeMirBlockWp(
                     var ok = true
                     for ti in 0..(sw.targetLen as USize) {
                         let tgt = mf.switchTargets.at((sw.targetStart as USize) + ti)
-                        let tWp = computeMirBlockWp(mf, hir, tgt.target, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+                        let tWp = computeMirBlockWp(mf, hir, hirTable, loopCuts, prophecies, tgt.target, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
                         if tWp == noVcProp {
                             ok = false
                             break
@@ -486,25 +815,102 @@ fun computeMirBlockWp(
             }
         }
         .Call => {
-            let nextWp = computeMirBlockWp(mf, hir, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+            let nextWp = computeMirBlockWp(mf, hir, hirTable, loopCuts, prophecies, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
             if nextWp == noVcProp {
                 wp = noVcProp
             } else {
                 wp = nextWp
                 if (bb.terminator.payloadId as USize) < mf.callPayloads.len() {
                     let cp = mf.callPayload(bb.terminator.payloadId)
+                    var destFresh = noVcTerm
                     if cp.hasDestination {
                         let dKey = mirPlaceCanonicalKey(mf, hir, cp.destination)
                         let dw = mirPlaceWidth(mf, hir, cp.destination)
                         havocCounter += 1
                         let fresh = arena.addVar(cp.destination.local, havocCounter, dKey.view(), dw)
+                        destFresh = fresh
                         wp = substPropByKey(mut arena, wp, dKey.view(), fresh, noVcProp, 0)
+                    }
+                    // P0-1 soundness fix + P1-2 Prophecy: havoc EVERY mutable / borrowed-mut argument (and its prophecy owner)!
+                    let calleeFnId = cp.dispatchFn()
+                    let hasCalleeSig = calleeFnId != noHirFn && (calleeFnId as USize) < hir.functions.len()
+                    // P1-1: Instantiate callee `ensures` as `callee_ensures ==> wp` when available!
+                    if hasCalleeSig && (calleeFnId as USize) < hirTable.fnSummaries.len() {
+                        let cSum = hirTable.fnSummaries.at(calleeFnId as USize)
+                        if cSum.ensuresClauses.len() > 0 && destFresh != noVcTerm {
+                            var cB = Vec::<VarBinding>.withCapacity(cSum.paramNames.len())
+                            let argN0 = cp.argCount()
+                            for ai in 0..argN0 {
+                                if ai < cSum.paramNames.len() {
+                                    let aT = mirOperandToTerm(mf, hir, mf.callArgAt(cp, ai), mut arena)
+                                    if aT != noVcTerm {
+                                        updateBindingTerm(mut cB, cSum.paramNames.at(ai).view(), 0, aT, arena.term(aT).width)
+                                    }
+                                }
+                            }
+                            for ei in 0..cSum.ensuresClauses.len() {
+                                let ep = parseEnsuresClauseToVcProp(
+                                    cSum.ensuresClauses.at(ei).view(), hirTable, cB, cB, destFresh, mut arena,
+                                )
+                                if ep != noVcProp {
+                                    wp = arena.addPropBin(.Implies, ep, wp)
+                                }
+                            }
+                        }
+                    }
+                    let argN = cp.argCount()
+                    for ai in 0..argN {
+                        let argOp = mf.callArgAt(cp, ai)
+                        if argOp.kind == .Copy || argOp.kind == .Move {
+                            var isMutArg = false
+                            if hasCalleeSig {
+                                let chf = hir.function(calleeFnId)
+                                if ai < chf.params.len() {
+                                    let acc = chf.params.at(ai).access
+                                    if acc == HirAccessMode.Write || acc == HirAccessMode.ReadWrite || acc == HirAccessMode.BorrowMutable {
+                                        isMutArg = true
+                                    }
+                                }
+                            } else {
+                                isMutArg = true
+                            }
+                            if !isMutArg && (argOp.place.local as USize) < mf.locals.len() {
+                                let lTyId = mf.locals.at(argOp.place.local as USize).typeId()
+                                if (lTyId as USize) < hir.types.len() {
+                                    let lTy = hir.types.at(lTyId as USize)
+                                    if lTy.kind == HirTypeKind.MutSlice || lTy.kind == HirTypeKind.Pointer {
+                                        isMutArg = true
+                                    }
+                                }
+                            }
+                            if isMutArg {
+                                let aKey = mirPlaceCanonicalKey(mf, hir, argOp.place)
+                                let aw = mirPlaceWidth(mf, hir, argOp.place)
+                                havocCounter += 1
+                                let freshA = arena.addVar(argOp.place.local, havocCounter, aKey.view(), aw)
+                                wp = substPropByKey(mut arena, wp, aKey.view(), freshA, noVcProp, 0)
+                                match resolveMirProphecyKey(prophecies, argOp.place.local) {
+                                    Some(ownerKey) => {
+                                        havocCounter += 1
+                                        let freshO = arena.addVar(argOp.place.local, havocCounter, ownerKey.view(), aw)
+                                        wp = substPropByKey(mut arena, wp, ownerKey.view(), freshO, noVcProp, 0)
+                                    }
+                                    None => {}
+                                }
+                                if argOp.place.projLen > 0 {
+                                    let rootKey = mirLocalName(mf, argOp.place.local)
+                                    havocCounter += 1
+                                    let freshR = arena.addVar(argOp.place.local, havocCounter, rootKey.view(), .Opaque)
+                                    wp = substPropByKey(mut arena, wp, rootKey.view(), freshR, noVcProp, 0)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         .Drop => {
-            wp = computeMirBlockWp(mf, hir, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
+            wp = computeMirBlockWp(mf, hir, hirTable, loopCuts, prophecies, bb.terminator.next, exitPost, mut memoWp, mut visiting, mut havocCounter, mut arena, depth + 1)
         }
         .Unreachable => {
             wp = arena.addBoolProp(true)
@@ -517,20 +923,51 @@ fun computeMirBlockWp(
         }
     }
 
-    // Backward WP transfer across all statements in `bb`.
+    // Backward WP transfer across all statements in `bb` (including P1-2 MIR Prophecy writes).
     if wp != noVcProp {
         var si = bb.statements.len()
         while si > 0 {
             si -= 1
             let st = bb.statements.at(si)
+            // P2-3: MIR async `Suspend` point havocs `self` and pointer/mut-borrowed shared state!
+            if st.kind == .Suspend {
+                for li in 0..mf.locals.len() {
+                    let loc = mf.locals.at(li)
+                    if loc.kind == .Parameter {
+                        let ln = mirLocalName(mf, loc.id)
+                        let lTyId = loc.typeId()
+                        let isSharedOrSelf = ln.view() == "self" || ((lTyId as USize) < hir.types.len() &&
+                            (hir.types.at(lTyId as USize).kind == HirTypeKind.MutSlice ||
+                                hir.types.at(lTyId as USize).kind == HirTypeKind.Pointer))
+                        if isSharedOrSelf {
+                            havocCounter += 1
+                            let freshS = arena.addVar(loc.id, havocCounter, ln.view(), vcWidthForHirType(hir, lTyId))
+                            wp = substPropByKey(mut arena, wp, ln.view(), freshS, noVcProp, 0)
+                        }
+                    }
+                }
+                continue
+            }
             if st.kind == .Assign {
-                let dKey = mirPlaceCanonicalKey(mf, hir, st.destination)
+                var dKey = mirPlaceCanonicalKey(mf, hir, st.destination)
+                // If writing through a Deref of a mutable borrow prophecy (`*b = val`), resolve directly to owner!
+                if st.destination.projLen > 0 && mf.projectionAt(st.destination, 0).kind == .Deref {
+                    match resolveMirProphecyKey(prophecies, st.destination.local) {
+                        Some(ownerK) => { dKey = move ownerK }
+                        None => {}
+                    }
+                }
                 let cmpProp = mirCmpRvalueToProp(mf, hir, st, mut arena)
                 let rhsTerm = mirRvalueToTerm(mf, hir, st, mut arena)
                 if cmpProp != noVcProp {
                     wp = substPropByKey(mut arena, wp, dKey.view(), noVcTerm, cmpProp, 0)
                 } else if rhsTerm != noVcTerm {
                     wp = substPropByKey(mut arena, wp, dKey.view(), rhsTerm, noVcProp, 0)
+                } else if st.rvalueKind == .Borrow && (st.payloadId as USize) < mf.placePayloads.len() {
+                    let bTerm = mirPlaceToTerm(mf, hir, mf.placePayload(st.payloadId), mut arena)
+                    if bTerm != noVcTerm {
+                        wp = substPropByKey(mut arena, wp, dKey.view(), bTerm, noVcProp, 0)
+                    }
                 } else {
                     let dw = mirPlaceWidth(mf, hir, st.destination)
                     havocCounter += 1
@@ -557,9 +994,144 @@ fun computeMirBlockWp(
         }
     }
 
+    // P1-1 Loop-Cut header entry wrap: `invProp && (invProp[mod->fresh] ==> wp[mod->fresh])`!
+    if wp != noVcProp && idx < loopCuts.len() && loopCuts.at(idx).hasCut && loopCuts.at(idx).invProp != noVcProp {
+        let lc = loopCuts.at(idx)
+        var havInv = lc.invProp
+        var havBodyWp = wp
+        for mi in 0..lc.modifiedKeys.len() {
+            let mk = lc.modifiedKeys.at(mi).view()
+            let mw = lc.modifiedWidths.at(mi)
+            havocCounter += 1
+            let fresh = arena.addVar(0, havocCounter, mk, mw)
+            havInv = substPropByKey(mut arena, havInv, mk, fresh, noVcProp, 0)
+            havBodyWp = substPropByKey(mut arena, havBodyWp, mk, fresh, noVcProp, 0)
+        }
+        let stepCheck = arena.addPropBin(.Implies, havInv, havBodyWp)
+        wp = arena.addPropBin(.And, lc.invProp, stepCheck)
+    }
+
     let _ = visiting.replaceAt(idx, false)
     let _ = memoWp.replaceAt(idx, wp)
     return wp
+}
+
+/// P1-1: Direct MIR-level Single-Formula WP check elimination!
+/// Proves checked MIR statements (`Div`, `Mod`, unsigned `Sub`) directly on the lowered `MirFunction`
+/// CFG and marks `st.subOp |= 128` (`isVerifiedUnchecked() == true`) without fragile AST Span matching.
+pub fun applyMirWpCheckEliminationFn(hir: HirModule, mut mf: MirFunction) -> USize {
+    if mf.isExtern || mf.blocks.len() == 0 || mf.entryBlock == noMirBlock || mf.hirFn == noHirFn ||
+        (mf.hirFn as USize) >= hir.functions.len() {
+        return 0
+    }
+    let hf = hir.function(mf.hirFn)
+    var reqClauses = Vec::<String>.withCapacity(2)
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind == HirAnnotationKind.Requires {
+            for k in 0..ann.arguments.len() {
+                reqClauses.push(String.from(ann.arguments.at(k).view()))
+            }
+        }
+    }
+    if reqClauses.len() == 0 { return 0 }
+    // Collect candidate unchecked binary arithmetic sites in `mf`.
+    var candBlocks = Vec::<USize>.withCapacity(4)
+    var candStmts = Vec::<USize>.withCapacity(4)
+    for bi in 0..mf.blocks.len() {
+        let bb = mf.blocks.at(bi)
+        for si in 0..bb.statements.len() {
+            let st = bb.statements.at(si)
+            if st.kind == .Assign && st.rvalueKind == .Binary && !st.isVerifiedUnchecked() &&
+                (st.payloadId as USize) < mf.binaryPayloads.len() {
+                let bop = st.binaryOp()
+                if bop == .Divide || bop == .Remainder || bop == .Subtract {
+                    candBlocks.push(bi)
+                    candStmts.push(si)
+                }
+            }
+        }
+    }
+    if candBlocks.len() == 0 { return 0 }
+
+    let emptyTbl = emptyMirHirMethodTable()
+    var arena = VcArena.new()
+    var localBindings = Vec::<VarBinding>.withCapacity(mf.locals.len())
+    var resTerm = noVcTerm
+    for li in 0..mf.locals.len() {
+        let loc = mf.locals.at(li)
+        let w = vcWidthForHirType(hir, loc.typeId())
+        let nm = mirLocalName(mf, loc.id)
+        if loc.kind == .Return {
+            resTerm = arena.addResult(w)
+            updateBindingTerm(mut localBindings, "result", 0, resTerm, w)
+        } else if loc.kind == .Parameter {
+            let vt = arena.addVar(loc.id, 0, nm.view(), w)
+            updateBindingTerm(mut localBindings, nm.view(), 0, vt, w)
+        }
+    }
+    var entryAssumps = Vec::<VcPropId>.withCapacity(reqClauses.len())
+    for ri in 0..reqClauses.len() {
+        let p = parseEnsuresClauseToVcProp(reqClauses.at(ri).view(), emptyTbl, localBindings, localBindings, resTerm, mut arena)
+        if p != noVcProp { entryAssumps.push(p) }
+    }
+    if entryAssumps.len() == 0 { return 0 }
+
+    var eliminated: USize = 0
+    for ci in 0..candBlocks.len() {
+        let bi = candBlocks.at(ci)
+        let si = candStmts.at(ci)
+        if bi != (mf.entryBlock as USize) { continue }
+        let st = mf.blocks.at(bi).statements.at(si)
+        let bp = mf.binaryPayload(st.payloadId)
+        let lt = mirOperandToTerm(mf, hir, mf.operandAt(bp.lhs), mut arena)
+        let rt = mirOperandToTerm(mf, hir, mf.operandAt(bp.rhs), mut arena)
+        let bop = st.binaryOp()
+        var checkGoal = noVcProp
+        if (bop == .Divide || bop == .Remainder) && rt != noVcTerm && isIntegerWidth(arena.term(rt).width) {
+            let zero = arena.addConstInt(0, .MathInt)
+            checkGoal = arena.addCmp(.Ne, rt, zero)
+        } else if bop == .Subtract && lt != noVcTerm && rt != noVcTerm && isUnsignedWidth(arena.term(lt).width) {
+            checkGoal = arena.addCmp(.Ge, lt, rt)
+        }
+        if checkGoal == noVcProp { continue }
+        // Eliminate directly via exact backward WP in `entryBlock`!
+        var wp = checkGoal
+        var k = si
+        let entryBb = mf.blocks.at(bi)
+        var havocC: U32 = 200
+        while k > 0 {
+            k -= 1
+            let pst = entryBb.statements.at(k)
+            if pst.kind == .Assign {
+                let dk = mirPlaceCanonicalKey(mf, hir, pst.destination)
+                let rTerm = mirRvalueToTerm(mf, hir, pst, mut arena)
+                if rTerm != noVcTerm {
+                    wp = substPropByKey(mut arena, wp, dk.view(), rTerm, noVcProp, 0)
+                } else {
+                    havocC += 1
+                    let f = arena.addVar(pst.destination.local, havocC, dk.view(), mirPlaceWidth(mf, hir, pst.destination))
+                    wp = substPropByKey(mut arena, wp, dk.view(), f, noVcProp, 0)
+                }
+            }
+        }
+        if solveObligationDeterministic(arena, entryAssumps, wp, 64).status == ProofStatus.Proved {
+            var bbMut = mf.blocks.atMut(bi)
+            var stMut = bbMut.statements.atMut(si)
+            stMut.subOp = stMut.subOp | 128
+            eliminated += 1
+        }
+    }
+    return eliminated
+}
+
+pub fun applyMirWpCheckEliminationModule(hir: HirModule, mut mirMod: MirModule) -> USize {
+    var total: USize = 0
+    for fi in 0..mirMod.functions.len() {
+        var mf = mirMod.functions.atMut(fi)
+        total += applyMirWpCheckEliminationFn(hir, mut mf)
+    }
+    return total
 }
 
 /// Verifies a single lowered `MirFunction` using Single-Formula CFG WP and upgrades any matching
@@ -590,6 +1162,7 @@ pub fun verifyMirFunctionSingleFormulaWp(
     }
 
     var localBindings = Vec::<VarBinding>.withCapacity(mf.locals.len())
+    var oldBindings = Vec::<VarBinding>.withCapacity(mf.locals.len())
     var resTerm = noVcTerm
     for li in 0..mf.locals.len() {
         let loc = mf.locals.at(li)
@@ -598,9 +1171,12 @@ pub fun verifyMirFunctionSingleFormulaWp(
         if loc.kind == .Return {
             resTerm = report.arena.addResult(w)
             updateBindingTerm(mut localBindings, "result", 0, resTerm, w)
+            updateBindingTerm(mut oldBindings, "result", 0, resTerm, w)
         } else if loc.kind == .Parameter {
             let vt = report.arena.addVar(loc.id, 0, nm.view(), w)
+            let oldVt = report.arena.addOld(vt)
             updateBindingTerm(mut localBindings, nm.view(), 0, vt, w)
+            updateBindingTerm(mut oldBindings, nm.view(), 0, oldVt, w)
         }
     }
 
@@ -618,7 +1194,7 @@ pub fun verifyMirFunctionSingleFormulaWp(
     var hasValidEns = false
     for ei in 0..ensClauses.len() {
         let ep = parseEnsuresClauseToVcProp(
-            ensClauses.at(ei).view(), hirTable, localBindings, localBindings, resTerm, mut report.arena,
+            ensClauses.at(ei).view(), hirTable, localBindings, oldBindings, resTerm, mut report.arena,
         )
         if ep == noVcProp {
             return false
@@ -634,13 +1210,16 @@ pub fun verifyMirFunctionSingleFormulaWp(
         memoWp.push(noVcProp)
         visiting.push(false)
     }
+    let loopCuts = buildMirLoopCutInfos(mf, hir, mut report.arena)
+    let prophecies = collectMirProphecyBorrows(mf, hir)
     var havocCounter: U32 = 100
-    let entryWp = computeMirBlockWp(
-        mf, hir, mf.entryBlock, exitPost, mut memoWp, mut visiting, mut havocCounter, mut report.arena, 0,
+    let rawEntryWp = computeMirBlockWp(
+        mf, hir, hirTable, loopCuts, prophecies, mf.entryBlock, exitPost, mut memoWp, mut visiting, mut havocCounter, mut report.arena, 0,
     )
-    if entryWp == noVcProp {
+    if rawEntryWp == noVcProp {
         return false
     }
+    let entryWp = eraseOldInProp(mut report.arena, rawEntryWp, 0)
     let solved = solveObligationDeterministic(report.arena, entryAssumptions, entryWp, report.ptrBits)
     if solved.status == ProofStatus.Proved {
         report.mirWpFnCount += 1
@@ -662,7 +1241,8 @@ pub fun verifyMirFunctionSingleFormulaWp(
     return false
 }
 
-/// Runs the V5b MIR CFG Single-Formula WP pass across all lowered MIR functions matching `filterPattern`.
+/// Runs the V5b MIR CFG Single-Formula WP pass across lowered MIR functions with remaining
+/// `Unknown` postcondition obligations matching `filterPattern`.
 pub fun runMirWpPass(
     mirMod: MirModule,
     hir: HirModule,
@@ -671,11 +1251,36 @@ pub fun runMirWpPass(
     mut report: VerificationReport,
 ) {
     let normFilter = stripMonoSuffix(filterPattern)
+    var candidateFns = Vec::<String>.withCapacity(8)
+    for oi in 0..report.obligations.len() {
+        let ob = report.obligations.at(oi)
+        if ob.status == ProofStatus.Unknown && ob.kind == .Postcondition {
+            var exists = false
+            for ci in 0..candidateFns.len() {
+                if candidateFns.at(ci).view() == ob.fnName.view() {
+                    exists = true
+                    break
+                }
+            }
+            if !exists {
+                candidateFns.push(String.from(ob.fnName.view()))
+            }
+        }
+    }
+    if candidateFns.len() == 0 { return }
     for fi in 0..mirMod.functions.len() {
         let mf = mirMod.functions.at(fi)
         if mf.hirFn == noHirFn || (mf.hirFn as USize) >= hir.functions.len() { continue }
         let qName = stripMonoSuffix(hir.function(mf.hirFn).qualifiedName.view())
         if normFilter.len() > 0 && !qName.contains(normFilter) { continue }
+        var needed = false
+        for ci in 0..candidateFns.len() {
+            if candidateFns.at(ci).view() == qName {
+                needed = true
+                break
+            }
+        }
+        if !needed { continue }
         let _ = verifyMirFunctionSingleFormulaWp(mf, hir, hirTable, mut report)
     }
     tallyVerificationReport(mut report)
@@ -694,4 +1299,26 @@ example mirWpSingleFormulaDiamondAndDisjointFields {
     let f1 = mf.appendFieldProjection(pA, 1, 0)
     expect mirPlacesDisjoint(mf, f0, f1)
     expect !mirPlacesDisjoint(mf, f0, f0)
+}
+
+example mirWpLoopCutBackEdgeDetection {
+    var mf = MirFunction.new(noHirFn, zeroSpan(0), "loopCut", "loopCut")
+    let sp = zeroSpan(0)
+    let sid = mf.internSpan(sp)
+    let b0 = mf.addBlock(sp, false)
+    let b1 = mf.addBlock(sp, false)
+    mf.entryBlock = b0
+    var bb0 = mf.blocks.atMut(b0 as USize)
+    bb0.terminator = gotoTerminatorId(sid, b1)
+    var bb1 = mf.blocks.atMut(b1 as USize)
+    bb1.terminator = gotoTerminatorId(sid, b0)
+    var color = Vec::<U8>.withCapacity(2)
+    color.push(0)
+    color.push(0)
+    var backTails = Vec::<MirBlockId>.withCapacity(2)
+    var backHeaders = Vec::<MirBlockId>.withCapacity(2)
+    dfsDetectBackEdges(mf, b0, mut color, mut backTails, mut backHeaders, 0)
+    expect backHeaders.len() == 1
+    expect backHeaders.at(0) == b0
+    expect backTails.at(0) == b1
 }

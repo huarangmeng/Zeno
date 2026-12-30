@@ -1,6 +1,6 @@
 # Zeno 形式化验证：语言、语法与工具链总体设计
 
-**状态：已落地（V1–V4 核心闭环已实现并纳入验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、纯 Zeno 确定性求解内核、`zeno verify` CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`）、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）与 `zeno context`/`lsp` 集成均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
+**状态：已落地（V1–V5 及 P0–P2 全部能力已实现并纳入自举验收）。** 本文定义 Zeno 如何表达性质、统一表面语法、建立和检查证明，以及何时可以跨模块复用结论。后置契约子句（`requires`/`writes`/`decreases`/`ensures`）、`struct`/`enum` `[pub] invariant` 与 0 字节 `spec` 幽灵字段、循环 `invariant`/`decreases`、`spec fun`/`lemma fun`/`spec type`/`spec const`、`spec let`/`spec var`/`spec assert [by { ... }]`/`spec { ... }`、`trust assume`、`<==>`、`forall`/`exists`、内置逻辑类型（`Int`/`SpecSeq`/`SpecSet`/`SpecMap`）、统一强类型 Verification IR（`compiler/src/verify/`）、溢出检查纯 Zeno 确定性求解内核、全机器位宽与精确回绕语义、默认启用的 MIR CFG Loop-Cut 单公式 WP 与直接 MIR 检查消除、`&mut` Prophecy 与区间帧 `writes a[lo..hi]`、泛型 Trait 契约派发与纯闭包摘要、`zeno verify` CLI、可选外部 SMT-LIB2 后端（`z3`/`cvc5`，含量词 `:pattern` 触发器）、有界模型检测（`--bmc-depth=K`）、独立纯 Zeno Z3 证明证书检查器（`--verify-proofs`）、`Mutex<T>`/`await` 并发不变式验证、反例 `example` 合成、离线验证账本（`--emit-ledger`/`--check-ledger`）、Trust Ledger（`--audit-trust`）、`zeno preview` 扩展兼容性检查（`writes_expanded`/`invariant_weakened`/`trust_added`）与 `zeno context`/`lsp` 集成均已实现并由 `tests/spec/` 与 `scripts/test_formal_verification.py` 验收。相关规范见[契约](CONTRACTS.md)、[所有权与来源](SAFETY.md)、[CLI 契约](CLI_CONTRACT.md)和[语法](GRAMMAR.md)。
 
 **核心目标：让库作者能说明一个操作对所有合法输入承诺什么，让调用者不看实现也能可靠地依赖这一承诺。** 第一个检验是：更换实现但保留承诺，调用方证明仍然有效；削弱承诺、扩大写入或新增信任假设，依赖它的证明必须失效。这个目标不依赖 AI、编辑器或在线服务。
 
@@ -304,4 +304,15 @@ trust extern "C" fun allocateGlobal(size: USize, align: USize) -> CPointer<U8>
   - 对 `while` 循环分析单调步长（严格核验单赋值点防超步），合成候选上下界不变式并经内置求解器同时证明初始化与归纳保持后才注入循环体与出口；
   - 对无显式 `ensures` 的私有单返回纯辅助函数自动推导 `result == (...)` 局部摘要，降低人工标注税。
 - **AI-Verify 零幻觉反馈闭环（`verify --json` + `context --function --json`）**：
-  - 未证义务同时导出 `hint`、`suggestedClause`（可直接粘贴的候选 `requires`/`invariant`/`ensures`）与 `activeAssumptions`（当前活跃路径事实），报告摘要附带 `trustBudget`（`trustBlocks`/`trustAssumes`/`trustExterns`）与 `inferredInvariants` / `mirWpFunctions` 统计。
+  - 未证义务同时导出 `hint`、`suggestedClause`（可直接粘贴的候选 `requires`/`invariant`/`ensures`）与 `activeAssumptions`（当前活跃路径事实），报告摘要附带 `trustBudget`（`trustBlocks`/`trustAssumes`/`trustExterns`）与 `inferredInvariants` / `mirWpFunctions` / `bmcRefuted` / `proofsVerified` 统计。
+
+## 8. P0–P2 健全性加固、MIR 主引擎、证书检查与并发验证（已落地）
+
+- **P0-1 健全性系统加固**：函数级不变式门控（未证出循环/类型不变式或空真预警时禁止检查消除）；`SpecSeq`/`SpecMap`/`SpecSet` 公理与 SMT `(select/store)` 严格按 `VcCollectionKind` 类型守卫；`vcMirWp` 精确处理 `.Call` 可变实参 havoc、回绕算子隔离与不可变 `old(...)` 快照消除；严格递归 `decreases`（`0 <= d(callee) < d(caller)` 及字典序元组）；`vcInfer` 嵌套循环守卫与严格 AST 纯函数判定；`writes` 路径边界（`.`/`[`）、跨调用帧写入与 `for` 循环不变式初始化/保持检查；`.zcs` 仅缓存与加载已验证摘要（schema v2）。
+- **P0-2 全机器位宽与精确回绕语义**：`solver.zn` 全面采用防溢出 `I64` 线性运算（`overflowed: Bool` 标记）；覆盖有符号 `+`/`-`/`*`/一元 `-`/`MIN/-1`、无符号 `*`（含 `<= 2^32 - 1` 乘积安全证明与精确 `U64_MAX` SMT 常量）与移位位数 `< bitWidth`；回绕算子（`+%`/`-%`/`*%`）精确编码为 N 位 SMT BitVec（`bvadd`/`bvsub`/`bvmul`），仅在证明不回绕时化简为数学整数运算。
+- **P1-1 MIR CFG 单公式 WP 升级为主引擎**：默认开启并支持 Loop-Cut 环路切割 DAG 与 `lowerMir` 直接 MIR 检查消除（`st.subOp |= 128`）。
+- **P1-2 `&mut` Prophecy 借用模型与精确切片区间帧**：跟踪 `var r = mut place` / `v.atMut(i)` 与 MIR `.Borrow(.BorrowMutable)` 的 `curr`/`final` 值回写及别名帧检查，支持 `writes arr[lo..hi]` 区间范围证明。
+- **P1-3 泛型 Trait 契约派发、纯闭包摘要与量词 `:pattern` 触发器**：在 `T: Interface` 调用点按参数多态直接实例化接口 `requires`/`ensures`；校验闭包体安全义务、跟踪捕获变量修改并推导纯闭包摘要；为 SMT 全称量词自动附加 `:pattern` 触发器。
+- **P2-1 标准库核心容器 Tier 2 验证**：`core.slice.Slice.binarySearch`、`alloc.bitSet.BitSet` 全量方法、`alloc.vec.Vec` 与 `alloc.string.String` 核心方法（含固定长度 `Array<T, N>` 长度推导）在 `--tier=2 --solver=z3` 下实现 `0 refuted / 0 unknown / 0 trust assume`。
+- **P2-2 轻量有界模型检测（`--bmc-depth=K`）与独立证明证书检查器（`--verify-proofs`）**：`vcBmc` 对含循环的 `unknown` 函数执行至多 `K` 轮有界展开以定位真实循环缺陷并生成迭代反例；`smtProofCheck` 纯 Zeno 独立校验 Z3 `(get-proof)` S-表达式 DAG、`(asserted P)` 断言匹配、推理规则与 Farkas 系数，校验失败严格 fail-closed 降级为 `unknown`。
+- **P2-3 并发与异步验证基础**：核验 `Mutex.new` 初始不变式、`m.lock()` 注入受保护 `T` 不变式、以及 `MutexGuard.unlock(move g)` 和词法作用域自动释放时的不变式重建；在 AST `.Await` 与 MIR `MirStmtKind.Suspend` 挂起点保守 havoc `self` 与共享状态，防止过期假设跨挂起点留存。

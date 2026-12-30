@@ -10,8 +10,8 @@
 //! - `vcControlFlow`: multi-path `if`/`match`/loop/statement control-flow explorer
 
 use compiler.ast.{
-    AccessMode, Annotation, AstArena, BlockId, DocComment, FunctionDecl, LiteralKind, NodeId,
-    TypeId, TypeInvariant, noBlock, noNode, noType,
+    AccessMode, Annotation, AstArena, BlockId, DocComment, FunctionDecl, GenericParameter,
+    LiteralKind, NodeId, TypeId, TypeInvariant, noBlock, noNode, noType,
 }
 use compiler.diag.Span
 use compiler.hir.{
@@ -21,12 +21,14 @@ use compiler.hir.{
 use compiler.sema.annotations.renderContractExpr
 use compiler.verify.solver.areAssumptionsContradictory
 use compiler.verify.vcIr.{
-    ObligationKind, ProofStatus, TrustEntry, VcIntWidth, VcPropId, VerificationReport,
-    emptyVerificationReport, isIntegerWidth, noVcTerm, tallyVerificationReport,
+    ObligationKind, ProofStatus, TrustEntry, VcCollectionKind, VcIntWidth, VcPropId, VcTermId,
+    VerificationReport, emptyVerificationReport, isIntegerWidth, noVcTerm, tallyVerificationReport,
 }
 use compiler.verify.vcState.{
-    FnVerifyEnv, HirMethodTable, PathState, VarBinding, cloneBindings, cloneStrings,
-    parseIntLiteralText, pushUniqueName, recordObligation, stripMonoSuffix, vcWidthForAstType,
+    ClosureSummary, FnVerifyEnv, HirMethodTable, MutexGuardInfo, PathState, ProphecyBorrow,
+    VarBinding, cloneBindings, cloneStrings, extractArrayLenFromAstType,
+    extractMutexInnerTypeName, parseIntLiteralText, pushUniqueName, recordObligation,
+    stripMonoSuffix, vcCollectionKindForAstType, vcCollectionKindForHirType, vcWidthForAstType,
     vcWidthForHirType,
 }
 use compiler.verify.vcHirTable.{
@@ -93,6 +95,20 @@ fun cloneTypeInvariants(src: Vec<TypeInvariant>) -> Vec<TypeInvariant> {
     return move cp
 }
 
+fun extractGenericBounds(ast: AstArena, params: Vec<GenericParameter>, mut out: Vec<(String, String)>) {
+    for gi in 0..params.len() {
+        let gp = params.at(gi)
+        let tpName = gp.name.name.view()
+        if tpName.len() == 0 { continue }
+        for bi in 0..gp.bounds.len() {
+            let bLeaf = extractNamedTypeLeaf(ast, gp.bounds.at(bi))
+            if bLeaf.len() > 0 {
+                out.push((String.from(tpName), move bLeaf))
+            }
+        }
+    }
+}
+
 fun verifySingleFunction(
     ast: AstArena,
     hir: HirModule,
@@ -101,6 +117,7 @@ fun verifySingleFunction(
     cacheCfg: VerifyCacheConfig,
     fnDecl: FunctionDecl,
     annotations: Vec<Annotation>,
+    enclosingGenerics: Vec<GenericParameter>,
     fnDefId: Text,
     fnName: Text,
     ownerTypeName: Text,
@@ -108,6 +125,7 @@ fun verifySingleFunction(
     returnsSelfType: Bool,
     ownerInvariants: Vec<TypeInvariant>,
     ownerFieldWidths: Vec<(String, VcIntWidth)>,
+    ownerFieldArrayLens: Vec<(String, I64)>,
     immutSelfMethods: Vec<String>,
     modConsts: Vec<(String, I64, VcIntWidth)>,
     mut report: VerificationReport,
@@ -161,6 +179,8 @@ fun verifySingleFunction(
             width: mc.2,
             termId: cTerm,
             declId: noHirDecl,
+            typeParamName: String.empty(),
+            mutexInnerTypeName: String.empty(),
         })
     }
     var returnWidth = VcIntWidth.MathInt
@@ -253,16 +273,19 @@ fun verifySingleFunction(
     let inferredStart = report.inferredInvariantCount
     report.verifiedFnCount += 1
 
+    var entryArrayLenAssumps = Vec::<VcPropId>.withCapacity(4)
     var selfEntryTerm = noVcTerm
     for pi in 0..fnDecl.signature.parameters.len() {
         let p = fnDecl.signature.parameters.at(pi)
         let pName: Text = if p.isSelf { "self" } else { p.name.name.view() }
         paramNames.push(String.from(pName))
         var pWidth = VcIntWidth.MathInt
+        var pColKind = VcCollectionKind.None
         var pDeclId = noHirDecl
         if hirFnId != noHirFn && pi < hir.function(hirFnId).params.len() {
             let hp = hir.function(hirFnId).params.at(pi)
             pWidth = vcWidthForHirType(hir, hp.typeId)
+            pColKind = vcCollectionKindForHirType(hir, hp.typeId)
             pDeclId = hirOwnerDeclIdOfType(hir, hp.typeId)
         }
         if p.isSelf && pDeclId == noHirDecl {
@@ -271,8 +294,26 @@ fun verifySingleFunction(
         if pWidth == .MathInt || pWidth == .Opaque {
             pWidth = vcWidthForAstType(ast, p.typeId)
         }
+        if pColKind == .None {
+            pColKind = vcCollectionKindForAstType(ast, p.typeId)
+        }
         let termId = report.arena.addVar(U32.truncate((pi + 1) as U64), 0, pName, pWidth)
+        if pColKind != .None {
+            report.arena.setTermCollectionKind(termId, pColKind)
+        }
         if p.isSelf { selfEntryTerm = termId }
+        match extractArrayLenFromAstType(ast, p.typeId) {
+            Some(arrLen) => {
+                var la = Vec::<VcTermId>.withCapacity(1)
+                la.push(termId)
+                let lt = report.arena.addCall(".len", move la, .USize)
+                let nt = report.arena.addConstInt(arrLen, .MathInt)
+                entryArrayLenAssumps.push(report.arena.addCmp(.Eq, lt, nt))
+            }
+            None => {}
+        }
+        let pTypeLeaf = if p.isSelf { String.from(ownerTypeName) } else { extractNamedTypeLeaf(ast, p.typeId) }
+        let pMutexInner = if p.isSelf { String.empty() } else { extractMutexInnerTypeName(ast, p.typeId) }
         entryBindings.push(VarBinding {
             name: String.from(pName),
             localId: U32.truncate((pi + 1) as U64),
@@ -280,9 +321,11 @@ fun verifySingleFunction(
             width: pWidth,
             termId: termId,
             declId: pDeclId,
+            typeParamName: move pTypeLeaf,
+            mutexInnerTypeName: move pMutexInner,
         })
     }
-    // Pre-bind `self.<field>` with accurate AST integer widths (e.g. `USize` >= 0).
+    // Pre-bind `self.<field>` with accurate AST integer widths (e.g. `USize` >= 0) & fixed `Array<T, N>` lengths!
     if selfEntryTerm != noVcTerm {
         for fi in 0..ownerFieldWidths.len() {
             let fw = ownerFieldWidths.at(fi)
@@ -297,17 +340,38 @@ fun verifySingleFunction(
                     width: fw.1,
                     termId: fTerm,
                     declId: noHirDecl,
+                    typeParamName: String.empty(),
+                    mutexInnerTypeName: String.empty(),
                 })
             }
         }
+        for ai in 0..ownerFieldArrayLens.len() {
+            let fl = ownerFieldArrayLens.at(ai)
+            let fTerm = report.arena.addField(selfEntryTerm, fl.0.view(), .Opaque)
+            var la = Vec::<VcTermId>.withCapacity(1)
+            la.push(fTerm)
+            let lt = report.arena.addCall(".len", move la, .USize)
+            let nt = report.arena.addConstInt(fl.1, .MathInt)
+            entryArrayLenAssumps.push(report.arena.addCmp(.Eq, lt, nt))
+        }
     }
+
+    var genericBounds = Vec::<(String, String)>.withCapacity(4)
+    extractGenericBounds(ast, enclosingGenerics, mut genericBounds)
+    extractGenericBounds(ast, fnDecl.signature.generics, mut genericBounds)
+    let selfIsMut = takesSelf && fnDecl.signature.parameters.len() > 0 &&
+        fnDecl.signature.parameters.at(0).hasAccess &&
+        fnDecl.signature.parameters.at(0).access == AccessMode.Mut
 
     var env = FnVerifyEnv {
         fnDefId: String.from(fnDefId),
         fnName: String.from(fnName),
         ownerTypeName: String.from(ownerTypeName),
         ownerDeclId: ownerDeclId,
+        paramNames: cloneStrings(paramNames),
+        genericBounds: move genericBounds,
         takesSelf: takesSelf,
+        selfIsMut: selfIsMut,
         returnsSelfType: returnsSelfType,
         returnDeclId: returnDeclId,
         returnTypeName: move returnTypeName,
@@ -332,11 +396,17 @@ fun verifySingleFunction(
         nextVersion: 1,
     }
 
-    // Build entry assumptions from `requires` + `ownerInvariants` (on methods taking `self`).
+    // Build entry assumptions from `requires` + `ownerInvariants` (on methods taking `self`) + fixed `Array<T, N>` lengths.
     var state = PathState {
         bindings: cloneBindings(entryBindings),
-        assumptions: Vec::<VcPropId>.withCapacity(requiresExprs.len() + ownerInvariants.len()),
+        assumptions: Vec::<VcPropId>.withCapacity(requiresExprs.len() + ownerInvariants.len() + entryArrayLenAssumps.len()),
         pathTag: String.from("entry"),
+        prophecies: Vec::<ProphecyBorrow>.withCapacity(0),
+        closures: Vec::<ClosureSummary>.withCapacity(0),
+        activeGuards: Vec::<MutexGuardInfo>.withCapacity(0),
+    }
+    for ai in 0..entryArrayLenAssumps.len() {
+        state.assumptions.push(entryArrayLenAssumps.at(ai))
     }
     for ri in 0..requiresExprs.len() {
         let prop = lowerExprToVcProp(ast, requiresExprs.at(ri).0, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
@@ -397,9 +467,17 @@ fun verifySingleFunction(
     verifyBlockMulti(
         ast, fnDecl.body, paramNames, mut env, hirTable, move state, entryBindings, mut report, mut fnExits, 0,
     )
-    if env.ensuresExprs.len() > 0 || env.typeInvariants.len() > 0 {
-        for fi in 0..fnExits.len() {
-            verifyReturnExit(ast, noNode, fnDecl.span, mut env, hirTable, fnExits.at(fi), entryBindings, mut report)
+    for fi in 0..fnExits.len() {
+        let exSt = fnExits.at(fi)
+        var hasUnreleasedGuard = false
+        for gi in 0..exSt.activeGuards.len() {
+            if !exSt.activeGuards.at(gi).released {
+                hasUnreleasedGuard = true
+                break
+            }
+        }
+        if env.ensuresExprs.len() > 0 || env.typeInvariants.len() > 0 || hasUnreleasedGuard {
+            verifyReturnExit(ast, noNode, fnDecl.span, mut env, hirTable, exSt, entryBindings, mut report)
         }
     }
     if fnCacheKey.len() > 0 {
@@ -508,9 +586,6 @@ fun verifyResolvedPackageModules(
         report.pkgSummaryHits = loadUpstreamPackageContractSummaries(
             cacheCfg.cacheDir.view(), package, mut hirTable,
         )
-        if onlyModuleIdx == 18446744073709551615 && filterPattern.len() == 0 {
-            writePackageContractSummary(cacheCfg.cacheDir.view(), package.rootPackage.view(), hirTable)
-        }
     }
     for mi in 0..package.modules.len() {
         if onlyModuleIdx != 18446744073709551615 && mi != onlyModuleIdx {
@@ -527,6 +602,7 @@ fun verifyResolvedPackageModules(
         var recordInvs = Vec::<Vec<TypeInvariant>>.withCapacity(8)
         var recordFieldTypeNames = Vec::<String>.withCapacity(8)
         var recordFieldWidthLists = Vec::<Vec<(String, VcIntWidth)>>.withCapacity(8)
+        var recordFieldArrLenLists = Vec::<Vec<(String, I64)>>.withCapacity(8)
         var recordImmutNames = Vec::<String>.withCapacity(8)
         var recordImmutMethodLists = Vec::<Vec<String>>.withCapacity(8)
         var modConsts = Vec::<(String, I64, VcIntWidth)>.withCapacity(8)
@@ -555,12 +631,18 @@ fun verifyResolvedPackageModules(
                     if rec.fields.len() > 0 {
                         recordFieldTypeNames.push(String.from(rec.name.name.view()))
                         var fws = Vec::<(String, VcIntWidth)>.withCapacity(rec.fields.len())
+                        var fals = Vec::<(String, I64)>.withCapacity(2)
                         for fi in 0..rec.fields.len() {
                             let fld = rec.fields.at(fi)
                             let fw = vcWidthForAstType(arena, fld.typeId)
                             fws.push((String.from(fld.name.name.view()), fw))
+                            match extractArrayLenFromAstType(arena, fld.typeId) {
+                                Some(aLen) => fals.push((String.from(fld.name.name.view()), aLen))
+                                None => {}
+                            }
                         }
                         recordFieldWidthLists.push(move fws)
+                        recordFieldArrLenLists.push(move fals)
                     }
                     if rec.invariants.len() > 0 {
                         recordInvNames.push(String.from(rec.name.name.view()))
@@ -627,10 +709,12 @@ fun verifyResolvedPackageModules(
                         mcCopy.push((String.from(mc.0.view()), mc.1, mc.2))
                     }
                     verifySingleFunction(
-                        arena, hir, hirTable, module.sourceText.view(), cacheCfg, fnDecl, item.annotations, qName.view(), qName.view(),
+                        arena, hir, hirTable, module.sourceText.view(), cacheCfg, fnDecl, item.annotations,
+                        Vec::<GenericParameter>.withCapacity(0), qName.view(), qName.view(),
                         "", noHirDecl, false,
                         Vec::<TypeInvariant>.withCapacity(0),
                         Vec::<(String, VcIntWidth)>.withCapacity(0),
+                        Vec::<(String, I64)>.withCapacity(0),
                         Vec::<String>.withCapacity(0),
                         move mcCopy,
                         mut report,
@@ -686,11 +770,16 @@ fun verifyResolvedPackageModules(
                                     Vec::<TypeInvariant>.withCapacity(0)
                                 }
                                 var fwCopy = Vec::<(String, VcIntWidth)>.withCapacity(0)
+                                var faCopy = Vec::<(String, I64)>.withCapacity(0)
                                 for ri in 0..recordFieldTypeNames.len() {
                                     if recordFieldTypeNames.at(ri).view() == targetName.view() {
                                         let fl = recordFieldWidthLists.at(ri)
                                         for k in 0..fl.len() {
                                             fwCopy.push((String.from(fl.at(k).0.view()), fl.at(k).1))
+                                        }
+                                        let fal = recordFieldArrLenLists.at(ri)
+                                        for k in 0..fal.len() {
+                                            faCopy.push((String.from(fal.at(k).0.view()), fal.at(k).1))
                                         }
                                         break
                                     }
@@ -723,9 +812,10 @@ fun verifyResolvedPackageModules(
                                     }
                                 }
                                 verifySingleFunction(
-                                    arena, hir, hirTable, module.sourceText.view(), cacheCfg, fnDecl, mem.annotations, qName.view(), qName.view(),
+                                    arena, hir, hirTable, module.sourceText.view(), cacheCfg, fnDecl, mem.annotations,
+                                    imp.generics, qName.view(), qName.view(),
                                     targetName.view(), resolvedOwnerDecl, returnsSelfType,
-                                    move invCopy, move fwCopy, move immCopy, move mcCopy, mut report,
+                                    move invCopy, move fwCopy, move faCopy, move immCopy, move mcCopy, mut report,
                                 )
                                 // V5c: Trait / Interface Liskov substitution contract conformance check.
                                 if imp.hasTrait {
@@ -748,5 +838,13 @@ fun verifyResolvedPackageModules(
         }
     }
     tallyVerificationReport(mut report)
+    // P0-1 soundness gate: persist `.zcs` ONLY AFTER verification completes, recording exact
+    // package verification status so downstream packages never blindly trust unverified upstream contracts!
+    if cacheCfg.cacheDir.len() > 0 && onlyModuleIdx == 18446744073709551615 && filterPattern.len() == 0 {
+        let pkgVerified = report.refutedCount == 0 && report.unknownCount == 0 && report.vacuityWarnings == 0
+        writePackageContractSummary(
+            cacheCfg.cacheDir.view(), package.rootPackage.view(), hirTable, pkgVerified,
+        )
+    }
     return move report
 }

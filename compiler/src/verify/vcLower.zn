@@ -5,12 +5,13 @@ use compiler.ast.{
 }
 use compiler.sema.annotations.renderContractExpr
 use compiler.verify.vcIr.{
-    VcArena, VcCmpOp, VcIntWidth, VcPropId, VcQuantBound, VcTermId, VcTermKind, noVcProp, noVcTerm,
+    VcArena, VcCmpOp, VcCollectionKind, VcIntWidth, VcPropId, VcQuantBound, VcTermId, VcTermKind,
+    noVcProp, noVcTerm,
 }
 use compiler.verify.vcState.{
     FnVerifyEnv, HirMethodTable, VarBinding, callReturnWidth, cloneBindings,
     extractSingleExprFromBlock, isIdentContByte, isIdentStartByte, leafSegment, lookupBinding,
-    parseIntLiteralText, updateBindingTerm,
+    parseIntLiteralText, updateBindingTerm, vcWidthForAstType,
 }
 
 pub fun lowerExprToVcTerm(
@@ -105,20 +106,51 @@ pub fun lowerExprToVcTerm(
                 ))
             }
             // If callee is `obj.method(...)`, include lowered `obj` as first argument for congruence
-            // and derive return integer width directly from HIR.
+            // and derive return integer width & typed ghost collection kind directly from HIR/receiver.
             if call.callee != noNode && call.callee < ast.exprs.len() {
                 match ast.exprs.at(call.callee).kind {
                     .Field(f) => {
-                        let width = callReturnWidth(env, hirTable, expr.span, f.name.name.view())
+                        let mLeaf = f.name.name.view()
+                        if calleeName.view() == "SpecSeq.empty" || calleeName.view() == "SpecSeq.new" {
+                            let tid = vc.addCall(calleeName.view(), move args, .Opaque)
+                            vc.setTermCollectionKind(tid, .SpecSeq)
+                            return tid
+                        }
+                        if calleeName.view() == "SpecMap.empty" || calleeName.view() == "SpecMap.new" {
+                            let tid = vc.addCall(calleeName.view(), move args, .Opaque)
+                            vc.setTermCollectionKind(tid, .SpecMap)
+                            return tid
+                        }
+                        if calleeName.view() == "SpecSet.empty" || calleeName.view() == "SpecSet.new" {
+                            let tid = vc.addCall(calleeName.view(), move args, .Opaque)
+                            vc.setTermCollectionKind(tid, .SpecSet)
+                            return tid
+                        }
+                        let width = callReturnWidth(env, hirTable, expr.span, mLeaf)
                         let recv = lowerExprToVcTerm(
                             ast, f.object, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1,
                         )
+                        let recvCk = vc.termCollectionKind(recv)
                         var mArgs = Vec::<VcTermId>.withCapacity(args.len() + 1)
                         mArgs.push(recv)
                         for ai in 0..args.len() { mArgs.push(args.at(ai)) }
                         var mName = String.from(".")
-                        mName.push(f.name.name.view())
-                        return vc.addCall(mName.view(), move mArgs, width)
+                        mName.push(mLeaf)
+                        let tid = vc.addCall(mName.view(), move mArgs, width)
+                        if recvCk == .SpecSeq && (mLeaf == "push" || mLeaf == "update" || mLeaf == "slice" || mLeaf == "concat" || mLeaf == "pop") {
+                            vc.setTermCollectionKind(tid, .SpecSeq)
+                        } else if recvCk == .SpecMap && (mLeaf == "insert" || mLeaf == "remove") {
+                            vc.setTermCollectionKind(tid, .SpecMap)
+                        } else if recvCk == .SpecSet && (mLeaf == "insert" || mLeaf == "remove" || mLeaf == "union" || mLeaf == "intersect") {
+                            vc.setTermCollectionKind(tid, .SpecSet)
+                        } else if mLeaf == "specView" || mLeaf == "asSpecSeq" {
+                            vc.setTermCollectionKind(tid, .SpecSeq)
+                        } else if mLeaf == "asSpecMap" {
+                            vc.setTermCollectionKind(tid, .SpecMap)
+                        } else if mLeaf == "asSpecSet" {
+                            vc.setTermCollectionKind(tid, .SpecSet)
+                        }
+                        return tid
                     }
                     _ => {}
                 }
@@ -147,9 +179,12 @@ pub fun lowerExprToVcTerm(
             let l = lowerExprToVcTerm(ast, b.left, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
             let r = lowerExprToVcTerm(ast, b.right, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
             let kind: VcTermKind = match b.op {
-                .Add | .AddWrapping => .Add
-                .Subtract | .SubtractWrapping => .Sub
-                .Multiply | .MultiplyWrapping => .Mul
+                .Add => .Add
+                .AddWrapping => .AddWrap
+                .Subtract => .Sub
+                .SubtractWrapping => .SubWrap
+                .Multiply => .Mul
+                .MultiplyWrapping => .MulWrap
                 .Divide => .Div
                 .Remainder => .Mod
                 .BitAnd => .BitAnd
@@ -159,10 +194,25 @@ pub fun lowerExprToVcTerm(
                 .ShiftRight => .Shr
                 _ => .Add
             }
-            return vc.addBinary(kind, l, r, .MathInt)
+            var resW = VcIntWidth.MathInt
+            if kind == .AddWrap || kind == .SubWrap || kind == .MulWrap ||
+                kind == .BitAnd || kind == .BitOr || kind == .BitXor || kind == .Shl || kind == .Shr {
+                if l != noVcTerm && (l as USize) < vc.terms.len() && vc.terms.at(l as USize).width != .MathInt {
+                    resW = vc.terms.at(l as USize).width
+                } else if r != noVcTerm && (r as USize) < vc.terms.len() && vc.terms.at(r as USize).width != .MathInt {
+                    resW = vc.terms.at(r as USize).width
+                }
+            }
+            return vc.addBinary(kind, l, r, resW)
         }
         .Cast(c) => {
-            return lowerExprToVcTerm(ast, c.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let sub = lowerExprToVcTerm(ast, c.operand, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
+            let dstW = vcWidthForAstType(ast, c.typeId)
+            if sub != noVcTerm && dstW != .MathInt && dstW != .Opaque &&
+                (sub as USize) < vc.terms.len() && vc.terms.at(sub as USize).width != dstW {
+                return vc.addUnary(.Narrow, sub, dstW)
+            }
+            return sub
         }
         .Access(a) => {
             return lowerExprToVcTerm(ast, a.place, env, hirTable, bindings, entryBindings, resultTerm, mut vc, depth + 1)
@@ -554,7 +604,19 @@ fun ensParsePostfixTerm(
     if depth > 24 || base == noVcTerm { return noVcTerm }
     while true {
         let p = ensSkipWs(s, pos)
-        if p >= s.len() || s.byteAt(p) != b'.' {
+        if p >= s.len() { break }
+        if s.byteAt(p) == b'[' {
+            pos = p + 1
+            let idxT = ensParseAddTerm(s, mut pos, hirTable, postB, preB, useOld, resultTerm, mut vc, depth + 1)
+            pos = ensSkipWs(s, pos)
+            if idxT == noVcTerm || pos >= s.len() || s.byteAt(pos) != b']' {
+                return noVcTerm
+            }
+            pos += 1
+            base = vc.addIndex(base, idxT, .MathInt)
+            continue
+        }
+        if s.byteAt(p) != b'.' {
             break
         }
         if p + 1 < s.len() && s.byteAt(p + 1) == b'.' {
@@ -572,6 +634,7 @@ fun ensParsePostfixTerm(
         let p2 = ensSkipWs(s, pos)
         if p2 < s.len() && s.byteAt(p2) == b'(' {
             pos = ensSkipWs(s, p2 + 1)
+            let recvCk = vc.termCollectionKind(base)
             var mArgs = Vec::<VcTermId>.withCapacity(2)
             mArgs.push(base)
             if pos < s.len() && s.byteAt(pos) != b')' {
@@ -596,6 +659,19 @@ fun ensParsePostfixTerm(
             callName.push(member)
             let rw = ensMethodReturnWidth(hirTable, member)
             base = vc.addCall(callName.view(), move mArgs, rw)
+            if recvCk == .SpecSeq && (member == "push" || member == "update" || member == "slice" || member == "concat" || member == "pop") {
+                vc.setTermCollectionKind(base, .SpecSeq)
+            } else if recvCk == .SpecMap && (member == "insert" || member == "remove") {
+                vc.setTermCollectionKind(base, .SpecMap)
+            } else if recvCk == .SpecSet && (member == "insert" || member == "remove" || member == "union" || member == "intersect") {
+                vc.setTermCollectionKind(base, .SpecSet)
+            } else if member == "specView" || member == "asSpecSeq" {
+                vc.setTermCollectionKind(base, .SpecSeq)
+            } else if member == "asSpecMap" {
+                vc.setTermCollectionKind(base, .SpecMap)
+            } else if member == "asSpecSet" {
+                vc.setTermCollectionKind(base, .SpecSet)
+            }
         } else {
             base = vc.addField(base, member, .MathInt)
         }

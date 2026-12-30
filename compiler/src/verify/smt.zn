@@ -16,12 +16,13 @@ use std.fs.{createDirAll, readToString, removeFile, writeAtomic}
 use std.process.{Child, Command}
 use std.temp.TempDir
 use std.thread.{Thread, ThreadHandle}
+use compiler.verify.smtProofCheck.verifyZ3ProofCertificate
 use compiler.verify.vcCache.{probeSmtObligationCache, storeSmtObligationCache}
 use compiler.verify.vcIr.{
-    CompileAction, Obligation, ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind,
-    VcTermId, VcTermKind, VerificationReport, compileActionText, formatVcTerm, intWidthBounds,
-    isUnsignedWidth, noVcProp, noVcTerm, obligationKindText, proofStatusText,
-    tallyVerificationReport, verifierEngineVersion, verifierSpecVersion,
+    CompileAction, Obligation, ProofStatus, VcArena, VcCmpOp, VcCollectionKind, VcIntWidth,
+    VcPropId, VcPropKind, VcTermId, VcTermKind, VerificationReport, compileActionText,
+    formatVcTerm, intWidthBounds, isUnsignedWidth, noVcProp, noVcTerm, obligationKindText,
+    proofStatusText, tallyVerificationReport, verifierEngineVersion, verifierSpecVersion,
 }
 
 fun bytesToTextLossy(bytes: Slice<U8>) -> String {
@@ -218,13 +219,16 @@ fun emitSmtHybridBv64Arg(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEnt
             s.pushChar(')')
             return move s
         }
-        .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .AddWrap | .SubWrap | .MulWrap => {
             let bvOp: Text = match t.kind {
                 .BitAnd => "bvand"
                 .BitOr => "bvor"
                 .BitXor => "bvxor"
                 .Shl => "bvshl"
                 .Shr => "bvlshr"
+                .AddWrap => "bvadd"
+                .SubWrap => "bvsub"
+                .MulWrap => "bvmul"
                 _ => "bvand"
             }
             var s = String.from("(")
@@ -244,11 +248,20 @@ fun emitSmtHybridBv64Arg(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEnt
     return move s
 }
 
+fun bvBitsForWidth(w: VcIntWidth) -> U8 {
+    match w {
+        .U8 | .I8 => return 8
+        .U16 | .I16 => return 16
+        .U32 | .I32 => return 32
+        _ => return 64
+    }
+}
+
 fun termHasBitwiseOp(arena: VcArena, id: VcTermId, depth: USize) -> Bool {
     if id == noVcTerm || (id as USize) >= arena.terms.len() || depth > 32 { return false }
     let t = arena.terms.at(id as USize)
     match t.kind {
-        .BitAnd | .BitOr | .BitXor | .BitNot | .Shl | .Shr => return true
+        .BitAnd | .BitOr | .BitXor | .BitNot | .Shl | .Shr | .AddWrap | .SubWrap | .MulWrap => return true
         _ => {
             if t.lhs != noVcTerm && termHasBitwiseOp(arena, t.lhs, depth + 1) { return true }
             if t.rhs != noVcTerm && termHasBitwiseOp(arena, t.rhs, depth + 1) { return true }
@@ -275,7 +288,21 @@ fun canEncodePureBv64Term(arena: VcArena, id: VcTermId, depth: USize) -> Bool {
         .ConstBool => return true
         .Var | .Result => return isUnsignedWidth(t.width) || t.width == .Bool
         .ToMathInt | .Narrow | .BitNot => return canEncodePureBv64Term(arena, t.lhs, depth + 1)
-        .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+        .BitAnd | .BitOr | .BitXor => {
+            return canEncodePureBv64Term(arena, t.lhs, depth + 1) &&
+                canEncodePureBv64Term(arena, t.rhs, depth + 1)
+        }
+        .Shl | .Shr => {
+            // P0-2 soundness: in pure BV64 mode, only allow constant shift counts strictly `< 64`
+            // so hardware/LLVM shift UB (`>= 64`) is never masked as SMT `0`.
+            if t.rhs == noVcTerm || (t.rhs as USize) >= arena.terms.len() { return false }
+            let rt = arena.terms.at(t.rhs as USize)
+            if rt.kind != .ConstInt || rt.intVal < 0 || rt.intVal >= 64 { return false }
+            return canEncodePureBv64Term(arena, t.lhs, depth + 1)
+        }
+        .AddWrap | .SubWrap | .MulWrap => {
+            // Exact 64-bit wrapping arithmetic (`+%`, `-%`, `*%`) on U64/USize is bit-exact in `(_ BitVec 64)`!
+            if t.width != .U64 && t.width != .USize && t.width != .MathInt { return false }
             return canEncodePureBv64Term(arena, t.lhs, depth + 1) &&
                 canEncodePureBv64Term(arena, t.rhs, depth + 1)
         }
@@ -316,6 +343,9 @@ fun emitSmtPureBv64Term(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntr
         }
         .ConstBool => return String.from(if t.boolVal { "true" } else { "false" })
         .Var => {
+            if t.name.view() == "U64_MAX" {
+                return String.from("18446744073709551615")
+            }
             var raw = String.from(t.name.view())
             if t.ssaVersion > 0 {
                 raw.push("_v")
@@ -339,13 +369,16 @@ fun emitSmtPureBv64Term(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntr
             s.pushChar(')')
             return move s
         }
-        .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .AddWrap | .SubWrap | .MulWrap => {
             let bvOp: Text = match t.kind {
                 .BitAnd => "bvand"
                 .BitOr => "bvor"
                 .BitXor => "bvxor"
                 .Shl => "bvshl"
                 .Shr => "bvlshr"
+                .AddWrap => "bvadd"
+                .SubWrap => "bvsub"
+                .MulWrap => "bvmul"
                 _ => "bvand"
             }
             var s = String.from("(")
@@ -456,6 +489,9 @@ fun emitSmtTerm(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntry>, dept
         .ConstInt => return formatSmtI64(t.intVal)
         .ConstBool => return String.from(if t.boolVal { "true" } else { "false" })
         .Var => {
+            if t.name.view() == "U64_MAX" {
+                return String.from("18446744073709551615")
+            }
             var raw = String.from(t.name.view())
             if t.ssaVersion > 0 {
                 raw.push("_v")
@@ -493,13 +529,16 @@ fun emitSmtTerm(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntry>, dept
             s.push("))")
             return move s
         }
-        .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .AddWrap | .SubWrap | .MulWrap => {
             let bvOp: Text = match t.kind {
                 .BitAnd => "bvand"
                 .BitOr => "bvor"
                 .BitXor => "bvxor"
                 .Shl => "bvshl"
                 .Shr => "bvlshr"
+                .AddWrap => "bvadd"
+                .SubWrap => "bvsub"
+                .MulWrap => "bvmul"
                 _ => "bvand"
             }
             var s = String.from("(bv2int (")
@@ -509,6 +548,28 @@ fun emitSmtTerm(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntry>, dept
             s.pushChar(' ')
             s.push(emitSmtHybridBv64Arg(arena, t.rhs, mut decls, depth + 1).view())
             s.push("))")
+            return move s
+        }
+        .AddWrap | .SubWrap | .MulWrap => {
+            // Exact N-bit two's-complement wrapping arithmetic in SMT-LIB2 BitVec theory.
+            let bits = bvBitsForWidth(t.width)
+            let bvOp: Text = match t.kind {
+                .AddWrap => "bvadd"
+                .SubWrap => "bvsub"
+                .MulWrap => "bvmul"
+                _ => "bvadd"
+            }
+            var s = String.from("(bv2int (")
+            s.push(bvOp)
+            s.push(" ((_ int2bv ")
+            s.pushFormat(bits)
+            s.push(") ")
+            s.push(emitSmtTerm(arena, t.lhs, mut decls, depth + 1).view())
+            s.push(") ((_ int2bv ")
+            s.pushFormat(bits)
+            s.push(") ")
+            s.push(emitSmtTerm(arena, t.rhs, mut decls, depth + 1).view())
+            s.push(")))")
             return move s
         }
         .Index => {
@@ -523,7 +584,9 @@ fun emitSmtTerm(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntry>, dept
         }
         .Call => {
             let nm = t.name.view()
-            if nm == ".get" && t.args.len() == 2 {
+            // P0-1 soundness gate: ONLY lower `.get`/`.contains` to SMT Array `(select ...)`
+            // when the receiver is a verified `SpecMap`/`SpecSet` ghost collection!
+            if nm == ".get" && t.args.len() == 2 && arena.termCollectionKind(t.args.at(0)) == .SpecMap {
                 let arrExpr = emitSmtArrayTerm(arena, t.args.at(0), false, mut decls, depth + 1)
                 let keyExpr = emitSmtTerm(arena, t.args.at(1), mut decls, depth + 1)
                 var s = String.from("(select ")
@@ -534,14 +597,17 @@ fun emitSmtTerm(arena: VcArena, id: VcTermId, mut decls: Vec<SmtDeclEntry>, dept
                 return move s
             }
             if nm == ".contains" && t.args.len() == 2 {
-                let arrExpr = emitSmtArrayTerm(arena, t.args.at(0), true, mut decls, depth + 1)
-                let keyExpr = emitSmtTerm(arena, t.args.at(1), mut decls, depth + 1)
-                var s = String.from("(select ")
-                s.push(arrExpr.view())
-                s.pushChar(' ')
-                s.push(keyExpr.view())
-                s.pushChar(')')
-                return move s
+                let recvCk = arena.termCollectionKind(t.args.at(0))
+                if recvCk == .SpecMap || recvCk == .SpecSet {
+                    let arrExpr = emitSmtArrayTerm(arena, t.args.at(0), true, mut decls, depth + 1)
+                    let keyExpr = emitSmtTerm(arena, t.args.at(1), mut decls, depth + 1)
+                    var s = String.from("(select ")
+                    s.push(arrExpr.view())
+                    s.pushChar(' ')
+                    s.push(keyExpr.view())
+                    s.pushChar(')')
+                    return move s
+                }
             }
             let text = formatVcTerm(arena, id, 0)
             let sym = sanitizeSmtIdent(text.view())
@@ -590,9 +656,9 @@ fun emitSmtArrayTerm(
         return String.from(sym)
     }
     let t = arena.terms.at(id as USize)
-    if t.kind == .Call {
+    if t.kind == .Call && t.collectionKind != .None {
         let nm = t.name.view()
-        if !isBoolSet && (nm == ".update" || nm == ".insert") && t.args.len() == 3 {
+        if !isBoolSet && ((nm == ".update" && t.collectionKind == .SpecSeq) || (nm == ".insert" && t.collectionKind == .SpecMap)) && t.args.len() == 3 {
             let baseA = emitSmtArrayTerm(arena, t.args.at(0), false, mut decls, depth + 1)
             let idxE = emitSmtTerm(arena, t.args.at(1), mut decls, depth + 1)
             let valE = emitSmtTerm(arena, t.args.at(2), mut decls, depth + 1)
@@ -605,7 +671,7 @@ fun emitSmtArrayTerm(
             s.pushChar(')')
             return move s
         }
-        if !isBoolSet && nm == ".push" && t.args.len() == 2 {
+        if !isBoolSet && nm == ".push" && t.collectionKind == .SpecSeq && t.args.len() == 2 {
             let baseA = emitSmtArrayTerm(arena, t.args.at(0), false, mut decls, depth + 1)
             var lenRaw = String.from(".len(")
             lenRaw.push(formatVcTerm(arena, t.args.at(0), 0).view())
@@ -622,7 +688,7 @@ fun emitSmtArrayTerm(
             s.pushChar(')')
             return move s
         }
-        if isBoolSet && nm == ".insert" && (t.args.len() == 2 || t.args.len() == 3) {
+        if isBoolSet && nm == ".insert" && (t.collectionKind == .SpecSet || t.collectionKind == .SpecMap) && (t.args.len() == 2 || t.args.len() == 3) {
             let baseA = emitSmtArrayTerm(arena, t.args.at(0), true, mut decls, depth + 1)
             let keyE = emitSmtTerm(arena, t.args.at(1), mut decls, depth + 1)
             var s = String.from("(store ")
@@ -632,7 +698,7 @@ fun emitSmtArrayTerm(
             s.push(" true)")
             return move s
         }
-        if isBoolSet && nm == ".remove" && t.args.len() == 2 {
+        if isBoolSet && nm == ".remove" && (t.collectionKind == .SpecSet || t.collectionKind == .SpecMap) && t.args.len() == 2 {
             let baseA = emitSmtArrayTerm(arena, t.args.at(0), true, mut decls, depth + 1)
             let keyE = emitSmtTerm(arena, t.args.at(1), mut decls, depth + 1)
             var s = String.from("(store ")
@@ -648,6 +714,67 @@ fun emitSmtArrayTerm(
     let sym = sanitizeSmtIdent(raw.view())
     addUniqueSmtDecl(mut decls, sym.view(), raw.view(), sortName, .Opaque)
     return move sym
+}
+
+fun termContainsAllVars(smtExpr: Text, varSyms: Vec<String>) -> Bool {
+    if varSyms.len() == 0 { return false }
+    for i in 0..varSyms.len() {
+        if !smtExpr.contains(varSyms.at(i).view()) { return false }
+    }
+    return true
+}
+
+/// P1-3: Extracts SMT-LIB2-valid `:pattern` trigger applications (no arithmetic ops inside trigger)
+/// from quantifier body so Z3 instantiates quantified array/collection axioms without matching loops.
+fun collectQuantTriggersFromTerm(
+    arena: VcArena,
+    tid: VcTermId,
+    varSyms: Vec<String>,
+    mut decls: Vec<SmtDeclEntry>,
+    mut out: Vec<String>,
+    depth: USize,
+) {
+    if tid == noVcTerm || (tid as USize) >= arena.terms.len() || depth > 24 || out.len() >= 3 { return }
+    let t = arena.terms.at(tid as USize)
+    if t.kind == .Index {
+        // Trigger candidate `(select arr idx)` when `idx` has no arithmetic ops.
+        let rKind = if t.rhs != noVcTerm && (t.rhs as USize) < arena.terms.len() {
+            arena.terms.at(t.rhs as USize).kind
+        } else {
+            VcTermKind.Add
+        }
+        if rKind == .Var {
+            let expr = emitSmtTerm(arena, tid, mut decls, 0)
+            if termContainsAllVars(expr.view(), varSyms) {
+                for oi in 0..out.len() {
+                    if out.at(oi).view() == expr.view() { return }
+                }
+                out.push(move expr)
+                return
+            }
+        }
+    }
+    if t.lhs != noVcTerm { collectQuantTriggersFromTerm(arena, t.lhs, varSyms, mut decls, mut out, depth + 1) }
+    if t.rhs != noVcTerm { collectQuantTriggersFromTerm(arena, t.rhs, varSyms, mut decls, mut out, depth + 1) }
+    for ai in 0..t.args.len() {
+        collectQuantTriggersFromTerm(arena, t.args.at(ai), varSyms, mut decls, mut out, depth + 1)
+    }
+}
+
+fun collectQuantTriggersFromProp(
+    arena: VcArena,
+    pid: VcPropId,
+    varSyms: Vec<String>,
+    mut decls: Vec<SmtDeclEntry>,
+    mut out: Vec<String>,
+    depth: USize,
+) {
+    if pid == noVcProp || (pid as USize) >= arena.props.len() || depth > 24 || out.len() >= 3 { return }
+    let p = arena.props.at(pid as USize)
+    if p.lhsTerm != noVcTerm { collectQuantTriggersFromTerm(arena, p.lhsTerm, varSyms, mut decls, mut out, depth + 1) }
+    if p.rhsTerm != noVcTerm { collectQuantTriggersFromTerm(arena, p.rhsTerm, varSyms, mut decls, mut out, depth + 1) }
+    if p.lhsProp != noVcProp { collectQuantTriggersFromProp(arena, p.lhsProp, varSyms, mut decls, mut out, depth + 1) }
+    if p.rhsProp != noVcProp { collectQuantTriggersFromProp(arena, p.rhsProp, varSyms, mut decls, mut out, depth + 1) }
 }
 
 fun emitSmtProp(arena: VcArena, id: VcPropId, mut decls: Vec<SmtDeclEntry>, depth: USize) -> String {
@@ -748,12 +875,15 @@ fun emitSmtProp(arena: VcArena, id: VcPropId, mut decls: Vec<SmtDeclEntry>, dept
                 return emitSmtProp(arena, p.lhsProp, mut decls, depth + 1)
             }
             var s = String.from(if p.kind == .Exists { "(exists (" } else { "(forall (" })
+            var boundSyms = Vec::<String>.withCapacity(p.quantBounds.len())
             for i in 0..p.quantBounds.len() {
                 if i != 0 { s.pushChar(' ') }
                 let b = p.quantBounds.at(i)
+                let vs = sanitizeSmtIdent(b.varName.view())
                 s.pushChar('(')
-                s.push(sanitizeSmtIdent(b.varName.view()).view())
+                s.push(vs.view())
                 s.push(" Int)")
+                boundSyms.push(move vs)
             }
             s.push(") ")
             var bodyStr = emitSmtProp(arena, p.lhsProp, mut decls, depth + 1)
@@ -778,6 +908,7 @@ fun emitSmtProp(arena: VcArena, id: VcPropId, mut decls: Vec<SmtDeclEntry>, dept
                     guardParts.push(move g)
                 }
             }
+            var innerExpr = String.empty()
             if guardParts.len() > 0 {
                 var guardExpr = String.from(guardParts.at(0).view())
                 for gi in 1..guardParts.len() {
@@ -788,13 +919,32 @@ fun emitSmtProp(arena: VcArena, id: VcPropId, mut decls: Vec<SmtDeclEntry>, dept
                     next.pushChar(')')
                     guardExpr = move next
                 }
-                s.push(if p.kind == .Exists { "(and " } else { "(=> " })
-                s.push(guardExpr.view())
-                s.pushChar(' ')
-                s.push(bodyStr.view())
-                s.pushChar(')')
+                innerExpr.push(if p.kind == .Exists { "(and " } else { "(=> " })
+                innerExpr.push(guardExpr.view())
+                innerExpr.pushChar(' ')
+                innerExpr.push(bodyStr.view())
+                innerExpr.pushChar(')')
             } else {
-                s.push(bodyStr.view())
+                innerExpr = move bodyStr
+            }
+            // P1-3: emit explicit Z3/SMT-LIB2 `:pattern` triggers on universal quantifiers!
+            if p.kind == .Forall {
+                var triggers = Vec::<String>.withCapacity(3)
+                collectQuantTriggersFromProp(arena, p.lhsProp, boundSyms, mut decls, mut triggers, 0)
+                if triggers.len() > 0 {
+                    s.push("(! ")
+                    s.push(innerExpr.view())
+                    s.push(" :pattern (")
+                    for ti in 0..triggers.len() {
+                        if ti != 0 { s.pushChar(' ') }
+                        s.push(triggers.at(ti).view())
+                    }
+                    s.push("))")
+                } else {
+                    s.push(innerExpr.view())
+                }
+            } else {
+                s.push(innerExpr.view())
             }
             s.pushChar(')')
             return move s
@@ -995,16 +1145,20 @@ struct SmtWorkResult {
     rule: String
     counterexample: String
     counterexampleExample: String
+    proofVerified: Bool
+    proofFailed: Bool
+    proofHint: String
 }
 
 struct PersistentSmtSession {
     child: Child
     kind: SmtSolverChoice
     timeoutMs: U64
+    produceProofs: Bool
     alive: Bool
 }
 
-fun spawnPersistentSmtSession(binary: Text, kind: SmtSolverChoice, timeoutMs: U64) -> Option<PersistentSmtSession> {
+fun spawnPersistentSmtSession(binary: Text, kind: SmtSolverChoice, timeoutMs: U64, produceProofs: Bool) -> Option<PersistentSmtSession> {
     var cmd = Command.new(binary)
     if kind == .Z3 {
         cmd.arg("-in")
@@ -1025,10 +1179,14 @@ fun spawnPersistentSmtSession(binary: Text, kind: SmtSolverChoice, timeoutMs: U6
         child: move child,
         kind: kind,
         timeoutMs: timeoutMs,
+        produceProofs: produceProofs,
         alive: true,
     }
     var preamble = String.from("(set-logic ALL)\n(set-option :produce-models true)\n")
     if kind == .Z3 {
+        if produceProofs {
+            preamble.push("(set-option :produce-proofs true)\n")
+        }
         preamble.push("(set-option :timeout ")
         preamble.pushFormat(timeoutMs)
         preamble.push(")\n")
@@ -1116,9 +1274,45 @@ fun solveItemInPersistentSession(
     var rule = String.from("smt-timeout-or-unknown")
     var ce = String.empty()
     var ex = String.empty()
+    var proofVerified = false
+    var proofFailed = false
+    var proofHint = String.empty()
     if v.startsWith("unsat") || v.contains("\nunsat") {
         status = .Proved
         rule = if sess.kind == .Z3 { String.from("smt-z3") } else { String.from("smt-cvc5") }
+        // P2-2: Independent pure-Zeno Z3 proof certificate verification (`--verify-proofs`)!
+        if sess.produceProofs && sess.kind == .Z3 {
+            match sess.child.writeStdinAll("(get-proof)\n(echo \"__ZENO_SMT_PROOF__\")\n".asBytes()) {
+                Ok(_) => {
+                    match readSessionUntilMarker(mut sess, "__ZENO_SMT_PROOF__") {
+                        Some(pOut) => {
+                            let chk = verifyZ3ProofCertificate(item.queryBody.view(), pOut.view())
+                            if chk.valid {
+                                proofVerified = true
+                                rule = String.from("smt-z3-proof-verified")
+                            } else {
+                                status = .Unknown
+                                proofFailed = true
+                                rule = String.from("smt-z3-proof-rejected")
+                                proofHint = String.from("independent Z3 proof certificate check failed: ")
+                                proofHint.push(chk.reason.view())
+                            }
+                        }
+                        None => {
+                            status = .Unknown
+                            proofFailed = true
+                            rule = String.from("smt-z3-proof-rejected")
+                            proofHint = String.from("solver did not return proof certificate")
+                            return None
+                        }
+                    }
+                }
+                Err(_) => {
+                    sess.alive = false
+                    return None
+                }
+            }
+        }
     } else if v.startsWith("sat") || v.contains("\nsat") {
         status = .Refuted
         rule = if sess.kind == .Z3 { String.from("smt-z3-counterexample") } else { String.from("smt-cvc5-counterexample") }
@@ -1172,6 +1366,9 @@ fun solveItemInPersistentSession(
         rule: move rule,
         counterexample: move ce,
         counterexampleExample: move ex,
+        proofVerified: proofVerified,
+        proofFailed: proofFailed,
+        proofHint: move proofHint,
     })
 }
 
@@ -1181,10 +1378,17 @@ fun solveItemOneShotFallback(
     timeoutMs: U64,
     item: SmtWorkItem,
     emitCounterexamples: Bool,
+    verifyProofs: Bool,
 ) -> SmtWorkResult {
     var smt = String.withCapacity(item.queryBody.len() + 256)
     smt.push("(set-logic ALL)\n(set-option :produce-models true)\n")
+    if verifyProofs && kind == .Z3 {
+        smt.push("(set-option :produce-proofs true)\n")
+    }
     smt.push(item.queryBody.view())
+    if verifyProofs && kind == .Z3 {
+        smt.push("(get-proof)\n")
+    }
     if item.decls.len() > 0 {
         smt.push("(get-value (")
         for di in 0..item.decls.len() {
@@ -1197,6 +1401,9 @@ fun solveItemOneShotFallback(
     var rule = String.from("smt-timeout-or-unknown")
     var ce = String.empty()
     var ex = String.empty()
+    var proofVerified = false
+    var proofFailed = false
+    var proofHint = String.empty()
     let timeoutSecs: U64 = if timeoutMs < 1000 { 1 } else { (timeoutMs + 999) / 1000 }
     match TempDir.create("zeno-smt") {
         Ok(td) => {
@@ -1224,8 +1431,23 @@ fun solveItemOneShotFallback(
                         let text = bytesToTextLossy(out.stdout.view())
                         let v = text.view()
                         if v.startsWith("unsat") || v.contains("\nunsat") {
-                            status = .Proved
-                            rule = if kind == .Z3 { String.from("smt-z3") } else { String.from("smt-cvc5") }
+                            if verifyProofs && kind == .Z3 {
+                                let chk = verifyZ3ProofCertificate(item.queryBody.view(), v)
+                                if chk.valid {
+                                    status = .Proved
+                                    proofVerified = true
+                                    rule = String.from("smt-z3-proof-verified")
+                                } else {
+                                    status = .Unknown
+                                    proofFailed = true
+                                    rule = String.from("smt-z3-proof-rejected")
+                                    proofHint = String.from("independent Z3 proof certificate check failed: ")
+                                    proofHint.push(chk.reason.view())
+                                }
+                            } else {
+                                status = .Proved
+                                rule = if kind == .Z3 { String.from("smt-z3") } else { String.from("smt-cvc5") }
+                            }
                         } else if v.startsWith("sat") || v.contains("\nsat") {
                             status = .Refuted
                             rule = if kind == .Z3 { String.from("smt-z3-counterexample") } else { String.from("smt-cvc5-counterexample") }
@@ -1251,7 +1473,42 @@ fun solveItemOneShotFallback(
         rule: move rule,
         counterexample: move ce,
         counterexampleExample: move ex,
+        proofVerified: proofVerified,
+        proofFailed: proofFailed,
+        proofHint: move proofHint,
     }
+}
+
+/// P2-2 helper for Bounded Model Checking (`vcBmc`): queries the SMT solver once for a concrete
+/// counterexample violating `goal` under `assumptions`. Returns `(isRefuted, modelSummary, replayExample)`.
+pub fun checkSinglePropCounterexampleWithSmt(
+    arena: VcArena,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    ptrBits: U8,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    fnName: Text,
+    goalText: Text,
+) -> (Bool, String, String) {
+    if !solver.available {
+        return (false, String.empty(), String.empty())
+    }
+    var decls = Vec::<SmtDeclEntry>.withCapacity(8)
+    let queryBody = encodeObligationQueryBody(arena, assumptions, goal, ptrBits, mut decls)
+    let item = SmtWorkItem {
+        obIndex: 0,
+        obligationHash: String.empty(),
+        fnName: String.from(fnName),
+        goalText: String.from(goalText),
+        queryBody: move queryBody,
+        decls: move decls,
+    }
+    let res = solveItemOneShotFallback(solver.binary.view(), solver.kind, timeoutMs, item, true, false)
+    if res.status == ProofStatus.Refuted {
+        return (true, move res.counterexample, move res.counterexampleExample)
+    }
+    return (false, String.empty(), String.empty())
 }
 
 fun runSmtWorkerShard(
@@ -1259,10 +1516,11 @@ fun runSmtWorkerShard(
     kind: SmtSolverChoice,
     timeoutMs: U64,
     emitCounterexamples: Bool,
+    verifyProofs: Bool,
     items: Vec<SmtWorkItem>,
 ) -> Vec<SmtWorkResult> {
     var results = Vec::<SmtWorkResult>.withCapacity(items.len())
-    var sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs)
+    var sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs, verifyProofs)
     for i in 0..items.len() {
         let item = items.at(i)
         var solvedOpt: Option<SmtWorkResult> = None
@@ -1274,7 +1532,7 @@ fun runSmtWorkerShard(
                     sessOpt = Some(move sess)
                 } else {
                     closePersistentSmtSession(mut sess)
-                    sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs)
+                    sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs, verifyProofs)
                 }
             }
             None => {
@@ -1285,7 +1543,7 @@ fun runSmtWorkerShard(
             Some(r) => results.push(move r)
             None => {
                 results.push(solveItemOneShotFallback(
-                    binary, kind, timeoutMs, item, emitCounterexamples,
+                    binary, kind, timeoutMs, item, emitCounterexamples, verifyProofs,
                 ))
             }
         }
@@ -1302,6 +1560,8 @@ fun runSmtWorkerShard(
 
 fun applySmtWorkResult(mut report: VerificationReport, res: SmtWorkResult) {
     if res.obIndex >= report.obligations.len() { return }
+    if res.proofVerified { report.proofCheckedCount += 1 }
+    if res.proofFailed { report.proofCheckFailedCount += 1 }
     var ob = report.obligations.atMut(res.obIndex)
     ob.status = res.status
     if res.status == .Proved {
@@ -1309,6 +1569,8 @@ fun applySmtWorkResult(mut report: VerificationReport, res: SmtWorkResult) {
         ob.hint = String.empty()
     } else if res.status == .Refuted {
         ob.action = .Rejected
+    } else if res.proofHint.len() > 0 {
+        ob.hint = String.from(res.proofHint.view())
     }
     ob.rule = String.from(res.rule.view())
     if res.counterexample.len() > 0 {
@@ -1321,14 +1583,16 @@ fun applySmtWorkResult(mut report: VerificationReport, res: SmtWorkResult) {
 
 /// Runs the resolved external SMT solver over all `Unknown` obligations in `report`
 /// using per-obligation SMT cache + persistent `(push)/(pop)` solver sessions (and
-/// deterministic multi-worker sharding when `jobs > 1`).
-pub fun refineUnknownObligationsWithSmtCached(
+/// deterministic multi-worker sharding when `jobs > 1`), with optional independent
+/// Z3 proof certificate verification (`verifyProofs`).
+pub fun refineUnknownObligationsWithSmtOptions(
     mut report: VerificationReport,
     solver: ResolvedSolver,
     timeoutMs: U64,
     emitCounterexamples: Bool,
     cacheDir: Text,
     jobs: USize,
+    verifyProofs: Bool,
 ) {
     if !solver.available {
         return
@@ -1340,28 +1604,30 @@ pub fun refineUnknownObligationsWithSmtCached(
         if ob.status != ProofStatus.Unknown {
             continue
         }
-        // 1. Check per-obligation SMT disk cache first.
-        let cached = probeSmtObligationCache(
-            cacheDir, ob.contentHash.view(), solverKindText, solver.version.view(), timeoutMs,
-        )
-        if cached.hit {
-            report.smtCachedCount += 1
-            var obMut = report.obligations.atMut(i)
-            obMut.status = cached.status
-            if cached.status == .Proved {
-                obMut.action = .Eliminated
-                obMut.hint = String.empty()
-            } else if cached.status == .Refuted {
-                obMut.action = .Rejected
+        // 1. Check per-obligation SMT disk cache first (bypass cache when `--verify-proofs` requests fresh certificate verification).
+        if !verifyProofs {
+            let cached = probeSmtObligationCache(
+                cacheDir, ob.contentHash.view(), solverKindText, solver.version.view(), timeoutMs,
+            )
+            if cached.hit {
+                report.smtCachedCount += 1
+                var obMut = report.obligations.atMut(i)
+                obMut.status = cached.status
+                if cached.status == .Proved {
+                    obMut.action = .Eliminated
+                    obMut.hint = String.empty()
+                } else if cached.status == .Refuted {
+                    obMut.action = .Rejected
+                }
+                obMut.rule = move cached.rule
+                if cached.counterexample.len() > 0 {
+                    obMut.counterexample = move cached.counterexample
+                }
+                if cached.counterexampleExample.len() > 0 {
+                    obMut.counterexampleExample = move cached.counterexampleExample
+                }
+                continue
             }
-            obMut.rule = move cached.rule
-            if cached.counterexample.len() > 0 {
-                obMut.counterexample = move cached.counterexample
-            }
-            if cached.counterexampleExample.len() > 0 {
-                obMut.counterexampleExample = move cached.counterexampleExample
-            }
-            continue
         }
         // 2. Encode deterministic query body for persistent session execution.
         var decls = Vec::<SmtDeclEntry>.withCapacity(8)
@@ -1405,6 +1671,7 @@ pub fun refineUnknownObligationsWithSmtCached(
             solver.kind,
             timeoutMs,
             emitCounterexamples,
+            verifyProofs,
             workItems,
         )
     } else {
@@ -1442,8 +1709,9 @@ pub fun refineUnknownObligationsWithSmtCached(
                     let kCopy = solver.kind
                     let tmCopy = timeoutMs
                     let ecCopy = emitCounterexamples
-                    match Thread.spawn(|| [move binCopy, move shardItems, kCopy, tmCopy, ecCopy] {
-                        runSmtWorkerShard(binCopy.view(), kCopy, tmCopy, ecCopy, shardItems)
+                    let vpCopy = verifyProofs
+                    match Thread.spawn(|| [move binCopy, move shardItems, kCopy, tmCopy, ecCopy, vpCopy] {
+                        runSmtWorkerShard(binCopy.view(), kCopy, tmCopy, ecCopy, vpCopy, shardItems)
                     }) {
                         Ok(h) => handles.push(move h)
                         Err(_) => {}
@@ -1466,6 +1734,9 @@ pub fun refineUnknownObligationsWithSmtCached(
                                     rule: String.from(r.rule.view()),
                                     counterexample: String.from(r.counterexample.view()),
                                     counterexampleExample: String.from(r.counterexampleExample.view()),
+                                    proofVerified: r.proofVerified,
+                                    proofFailed: r.proofFailed,
+                                    proofHint: String.from(r.proofHint.view()),
                                 })
                             }
                         }
@@ -1479,20 +1750,35 @@ pub fun refineUnknownObligationsWithSmtCached(
 
     for ri in 0..allResults.len() {
         let r = allResults.at(ri)
-        storeSmtObligationCache(
-            cacheDir,
-            r.obligationHash.view(),
-            solverKindText,
-            solver.version.view(),
-            timeoutMs,
-            r.status,
-            r.rule.view(),
-            r.counterexample.view(),
-            r.counterexampleExample.view(),
-        )
+        if !verifyProofs {
+            storeSmtObligationCache(
+                cacheDir,
+                r.obligationHash.view(),
+                solverKindText,
+                solver.version.view(),
+                timeoutMs,
+                r.status,
+                r.rule.view(),
+                r.counterexample.view(),
+                r.counterexampleExample.view(),
+            )
+        }
         applySmtWorkResult(mut report, r)
     }
     tallyVerificationReport(mut report)
+}
+
+pub fun refineUnknownObligationsWithSmtCached(
+    mut report: VerificationReport,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    emitCounterexamples: Bool,
+    cacheDir: Text,
+    jobs: USize,
+) {
+    refineUnknownObligationsWithSmtOptions(
+        mut report, solver, timeoutMs, emitCounterexamples, cacheDir, jobs, false,
+    )
 }
 
 /// Runs the resolved external SMT solver over all `Unknown` obligations in `report`.

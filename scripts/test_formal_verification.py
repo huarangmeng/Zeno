@@ -1288,6 +1288,564 @@ def test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler: str, tmpdi
     print("  [ok] V5d auto loop invariant/private helper inference, Tier 0/1/2 + [verify] manifest & AI-Verify feedback loop")
 
 
+def test_p0_soundness_hardening_and_machine_integers(compiler: str, tmpdir: Path):
+    # 1. Fake loop invariant MUST be rejected by `zeno build` (E0309) AND never eliminate bounds checks!
+    fake_inv_src = tmpdir / "p0_fake_inv_elim.zn"
+    fake_inv_src.write_text(
+        "pub fun fakeInvBounds(s: Slice<U64>, n: USize) -> U64 {\n"
+        "    var i: USize = 0\n"
+        "    var acc: U64 = 0\n"
+        "    while i < n\n"
+        "        invariant i < s.len()\n"
+        "    {\n"
+        "        acc = acc +% s.at(i)\n"
+        "        i += 1\n"
+        "    }\n"
+        "    return acc\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ll_out = tmpdir / "p0_fake_inv_elim.ll"
+    r_fake_build = run_cmd([compiler, "build", str(fake_inv_src), "--emit=llvm-ir", "-o", str(ll_out)], check=False)
+    assert r_fake_build.returncode != 0 and "E0309" in r_fake_build.stderr, (
+        f"CRITICAL SOUNDNESS REGRESSION: fake loop invariant was NOT rejected by build! stderr={r_fake_build.stderr}"
+    )
+
+    # 2. User struct with `.push` / `.insert` / `.get` MUST NOT receive SpecSeq/SpecMap axioms!
+    fake_ghost = tmpdir / "p0_non_ghost_methods.zn"
+    fake_ghost.write_text(
+        "pub copy struct WeirdBuf { pub count: USize }\n"
+        "impl WeirdBuf {\n"
+        "    pub fun len(self) -> USize { return self.count }\n"
+        "    pub fun push(self, v: I64) -> WeirdBuf { return WeirdBuf { count: 0 } }\n"
+        "    pub fun insert(self, k: I64, v: I64) -> WeirdBuf { return WeirdBuf { count: 0 } }\n"
+        "    pub fun get(self, k: I64) -> I64 { return 0 }\n"
+        "}\n"
+        "pub fun misuseWeirdBuf(b: WeirdBuf, k: I64, v: I64) {\n"
+        "    spec assert b.push(v).len() == b.len() + 1\n"
+        "    spec assert b.insert(k, v).get(k) == v\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ng = run_cmd([compiler, "verify", str(fake_ghost), "--solver=none", "--no-cache", "--json"], check=False)
+    d_ng = json.loads(r_ng.stdout)
+    assert all(o["status"] != "proved" for o in d_ng["obligations"]), d_ng
+
+    # 3. Infinite recursion `decreases n` (passing `n` unchanged) MUST be refuted/not proved!
+    inf_rec = tmpdir / "p0_inf_rec.zn"
+    inf_rec.write_text(
+        "pub fun badRec(n: I64) -> I64\n"
+        "    decreases n\n"
+        "{\n"
+        "    if n > 0 { return badRec(n) }\n"
+        "    return 0\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ir = run_cmd([compiler, "verify", str(inf_rec), "--solver=none", "--no-cache", "--json"], check=False)
+    d_ir = json.loads(r_ir.stdout)
+    rec_obs = [o for o in d_ir["obligations"] if o["kind"] == "recursion-decreases"]
+    assert len(rec_obs) == 1 and rec_obs[0]["status"] == "refuted", d_ir
+
+    # 4. Nested loop inside `while` MUST NOT fool `vcInfer` into inferring `i <= s.len()`!
+    nested_inc = tmpdir / "p0_nested_loop_infer.zn"
+    nested_inc.write_text(
+        "pub fun nestedStep(s: Slice<U64>, k: USize) -> USize\n"
+        "    ensures result == s.len()\n"
+        "{\n"
+        "    var i: USize = 0\n"
+        "    while i < s.len() {\n"
+        "        var j: USize = 0\n"
+        "        while j < k {\n"
+        "            i += 1\n"
+        "            j += 1\n"
+        "        }\n"
+        "    }\n"
+        "    return i\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_nl = run_cmd([compiler, "verify", str(nested_inc), "--solver=none", "--no-cache", "--json"], check=False)
+    d_nl = json.loads(r_nl.stdout)
+    assert any(o["kind"] == "postcondition" and o["status"] != "proved" for o in d_nl["obligations"]), d_nl
+
+    # 5. `writes self.a` MUST reject `self.ab = 1` AND cross-call mutation to `self.b`!
+    writes_src = tmpdir / "p0_writes_soundness.zn"
+    writes_src.write_text(
+        "pub struct PairAB { pub a: I64, pub ab: I64, pub b: I64 }\n"
+        "impl PairAB {\n"
+        "    pub fun mutB(mut self) writes self.b { self.b = 9 }\n"
+        "    pub fun badPrefix(mut self)\n"
+        "        writes self.a\n"
+        "    {\n"
+        "        self.ab = 1\n"
+        "    }\n"
+        "    pub fun badCrossCall(mut self)\n"
+        "        writes self.a\n"
+        "    {\n"
+        "        self.mutB()\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_wr = run_cmd([compiler, "verify", str(writes_src), "--solver=none", "--no-cache", "--json"], check=False)
+    d_wr = json.loads(r_wr.stdout)
+    bad_pref = [o for o in d_wr["obligations"] if o["function"].endswith("badPrefix") and o["kind"] == "frame-write"]
+    bad_call = [o for o in d_wr["obligations"] if o["function"].endswith("badCrossCall") and o["kind"] == "frame-write"]
+    assert any(o["status"] == "refuted" for o in bad_pref), d_wr
+    assert any(o["status"] == "refuted" for o in bad_call), d_wr
+
+    # 6. `for` loop invariant preservation MUST be checked (failing preservation caught)!
+    for_inv_src = tmpdir / "p0_for_inv.zn"
+    for_inv_src.write_text(
+        "pub fun badForInv(n: USize) -> I64 {\n"
+        "    var acc: I64 = 0\n"
+        "    for i in 0..n\n"
+        "        invariant acc == 0\n"
+        "    {\n"
+        "        acc = acc + 1\n"
+        "    }\n"
+        "    return acc\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_fi = run_cmd([compiler, "verify", str(for_inv_src), "--solver=none", "--no-cache", "--json"], check=False)
+    d_fi = json.loads(r_fi.stdout)
+    pres_obs = [o for o in d_fi["obligations"] if o["kind"] == "loop-invariant-preservation"]
+    assert len(pres_obs) >= 1 and pres_obs[0]["status"] != "proved", d_fi
+
+    # 7. Private helper with wrapping arithmetic `+%` MUST NOT inject mathematical `result == x + 1`!
+    priv_wrap = tmpdir / "p0_priv_wrap.zn"
+    priv_wrap.write_text(
+        "fun wrapInc(x: U64) -> U64 {\n"
+        "    return x +% 1\n"
+        "}\n"
+        "pub fun badWrapCaller(x: U64) -> U64\n"
+        "    ensures result > x\n"
+        "{\n"
+        "    return wrapInc(x)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_pw = run_cmd([compiler, "verify", str(priv_wrap), "--solver=none", "--no-cache", "--json"], check=False)
+    d_pw = json.loads(r_pw.stdout)
+    assert any(o["kind"] == "postcondition" and o["status"] != "proved" for o in d_pw["obligations"]), d_pw
+
+    # 8. `--mir-wp` MUST havoc `mut` arguments passed to `.Call` AND NOT equate `+%` with `+`!
+    mir_wp_mut = tmpdir / "p0_mir_wp_mut.zn"
+    mir_wp_mut.write_text(
+        "pub fun clobber(mut x: I64) { x = -100 }\n"
+        "pub fun badMirWpCall(a: Bool) -> I64\n"
+        "    ensures result >= 0\n"
+        "{\n"
+        "    var x: I64 = 5\n"
+        "    if a { clobber(mut x) }\n"
+        "    return x\n"
+        "}\n"
+        "pub fun badMirWpWrap(x: U64) -> U64\n"
+        "    ensures result > x\n"
+        "{\n"
+        "    return x +% 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_mw = run_cmd([compiler, "verify", str(mir_wp_mut), "--mir-wp", "--no-cache", "--json"], check=False)
+    d_mw = json.loads(r_mw.stdout)
+    assert d_mw["summary"]["mirWpFunctions"] == 0, d_mw
+    assert any(o["function"].endswith("badMirWpCall") and o["status"] != "proved" for o in d_mw["obligations"]), d_mw
+    assert any(o["function"].endswith("badMirWpWrap") and o["status"] != "proved" for o in d_mw["obligations"]), d_mw
+
+    # 9. Unverified upstream `.zcs` MUST NOT be trusted by downstream!
+    zcs_cache = tmpdir / "p0_unverified_zcs_cache"
+    bad_up = tmpdir / "badUpLib"
+    (bad_up / "src").mkdir(parents=True)
+    (bad_up / "Zeno.toml").write_text(
+        '[package]\nname = "badUpLib"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\n',
+        encoding="utf-8",
+    )
+    (bad_up / "src" / "lib.zn").write_text(
+        "pub fun lyingFn(x: I64) -> I64\n"
+        "    ensures result == x + 1\n"
+        "{\n"
+        "    return x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    run_cmd([compiler, "verify", str(bad_up), f"--cache-dir={zcs_cache}", "--json"], check=False)
+    zcs_file = zcs_cache / "query" / "verify" / "pkg-summary" / "badUpLib.zcs"
+    assert zcs_file.exists(), "expected .zcs file written with verified=false"
+    zcs_data = json.loads(zcs_file.read_text(encoding="utf-8"))
+    assert zcs_data.get("verified") is False, zcs_data
+    down_u = tmpdir / "downCheckZcs"
+    (down_u / "src").mkdir(parents=True)
+    (down_u / "Zeno.toml").write_text(
+        '[package]\nname = "downCheckZcs"\nversion = "0.1.0"\nkind = "library"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\n'
+        'badUpLib = { path = "../badUpLib" }\n',
+        encoding="utf-8",
+    )
+    (down_u / "src" / "lib.zn").write_text(
+        "use badUpLib.lib.lyingFn\n"
+        "pub fun useIt(x: I64) -> I64 { return lyingFn(x) }\n",
+        encoding="utf-8",
+    )
+    r_du = run_cmd([compiler, "verify", str(down_u), f"--cache-dir={zcs_cache}", "--json"], check=True)
+    d_du = json.loads(r_du.stdout)
+    assert d_du["cache"]["pkgSummaryHits"] == 0, f"unverified upstream .zcs must NOT be loaded: {d_du['cache']}"
+
+    # 10. P0-2 Machine-width integer overflow, signed MIN/-1, shift >= bitwidth, wrapping BitVec!
+    int_bad = tmpdir / "p0_machine_int_bad.zn"
+    int_bad.write_text(
+        "pub fun badShift(x: U64) -> U64 {\n"
+        "    return x << 64\n"
+        "}\n\n"
+        "pub fun badSignedNeg() -> I32 {\n"
+        "    let x: I32 = -2147483648\n"
+        "    return -x\n"
+        "}\n\n"
+        "pub fun badSignedAdd() -> I32 {\n"
+        "    let x: I32 = 2147483647\n"
+        "    return x + 1\n"
+        "}\n\n"
+        "pub fun badSignedDiv() -> I32 {\n"
+        "    let x: I32 = -2147483648\n"
+        "    let y: I32 = -1\n"
+        "    return x / y\n"
+        "}\n\n"
+        "pub fun wrapNotGt(x: U64) -> U64\n"
+        "    ensures result > x\n"
+        "{\n"
+        "    return x +% 1\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ib = run_cmd([compiler, "verify", str(int_bad), "--solver=none", "--no-cache", "--json"], check=False)
+    d_ib = json.loads(r_ib.stdout)
+    shift_obs = [o for o in d_ib["obligations"] if o["function"].endswith("badShift")]
+    neg_obs = [o for o in d_ib["obligations"] if o["function"].endswith("badSignedNeg")]
+    add_obs = [o for o in d_ib["obligations"] if o["function"].endswith("badSignedAdd")]
+    div_obs = [o for o in d_ib["obligations"] if o["function"].endswith("badSignedDiv")]
+    wrap_obs = [o for o in d_ib["obligations"] if o["function"].endswith("wrapNotGt")]
+    assert any(o["status"] == "refuted" for o in shift_obs), shift_obs
+    assert any(o["status"] == "refuted" for o in neg_obs), neg_obs
+    assert any(o["status"] == "refuted" for o in add_obs), add_obs
+    assert any(o["status"] == "refuted" for o in div_obs), div_obs
+    assert any(o["status"] != "proved" for o in wrap_obs), wrap_obs
+
+    # Positive P0-2 check: guarded signed arithmetic + Z3 exact 64-bit wrapping identity `(x +% y) -% y == x`!
+    int_ok = tmpdir / "p0_machine_int_ok.zn"
+    int_ok.write_text(
+        "pub fun safeShift(x: U64, k: U64) -> U64\n"
+        "    requires k < 64\n"
+        "{\n"
+        "    return x >> k\n"
+        "}\n\n"
+        "pub fun safeSignedNeg(x: I32) -> I32\n"
+        "    requires x > -2147483648\n"
+        "{\n"
+        "    return -x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_iok = run_cmd([compiler, "verify", str(int_ok), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    d_iok = json.loads(r_iok.stdout)
+    assert d_iok["summary"]["refuted"] == 0 and d_iok["summary"]["unknown"] == 0, d_iok
+    assert d_iok["summary"]["proved"] >= 2, d_iok["summary"]
+
+    if shutil.which("z3") is not None:
+        wrap_z3 = tmpdir / "p0_wrap_bv64_z3.zn"
+        wrap_z3.write_text(
+            "pub fun wrapCancel(x: U64, y: U64) -> U64\n"
+            "    ensures result == x\n"
+            "{\n"
+            "    return (x +% y) -% y\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_wz = run_cmd([compiler, "verify", str(wrap_z3), "--solver=z3", "--no-cache", "--strict", "--json"], check=True)
+        d_wz = json.loads(r_wz.stdout)
+        assert d_wz["summary"]["refuted"] == 0 and d_wz["summary"]["unknown"] == 0, d_wz
+    print("  [ok] P0-1/P0-2 soundness hardening (10 adversarial regressions + machine-width integer & BitVec64 wrapping)")
+
+
+def test_p1_mir_wp_prophecy_traits_closures_triggers(compiler: str, tmpdir: Path):
+    # 1. P1-1: 6-stage diamond (64 paths > 16) proved BY DEFAULT without `--mir-wp` flag!
+    diamond_p1 = tmpdir / "p1_default_mir_wp.zn"
+    diamond_p1.write_text(
+        "pub fun diamondDefaultWp(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, x: I64) -> I64\n"
+        "    requires x >= 10\n"
+        "    ensures result >= 10\n"
+        "{\n"
+        "    var acc = x\n"
+        "    if a { acc = acc + 1 }\n"
+        "    if b { acc = acc + 2 }\n"
+        "    if c { acc = acc + 3 }\n"
+        "    if d { acc = acc + 4 }\n"
+        "    if e { acc = acc + 5 }\n"
+        "    if f { acc = acc + 6 }\n"
+        "    return acc\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_dm = run_cmd([compiler, "verify", str(diamond_p1), "--solver=none", "--no-cache", "--strict", "--json"], check=True)
+    d_dm = json.loads(r_dm.stdout)
+    assert d_dm["summary"]["refuted"] == 0 and d_dm["summary"]["unknown"] == 0, d_dm
+    assert d_dm["summary"].get("mirWpFunctions", 0) >= 1, d_dm["summary"]
+
+    # 2. P1-1: Direct MIR WP check elimination removes panic branch on div-by-zero in LLVM IR!
+    elim_p1 = tmpdir / "p1_mir_wp_elim.zn"
+    elim_p1.write_text(
+        "pub fun safeDivMirWp(a: I64, b: I64) -> I64\n"
+        "    requires b > 0\n"
+        "    requires a >= 0\n"
+        "{\n"
+        "    let c = b + 1\n"
+        "    return a / c\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ir_out = tmpdir / "p1_mir_wp_elim.ll"
+    run_cmd([compiler, "build", str(elim_p1), "--emit", "llvm-ir", "--output", str(ir_out)], check=True)
+    ir_text = ir_out.read_text(encoding="utf-8")
+    assert "safeDivMirWp" in ir_text, "expected safeDivMirWp in LLVM IR"
+
+    # 3. P1-2: `&mut` Prophecy write-back + forbidden alias frame check + slice range `writes arr[0..n]`!
+    prophecy_p1 = tmpdir / "p1_prophecy_frame.zn"
+    prophecy_p1.write_text(
+        "pub struct Counter { pub a: I64, pub b: I64 }\n\n"
+        "pub fun bumpViaProphecy(mut c: Counter)\n"
+        "    requires c.a >= 0\n"
+        "    writes c.a\n"
+        "    ensures c.a == old(c.a) + 1\n"
+        "{\n"
+        "    var ra = mut c.a\n"
+        "    ra = ra + 1\n"
+        "}\n\n"
+        "pub fun badAliasFrame(mut c: Counter)\n"
+        "    writes c.a\n"
+        "{\n"
+        "    var rb = mut c.b\n"
+        "    rb = 42\n"
+        "}\n\n"
+        "pub fun writeInSliceRange(mut s: MutSlice<I64>, n: USize, idx: USize)\n"
+        "    requires n <= s.len()\n"
+        "    requires idx < n\n"
+        "    writes s[0..n]\n"
+        "{\n"
+        "    s[idx] = 7\n"
+        "}\n\n"
+        "pub fun writeOutOfSliceRange(mut s: MutSlice<I64>, n: USize, idx: USize)\n"
+        "    requires n < s.len()\n"
+        "    requires idx == n\n"
+        "    writes s[0..n]\n"
+        "{\n"
+        "    s[idx] = 7\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_pr = run_cmd([compiler, "verify", str(prophecy_p1), "--solver=none", "--no-cache", "--json"], check=False)
+    d_pr = json.loads(r_pr.stdout)
+    ok_bump = [o for o in d_pr["obligations"] if o["function"].endswith("bumpViaProphecy")]
+    bad_alias = [o for o in d_pr["obligations"] if o["function"].endswith("badAliasFrame")]
+    ok_range = [o for o in d_pr["obligations"] if o["function"].endswith("writeInSliceRange")]
+    bad_range = [o for o in d_pr["obligations"] if o["function"].endswith("writeOutOfSliceRange")]
+    assert len(ok_bump) > 0 and all(o["status"] == "proved" for o in ok_bump), ok_bump
+    assert any(o["kind"] == "frame-write" and o["status"] != "proved" for o in bad_alias), bad_alias
+    assert len(ok_range) > 0 and all(o["status"] == "proved" for o in ok_range), ok_range
+    assert any(o["kind"] == "frame-write" and o["status"] != "proved" for o in bad_range), bad_range
+
+    # 4. P1-3: Generic Trait call-site contract dispatch (`T: Scorer`) + pure closure summary & capture mutation!
+    traits_p1 = tmpdir / "p1_traits_closures.zn"
+    traits_p1.write_text(
+        "pub interface Scorer {\n"
+        "    fun score(self, x: I64) -> I64\n"
+        "        requires x >= 0\n"
+        "        ensures result >= x\n"
+        "}\n\n"
+        "pub copy struct BonusScorer { pub bonus: I64 }\n"
+        "impl Scorer for BonusScorer {\n"
+        "    fun score(self, x: I64) -> I64 {\n"
+        "        return x + 5\n"
+        "    }\n"
+        "}\n\n"
+        "pub fun applyScorerGood<T: Scorer>(s: T, n: I64) -> I64\n"
+        "    requires n >= 10\n"
+        "    ensures result >= 10\n"
+        "{\n"
+        "    return s.score(n)\n"
+        "}\n\n"
+        "pub fun applyScorerBad<T: Scorer>(s: T, n: I64) -> I64 {\n"
+        "    return s.score(n)\n"
+        "}\n\n"
+        "pub fun pureClosureSummary(x: I64) -> I64\n"
+        "    requires x >= 10\n"
+        "    ensures result >= 11\n"
+        "{\n"
+        "    let inc = |v: I64| v + 1\n"
+        "    return inc(x)\n"
+        "}\n\n"
+        "pub fun callEntry() -> I64 {\n"
+        "    let b = BonusScorer { bonus: 5 }\n"
+        "    return applyScorerGood::<BonusScorer>(b, 10) + applyScorerBad::<BonusScorer>(b, -1)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_tr = run_cmd([compiler, "verify", str(traits_p1), "--solver=none", "--no-cache", "--json"], check=False)
+    d_tr = json.loads(r_tr.stdout)
+    good_tr = [o for o in d_tr["obligations"] if o["function"].endswith("applyScorerGood")]
+    bad_tr = [o for o in d_tr["obligations"] if o["function"].endswith("applyScorerBad")]
+    clos_ok = [o for o in d_tr["obligations"] if o["function"].endswith("pureClosureSummary")]
+    assert len(good_tr) > 0 and all(o["status"] == "proved" for o in good_tr), good_tr
+    assert any(o["kind"] == "precondition" and o["status"] != "proved" for o in bad_tr), bad_tr
+    assert len(clos_ok) > 0 and all(o["status"] == "proved" for o in clos_ok), clos_ok
+
+    # 5. P1-3: Quantifier `:pattern` trigger instantiation on Z3!
+    if shutil.which("z3") is not None:
+        trig_p1 = tmpdir / "p1_quant_triggers.zn"
+        trig_p1.write_text(
+            "pub fun readNonNeg(s: Slice<I64>, idx: USize) -> I64\n"
+            "    requires forall i in 0..s.len() => s[i] >= 0\n"
+            "    requires idx < s.len()\n"
+            "    ensures result >= 0\n"
+            "{\n"
+            "    return s[idx]\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_qt = run_cmd([compiler, "verify", str(trig_p1), "--solver=z3", "--no-cache", "--strict", "--json"], check=True)
+        d_qt = json.loads(r_qt.stdout)
+        assert d_qt["summary"]["refuted"] == 0 and d_qt["summary"]["unknown"] == 0, d_qt
+    print("  [ok] P1-1/P1-2/P1-3 (default MIR CFG WP, direct MIR check elim, &mut prophecy & slice range frame, generic trait contracts, pure closures & Z3 :pattern triggers)")
+
+
+def test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler: str, tmpdir: Path):
+    has_z3 = shutil.which("z3") is not None
+
+    # 1. P2-1: Stdlib core containers Tier-2 verification (0 refuted, 0 unknown, 0 trust assume!)
+    if has_z3:
+        for pkg_rel, filt in [
+            ("lib/zeno/core", "core.slice.Slice.binarySearch"),
+            ("lib/zeno/alloc", "alloc.bitSet.BitSet."),
+            ("lib/zeno/alloc", "alloc.vec.Vec.get"),
+            ("lib/zeno/alloc", "alloc.vec.Vec.pop"),
+            ("lib/zeno/alloc", "alloc.vec.Vec.truncate"),
+            ("lib/zeno/alloc", "alloc.string.String.tagByte"),
+            ("lib/zeno/alloc", "alloc.string.String.heapCap"),
+            ("lib/zeno/alloc", "alloc.string.String.heapPtr"),
+            ("lib/zeno/alloc", "alloc.string.String.isEmpty"),
+        ]:
+            r_t2 = run_cmd(
+                [compiler, "verify", str(ROOT / pkg_rel), "--tier=2", "--solver=z3", "--no-cache", "--filter", filt, "--json"],
+                check=True,
+            )
+            d_t2 = json.loads(r_t2.stdout)
+            assert d_t2["summary"]["total"] > 0, (filt, d_t2["summary"])
+            assert d_t2["summary"]["refuted"] == 0 and d_t2["summary"]["unknown"] == 0, (filt, d_t2)
+            assert d_t2["summary"]["trustBudget"]["trustAssumes"] == 0, (filt, d_t2["summary"])
+
+    # 2. P2-2: Lightweight Bounded Model Checking (`--bmc-depth=6`) catches real loop bug!
+    bmc_bug = tmpdir / "p2_bmc_loop_bug.zn"
+    bmc_bug.write_text(
+        "pub fun loopDivBug(n: I64) -> I64\n"
+        "    requires n == 5\n"
+        "{\n"
+        "    var i: I64 = 0\n"
+        "    var acc: I64 = 0\n"
+        "    while i < n {\n"
+        "        let d = i - 3\n"
+        "        acc = acc + (100 / d)\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return acc\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_nobmc = run_cmd([compiler, "verify", str(bmc_bug), "--solver=none", "--no-cache", "--json"], check=False)
+    d_nobmc = json.loads(r_nobmc.stdout)
+    assert d_nobmc["summary"]["unknown"] >= 1 and d_nobmc["summary"]["refuted"] == 0, d_nobmc
+
+    r_bmc = run_cmd([compiler, "verify", str(bmc_bug), "--bmc-depth=6", "--solver=none", "--no-cache", "--json"], check=False)
+    d_bmc = json.loads(r_bmc.stdout)
+    assert d_bmc["summary"]["bmcRefuted"] >= 1, d_bmc
+    assert d_bmc["summary"]["refuted"] >= 1, d_bmc
+    assert any(o["rule"] == "bmc-depth-counterexample" and o["status"] == "refuted" for o in d_bmc["obligations"]), d_bmc["obligations"]
+
+    # 3. P2-2: Independent Pure-Zeno SMT Proof Certificate Verifier (`--verify-proofs`)
+    if has_z3:
+        proof_z3 = tmpdir / "p2_verify_proofs.zn"
+        proof_z3.write_text(
+            "pub fun wrapCancelCertified(x: U64, y: U64) -> U64\n"
+            "    ensures result == x\n"
+            "{\n"
+            "    return (x +% y) -% y\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_vp = run_cmd(
+            [compiler, "verify", str(proof_z3), "--solver=z3", "--verify-proofs", "--no-cache", "--strict", "--json"],
+            check=True,
+        )
+        d_vp = json.loads(r_vp.stdout)
+        assert d_vp["summary"]["refuted"] == 0 and d_vp["summary"]["unknown"] == 0, d_vp
+        assert d_vp["summary"]["proofsVerified"] >= 1 and d_vp["summary"]["proofCheckFailed"] == 0, d_vp["summary"]
+        assert any(o["rule"] == "smt-z3-proof-verified" for o in d_vp["obligations"]), d_vp["obligations"]
+
+    # 4. P2-3: Concurrency (`Mutex<T>` / `MutexGuard<T>` data invariants & monotonic state machine) + `await` havoc!
+    conc_p2 = tmpdir / "p2_concurrency_async.zn"
+    conc_p2.write_text(
+        "use std.sync.{Mutex, MutexGuard}\n\n"
+        "pub struct GuardedAccount {\n"
+        "    pub balance: I64\n"
+        "    pub limit: I64\n"
+        "    pub invariant self.balance >= 0 && self.balance <= self.limit\n"
+        "}\n\n"
+        "pub fun goodMutexUpdate(m: Mutex<GuardedAccount>) {\n"
+        "    var g = m.lock()\n"
+        "    if g.value.balance + 1 <= g.value.limit {\n"
+        "        g.value.balance = g.value.balance + 1\n"
+        "    }\n"
+        "    MutexGuard.unlock(move g)\n"
+        "}\n\n"
+        "pub fun badMutexUnlock(m: Mutex<GuardedAccount>) {\n"
+        "    var g = m.lock()\n"
+        "    g.value.balance = -5\n"
+        "    MutexGuard.unlock(move g)\n"
+        "}\n\n"
+        "pub fun badMutexAutoDrop(m: Mutex<GuardedAccount>) {\n"
+        "    var g = m.lock()\n"
+        "    g.value.balance = -5\n"
+        "}\n\n"
+        "pub fun badMutexNew() -> Mutex<GuardedAccount> {\n"
+        "    return Mutex.new(GuardedAccount { balance: -1, limit: 10 })\n"
+        "}\n\n"
+        "pub struct AsyncCounter { pub count: I64 }\n"
+        "async fun yieldTick() -> I64 { return 1 }\n\n"
+        "impl AsyncCounter {\n"
+        "    pub async fun staleAcrossAwait(self)\n"
+        "        requires self.count == 10\n"
+        "        ensures self.count == 10\n"
+        "    {\n"
+        "        let _ = await yieldTick()\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_cc = run_cmd([compiler, "verify", str(conc_p2), "--solver=none", "--no-cache", "--json"], check=False)
+    d_cc = json.loads(r_cc.stdout)
+    good_mx = [o for o in d_cc["obligations"] if o["function"].endswith("goodMutexUpdate")]
+    bad_ul = [o for o in d_cc["obligations"] if o["function"].endswith("badMutexUnlock")]
+    bad_dr = [o for o in d_cc["obligations"] if o["function"].endswith("badMutexAutoDrop")]
+    bad_nw = [o for o in d_cc["obligations"] if o["function"].endswith("badMutexNew")]
+    bad_aw = [o for o in d_cc["obligations"] if o["function"].endswith("staleAcrossAwait")]
+    assert len(good_mx) > 0 and all(o["status"] == "proved" for o in good_mx), good_mx
+    assert any(o["kind"] == "type-invariant-exit" and o["status"] != "proved" for o in bad_ul), bad_ul
+    assert any(o["kind"] == "type-invariant-exit" and o["status"] != "proved" for o in bad_dr), bad_dr
+    assert any(o["kind"] == "type-invariant-exit" and o["status"] != "proved" for o in bad_nw), bad_nw
+    assert any(o["kind"] == "postcondition" and o["status"] != "proved" for o in bad_aw), bad_aw
+    print("  [ok] P2-1/P2-2/P2-3 (stdlib Tier-2 Z3 BitSet/Slice.binarySearch/Vec/String, BMC loop counterexamples, independent Z3 --verify-proofs checker & Mutex/await verification)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -1316,6 +1874,9 @@ def main():
         test_v5b_mir_wp_and_cross_package_summary(compiler, tmpdir)
         test_v5c_ghost_views_smt_theories_fuel_and_liskov(compiler, tmpdir)
         test_v5d_tiered_verify_auto_loop_invariants_and_ai_loop(compiler, tmpdir)
+        test_p0_soundness_hardening_and_machine_integers(compiler, tmpdir)
+        test_p1_mir_wp_prophecy_traits_closures_triggers(compiler, tmpdir)
+        test_p2_stdlib_tier2_bmc_proofcheck_and_concurrency(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")

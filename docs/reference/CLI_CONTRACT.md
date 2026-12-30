@@ -259,6 +259,7 @@ zeno impls <path> <type-or-interface> [--deps] [--json]
 
 ```sh
 zeno verify <file.zn | dir> [--tier 0|1|2] [--strict] [--audit-trust] [--mir-wp] \
+  [--bmc-depth <N>] [--verify-proofs] \
   [--solver auto|z3|cvc5|none] [--timeout-ms <N>] \
   [--jobs <1..32>] [--cache-dir <dir>] [--no-cache] \
   [--emit-ledger <file>] [--check-ledger <file>] \
@@ -266,9 +267,11 @@ zeno verify <file.zn | dir> [--tier 0|1|2] [--strict] [--audit-trust] [--mir-wp]
   [--filter <pattern>] [--manifest <Zeno.toml>] [--json]
 ```
 
-- 默认 `--solver=none` 仅使用内置 100% 确定性纯 Zeno 求解内核（零外部依赖，含幽灵集合公理、`spec fun` 有界展开、接口里氏替换与自动证明的循环不变式推断）；`--solver=auto|z3|cvc5` 仅在 `zeno verify` 中对内置内核返回 `unknown` 的义务通过常驻增量 SMT 会话（`push`/`pop`，支持 Array `select`/`store` 与 64 位 BitVec 理论）调用外部 SMT-LIB2 求解器（支持 `--jobs N` 并行分片并按原序确定性归并），绝不影响 `zeno check`/`build` 接受判定。
+- 默认 `--solver=none` 仅使用内置 100% 确定性纯 Zeno 求解内核（零外部依赖，含溢出检查线性算术内核、全机器位宽与精确回绕语义、带类型守卫的幽灵集合公理、`spec fun` 有界展开、泛型 Trait 契约派发、纯闭包摘要、`&mut` Prophecy 与切片区间 `writes a[lo..hi]`、接口里氏替换、自动证明的循环不变式推断、默认启用的 MIR CFG Loop-Cut 单公式 WP 与 `Mutex<T>`/`await` 并发不变式检查）；`--solver=auto|z3|cvc5` 仅在 `zeno verify` 中对内置内核返回 `unknown` 的义务通过常驻增量 SMT 会话（`push`/`pop`，支持 Array `select`/`store`、精确 BitVec 回绕与量词 `:pattern` 触发器）调用外部 SMT-LIB2 求解器（支持 `--jobs N` 并行分片并按原序确定性归并），绝不影响 `zeno check`/`build` 接受判定。
 - `--tier 0|1|2`（可由 `Zeno.toml [verify] tier` 默认指定）：Tier 0 仅在 `refuted` 或账本失败时报错；Tier 1 额外阻断契约/接口里氏替换/帧写入/`@NoPanic` 硬义务上的 `unknown`；Tier 2 阻断任意 `unknown` 并禁止 `trust assume`。
-- `--mir-wp` 在降低后的 MIR CFG 上运行单公式 Weakest Precondition（WP）验证，利用借用检查后的 `MirPlace` 投影与反向 CFG 记忆化消除菱形路径爆炸。
+- MIR CFG 单公式 WP 默认开启（仍兼容 `--mir-wp` 显式参数）：在降低后的 MIR CFG 上利用 Loop-Cut 环路切割、`MirPlace` 投影、精确 `old(...)` 快照与 `&mut` Prophecy 消除菱形路径爆炸，并支持直接在 MIR 语句上标记已证检查消除。
+- `--bmc-depth <N>`：对剩余 `unknown` 的含循环函数执行至多 `N` 轮有界循环展开（BMC），仅在发现具体可达执行路径违反目标时将 `unknown` 升级为 `refuted` 并给出迭代深度与可重放反例（绝不将任何义务误标为 `proved`）。
+- `--verify-proofs`：配合 `--solver=z3` 启用独立纯 Zeno Z3 证明证书检查器（`smtProofCheck`），开启 `(set-option :produce-proofs true)` 与 `(get-proof)`，独立校验 `(asserted P)` 叶子完全匹配发出断言、推理规则合法性、Farkas 线性组合系数与根节点结论 `false`；校验失败时 fail-closed 降级为 `unknown`（将 Z3 移出可信计算基 TCB）。
 - 默认在查询缓存目录下启用**函数级内容寻址增量证明缓存**、**跨包 `.zcs` 契约摘要**与**义务级 SMT 缓存**（仅依赖函数自身源码与被调函数的公开契约/不变式/getter 摘要，修改函数实现体不失效其余函数）；传入 `--no-cache` 强制执行冷验。
 - 每条未证出（`unknown`）或证伪（`refuted`）义务附带面向人类与 AI 的 `hint`、`suggestedClause` 与 `activeAssumptions`（文本与 `--json` 及 `zeno context --function --json` 均输出），摘要包含 `trustBudget`；求解超时永远保持 `unknown`，绝不误报为 `refuted`；求解器返回 `sat` 时提取具体参数反例并默认合成可重放 `example counterexample_...` 片段。
 - `--strict` 将任意剩余 `unknown` 义务视为失败（返回退出码 `1`）；默认仅当存在 `refuted` 义务或 `--check-ledger` 不匹配时返回 `1`。

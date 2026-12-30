@@ -8,9 +8,9 @@ use compiler.verify.vcIr.{
     isIntegerWidth, isUnsignedWidth, noVcProp, noVcTerm,
 }
 use compiler.verify.vcState.{
-    FnVerifyEnv, HirMethodTable, PathState, VarBinding, callPreservesSelfLen,
-    callReceiverIsReadOnly, listHasName, lookupBinding, pushUniqueName, rootPlaceName,
-    updateBindingTerm,
+    ClosureSummary, FnVerifyEnv, HirMethodTable, PathState, ProphecyBorrow, VarBinding,
+    callPreservesSelfLen, callReceiverIsReadOnly, cloneClosures, cloneMutexGuards,
+    cloneProphecies, listHasName, lookupBinding, pushUniqueName, rootPlaceName, updateBindingTerm,
 }
 use compiler.verify.vcLower.lowerExprToVcProp
 
@@ -147,6 +147,10 @@ fun collectMutationsInExpr(
             collectMutationsInExpr(ast, idx.object, env, hirTable, mut mutated, mut lenPreserved, mut nonLenPres, depth + 1)
             collectMutationsInExpr(ast, idx.index, env, hirTable, mut mutated, mut lenPreserved, mut nonLenPres, depth + 1)
         }
+        // P1-3: scan closure bodies so mutations to captured variables are NEVER missed!
+        .Closure(cl) => {
+            collectMutationsInExpr(ast, cl.body, env, hirTable, mut mutated, mut lenPreserved, mut nonLenPres, depth + 1)
+        }
         _ => {}
     }
 }
@@ -225,7 +229,7 @@ pub fun linkDirectFieldToParent(
             dotCount += 1
         }
     }
-    if dotCount == 1 && dotPos > 0 && dotPos + 1 < fieldPath.len() {
+    if dotCount >= 1 && dotPos > 0 && dotPos + 1 < fieldPath.len() {
         let parent = fieldPath.slice(0, dotPos)
         let suffix = fieldPath.dropFirst(dotPos + 1)
         match lookupBinding(stateBindings, parent) {
@@ -235,6 +239,81 @@ pub fun linkDirectFieldToParent(
             }
             None => {}
         }
+    }
+}
+
+fun collectSiblingFieldsOnParentTerm(
+    arena: VcArena,
+    termId: VcTermId,
+    oldParentKey: Text,
+    mutatedField: Text,
+    mut outNames: Vec<String>,
+    mut outTerms: Vec<VcTermId>,
+    mut outWidths: Vec<VcIntWidth>,
+    depth: USize,
+) {
+    if termId == noVcTerm || (termId as USize) >= arena.terms.len() || depth > 24 || outNames.len() >= 12 { return }
+    let t = arena.terms.at(termId as USize)
+    match t.kind {
+        .Field => {
+            if t.name.view() != mutatedField && formatVcTerm(arena, t.lhs, 0).view() == oldParentKey {
+                var exists = false
+                for i in 0..outNames.len() {
+                    if outNames.at(i).view() == t.name.view() {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    outNames.push(String.from(t.name.view()))
+                    outTerms.push(termId)
+                    outWidths.push(t.width)
+                }
+            }
+            collectSiblingFieldsOnParentTerm(arena, t.lhs, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+        }
+        .Index | .Add | .Sub | .Mul | .AddWrap | .SubWrap | .MulWrap | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            collectSiblingFieldsOnParentTerm(arena, t.lhs, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+            collectSiblingFieldsOnParentTerm(arena, t.rhs, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+        }
+        .Neg | .BitNot | .ToMathInt | .Narrow | .Old => {
+            collectSiblingFieldsOnParentTerm(arena, t.lhs, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+        }
+        .Call => {
+            for i in 0..t.args.len() {
+                collectSiblingFieldsOnParentTerm(arena, t.args.at(i), oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+fun collectSiblingFieldsInProp(
+    arena: VcArena,
+    propId: VcPropId,
+    oldParentKey: Text,
+    mutatedField: Text,
+    mut outNames: Vec<String>,
+    mut outTerms: Vec<VcTermId>,
+    mut outWidths: Vec<VcIntWidth>,
+    depth: USize,
+) {
+    if propId == noVcProp || (propId as USize) >= arena.props.len() || depth > 24 || outNames.len() >= 12 { return }
+    let p = arena.props.at(propId as USize)
+    match p.kind {
+        .Cmp => {
+            collectSiblingFieldsOnParentTerm(arena, p.lhsTerm, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, 0)
+            collectSiblingFieldsOnParentTerm(arena, p.rhsTerm, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, 0)
+        }
+        .Pred | .IsVariant => {
+            collectSiblingFieldsOnParentTerm(arena, p.lhsTerm, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, 0)
+        }
+        .Not => collectSiblingFieldsInProp(arena, p.lhsProp, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+        .And | .Or | .Implies | .Iff => {
+            collectSiblingFieldsInProp(arena, p.lhsProp, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+            collectSiblingFieldsInProp(arena, p.rhsProp, oldParentKey, mutatedField, mut outNames, mut outTerms, mut outWidths, depth + 1)
+        }
+        _ => {}
     }
 }
 
@@ -267,6 +346,15 @@ pub fun bumpParentAggregateBindings(
             // Disjoint field ownership: untouched sibling single-level fields retain their value on `freshParent`.
             var pPrefix = String.from(parent)
             pPrefix.pushChar('.')
+            let tailAfterParent0 = path.dropFirst(i + 1)
+            var mutatedField0 = tailAfterParent0
+            for ci in 0..tailAfterParent0.len() {
+                if tailAfterParent0.byteAt(ci) == b'.' {
+                    mutatedField0 = tailAfterParent0.slice(0, ci)
+                    break
+                }
+            }
+            var preservedSibs = Vec::<String>.withCapacity(4)
             let bCount = state.bindings.len()
             for bi in 0..bCount {
                 let b = state.bindings.at(bi)
@@ -276,6 +364,28 @@ pub fun bumpParentAggregateBindings(
                     if !suffix.contains(".") {
                         let newFieldT = arena.addField(freshParent, suffix, b.width)
                         state.assumptions.push(arena.addCmp(.Eq, newFieldT, b.termId))
+                        preservedSibs.push(String.from(suffix))
+                    }
+                }
+            }
+            // Also preserve untouched sibling fields referenced directly on `oldParentTerm` in active assumptions
+            // (e.g., `g.value.limit` when mutating `g.value.balance`).
+            if oldParentTerm != noVcTerm && mutatedField0.len() > 0 {
+                let oldPKey = formatVcTerm(arena, oldParentTerm, 0)
+                var sibNames = Vec::<String>.withCapacity(4)
+                var sibTerms = Vec::<VcTermId>.withCapacity(4)
+                var sibWidths = Vec::<VcIntWidth>.withCapacity(4)
+                for ai in 0..state.assumptions.len() {
+                    collectSiblingFieldsInProp(
+                        arena, state.assumptions.at(ai), oldPKey.view(), mutatedField0,
+                        mut sibNames, mut sibTerms, mut sibWidths, 0,
+                    )
+                }
+                for si in 0..sibNames.len() {
+                    let sn = sibNames.at(si).view()
+                    if !listHasName(preservedSibs, sn) {
+                        let newFieldT = arena.addField(freshParent, sn, sibWidths.at(si))
+                        state.assumptions.push(arena.addCmp(.Eq, newFieldT, sibTerms.at(si)))
                     }
                 }
             }
@@ -640,15 +750,35 @@ pub fun mergeTwoPathStates(
     mut arena: VcArena,
 ) -> PathState {
     var commonAssumptions = Vec::<VcPropId>.withCapacity(s1.assumptions.len())
+    var s2Texts = Vec::<String>.withCapacity(0)
+    var s2Formatted = false
     for i in 0..s1.assumptions.len() {
         let p1 = s1.assumptions.at(i)
-        let txt1 = formatVcProp(arena, p1, 0)
+        var found = false
         for j in 0..s2.assumptions.len() {
-            let p2 = s2.assumptions.at(j)
-            if p1 == p2 || formatVcProp(arena, p2, 0).view() == txt1.view() {
-                commonAssumptions.push(p1)
+            if p1 == s2.assumptions.at(j) {
+                found = true
                 break
             }
+        }
+        if !found {
+            if !s2Formatted {
+                s2Formatted = true
+                s2Texts = Vec::<String>.withCapacity(s2.assumptions.len())
+                for j in 0..s2.assumptions.len() {
+                    s2Texts.push(formatVcProp(arena, s2.assumptions.at(j), 0))
+                }
+            }
+            let txt1 = formatVcProp(arena, p1, 0)
+            for j in 0..s2Texts.len() {
+                if s2Texts.at(j).view() == txt1.view() {
+                    found = true
+                    break
+                }
+            }
+        }
+        if found {
+            commonAssumptions.push(p1)
         }
     }
     var mergedBindings = Vec::<VarBinding>.withCapacity(s1.bindings.len())
@@ -658,6 +788,11 @@ pub fun mergeTwoPathStates(
         let b1 = s1.bindings.at(i)
         match lookupBinding(s2.bindings, b1.name.view()) {
             Some(b2) => {
+                let mtxInner: Text = if b1.mutexInnerTypeName.view() == b2.mutexInnerTypeName.view() {
+                    b1.mutexInnerTypeName.view()
+                } else {
+                    ""
+                }
                 if b1.termId == b2.termId {
                     mergedBindings.push(VarBinding {
                         name: String.from(b1.name.view()),
@@ -666,10 +801,13 @@ pub fun mergeTwoPathStates(
                         width: b1.width,
                         termId: b1.termId,
                         declId: b1.declId,
+                        typeParamName: String.from(b1.typeParamName.view()),
+                        mutexInnerTypeName: String.from(mtxInner),
                     })
                 } else {
                     let w: VcIntWidth = if b1.width == b2.width { b1.width } else { .MathInt }
                     let dId: HirDeclId = if b1.declId == b2.declId { b1.declId } else { noHirDecl }
+                    let tpNm: Text = if b1.typeParamName.view() == b2.typeParamName.view() { b1.typeParamName.view() } else { "" }
                     env.nextVersion += 1
                     let phiTerm = arena.addVar(b1.localId, env.nextVersion, b1.name.view(), w)
                     mergedBindings.push(VarBinding {
@@ -679,6 +817,8 @@ pub fun mergeTwoPathStates(
                         width: w,
                         termId: phiTerm,
                         declId: dId,
+                        typeParamName: String.from(tpNm),
+                        mutexInnerTypeName: String.from(mtxInner),
                     })
                     changedNames.push(String.from(b1.name.view()))
                     phiEntries.push(PhiVarEntry {
@@ -774,6 +914,9 @@ pub fun mergeTwoPathStates(
         bindings: move mergedBindings,
         assumptions: move commonAssumptions,
         pathTag: String.from(s1.pathTag.view()),
+        prophecies: cloneProphecies(s1.prophecies),
+        closures: cloneClosures(s1.closures),
+        activeGuards: cloneMutexGuards(s1.activeGuards),
     }
 }
 
