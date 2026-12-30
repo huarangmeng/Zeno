@@ -54,6 +54,8 @@ struct SolverContext {
     equalities: Vec<EqPair>
     trueProps: Vec<VcPropId>
     falseProps: Vec<VcPropId>
+    truePredKeys: Vec<String>
+    falsePredKeys: Vec<String>
     implications: Vec<(VcPropId, VcPropId)>
     disjunctions: Vec<(VcPropId, VcPropId)>
     quantifiers: Vec<VcPropId>
@@ -68,11 +70,29 @@ fun emptySolverContext(ptrBits: U8) -> SolverContext {
         equalities: Vec::<EqPair>.withCapacity(16),
         trueProps: Vec::<VcPropId>.withCapacity(16),
         falseProps: Vec::<VcPropId>.withCapacity(8),
+        truePredKeys: Vec::<String>.withCapacity(8),
+        falsePredKeys: Vec::<String>.withCapacity(8),
         implications: Vec::<(VcPropId, VcPropId)>.withCapacity(8),
         disjunctions: Vec::<(VcPropId, VcPropId)>.withCapacity(4),
         quantifiers: Vec::<VcPropId>.withCapacity(4),
         variants: Vec::<(String, String)>.withCapacity(4),
     }
+}
+
+fun pushUniquePredKey(mut keys: Vec<String>, key: Text) {
+    if key.len() == 0 || keys.len() >= 128 { return }
+    for i in 0..keys.len() {
+        if keys.at(i).view() == key { return }
+    }
+    keys.push(String.from(key))
+}
+
+fun predKeyPresent(keys: Vec<String>, key: Text) -> Bool {
+    if key.len() == 0 { return false }
+    for i in 0..keys.len() {
+        if keys.at(i).view() == key { return true }
+    }
+    return false
 }
 
 fun addAtom(mut atoms: Vec<LinearAtom>, key: Text, coeff: I64) {
@@ -120,23 +140,40 @@ fun canonicalAtomKey(arena: VcArena, id: VcTermId, eqs: Vec<EqPair>, depth: USiz
     if depth > 8 || eqs.len() == 0 {
         return move raw
     }
-    // Apply congruence closure representative lookup (lexicographically smallest equal key).
+    // Compute the exact global lexicographical minimum in `raw`'s equality equivalence class
+    // via bounded BFS (handles V-shaped chains `A == B && B == C` where `A < B > C`).
+    var visited = Vec::<String>.withCapacity(8)
+    visited.push(String.from(raw.view()))
     var best = String.from(raw.view())
-    var changed = true
-    var steps: USize = 0
-    while changed && steps < 4 {
-        changed = false
-        steps += 1
+    var qi: USize = 0
+    while qi < visited.len() && visited.len() < 32 {
+        let cur = visited.at(qi).view()
         for i in 0..eqs.len() {
             let e = eqs.at(i)
-            if e.lhsKey.view() == best.view() && e.rhsKey.view() < best.view() {
-                best = String.from(e.rhsKey.view())
-                changed = true
-            } else if e.rhsKey.view() == best.view() && e.lhsKey.view() < best.view() {
-                best = String.from(e.lhsKey.view())
-                changed = true
+            var nextKey: Text = ""
+            if e.lhsKey.view() == cur {
+                nextKey = e.rhsKey.view()
+            } else if e.rhsKey.view() == cur {
+                nextKey = e.lhsKey.view()
+            }
+            if nextKey.len() > 0 {
+                var seen = false
+                for vi in 0..visited.len() {
+                    if visited.at(vi).view() == nextKey {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    if nextKey < best.view() {
+                        best = String.from(nextKey)
+                    }
+                    visited.push(String.from(nextKey))
+                    if visited.len() >= 32 { break }
+                }
             }
         }
+        qi += 1
     }
     // Structural congruence for unary/field/call wrappers on canonicalized children.
     if id != noVcTerm && (id as USize) < arena.terms.len() {
@@ -466,6 +503,22 @@ fun isAtomicForCongruence(arena: VcArena, id: VcTermId) -> Bool {
 }
 
 fun assumeCmp(arena: VcArena, op: VcCmpOp, lhsId: VcTermId, rhsId: VcTermId, mut ctx: SolverContext) {
+    if (op == .Eq || op == .Ne) && lhsId != noVcTerm && rhsId != noVcTerm &&
+        (lhsId as USize) < arena.terms.len() && (rhsId as USize) < arena.terms.len() {
+        let lt = arena.terms.at(lhsId as USize)
+        let rt = arena.terms.at(rhsId as USize)
+        if lt.kind == .ConstBool && rt.kind != .ConstBool {
+            let eff = if op == .Eq { lt.boolVal } else { !lt.boolVal }
+            let rk = canonicalAtomKey(arena, rhsId, ctx.equalities, 0)
+            if eff { pushUniquePredKey(mut ctx.truePredKeys, rk.view()) }
+            else { pushUniquePredKey(mut ctx.falsePredKeys, rk.view()) }
+        } else if rt.kind == .ConstBool && lt.kind != .ConstBool {
+            let eff = if op == .Eq { rt.boolVal } else { !rt.boolVal }
+            let lk = canonicalAtomKey(arena, lhsId, ctx.equalities, 0)
+            if eff { pushUniquePredKey(mut ctx.truePredKeys, lk.view()) }
+            else { pushUniquePredKey(mut ctx.falsePredKeys, lk.view()) }
+        }
+    }
     let l = toLinearForm(arena, lhsId, ctx.equalities, 0)
     let r = toLinearForm(arena, rhsId, ctx.equalities, 0)
     if !l.valid || !r.valid {
@@ -553,7 +606,14 @@ fun collectEqualitiesFromProp(arena: VcArena, propId: VcPropId, positive: Bool, 
             }
         }
         .Implies => {
-            if !positive {
+            if positive {
+                if p.lhsProp != noVcProp && (p.lhsProp as USize) < arena.props.len() {
+                    let lhsP = arena.props.at(p.lhsProp as USize)
+                    if lhsP.kind == .BoolConst && lhsP.boolVal {
+                        collectEqualitiesFromProp(arena, p.rhsProp, true, mut ctx, depth + 1)
+                    }
+                }
+            } else {
                 collectEqualitiesFromProp(arena, p.lhsProp, true, mut ctx, depth + 1)
                 collectEqualitiesFromProp(arena, p.rhsProp, false, mut ctx, depth + 1)
             }
@@ -579,6 +639,20 @@ fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: Solver
                 pushLeqUnique(mut ctx.leqs, LinearLeq { constant: 1, atoms: Vec::<LinearAtom>.withCapacity(0) })
             }
         }
+        .Pred => {
+            if p.lhsTerm != noVcTerm && (p.lhsTerm as USize) < arena.terms.len() {
+                let t = arena.terms.at(p.lhsTerm as USize)
+                if t.kind == .ConstBool {
+                    if t.boolVal != positive {
+                        pushLeqUnique(mut ctx.leqs, LinearLeq { constant: 1, atoms: Vec::<LinearAtom>.withCapacity(0) })
+                    }
+                } else {
+                    let pk = canonicalAtomKey(arena, p.lhsTerm, ctx.equalities, 0)
+                    if positive { pushUniquePredKey(mut ctx.truePredKeys, pk.view()) }
+                    else { pushUniquePredKey(mut ctx.falsePredKeys, pk.view()) }
+                }
+            }
+        }
         .Cmp => {
             let effOp = if positive { p.cmpOp } else { negateCmpOp(p.cmpOp) }
             assumeCmp(arena, effOp, p.lhsTerm, p.rhsTerm, mut ctx)
@@ -602,6 +676,16 @@ fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: Solver
         }
         .Implies => {
             if positive {
+                if p.lhsProp != noVcProp && (p.lhsProp as USize) < arena.props.len() {
+                    let lhsP = arena.props.at(p.lhsProp as USize)
+                    if lhsP.kind == .BoolConst && lhsP.boolVal {
+                        assumeProp(arena, p.rhsProp, true, mut ctx, depth + 1)
+                        return
+                    }
+                    if lhsP.kind == .BoolConst && !lhsP.boolVal {
+                        return
+                    }
+                }
                 ctx.implications.push((p.lhsProp, p.rhsProp))
             } else {
                 // !(A ==> B)  <==>  A && !B
@@ -611,6 +695,16 @@ fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: Solver
         }
         .Iff => {
             if positive {
+                if p.lhsProp != noVcProp && (p.lhsProp as USize) < arena.props.len() &&
+                    arena.props.at(p.lhsProp as USize).kind == .BoolConst {
+                    assumeProp(arena, p.rhsProp, arena.props.at(p.lhsProp as USize).boolVal, mut ctx, depth + 1)
+                    return
+                }
+                if p.rhsProp != noVcProp && (p.rhsProp as USize) < arena.props.len() &&
+                    arena.props.at(p.rhsProp as USize).kind == .BoolConst {
+                    assumeProp(arena, p.lhsProp, arena.props.at(p.rhsProp as USize).boolVal, mut ctx, depth + 1)
+                    return
+                }
                 ctx.implications.push((p.lhsProp, p.rhsProp))
                 ctx.implications.push((p.rhsProp, p.lhsProp))
             }
@@ -634,7 +728,7 @@ fun assumeProp(arena: VcArena, propId: VcPropId, positive: Bool, mut ctx: Solver
 /// so transitive chains like `a <= b`, `b < c` derive `a + 1 <= c` deterministically.
 fun closeLinearInequalitiesWithCap(mut leqs: Vec<LinearLeq>, maxTotal: USize) {
     var pass: USize = 0
-    while pass < 3 {
+    while pass < 4 {
         let before = leqs.len()
         if leqsContradict(leqs) || before >= maxTotal {
             return
@@ -932,6 +1026,28 @@ fun checkPropInContext(arena: VcArena, goal: VcPropId, ctx: SolverContext, depth
             }
             return SolveOutcome { status: .Refuted, rule: String.from("const-false") }
         }
+        .Pred => {
+            if p.lhsTerm != noVcTerm && (p.lhsTerm as USize) < arena.terms.len() {
+                let t = arena.terms.at(p.lhsTerm as USize)
+                if t.kind == .ConstBool {
+                    if t.boolVal {
+                        return SolveOutcome { status: .Proved, rule: String.from("const-true") }
+                    }
+                    if leqsContradict(ctx.leqs) {
+                        return SolveOutcome { status: .Proved, rule: String.from("ex-falso") }
+                    }
+                    return SolveOutcome { status: .Refuted, rule: String.from("const-false") }
+                }
+                let pk = canonicalAtomKey(arena, p.lhsTerm, ctx.equalities, 0)
+                if predKeyPresent(ctx.truePredKeys, pk.view()) {
+                    return SolveOutcome { status: .Proved, rule: String.from("pred-assumption") }
+                }
+                if predKeyPresent(ctx.falsePredKeys, pk.view()) {
+                    return SolveOutcome { status: .Refuted, rule: String.from("pred-refuted") }
+                }
+            }
+            return SolveOutcome { status: .Unknown, rule: String.from("pred-unknown") }
+        }
         .Cmp => {
             let l = toLinearForm(arena, p.lhsTerm, ctx.equalities, 0)
             let r = toLinearForm(arena, p.rhsTerm, ctx.equalities, 0)
@@ -1033,9 +1149,11 @@ fun checkPropInContext(arena: VcArena, goal: VcPropId, ctx: SolverContext, depth
                 return SolveOutcome { status: .Proved, rule: String.from("implies-vacuous-lhs") }
             }
             var subCtx = cloneSolverContext(ctx)
+            collectEqualitiesFromProp(arena, p.lhsProp, true, mut subCtx, 0)
             assumeProp(arena, p.lhsProp, true, mut subCtx, 0)
             closeLinearInequalities(mut subCtx.leqs)
-            if leqsContradict(subCtx.leqs) {
+            saturateImplications(arena, mut subCtx)
+            if isContextContradictory(arena, subCtx) {
                 return SolveOutcome { status: .Proved, rule: String.from("implies-vacuous-branch") }
             }
             let rhsOut = checkPropInContext(arena, p.rhsProp, subCtx, depth + 1)
@@ -1048,15 +1166,47 @@ fun checkPropInContext(arena: VcArena, goal: VcPropId, ctx: SolverContext, depth
             return SolveOutcome { status: .Unknown, rule: String.from("implies-unknown") }
         }
         .Iff => {
-            var c1 = cloneSolverContext(ctx)
-            assumeProp(arena, p.lhsProp, true, mut c1, 0)
-            closeLinearInequalities(mut c1.leqs)
-            let fwd = checkPropInContext(arena, p.rhsProp, c1, depth + 1)
-            var c2 = cloneSolverContext(ctx)
-            assumeProp(arena, p.rhsProp, true, mut c2, 0)
-            closeLinearInequalities(mut c2.leqs)
-            let bwd = checkPropInContext(arena, p.lhsProp, c2, depth + 1)
-            if fwd.status == .Proved && bwd.status == .Proved {
+            let lhsNow = checkPropInContext(arena, p.lhsProp, ctx, depth + 1)
+            let rhsNow = checkPropInContext(arena, p.rhsProp, ctx, depth + 1)
+            if lhsNow.status == .Proved && rhsNow.status == .Proved {
+                return SolveOutcome { status: .Proved, rule: String.from("iff-both-true") }
+            }
+            if lhsNow.status == .Refuted && rhsNow.status == .Refuted {
+                return SolveOutcome { status: .Proved, rule: String.from("iff-both-false") }
+            }
+            if (lhsNow.status == .Proved && rhsNow.status == .Refuted) ||
+                (lhsNow.status == .Refuted && rhsNow.status == .Proved) {
+                return SolveOutcome { status: .Refuted, rule: String.from("iff-refuted") }
+            }
+            var fwdProved = lhsNow.status == .Refuted
+            if !fwdProved {
+                var c1 = cloneSolverContext(ctx)
+                collectEqualitiesFromProp(arena, p.lhsProp, true, mut c1, 0)
+                assumeProp(arena, p.lhsProp, true, mut c1, 0)
+                closeLinearInequalities(mut c1.leqs)
+                saturateImplications(arena, mut c1)
+                if isContextContradictory(arena, c1) {
+                    fwdProved = true
+                } else {
+                    let fwd = checkPropInContext(arena, p.rhsProp, c1, depth + 1)
+                    fwdProved = fwd.status == .Proved
+                }
+            }
+            var bwdProved = rhsNow.status == .Refuted
+            if !bwdProved {
+                var c2 = cloneSolverContext(ctx)
+                collectEqualitiesFromProp(arena, p.rhsProp, true, mut c2, 0)
+                assumeProp(arena, p.rhsProp, true, mut c2, 0)
+                closeLinearInequalities(mut c2.leqs)
+                saturateImplications(arena, mut c2)
+                if isContextContradictory(arena, c2) {
+                    bwdProved = true
+                } else {
+                    let bwd = checkPropInContext(arena, p.lhsProp, c2, depth + 1)
+                    bwdProved = bwd.status == .Proved
+                }
+            }
+            if fwdProved && bwdProved {
                 return SolveOutcome { status: .Proved, rule: String.from("iff-intro") }
             }
             return SolveOutcome { status: .Unknown, rule: String.from("iff-unknown") }
@@ -1141,6 +1291,8 @@ fun cloneSolverContext(src: SolverContext) -> SolverContext {
     }
     for i in 0..src.trueProps.len() { out.trueProps.push(src.trueProps.at(i)) }
     for i in 0..src.falseProps.len() { out.falseProps.push(src.falseProps.at(i)) }
+    for i in 0..src.truePredKeys.len() { out.truePredKeys.push(String.from(src.truePredKeys.at(i).view())) }
+    for i in 0..src.falsePredKeys.len() { out.falsePredKeys.push(String.from(src.falsePredKeys.at(i).view())) }
     for i in 0..src.implications.len() { out.implications.push(src.implications.at(i)) }
     for i in 0..src.disjunctions.len() { out.disjunctions.push(src.disjunctions.at(i)) }
     for i in 0..src.quantifiers.len() { out.quantifiers.push(src.quantifiers.at(i)) }
@@ -1173,6 +1325,11 @@ fun isContextContradictory(arena: VcArena, ctx: SolverContext) -> Bool {
             if propsSyntacticallyEqual(arena, tp, ctx.falseProps.at(j)) {
                 return true
             }
+        }
+    }
+    for i in 0..ctx.truePredKeys.len() {
+        if predKeyPresent(ctx.falsePredKeys, ctx.truePredKeys.at(i).view()) {
+            return true
         }
     }
     for i in 0..ctx.variants.len() {
@@ -1244,6 +1401,18 @@ fun fastCheckPropInContext(arena: VcArena, goal: VcPropId, ctx: SolverContext, d
     let p = arena.props.at(goal as USize)
     match p.kind {
         .BoolConst => return if p.boolVal { .Proved } else { .Refuted }
+        .Pred => {
+            if p.lhsTerm != noVcTerm && (p.lhsTerm as USize) < arena.terms.len() {
+                let t = arena.terms.at(p.lhsTerm as USize)
+                if t.kind == .ConstBool {
+                    return if t.boolVal { .Proved } else { .Refuted }
+                }
+                let pk = canonicalAtomKey(arena, p.lhsTerm, ctx.equalities, 0)
+                if predKeyPresent(ctx.truePredKeys, pk.view()) { return .Proved }
+                if predKeyPresent(ctx.falsePredKeys, pk.view()) { return .Refuted }
+            }
+            return .Unknown
+        }
         .Not => {
             let inner = fastCheckPropInContext(arena, p.lhsProp, ctx, depth + 1)
             if inner == .Proved { return .Refuted }
@@ -1352,42 +1521,23 @@ fun tightenNeqsFast(mut ctx: SolverContext) -> Bool {
     return added
 }
 
-/// Main entry point of the deterministic built-in verification kernel.
-pub fun solveObligationDeterministic(
-    arena: VcArena,
-    assumptions: Vec<VcPropId>,
-    goal: VcPropId,
-    ptrBits: U8,
-) -> SolveOutcome {
-    var ctx = emptySolverContext(ptrBits)
-    // Pre-collect all atomic equalities first so every linear inequality uses the same canonical atom key.
-    for i in 0..assumptions.len() {
-        collectEqualitiesFromProp(arena, assumptions.at(i), true, mut ctx, 0)
-    }
-    for i in 0..assumptions.len() {
-        assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
-    }
-    // Second pass after equalities are gathered so canonicalized congruence forms align.
-    for i in 0..assumptions.len() {
-        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
-    }
-    collectDomainBoundsForProp(arena, goal, mut ctx, 0)
-    closeLinearInequalities(mut ctx.leqs)
-    // Tighten integer inequalities using disequalities (`a >= b && a != b ==> a >= b + 1`).
+fun saturateImplications(arena: VcArena, mut ctx: SolverContext) {
     if tightenNeqsFast(mut ctx) {
         closeLinearInequalities(mut ctx.leqs)
     }
-    // Fast modus ponens + contrapositive + disjunctive syllogism saturation (bounded to 2 iterations for O(N) speed).
-    let rawImpCount = ctx.implications.len()
-    let impCap: USize = if rawImpCount > 48 { 48 } else { rawImpCount }
-    var fired = Vec::<Bool>.withCapacity(impCap)
-    for _ in 0..impCap { fired.push(false) }
-    let rawDisjCount = ctx.disjunctions.len()
-    let disjCap: USize = if rawDisjCount > 24 { 24 } else { rawDisjCount }
-    var disjFired = Vec::<Bool>.withCapacity(disjCap)
-    for _ in 0..disjCap { disjFired.push(false) }
+    var fired = Vec::<Bool>.withCapacity(48)
+    var disjFired = Vec::<Bool>.withCapacity(24)
     var mpStep: USize = 0
-    while mpStep < 2 && (impCap > 0 || disjCap > 0) {
+    while mpStep < 3 {
+        let rawImpCount = ctx.implications.len()
+        let impCap: USize = if rawImpCount > 48 { 48 } else { rawImpCount }
+        while fired.len() < impCap { fired.push(false) }
+        let rawDisjCount = ctx.disjunctions.len()
+        let disjCap: USize = if rawDisjCount > 24 { 24 } else { rawDisjCount }
+        while disjFired.len() < disjCap { disjFired.push(false) }
+        if impCap == 0 && disjCap == 0 {
+            break
+        }
         var changed = false
         let leqsBefore = ctx.leqs.len()
         for di in 0..disjCap {
@@ -1431,6 +1581,31 @@ pub fun solveObligationDeterministic(
         }
         mpStep += 1
     }
+}
+
+/// Main entry point of the deterministic built-in verification kernel.
+pub fun solveObligationDeterministic(
+    arena: VcArena,
+    assumptions: Vec<VcPropId>,
+    goal: VcPropId,
+    ptrBits: U8,
+) -> SolveOutcome {
+    var ctx = emptySolverContext(ptrBits)
+    // Pre-collect all atomic equalities first so every linear inequality uses the same canonical atom key.
+    for i in 0..assumptions.len() {
+        collectEqualitiesFromProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
+    for i in 0..assumptions.len() {
+        assumeProp(arena, assumptions.at(i), true, mut ctx, 0)
+    }
+    // Second pass after equalities are gathered so canonicalized congruence forms align.
+    for i in 0..assumptions.len() {
+        collectDomainBoundsForProp(arena, assumptions.at(i), mut ctx, 0)
+    }
+    collectDomainBoundsForProp(arena, goal, mut ctx, 0)
+    closeLinearInequalities(mut ctx.leqs)
+    // Fast modus ponens + contrapositive + disjunctive syllogism saturation (bounded to 3 iterations for O(N) speed).
+    saturateImplications(arena, mut ctx)
     if isContextContradictory(arena, ctx) {
         return SolveOutcome { status: .Proved, rule: String.from("unreachable-path") }
     }

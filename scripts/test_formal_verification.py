@@ -538,13 +538,174 @@ def count_unique_proved_spans(data: dict) -> int:
     return sum(1 for st in spans.values() if st == {"proved"})
 
 
+def test_verifier_completeness_systemic(compiler: str, tmpdir: Path):
+    # 1) Synthetic unit regression covering every systemic verifier fix under `--solver=none --strict`:
+    #    - `false ==> P`, `true <==> x is Some`, `false <==> x is Some`
+    #    - Boolean return expression (`isEmpty`) + hex literal (`0x80`)
+    #    - Struct-literal `result` getter bridging (`Field`, `FieldDiff`) + `Ok(StructLiteral)`
+    #    - Delegated `Result` payload binding (`result is Ok(n) ==> n <= buf.len()`), `?` Try, and `match` payload
+    #    - Shallow one-armed `if` branch sensitivity & boolean variable congruence (`flag = false; if c { flag = true }; if flag { ... }`)
+    #    - Loop `len`-preservation induction
+    src = tmpdir / "verifier_completeness.zn"
+    src.write_text(
+        "pub struct Window {\n"
+        "    pos: USize\n"
+        "    filled: USize\n"
+        "    invariant self.pos <= self.filled\n"
+        "}\n"
+        "\n"
+        "impl Window {\n"
+        "    pub fun empty() -> Window\n"
+        "        ensures true ==> result.buffered() == 0\n"
+        "    {\n"
+        "        return Window { pos: 0, filled: 0 }\n"
+        "    }\n"
+        "\n"
+        "    pub fun tryEmpty() -> Result<Window, I32>\n"
+        "        ensures result is Ok(w) ==> w.buffered() == 0\n"
+        "    {\n"
+        "        return Ok(Window { pos: 0, filled: 0 })\n"
+        "    }\n"
+        "\n"
+        "    pub fun buffered(self) -> USize\n"
+        "        ensures true ==> result == self.filled - self.pos\n"
+        "    {\n"
+        "        if self.pos < self.filled {\n"
+        "            return self.filled - self.pos\n"
+        "        }\n"
+        "        return 0\n"
+        "    }\n"
+        "\n"
+        "    pub fun isEmpty(self) -> Bool\n"
+        "        ensures result ==> self.buffered() == 0\n"
+        "        ensures !result ==> self.buffered() > 0\n"
+        "    {\n"
+        "        return self.pos == self.filled\n"
+        "    }\n"
+        "\n"
+        "    pub fun advanceIfInRange(mut self, step: USize)\n"
+        "        ensures step > old(self.buffered()) ==> self.pos == old(self.pos)\n"
+        "    {\n"
+        "        if step <= self.filled - self.pos {\n"
+        "            self.pos += step\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fun isAsciiCode(c: U32) -> Bool\n"
+        "    ensures result <==> c < 128\n"
+        "{\n"
+        "    return c < 0x80\n"
+        "}\n"
+        "\n"
+        "pub fun optionIff(x: Option<U32>) -> Bool\n"
+        "    ensures result <==> x is Some\n"
+        "{\n"
+        "    match x {\n"
+        "        Some(_) => return true\n"
+        "        None => return false\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fun guardedFalseImplies(n: USize) -> Bool\n"
+        "    ensures result ==> n > 10\n"
+        "{\n"
+        "    if n <= 10 {\n"
+        "        return false\n"
+        "    }\n"
+        "    return true\n"
+        "}\n"
+        "\n"
+        "fun boundedRead(buf: Slice<U8>) -> Result<USize, I32>\n"
+        "    ensures result is Ok(n) ==> n <= buf.len()\n"
+        "{\n"
+        "    if buf.len() == 0 {\n"
+        "        return Ok(0)\n"
+        "    }\n"
+        "    return Ok(1)\n"
+        "}\n"
+        "\n"
+        "pub fun delegateRead(buf: Slice<U8>) -> Result<USize, I32>\n"
+        "    ensures result is Ok(n) ==> n <= buf.len()\n"
+        "{\n"
+        "    return boundedRead(buf)\n"
+        "}\n"
+        "\n"
+        "pub fun tryAndMatchRead(buf: Slice<U8>) -> Result<USize, I32>\n"
+        "    ensures result is Ok(n) ==> n <= buf.len()\n"
+        "{\n"
+        "    let first = boundedRead(buf)?\n"
+        "    match boundedRead(buf) {\n"
+        "        Ok(second) => {\n"
+        "            if first < second {\n"
+        "                return Ok(second)\n"
+        "            }\n"
+        "            return Ok(first)\n"
+        "        }\n"
+        "        Err(e) => return Err(e)\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fun boolFlagDeadBranchElim(s: Slice<U64>, cond: Bool) -> U64 {\n"
+        "    var ready = false\n"
+        "    var idx: USize = s.len()\n"
+        "    if cond && s.len() > 0 {\n"
+        "        idx = 0\n"
+        "        ready = true\n"
+        "    }\n"
+        "    if ready {\n"
+        "        return s.at(idx)\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "\n"
+        "pub fun reversePreservesLen(mut s: MutSlice<U64>)\n"
+        "    ensures s.len() == old(s.len())\n"
+        "{\n"
+        "    var l: USize = 0\n"
+        "    var r: USize = s.len()\n"
+        "    while l < r {\n"
+        "        r -= 1\n"
+        "        if l >= r {\n"
+        "            break\n"
+        "        }\n"
+        "        s.swap(l, r)\n"
+        "        l += 1\n"
+        "    }\n"
+        "}\n"
+    )
+    res = run_cmd([compiler, "verify", str(src), "--solver=none", "--strict", "--json"], check=True)
+    data = json.loads(res.stdout)
+    assert data["summary"]["refuted"] == 0, f"unexpected refutation: {data}"
+    assert data["summary"]["unknown"] == 0, f"expected all completeness checks proved: {data}"
+    assert data["summary"]["proved"] >= 20, f"expected >= 20 proved obligations, got {data['summary']}"
+
+    # 2) Stdlib targeted postcondition regressions (including `$hash` filter normalization!):
+    for pkg_rel, flt, min_p in (
+        ("lib/zeno/alloc", "alloc.vec.Vec.emptyIn", 1),
+        ("lib/zeno/alloc", "alloc.vec.Vec.emptyIn$d9ad5a5c5fe13063", 1),
+        ("lib/zeno/alloc", "alloc.vec.Vec.fromSlice", 2),
+        ("lib/zeno/std", "std.buffered.BufReader.new", 1),
+        ("lib/zeno/std", "std.buffered.BufReader.tryWithCapacity", 1),
+        ("lib/zeno/std", "std.buffered.ByteCursor.asBytes", 2),
+    ):
+        r = run_cmd(
+            [compiler, "verify", str(ROOT / pkg_rel), "--filter", flt, "--strict", "--json"],
+            check=True,
+        )
+        d = json.loads(r.stdout)
+        assert d["summary"]["refuted"] == 0 and d["summary"]["unknown"] == 0, (pkg_rel, flt, d)
+        assert d["summary"]["proved"] >= min_p, (pkg_rel, flt, d["summary"])
+    print("  [ok] systemic verifier completeness (bool/hex/iff/getters/Ok-struct/Try/match/dead-flag/loop-len & stdlib Vec/BufReader/ByteCursor)")
+
+
 def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     # Gate 1: stdlib core / alloc / std must have 0 refuted obligations and meet unique-span proof floors.
     core_json_1 = ""
     for rel, min_proved, min_unique_spans in (
-        ("lib/zeno/core", 580, 410),
-        ("lib/zeno/alloc", 260, 190),
-        ("lib/zeno/std", 740, 500),
+        ("lib/zeno/core", 720, 450),
+        ("lib/zeno/alloc", 500, 315),
+        ("lib/zeno/std", 950, 560),
     ):
         res = run_cmd([compiler, "verify", str(ROOT / rel), "--json"], check=True)
         if rel == "lib/zeno/core":
@@ -580,8 +741,8 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
     comp_summary = comp_data["summary"]
     comp_uniq = count_unique_proved_spans(comp_data)
     assert comp_summary["refuted"] == 0, f"compiler has refuted obligations: {comp_summary}"
-    assert comp_summary["proved"] >= 5800, f"compiler proof count regressed: {comp_summary}"
-    assert comp_uniq >= 4800, f"compiler unique proved spans regressed: {comp_uniq}"
+    assert comp_summary["proved"] >= 7200, f"compiler proof count regressed: {comp_summary}"
+    assert comp_uniq >= 5050, f"compiler unique proved spans regressed: {comp_uniq}"
     non_extern_trust = [
         t for t in comp_data["trustLedger"] if t["kind"] in ("trust-block", "trust-assume")
     ]
@@ -610,6 +771,7 @@ def main():
         test_inline_if_match_and_phi_join(compiler, tmpdir)
         test_struct_invariant_return_inheritance(compiler, tmpdir)
         test_bitmask_bounds_and_bitwise_runtime_requires(compiler, tmpdir)
+        test_verifier_completeness_systemic(compiler, tmpdir)
         test_llvm_ir_check_elimination(compiler, tmpdir)
         test_smt_z3_proves_unknown_and_synthesizes_counterexample(compiler, tmpdir)
         test_contract_clauses_and_fmt(compiler, tmpdir)
