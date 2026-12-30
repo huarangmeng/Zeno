@@ -194,6 +194,10 @@ def pack(args):
         argv += ["--lld", str(args.lld.resolve())]
     if args.split_target:
         argv += ["--split-target", str(args.split_target.resolve())]
+    if args.sysroot:
+        argv += ["--sysroot", str(args.sysroot.resolve())]
+    if args.sign_key:
+        argv += ["--sign-key", str(args.sign_key.resolve())]
     if args.no_freestanding:
         argv.append("--no-freestanding")
     if args.no_debug_info:
@@ -287,6 +291,8 @@ def main():
     p.add_argument("--bundle-lld", action="store_true", help="bundle host lld driver into libexec/ with relative rpath")
     p.add_argument("--lld", type=Path, default=None, help="explicit lld binary path when bundling lld")
     p.add_argument("--split-target", type=Path, default=None, help="also emit a standalone installable target sysroot dir")
+    p.add_argument("--sysroot", type=Path, default=None, help="optional cross-target C/CRT sysroot directory to bundle into targets/<triple>/sysroot/")
+    p.add_argument("--sign-key", type=Path, default=None, help="optional Ed25519 signing key file to sign CHECKSUMS.sha256 -> CHECKSUMS.sig")
     p.add_argument("--no-freestanding", action="store_true", help="skip precompiling freestanding core/alloc variants")
     p.add_argument("--no-debug-info", action="store_true", help="skip precompiling hosted debug -g variant")
     p.add_argument("--no-verify", action="store_true", help="skip relocated self-verification")

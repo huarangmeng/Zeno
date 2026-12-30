@@ -9,6 +9,7 @@ use std.fs.{
     walkDir, writeAtomic,
 }
 use std.path.PathBuf
+use compiler.cache.ed25519.{ed25519Verify, hexToBytes}
 use compiler.cache.zpkgContainer.{isZpkgFilePath, verifyZpkgContainer}
 use compiler.manifest.supportedTargetTriple
 use compiler.stableId.{Digest256, fastDigestBytes, hash256ToHex}
@@ -34,9 +35,18 @@ pub struct TargetSysrootInfo {
     pub dir: String
     pub pkgAbi: String
     pub contentDigest: String
+    pub hasSysroot: Bool
     pub profiles: Vec<String>
     pub variants: Vec<String>
     pub packages: Vec<String>
+}
+
+pub struct ToolchainPin {
+    pub found: Bool
+    pub filePath: String
+    pub channel: String
+    pub path: String
+    pub targets: Vec<String>
 }
 
 pub struct ToolchainVerifyReport {
@@ -45,6 +55,9 @@ pub struct ToolchainVerifyReport {
     pub layout: I64
     pub checksumsPresent: Bool
     pub checksumsChecked: USize
+    pub signaturePresent: Bool
+    pub signatureValid: Bool
+    pub signaturePubKey: String
     pub targetsChecked: USize
     pub zpkgsVerified: USize
     pub errors: Vec<String>
@@ -117,6 +130,7 @@ fun emptyTargetInfo(dir: Text) -> TargetSysrootInfo {
         dir: String.from(dir),
         pkgAbi: String.empty(),
         contentDigest: String.empty(),
+        hasSysroot: false,
         profiles: Vec::<String>.withCapacity(0),
         variants: Vec::<String>.withCapacity(0),
         packages: Vec::<String>.withCapacity(0),
@@ -277,6 +291,7 @@ pub fun readTargetSysrootInfo(targetDir: Text) -> TargetSysrootInfo {
     if !info.valid {
         return move info
     }
+    info.hasSysroot = exists(tcPathJoin(targetDir, "sysroot").view())
     match findEntryIndex(table, "pkg_abi") {
         Some(i) => {
             let v = table.entries.at(i).value
@@ -543,18 +558,57 @@ pub fun computeTargetContentDigest(targetDir: Text) -> Option<String> {
     return Some(d.finishHex())
 }
 
+/// Parses an Ed25519 public key specification (either a 64-hex string,
+/// `ed25519:<hex64>`, or a file path containing one).
+pub fun loadEd25519PublicKeyHex(spec: Text) -> Option<String> {
+    let trimmedSpec = spec.trim()
+    if trimmedSpec.len() == 0 {
+        return None
+    }
+    var raw = String.from(trimmedSpec)
+    if exists(trimmedSpec) {
+        match readToString(trimmedSpec) {
+            Ok(text) => { raw = String.from(text.view().trim()) }
+            Err(_) => return None
+        }
+    }
+    var line: Text = raw.view().trim()
+    if line.startsWith("ed25519:") {
+        line = line.dropFirst(8)
+    }
+    match line.find(":") {
+        Some(colon) => { line = line.slice(0, colon) }
+        None => {}
+    }
+    if line.len() != 64 {
+        return None
+    }
+    if hexToBytes(line).isNone() {
+        return None
+    }
+    return Some(String.from(line))
+}
+
 /// Cryptographically verifies an installed toolchain or SDK directory:
 /// 1. Validates `toolchain.toml` (`layout = 1 | 2 | 3`).
 /// 2. If `CHECKSUMS.sha256` exists, verifies EVERY listed file's SHA-256 digest.
-/// 3. Validates every `targets/<triple>/target.toml` (including `content` digest if set).
-/// 4. Cryptographically verifies every single-file `ZPKC` v1 `.zpkg` under `targets/*/packages/`.
-pub fun verifyToolchainIntegrity(root: Text) -> ToolchainVerifyReport {
+/// 3. If `CHECKSUMS.sig` exists (or `expectedPubKeySpec` is non-empty), verifies
+///    the pure-Zeno RFC 8032 Ed25519 signature over `CHECKSUMS.sha256`.
+/// 4. Validates every `targets/<triple>/target.toml` (including `content` digest if set).
+/// 5. Cryptographically verifies every single-file `ZPKC` v1/v2 `.zpkg` under `targets/*/packages/`.
+pub fun verifyToolchainIntegrityWithKey(
+    root: Text,
+    expectedPubKeySpec: Text,
+) -> ToolchainVerifyReport {
     var report = ToolchainVerifyReport {
         ok: true,
         rootDir: String.from(root),
         layout: 0,
         checksumsPresent: false,
         checksumsChecked: 0,
+        signaturePresent: false,
+        signatureValid: false,
+        signaturePubKey: String.empty(),
         targetsChecked: 0,
         zpkgsVerified: 0,
         errors: Vec::<String>.withCapacity(4),
@@ -614,6 +668,76 @@ pub fun verifyToolchainIntegrity(root: Text) -> ToolchainVerifyReport {
             Err(_) => {
                 report.ok = false
                 report.errors.push(String.from("cannot read CHECKSUMS.sha256"))
+            }
+        }
+    }
+
+    let sigPath = tcPathJoin(root, "CHECKSUMS.sig")
+    if exists(sigPath.view()) {
+        report.signaturePresent = true
+        let sigTextOpt = match readToString(sigPath.view()) {
+            Ok(t) => Some(move t)
+            Err(_) => None
+        }
+        let checksumsBytesOpt = match readBytes(checksumsPath.view()) {
+            Ok(b) => Some(move b)
+            Err(_) => None
+        }
+        match (move sigTextOpt, move checksumsBytesOpt) {
+            (Some(sigText), Some(cBytes)) => {
+                let sigLine = sigText.view().trim()
+                if !sigLine.startsWith("ed25519:") {
+                    report.ok = false
+                    report.errors.push(String.from("malformed CHECKSUMS.sig header (expected ed25519:<pub>:<sig>)"))
+                } else {
+                    let rest = sigLine.dropFirst(8)
+                    match rest.find(":") {
+                        Some(colon) => {
+                            let pubHex = rest.slice(0, colon)
+                            let sigHex = rest.dropFirst(colon + 1)
+                            report.signaturePubKey = String.from(pubHex)
+                            match (hexToBytes(pubHex), hexToBytes(sigHex)) {
+                                (Some(pubBytes), Some(sigBytes)) => {
+                                    if ed25519Verify(pubBytes.view(), cBytes.view(), sigBytes.view()) {
+                                        report.signatureValid = true
+                                    } else {
+                                        report.ok = false
+                                        report.errors.push(String.from("Ed25519 signature verification failed for CHECKSUMS.sig"))
+                                    }
+                                }
+                                _ => {
+                                    report.ok = false
+                                    report.errors.push(String.from("malformed hex in CHECKSUMS.sig"))
+                                }
+                            }
+                        }
+                        None => {
+                            report.ok = false
+                            report.errors.push(String.from("malformed CHECKSUMS.sig payload"))
+                        }
+                    }
+                }
+            }
+            _ => {
+                report.ok = false
+                report.errors.push(String.from("cannot read CHECKSUMS.sig or CHECKSUMS.sha256 for signature check"))
+            }
+        }
+    }
+    if expectedPubKeySpec.trim().len() > 0 {
+        match loadEd25519PublicKeyHex(expectedPubKeySpec) {
+            Some(expectedHex) => {
+                if !report.signaturePresent {
+                    report.ok = false
+                    report.errors.push(String.from("missing CHECKSUMS.sig required by --public-key"))
+                } else if report.signaturePubKey.view() != expectedHex.view() {
+                    report.ok = false
+                    report.errors.push(String.from("CHECKSUMS.sig public key does not match expected --public-key"))
+                }
+            }
+            None => {
+                report.ok = false
+                report.errors.push(String.from("invalid --public-key specification (expected 64-hex or key file)"))
             }
         }
     }
@@ -683,6 +807,101 @@ pub fun verifyToolchainIntegrity(root: Text) -> ToolchainVerifyReport {
         }
     }
     return move report
+}
+
+pub fun verifyToolchainIntegrity(root: Text) -> ToolchainVerifyReport {
+    return verifyToolchainIntegrityWithKey(root, "")
+}
+
+/// Walks upward from `startDir` (or CWD if empty) looking for a project-level
+/// `zeno-toolchain.toml` file pinning channel, path, and/or targets.
+pub fun readProjectToolchainPin(startDir: Text) -> ToolchainPin {
+    var emptyPin = ToolchainPin {
+        found: false,
+        filePath: String.empty(),
+        channel: String.empty(),
+        path: String.empty(),
+        targets: Vec::<String>.withCapacity(0),
+    }
+    var cur = if startDir.len() > 0 {
+        PathBuf.fromNormalized(startDir)
+    } else {
+        match env.currentDir() {
+            Ok(d) => move d
+            Err(_) => return move emptyPin
+        }
+    }
+    var depth: USize = 0
+    while depth < 64 {
+        let cand = cur.join("zeno-toolchain.toml")
+        if exists(cand.asText()) {
+            match readToString(cand.asText()) {
+                Ok(text) => {
+                    let parsed = parseToml(0, text.view(), "zeno-toolchain.toml")
+                    if parsed.accepted() && parsed.document.tables.len() > 0 {
+                        var pin = ToolchainPin {
+                            found: true,
+                            filePath: String.from(cand.asText()),
+                            channel: String.empty(),
+                            path: String.empty(),
+                            targets: Vec::<String>.withCapacity(2),
+                        }
+                        for ti in 0..parsed.document.tables.len() {
+                            let tbl = parsed.document.tables.at(ti)
+                            if tbl.name.len() > 0 && tbl.name.view() != "toolchain" {
+                                continue
+                            }
+                            match findEntryIndex(tbl, "channel") {
+                                Some(i) => {
+                                    let v = tbl.entries.at(i).value
+                                    if v.kind == TomlKind.String {
+                                        pin.channel = String.from(v.stringValue.view())
+                                    }
+                                }
+                                None => {}
+                            }
+                            match findEntryIndex(tbl, "path") {
+                                Some(i) => {
+                                    let v = tbl.entries.at(i).value
+                                    if v.kind == TomlKind.String {
+                                        pin.path = String.from(v.stringValue.view())
+                                    }
+                                }
+                                None => {}
+                            }
+                            match findEntryIndex(tbl, "targets") {
+                                Some(i) => {
+                                    let v = tbl.entries.at(i).value
+                                    if v.kind == TomlKind.Array {
+                                        for k in 0..v.array.len() {
+                                            if v.array.at(k).kind == TomlKind.String {
+                                                pin.targets.push(String.from(v.array.at(k).stringValue.view()))
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        return move pin
+                    }
+                }
+                Err(_) => {}
+            }
+            return move emptyPin
+        }
+        match cur.parent() {
+            Some(p) => {
+                if p.asText() == cur.asText() || p.asText().len() == 0 {
+                    break
+                }
+                cur = move p
+            }
+            None => break
+        }
+        depth += 1
+    }
+    return move emptyPin
 }
 
 // ============================================================================

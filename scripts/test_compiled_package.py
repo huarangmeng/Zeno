@@ -1,15 +1,19 @@
-"""Integration test for single-file ZPKC v1 `.zpkg` publishing, decoupled ABI, and layout-3 SDKs."""
+"""Integration test for ZPKC v2 (LZ4), thin CAS .zpkg, Ed25519 signing, remote cache, direct lld, and layout-3 SDKs."""
 import argparse
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import struct
 import subprocess
+import tarfile
 import tempfile
+import threading
 
-from toolchain_sdk import HOSTS, build
+from toolchain_sdk import HOSTS, build, create_clean_tarball
 
 
 def write(root, name, kind, deps, source, version="1.0.0"):
@@ -30,15 +34,54 @@ def expected_triple(env):
     return HOSTS[(platform.system(), platform.machine())]
 
 
-def read_zpkg_container(pkg_file: Path) -> dict:
-    assert pkg_file.is_file(), f"expected single-file ZPKC v1 container, got {pkg_file}"
+def _lz4_decompress_block(src: bytes, expected_raw_len: int) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(src)
+    while pos < n:
+        token = src[pos]
+        pos += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while True:
+                b = src[pos]
+                pos += 1
+                lit_len += b
+                if b != 255:
+                    break
+        out.extend(src[pos : pos + lit_len])
+        pos += lit_len
+        if pos >= n:
+            break
+        offset = src[pos] | (src[pos + 1] << 8)
+        pos += 2
+        assert offset > 0 and offset <= len(out), f"invalid LZ4 offset {offset} at out={len(out)}"
+        match_len = (token & 0x0F) + 4
+        if (token & 0x0F) == 15:
+            while True:
+                b = src[pos]
+                pos += 1
+                match_len += b
+                if b != 255:
+                    break
+        for _ in range(match_len):
+            out.append(out[-offset])
+    assert len(out) == expected_raw_len, f"LZ4 size mismatch: {len(out)} != {expected_raw_len}"
+    return bytes(out)
+
+
+def read_zpkg_container(pkg_file: Path, return_meta: bool = False):
+    assert pkg_file.is_file(), f"expected single-file ZPKC container, got {pkg_file}"
     raw = pkg_file.read_bytes()
     assert len(raw) >= 64, pkg_file
     assert raw[0:4] == b"ZPKC", f"bad magic in {pkg_file}: {raw[0:4]!r}"
     ver, _flags, count, tbl_off, tbl_len = struct.unpack_from("<HHIQQ", raw, 4)
-    assert ver == 1, f"unexpected ZPKC version {ver}"
+    assert ver in (1, 2), f"unexpected ZPKC version {ver}"
     assert tbl_off + tbl_len == len(raw), pkg_file
     entries = {}
+    compressed_entries = 0
+    total_stored = 0
+    total_raw = 0
     pos = tbl_off
     end = tbl_off + tbl_len
     for _ in range(count):
@@ -46,11 +89,97 @@ def read_zpkg_container(pkg_file: Path) -> dict:
         pos += 4
         rel = raw[pos : pos + plen].decode("utf-8")
         pos += plen
-        off, length = struct.unpack_from("<QQ", raw, pos)
-        pos += 48  # off(8) + len(8) + hash256(32)
-        entries[rel] = raw[off : off + length]
+        if ver == 1:
+            off, length = struct.unpack_from("<QQ", raw, pos)
+            pos += 48  # off(8) + len(8) + hash256(32)
+            entries[rel] = raw[off : off + length]
+            total_stored += length
+            total_raw += length
+        else:
+            off, stored_len, raw_len, codec, _res = struct.unpack_from("<QQQHH", raw, pos)
+            pos += 60  # off(8) + storedLen(8) + rawLen(8) + codec(2) + res(2) + hash256(32)
+            blob = raw[off : off + stored_len]
+            if codec == 1:
+                compressed_entries += 1
+                entries[rel] = _lz4_decompress_block(blob, raw_len)
+            else:
+                assert codec == 0 and stored_len == raw_len, (rel, codec, stored_len, raw_len)
+                entries[rel] = blob
+            total_stored += stored_len
+            total_raw += raw_len
     assert pos == end, pkg_file
+    if return_meta:
+        return entries, dict(
+            version=ver,
+            compressed_entries=compressed_entries,
+            total_stored=total_stored,
+            total_raw=total_raw,
+        )
     return entries
+
+
+def _start_remote_cas_http_server(storage_dir: Path, required_token: str):
+    stats = {"get_hits": 0, "get_misses": 0, "puts": 0}
+
+    class CasHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _check_auth(self):
+            if required_token and self.headers.get("Authorization") != f"Bearer {required_token}":
+                self.send_response(401)
+                self.end_headers()
+                return False
+            return True
+
+        def _target_path(self):
+            rel = self.path.lstrip("/")
+            assert ".." not in rel
+            return storage_dir / rel
+
+        def do_GET(self):
+            if not self._check_auth():
+                return
+            p = self._target_path()
+            if p.is_file():
+                data = p.read_bytes()
+                stats["get_hits"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                stats["get_misses"] += 1
+                self.send_response(404)
+                self.end_headers()
+
+        def do_PUT(self):
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            p = self._target_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+            stats["puts"] += 1
+            self.send_response(201)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CasHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, stats
+
+
+def _detect_host_lld() -> str:
+    if platform.system() == "Darwin":
+        for cand in ("/opt/homebrew/opt/lld/bin/ld64.lld", "/usr/local/opt/lld/bin/ld64.lld"):
+            if Path(cand).is_file():
+                return cand
+        return shutil.which("ld64.lld") or ""
+    if platform.system() == "Linux":
+        return shutil.which("ld.lld") or ""
+    return ""
 
 
 def _assert_clean_zpkg_scope(entries: dict, prefix: str, expected_variants: int, compiler_sha: str):
@@ -91,7 +220,11 @@ def _assert_clean_zpkg_scope(entries: dict, prefix: str, expected_variants: int,
 
 
 def assert_clean_zpkg(pkg_file: Path, expected_variants: int, compiler_sha: str, expected_deps=()):
-    entries = read_zpkg_container(pkg_file)
+    entries, meta = read_zpkg_container(pkg_file, return_meta=True)
+    assert meta["version"] == 2, f"expected ZPKC v2 container, got v{meta['version']}"
+    assert meta["compressed_entries"] >= 1 and meta["total_stored"] < meta["total_raw"], (
+        f"expected LZ4 compression savings in {pkg_file}: {meta}"
+    )
     root_scoped = _assert_clean_zpkg_scope(entries, "", expected_variants, compiler_sha)
     for dep in expected_deps:
         _assert_clean_zpkg_scope(entries, f"deps/{dep}.zpkg", expected_variants, compiler_sha)
@@ -309,7 +442,107 @@ def verify(exe):
         assert bad.returncode and not (root / "bad").exists(), bad.stderr
         assert not list(vendor.rglob("build"))
 
-        # 10. When running against an installed layout-3 SDK, test toolchain CLI + debug -g + freestanding!
+        # 9b. Thin `.zpkg` (`--thin`) + global CAS deduplication across diamond dependencies!
+        thin_src = root / "thin-producer"
+        thin_cas = root / "zpkg-cas"
+        thin_env = dict(env, ZENO_ZPKG_CAS_DIR=str(thin_cas))
+        write(thin_src / "commonLeaf", "commonLeaf", "library", "", "pub fun base() -> I32 { return 20 }\n")
+        write(
+            thin_src / "leftKit",
+            "leftKit",
+            "library",
+            'commonLeaf = { path = "../commonLeaf" }',
+            "use commonLeaf.lib.base\npub fun leftVal() -> I32 { return base() +% 1 }\n",
+        )
+        write(
+            thin_src / "rightKit",
+            "rightKit",
+            "library",
+            'commonLeaf = { path = "../commonLeaf" }',
+            "use commonLeaf.lib.base\npub fun rightVal() -> I32 { return base() +% 2 }\n",
+        )
+        thin_vendor = root / "thin-vendor"
+        thin_vendor.mkdir()
+        left_zpkg = thin_vendor / "leftKit.zpkg"
+        right_zpkg = thin_vendor / "rightKit.zpkg"
+        subprocess.run(
+            [exe, "package", thin_src / "leftKit", "--debug", "--thin", "-o", left_zpkg],
+            env=thin_env,
+            check=True,
+        )
+        subprocess.run(
+            [exe, "package", thin_src / "rightKit", "--debug", "--thin", "-o", right_zpkg],
+            env=thin_env,
+            check=True,
+        )
+        left_entries = read_zpkg_container(left_zpkg)
+        right_entries = read_zpkg_container(right_zpkg)
+        assert not any(k.startswith("deps/") for k in left_entries), sorted(left_entries)
+        assert not any(k.startswith("deps/") for k in right_entries), sorted(right_entries)
+        assert "cas:" in left_entries["Zeno.toml"].decode("utf-8"), left_entries["Zeno.toml"]
+        assert "cas:" in right_entries["Zeno.toml"].decode("utf-8"), right_entries["Zeno.toml"]
+        cas_files = sorted(thin_cas.glob("*.zpkg"))
+        assert len(cas_files) == 1, f"diamond dep commonLeaf must deduplicate to 1 CAS file, got {cas_files}"
+        shutil.rmtree(thin_src)
+        thin_app = root / "thin-app"
+        write(
+            thin_app,
+            "thinConsumer",
+            "application",
+            'leftKit = { path = "../thin-vendor/leftKit.zpkg" }\n'
+            'rightKit = { path = "../thin-vendor/rightKit.zpkg" }',
+            "use leftKit.lib.leftVal\nuse rightKit.lib.rightVal\nuse std.io\n"
+            'pub fun main() { if leftVal() +% rightVal() == 43 { io.println("thin-cas-ok") } }\n',
+        )
+        (thin_app / "src/lib.zn").rename(thin_app / "src/main.zn")
+        _, thin_stats, thin_bin = build(exe, thin_app, root / "thin-build", False, False, base_env=thin_env)
+        assert thin_stats["packages_reused"] >= 3, thin_stats
+        assert subprocess.check_output([thin_bin], cwd=root).replace(b"\r\n", b"\n") == b"thin-cas-ok\n"
+
+        # 9c. Remote Build Cache (`ZENO_REMOTE_CACHE`) over live HTTP CAS server with Bearer auth!
+        remote_store = root / "remote-cas-store"
+        remote_token = "zeno-test-secret-token"
+        cas_server, cas_stats = _start_remote_cas_http_server(remote_store, remote_token)
+        try:
+            cas_url = f"http://127.0.0.1:{cas_server.server_port}"
+            rc_app = root / "rc-app.zn"
+            rc_app.write_text('use std.io\npub fun main() { io.println("remote-cache-ok") }\n')
+            rc_env_rw = dict(
+                env,
+                ZENO_REMOTE_CACHE=cas_url,
+                ZENO_REMOTE_CACHE_TOKEN=remote_token,
+            )
+            _, rc_st1, rc_bin1 = build(exe, rc_app, root / "rc-cold-1", False, False, base_env=rc_env_rw)
+            assert subprocess.check_output([rc_bin1], cwd=root).replace(b"\r\n", b"\n") == b"remote-cache-ok\n"
+            assert cas_stats["puts"] >= 1, f"expected remote cache uploads, got {cas_stats}"
+
+            # Brand-new empty local cache dir in READONLY mode MUST hydrate from HTTP remote cache!
+            rc_env_ro = dict(rc_env_rw, ZENO_REMOTE_CACHE_READONLY="1")
+            _, rc_st2, rc_bin2 = build(exe, rc_app, root / "rc-cold-2", False, False, base_env=rc_env_ro)
+            assert subprocess.check_output([rc_bin2], cwd=root).replace(b"\r\n", b"\n") == b"remote-cache-ok\n"
+            assert cas_stats["get_hits"] >= 1, f"expected remote cache GET hits, got {cas_stats}"
+            assert rc_st2["objects_compiled"] == 0, f"expected 0 compiled objects on remote cache hit: {rc_st2}"
+        finally:
+            cas_server.shutdown()
+            cas_server.server_close()
+
+        # 9d. Pure-Zeno RFC 8032 Ed25519 keygen CLI test!
+        key_file = root / "release.key"
+        kg = json.loads(
+            subprocess.check_output([exe, "toolchain", "keygen", "-o", key_file, "--json"], env=env)
+        )
+        assert kg["status"] == "ok" and len(kg["public_key"]) == 64, kg
+        assert key_file.is_file() and Path(str(key_file) + ".pub").is_file()
+
+        # 9e. Direct `lld` zero-clang link driver (`ZENO_LINK_DRIVER=lld`) on Darwin/Linux when lld exists!
+        if _detect_host_lld():
+            direct_app = root / "direct-lld-app.zn"
+            direct_app.write_text('use std.io\npub fun main() { io.println("direct-lld-ok") }\n')
+            direct_env = dict(env, ZENO_LINK_DRIVER="lld")
+            _, _, direct_bin = build(exe, direct_app, root / "direct-lld-run", False, False, base_env=direct_env)
+            assert subprocess.check_output([direct_bin], cwd=root).replace(b"\r\n", b"\n") == b"direct-lld-ok\n"
+
+        # 10. When running against an installed layout-3 SDK, test toolchain CLI + install/shim + debug -g + freestanding!
         if is_sdk:
             tc_info = json.loads(
                 subprocess.check_output([exe, "toolchain", "info", "--json"], env=env)
@@ -324,6 +557,33 @@ def verify(exe):
                 subprocess.check_output([exe, "toolchain", "target", "list", "--json"], env=env)
             )
             assert any(t["triple"] == triple for t in tc_tgts["targets"]), tc_tgts
+
+            # Test `toolchain install <tar.gz>` + `toolchain shim` + `zeno-toolchain.toml` project pinning!
+            if platform.system() != "Windows":
+                sdk_tar = root / "test-sdk.tar.gz"
+                create_clean_tarball(sdk_root, sdk_tar)
+                fake_home = root / "zeno-home"
+                tc_env = dict(env, ZENO_HOME=str(fake_home))
+                inst = json.loads(
+                    subprocess.check_output(
+                        [exe, "toolchain", "install", sdk_tar, "--name", "pinned-v1", "--json"],
+                        env=tc_env,
+                    )
+                )
+                assert inst["status"] == "ok" and inst["activated"] is True, inst
+                shim_res = json.loads(
+                    subprocess.check_output([exe, "toolchain", "shim", "--json"], env=tc_env)
+                )
+                shim_exe = Path(shim_res["shim_path"])
+                assert shim_exe.is_file(), shim_res
+                pinned_proj = root / "pinned-proj"
+                pinned_proj.mkdir()
+                (pinned_proj / "zeno-toolchain.toml").write_text('[toolchain]\nchannel = "pinned-v1"\n')
+                shim_info = json.loads(
+                    subprocess.check_output([shim_exe, "toolchain", "info", "--json"], cwd=pinned_proj, env=tc_env)
+                )
+                assert Path(shim_info["root"]).resolve() == Path(inst["install_dir"]).resolve(), shim_info
+                assert shim_info.get("project_pin", "").endswith("zeno-toolchain.toml"), shim_info
 
             # Verify hosted `debug -g` SDK cache hit with 0 stdlib recompilation!
             dbg_app = root / "dbg_app.zn"
@@ -364,8 +624,8 @@ def verify(exe):
                 ) == (3, 0, 0), fstats
 
         print(
-            "PASS: single-file ZPKC v1 .zpkg, decoupled ABI (zeno-pkg-abi-1), tamper detection, "
-            "and layout-3 SDK (toolchain info/verify/target, debug -g, freestanding)"
+            "PASS: ZPKC v2 LZ4 .zpkg, thin CAS dedup, HTTP remote cache, Ed25519 keygen, "
+            "direct lld, tamper detection, and layout-3 SDK (install/shim/pin/debug-g/freestanding)"
         )
 
 

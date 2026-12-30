@@ -1,0 +1,207 @@
+//! Content-addressed Remote Build Cache (`ZENO_REMOTE_CACHE`) supporting both
+//! shared filesystem (`file://<dir>`) and HTTP/S3 CAS endpoints (`http(s)://<url>`).
+//!
+//! Environment configuration:
+//! - `ZENO_REMOTE_CACHE`: e.g. `file:///shared/zeno-cas` or `https://cache.example.com/zeno/v1`
+//! - `ZENO_REMOTE_CACHE_TOKEN`: optional Bearer token for HTTP authentication
+//! - `ZENO_REMOTE_CACHE_READONLY=1`: disable uploads (read-only consumer mode)
+//!
+//! Every fetched blob is authenticated by the caller's existing cryptographic chunk/object
+//! verification (`ZOB2`, `ZPKI`, `ZPKV`, `ZPKA`, `ZPKT`) before being accepted or hydrated
+//! into the local cache.
+
+use std.env
+use std.fs.{createDirAll, exists, readBytes, removeFile, writeAtomic}
+use std.process.Command
+use std.temp.TempDir
+
+pub struct RemoteCacheConfig {
+    pub enabled: Bool
+    pub isFileBackend: Bool
+    pub baseUrl: String
+    pub token: String
+    pub readOnly: Bool
+}
+
+pub fun readRemoteCacheConfig() -> RemoteCacheConfig {
+    let raw = match env.var("ZENO_REMOTE_CACHE") {
+        Some(v) => String.from(v.view().trim())
+        None => return RemoteCacheConfig {
+            enabled: false,
+            isFileBackend: false,
+            baseUrl: String.empty(),
+            token: String.empty(),
+            readOnly: true,
+        }
+    }
+    if raw.len() == 0 {
+        return RemoteCacheConfig {
+            enabled: false,
+            isFileBackend: false,
+            baseUrl: String.empty(),
+            token: String.empty(),
+            readOnly: true,
+        }
+    }
+    var base = String.from(raw.view())
+    while base.len() > 1 && base.view().byteAt(base.len() - 1) == b'/' {
+        base = String.from(base.view().slice(0, base.len() - 1))
+    }
+    let isFile = base.view().startsWith("file://")
+    let isHttp = base.view().startsWith("http://") || base.view().startsWith("https://")
+    if !isFile && !isHttp {
+        return RemoteCacheConfig {
+            enabled: false,
+            isFileBackend: false,
+            baseUrl: String.empty(),
+            token: String.empty(),
+            readOnly: true,
+        }
+    }
+    let cleanBase = if isFile {
+        String.from(base.view().dropFirst(7))
+    } else {
+        move base
+    }
+    let token = match env.var("ZENO_REMOTE_CACHE_TOKEN") {
+        Some(t) => String.from(t.view().trim())
+        None => String.empty()
+    }
+    let readOnly = match env.var("ZENO_REMOTE_CACHE_READONLY") {
+        Some(r) => r.view() == "1" || r.view() == "true"
+        None => false
+    }
+    return RemoteCacheConfig {
+        enabled: cleanBase.len() > 0,
+        isFileBackend: isFile,
+        baseUrl: move cleanBase,
+        token: move token,
+        readOnly: readOnly,
+    }
+}
+
+fun joinRemoteKey(base: Text, relKey: Text) -> String {
+    var out = String.withCapacity(base.len() + relKey.len() + 2)
+    out.push(base)
+    if base.len() > 0 && base.byteAt(base.len() - 1) != b'/' && relKey.len() > 0 && relKey.byteAt(0) != b'/' {
+        out.pushChar('/')
+    }
+    out.push(relKey)
+    return move out
+}
+
+fun ensureParentForFile(path: Text) {
+    var lastSlash = path.len()
+    for i in 0..path.len() {
+        let b = path.byteAt(i)
+        if b == b'/' || b == b'\\' {
+            lastSlash = i
+        }
+    }
+    if lastSlash < path.len() && lastSlash > 0 {
+        let _ = createDirAll(path.slice(0, lastSlash))
+    }
+}
+
+/// Fetches a content-addressed blob from `ZENO_REMOTE_CACHE` if configured.
+pub fun remoteCacheGet(relKey: Text) -> Option<Buffer> {
+    if relKey.len() == 0 {
+        return None
+    }
+    let cfg = readRemoteCacheConfig()
+    if !cfg.enabled {
+        return None
+    }
+    let target = joinRemoteKey(cfg.baseUrl.view(), relKey)
+    if cfg.isFileBackend {
+        match readBytes(target.view()) {
+            Ok(b) => return Some(move b)
+            Err(_) => return None
+        }
+    }
+    let guard = match TempDir.create("zeno-rc-get") {
+        Ok(td) => move td
+        Err(_) => return None
+    }
+    let tmpFile = joinRemoteKey(guard.path(), "blob.bin")
+    var cmd = Command.new("curl")
+    cmd.arg("-fsSL")
+    cmd.arg("--max-time")
+    cmd.arg("10")
+    if cfg.token.len() > 0 {
+        var auth = String.from("Authorization: Bearer ")
+        auth.push(cfg.token.view())
+        cmd.arg("-H")
+        cmd.arg(auth.view())
+    }
+    cmd.arg("-o")
+    cmd.arg(tmpFile.view())
+    cmd.arg(target.view())
+    match cmd.output() {
+        Ok(res) => {
+            if !res.status.success() {
+                return None
+            }
+            match readBytes(tmpFile.view()) {
+                Ok(b) => return Some(move b)
+                Err(_) => return None
+            }
+        }
+        Err(_) => return None
+    }
+}
+
+/// Uploads a verified content-addressed blob to `ZENO_REMOTE_CACHE` if configured & writable.
+pub fun remoteCachePut(relKey: Text, data: Bytes) -> Bool {
+    if relKey.len() == 0 || data.len() == 0 {
+        return false
+    }
+    let cfg = readRemoteCacheConfig()
+    if !cfg.enabled || cfg.readOnly {
+        return false
+    }
+    let target = joinRemoteKey(cfg.baseUrl.view(), relKey)
+    if cfg.isFileBackend {
+        if exists(target.view()) {
+            return true
+        }
+        ensureParentForFile(target.view())
+        return writeAtomic(target.view(), data) is Ok(_)
+    }
+    let guard = match TempDir.create("zeno-rc-put") {
+        Ok(td) => move td
+        Err(_) => return false
+    }
+    let tmpFile = joinRemoteKey(guard.path(), "blob.bin")
+    if writeAtomic(tmpFile.view(), data) is Err(_) {
+        return false
+    }
+    var cmd = Command.new("curl")
+    cmd.arg("-fsS")
+    cmd.arg("--max-time")
+    cmd.arg("15")
+    cmd.arg("-X")
+    cmd.arg("PUT")
+    if cfg.token.len() > 0 {
+        var auth = String.from("Authorization: Bearer ")
+        auth.push(cfg.token.view())
+        cmd.arg("-H")
+        cmd.arg(auth.view())
+    }
+    cmd.arg("--data-binary")
+    var atPath = String.from("@")
+    atPath.push(tmpFile.view())
+    cmd.arg(atPath.view())
+    cmd.arg(target.view())
+    let ok = match cmd.output() {
+        Ok(res) => res.status.success()
+        Err(_) => false
+    }
+    let _ = removeFile(tmpFile.view())
+    return ok
+}
+
+example remoteCacheUrlJoining {
+    expect joinRemoteKey("https://cache.local/v1", "objects/abc.zobj").view() == "https://cache.local/v1/objects/abc.zobj"
+    expect joinRemoteKey("/tmp/cas/", "artifact/sem/x.zpa").view() == "/tmp/cas/artifact/sem/x.zpa"
+}

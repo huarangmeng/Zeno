@@ -22,11 +22,14 @@ use compiler.cache.codec.{
     BinReader, BinWriter, Hash16Pool, Hash16PoolBuilder, StrPool, StrPoolBuilder,
     decodeDigestOrText, internDigestOrText, openAuthenticatedChunk,
 }
+use compiler.cache.remoteCache.{remoteCacheGet, remoteCachePut}
 use compiler.cache.store.{
-    packageArtifactDir, putImmutableChunk, readImmutableChunkBytes, verifyObjectBlob,
-    writeBytesAtomicSafe,
+    packageArtifactDir, putImmutableChunk, readImmutableChunkBytes, shardedBlobPath,
+    verifyObjectBlob, verifyObjectBlobWithReader, writeBytesAtomicSafe,
 }
-use compiler.cache.zpkgContainer.{readStoreFileBytes, splitVirtualStoreSpec}
+use compiler.cache.zpkgContainer.{
+    ZpkgArchiveReader, openZpkgReader, readStoreFileBytes, splitVirtualStoreSpec,
+}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.packageArtifactTypes.{
     PackageArtifact, PackageDepFp, PackageExportEntry, PackageFnEffectEntry, PackageImplEntry,
@@ -1122,11 +1125,54 @@ pub fun readArtifactBlob(
         Some(b) => return Some(move b)
         None => {}
     }
-    return readStoreFileBytes(pkgStoreDir, flatRel.view())
+    match readStoreFileBytes(pkgStoreDir, flatRel.view()) {
+        Some(b) => return Some(move b)
+        None => {}
+    }
+    // Remote build cache fallback (`ZENO_REMOTE_CACHE`) with local hydration.
+    match remoteCacheGet(flatRel.view()) {
+        Some(b) => {
+            let localPath = shardedBlobPath(baseDir.view(), "blk", hexHash, ext)
+            let _ = writeBytesAtomicSafe(localPath.view(), b.view())
+            return Some(move b)
+        }
+        None => return None
+    }
 }
 
-fun loadSemanticBlobs(
-    pkgStoreDir: Text,
+fun readArtifactBlobWithReader(
+    mut reader: ZpkgArchiveReader,
+    flatSubdir: Text,
+    hexHash: Text,
+    ext: Text,
+) -> Option<Buffer> {
+    if hexHash.len() < 4 {
+        return None
+    }
+    if !reader.isVirtualArchive {
+        return readArtifactBlob(reader.storeDir.view(), flatSubdir, hexHash, ext)
+    }
+    var flatRel = String.from("artifact/")
+    flatRel.push(flatSubdir)
+    flatRel.pushChar('/')
+    flatRel.push(hexHash)
+    flatRel.pushChar('.')
+    flatRel.push(ext)
+    match reader.readFileBytes(flatRel.view()) {
+        Some(b) => return Some(move b)
+        None => {}
+    }
+    var shardRel = String.from("artifact/blk/")
+    shardRel.push(hexHash.slice(0, 2))
+    shardRel.pushChar('/')
+    shardRel.push(hexHash)
+    shardRel.pushChar('.')
+    shardRel.push(ext)
+    return reader.readFileBytes(shardRel.view())
+}
+
+fun loadSemanticBlobsWithReader(
+    mut reader: ZpkgArchiveReader,
     semHash: Text,
     tmplHash: Text,
     expectedPkg: Text,
@@ -1134,14 +1180,14 @@ fun loadSemanticBlobs(
     loadTemplates: Bool,
     mut totalRead: USize,
 ) -> Option<PackageArtifact> {
-    let semBytes = match readArtifactBlob(pkgStoreDir, "sem", semHash, "zpa") {
+    let semBytes = match readArtifactBlobWithReader(mut reader, "sem", semHash, "zpa") {
         Some(b) => move b
         None => return None
     }
     totalRead += semBytes.len()
     var tmplBytesOpt: Option<Buffer> = None
     if loadTemplates && tmplHash.len() >= 8 {
-        match readArtifactBlob(pkgStoreDir, "tmpl", tmplHash, "zpt") {
+        match readArtifactBlobWithReader(mut reader, "tmpl", tmplHash, "zpt") {
             Some(tb) => {
                 totalRead += tb.len()
                 tmplBytesOpt = Some(move tb)
@@ -1168,10 +1214,26 @@ fun loadSemanticByCheckKey(
     if pkgStoreDir.len() == 0 || checkKey.len() < 8 {
         return None
     }
+    var reader = match openZpkgReader(pkgStoreDir) {
+        Some(r) => move r
+        None => return None
+    }
     var idxRel = String.from("artifact/idx/")
     idxRel.push(checkKey)
     idxRel.push(".zpi")
-    let idxBytes = match readStoreFileBytes(pkgStoreDir, idxRel.view()) {
+    var idxBytesOpt = reader.readFileBytes(idxRel.view())
+    if idxBytesOpt.isNone() && !reader.isVirtualArchive {
+        match remoteCacheGet(idxRel.view()) {
+            Some(rb) => {
+                if decodeArtifactIndex(rb.clone()).isSome() {
+                    let _ = writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, checkKey).view(), rb.view())
+                    idxBytesOpt = Some(move rb)
+                }
+            }
+            None => {}
+        }
+    }
+    let idxBytes = match move idxBytesOpt {
         Some(b) => move b
         None => return None
     }
@@ -1180,8 +1242,8 @@ fun loadSemanticByCheckKey(
         Some(v) => move v
         None => return None
     }
-    var art = match loadSemanticBlobs(
-        pkgStoreDir,
+    var art = match loadSemanticBlobsWithReader(
+        mut reader,
         idx.semHash.view(),
         idx.tmplHash.view(),
         expectedPkg,
@@ -1209,10 +1271,26 @@ fun loadVariantByKey(
     if pkgStoreDir.len() == 0 || variantKey.len() < 8 {
         return None
     }
+    var reader = match openZpkgReader(pkgStoreDir) {
+        Some(r) => move r
+        None => return None
+    }
     var varRel = String.from("artifact/var/")
     varRel.push(variantKey)
     varRel.push(".zpv")
-    let varBytes = match readStoreFileBytes(pkgStoreDir, varRel.view()) {
+    var varBytesOpt = reader.readFileBytes(varRel.view())
+    if varBytesOpt.isNone() && !reader.isVirtualArchive {
+        match remoteCacheGet(varRel.view()) {
+            Some(rb) => {
+                if decodeVariantManifest(rb.clone()).isSome() {
+                    let _ = writeBytesAtomicSafe(artifactVariantPath(pkgStoreDir, variantKey).view(), rb.view())
+                    varBytesOpt = Some(move rb)
+                }
+            }
+            None => {}
+        }
+    }
+    let varBytes = match move varBytesOpt {
         Some(b) => move b
         None => return None
     }
@@ -1229,12 +1307,12 @@ fun loadVariantByKey(
         return None
     }
     for i in 0..v.objectManifest.objectKeys.len() {
-        if !verifyObjectBlob(pkgStoreDir, v.objectManifest.objectKeys.at(i).view()) {
+        if !verifyObjectBlobWithReader(mut reader, v.objectManifest.objectKeys.at(i).view()) {
             return None
         }
     }
-    var art = match loadSemanticBlobs(
-        pkgStoreDir,
+    var art = match loadSemanticBlobsWithReader(
+        mut reader,
         v.semHash.view(),
         v.tmplHash.view(),
         expectedPkg,
@@ -1348,12 +1426,20 @@ pub fun savePackageArtifactWithVariant(
     }
     var totalWritten = semStored.bytesWritten
     var reused = semStored.reusedExisting
+    var semRemoteKey = String.from("artifact/sem/")
+    semRemoteKey.push(semStored.chunkHex.view())
+    semRemoteKey.push(".zpa")
+    let _ = remoteCachePut(semRemoteKey.view(), encoded.semBytes.view())
     var tmplHash = String.empty()
     if encoded.tmplBytes.len() > 0 {
         match putImmutableChunk(baseDir.view(), "blk", "zpt", encoded.tmplBytes.view()) {
             Some(ts) => {
                 totalWritten += ts.bytesWritten
                 reused = reused && ts.reusedExisting
+                var tmplRemoteKey = String.from("artifact/tmpl/")
+                tmplRemoteKey.push(ts.chunkHex.view())
+                tmplRemoteKey.push(".zpt")
+                let _ = remoteCachePut(tmplRemoteKey.view(), encoded.tmplBytes.view())
                 tmplHash = move ts.chunkHex
             }
             None => return SavedPackageArtifact { bytesWritten: totalWritten, reusedBlob: false }
@@ -1365,6 +1451,10 @@ pub fun savePackageArtifactWithVariant(
         art.interfaceFingerprint.view(),
     )
     totalWritten += writeBytesAtomicSafe(artifactIndexPath(pkgStoreDir, activeCheckKey).view(), idxBuf.view())
+    var idxRemoteKey = String.from("artifact/idx/")
+    idxRemoteKey.push(activeCheckKey)
+    idxRemoteKey.push(".zpi")
+    let _ = remoteCachePut(idxRemoteKey.view(), idxBuf.view())
     if art.hasCompiledObjects {
         if !publishPortable && objKey.len() >= 8 {
             let localVar = encodeVariantManifest(
@@ -1376,6 +1466,10 @@ pub fun savePackageArtifactWithVariant(
                 false,
             )
             totalWritten += writeBytesAtomicSafe(artifactVariantPath(pkgStoreDir, objKey).view(), localVar.view())
+            var varRemoteKey = String.from("artifact/var/")
+            varRemoteKey.push(objKey)
+            varRemoteKey.push(".zpv")
+            let _ = remoteCachePut(varRemoteKey.view(), localVar.view())
         }
         if publishPortable && portableObjKey.len() >= 8 {
             let portVar = encodeVariantManifest(
@@ -1387,6 +1481,10 @@ pub fun savePackageArtifactWithVariant(
                 true,
             )
             totalWritten += writeBytesAtomicSafe(artifactVariantPath(pkgStoreDir, portableObjKey).view(), portVar.view())
+            var varRemoteKey = String.from("artifact/var/")
+            varRemoteKey.push(portableObjKey)
+            varRemoteKey.push(".zpv")
+            let _ = remoteCachePut(varRemoteKey.view(), portVar.view())
         }
     }
     return SavedPackageArtifact {

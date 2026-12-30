@@ -1,0 +1,283 @@
+//! Pure-Zeno deterministic LZ4 block compressor and bounds-checked decompressor.
+//!
+//! Used by `ZPKC` v2 `.zpkg` containers for fast per-entry random-access
+//! compression with zero external C dependencies across all platforms.
+
+fun readU32LeLz4(b: Bytes, pos: USize) -> U32 {
+    return (b.at(pos) as U32)
+        | ((b.at(pos + 1) as U32) << 8)
+        | ((b.at(pos + 2) as U32) << 16)
+        | ((b.at(pos + 3) as U32) << 24)
+}
+
+fun lz4Hash4(v: U32) -> USize {
+    return (((v *% 2654435761u32) >> 20) & 4095u32) as USize
+}
+
+fun pushExtendedLen(mut out: Buffer, extra: USize) {
+    var rem = extra
+    while rem >= 255 {
+        out.push(255u8)
+        rem -= 255
+    }
+    out.push(U8.truncate(rem as U64))
+}
+
+/// Compresses `input` into a standard LZ4 raw block.
+pub fun lz4Compress(input: Bytes) -> Buffer {
+    let n = input.len()
+    var out = Buffer.withCapacity(n + (n / 255) + 16)
+    if n == 0 {
+        return move out
+    }
+    if n < 16 {
+        let tok: U8 = if n >= 15 { 240u8 } else { U8.truncate((n << 4) as U64) }
+        out.push(tok)
+        if n >= 15 {
+            pushExtendedLen(mut out, n - 15)
+        }
+        for i in 0..n {
+            out.push(input.at(i))
+        }
+        return move out
+    }
+
+    var ht = Vec::<U32>.withCapacity(4096)
+    for _ in 0..4096 {
+        ht.push(0u32)
+    }
+
+    let mfLimit = n - 12
+    let matchLimit = n - 5
+    var anchor: USize = 0
+    var ip: USize = 0
+
+    // Seed position 0
+    let h0 = lz4Hash4(readU32LeLz4(input, 0))
+    let _ = ht.replaceAt(h0, 1u32)
+    ip = 1
+
+    while ip < mfLimit {
+        let v = readU32LeLz4(input, ip)
+        let h = lz4Hash4(v)
+        let prevPlus1 = ht.at(h)
+        let _ = ht.replaceAt(h, U32.truncate((ip + 1) as U64))
+
+        var matched = false
+        var refPos: USize = 0
+        if prevPlus1 > 0 {
+            refPos = (prevPlus1 - 1u32) as USize
+            if ip > refPos && (ip - refPos) <= 65535 && readU32LeLz4(input, refPos) == v {
+                matched = true
+            }
+        }
+        if !matched {
+            // Adaptive step when incompressible to keep encoding super fast.
+            let step: USize = 1 + ((ip - anchor) >> 6)
+            ip += step
+            continue
+        }
+
+        // Extend match forward up to matchLimit.
+        var mLen: USize = 4
+        while ip + mLen < matchLimit && input.at(refPos + mLen) == input.at(ip + mLen) {
+            mLen += 1
+        }
+
+        let litLen = ip - anchor
+        let mlCode = mLen - 4
+        let hiNib: U8 = if litLen >= 15 { 15u8 } else { U8.truncate(litLen as U64) }
+        let loNib: U8 = if mlCode >= 15 { 15u8 } else { U8.truncate(mlCode as U64) }
+        out.push((hiNib << 4) | loNib)
+
+        if litLen >= 15 {
+            pushExtendedLen(mut out, litLen - 15)
+        }
+        var li = anchor
+        while li < ip {
+            out.push(input.at(li))
+            li += 1
+        }
+
+        let offset = ip - refPos
+        out.push(U8.truncate(offset as U64))
+        out.push(U8.truncate((offset >> 8) as U64))
+
+        if mlCode >= 15 {
+            pushExtendedLen(mut out, mlCode - 15)
+        }
+
+        ip += mLen
+        anchor = ip
+        if ip >= mfLimit {
+            break
+        }
+        // Index one position behind current ip for tighter chains.
+        if ip >= 2 {
+            let hb = lz4Hash4(readU32LeLz4(input, ip - 2))
+            let _ = ht.replaceAt(hb, U32.truncate((ip - 1) as U64))
+        }
+    }
+
+    // Emit final trailing literals.
+    let lastLit = n - anchor
+    let lastTok: U8 = if lastLit >= 15 { 240u8 } else { U8.truncate((lastLit << 4) as U64) }
+    out.push(lastTok)
+    if lastLit >= 15 {
+        pushExtendedLen(mut out, lastLit - 15)
+    }
+    var li = anchor
+    while li < n {
+        out.push(input.at(li))
+        li += 1
+    }
+    return move out
+}
+
+/// Decompresses an LZ4 raw block into exactly `expectedLen` bytes.
+/// Returns `None` on any truncation, out-of-range offset, or length mismatch.
+pub fun lz4Decompress(input: Bytes, expectedLen: USize) -> Option<Buffer> {
+    if expectedLen == 0 {
+        if input.len() == 0 {
+            return Some(Buffer.withCapacity(0))
+        }
+        return None
+    }
+    let inLen = input.len()
+    if inLen == 0 {
+        return None
+    }
+    var out = Buffer.withCapacity(expectedLen)
+    var pos: USize = 0
+
+    while pos < inLen {
+        let token = input.at(pos)
+        pos += 1
+
+        var litLen: USize = ((token >> 4) & 15u8) as USize
+        if litLen == 15 {
+            loop {
+                if pos >= inLen {
+                    return None
+                }
+                let b = input.at(pos)
+                pos += 1
+                litLen += b as USize
+                if litLen > expectedLen {
+                    return None
+                }
+                if b != 255u8 {
+                    break
+                }
+            }
+        }
+        if litLen > inLen - pos || litLen > expectedLen - out.len() {
+            return None
+        }
+        for i in 0..litLen {
+            out.push(input.at(pos + i))
+        }
+        pos += litLen
+
+        if pos == inLen {
+            break
+        }
+        if pos + 2 > inLen {
+            return None
+        }
+        let offset: USize = (input.at(pos) as USize) | ((input.at(pos + 1) as USize) << 8)
+        pos += 2
+        if offset == 0 || offset > out.len() {
+            return None
+        }
+
+        var matchLen: USize = ((token & 15u8) as USize) + 4
+        if (token & 15u8) == 15u8 {
+            loop {
+                if pos >= inLen {
+                    return None
+                }
+                let b = input.at(pos)
+                pos += 1
+                matchLen += b as USize
+                if matchLen > expectedLen {
+                    return None
+                }
+                if b != 255u8 {
+                    break
+                }
+            }
+        }
+        if matchLen > expectedLen - out.len() {
+            return None
+        }
+        // Byte-by-byte copy handles overlapping RLE matches (e.g. offset == 1) cleanly.
+        for _ in 0..matchLen {
+            let srcIdx = out.len() - offset
+            let byte = out.view().at(srcIdx)
+            out.push(byte)
+        }
+    }
+
+    if out.len() != expectedLen {
+        return None
+    }
+    return Some(move out)
+}
+
+example lz4RoundTripAndCorruption {
+    // 1. Empty and tiny buffers
+    let empty = Buffer.withCapacity(0)
+    let cEmpty = lz4Compress(empty.view())
+    expect cEmpty.len() == 0
+    match lz4Decompress(cEmpty.view(), 0) {
+        Some(d) => { expect d.len() == 0 }
+        None => { expect false }
+    }
+
+    // 2. Highly repetitive buffer (exercises overlapping RLE + extended lengths)
+    var rep = Buffer.withCapacity(2048)
+    var ri: USize = 0
+    while ri < 2048 {
+        if ri < 600 {
+            rep.push(b'A')
+        } else {
+            let pat = "zeno-pkg-abi-1/artifact/sem/object/"
+            rep.push(pat.byteAt(ri % pat.len()))
+        }
+        ri += 1
+    }
+    let cRep = lz4Compress(rep.view())
+    expect cRep.len() < rep.len() / 4
+    match lz4Decompress(cRep.view(), rep.len()) {
+        Some(d) => {
+            expect d.len() == rep.len()
+            for i in 0..rep.len() {
+                expect d.view().at(i) == rep.view().at(i)
+            }
+        }
+        None => { expect false }
+    }
+
+    // 3. Incompressible pseudo-random buffer round-trips losslessly
+    var rnd = Buffer.withCapacity(512)
+    var x: U32 = 0x12345678u32
+    for _ in 0..512 {
+        x = x *% 1664525u32 +% 1013904223u32
+        rnd.push(U8.truncate((x >> 24) as U64))
+    }
+    let cRnd = lz4Compress(rnd.view())
+    match lz4Decompress(cRnd.view(), rnd.len()) {
+        Some(d) => {
+            expect d.len() == rnd.len()
+            for i in 0..rnd.len() {
+                expect d.view().at(i) == rnd.view().at(i)
+            }
+        }
+        None => { expect false }
+    }
+
+    // 4. Truncated / mismatched length rejected cleanly
+    expect lz4Decompress(cRep.view(), rep.len() + 1).isNone()
+    expect lz4Decompress(cRep.view().slice(0, cRep.len() - 1), rep.len()).isNone()
+}

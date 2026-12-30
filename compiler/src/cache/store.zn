@@ -39,7 +39,10 @@ use std.fs.{
 }
 use std.path.PathBuf
 use compiler.cache.codec.{BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk}
-use compiler.cache.zpkgContainer.{isZpkgStoreSpec, readStoreFileBytes, splitVirtualStoreSpec}
+use compiler.cache.remoteCache.{readRemoteCacheConfig, remoteCacheGet, remoteCachePut}
+use compiler.cache.zpkgContainer.{
+    ZpkgArchiveReader, isZpkgStoreSpec, readStoreFileBytes, splitVirtualStoreSpec,
+}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.stableId.{
     Hash128, Hash256, fastDigestBytes, fastDigestTwoParts, hash128ToHex, hash256ToHex,
@@ -256,6 +259,46 @@ pub fun sharedPackageBuildDir(layout: CacheLayout, pkgName: Text) -> String {
         return String.empty()
     }
     return pathJoin(layout.sharedPackagesRoot.view(), pkgName)
+}
+
+/// Content-addressed global `.zpkg` store directory for thin `.zpkg` `cas:<pkgId>.zpkg`
+/// dependencies (`$ZENO_ZPKG_CAS_DIR` > `$ZENO_CACHE_DIR/zpkg` > `~/.zeno/cache/v1/zpkg`).
+pub fun globalZpkgCasDir() -> String {
+    match env.var("ZENO_ZPKG_CAS_DIR") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 {
+                return String.from(trimmed)
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_CACHE_DIR") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 {
+                return pathJoin(trimmed, "zpkg")
+            }
+        }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(h) => {
+            if h.len() > 0 {
+                return pathJoin(h.view(), ".zeno/cache/v1/zpkg")
+            }
+        }
+        None => {}
+    }
+    match env.var("USERPROFILE") {
+        Some(h) => {
+            if h.len() > 0 {
+                return pathJoin(h.view(), ".zeno/cache/v1/zpkg")
+            }
+        }
+        None => {}
+    }
+    return String.from("build/.zeno-zpkg-cas")
 }
 
 /// Ensures `dirPath` exists and is writable (only used for build write paths, never pure check).
@@ -885,11 +928,41 @@ pub fun readVerifiedObject(cacheRoot: Text, key64: Text) -> Option<VerifiedObjec
         }
         Err(_) => {}
     }
+    // Remote build cache fallback (`ZENO_REMOTE_CACHE`) with cryptographic verification & local hydration.
+    var remoteKey = String.from("objects/")
+    remoteKey.push(key64)
+    remoteKey.push(".zobj")
+    match remoteCacheGet(remoteKey.view()) {
+        Some(buf) => {
+            if verifyObjectBlobBytes(key64, buf.view()) {
+                let _ = writeBytesAtomicSafe(path.view(), buf.view())
+                return Some(VerifiedObject { bytes: move buf })
+            }
+        }
+        None => {}
+    }
     return None
 }
 
 pub fun verifyObjectBlob(cacheRoot: Text, key64: Text) -> Bool {
     return readVerifiedObject(cacheRoot, key64).isSome()
+}
+
+/// Fast single-open object verification using an already-open `ZpkgArchiveReader`.
+pub fun verifyObjectBlobWithReader(mut reader: ZpkgArchiveReader, key64: Text) -> Bool {
+    if !isValidHex64(key64) {
+        return false
+    }
+    if reader.isVirtualArchive {
+        var flatRel = String.from("objects/")
+        flatRel.push(key64)
+        flatRel.push(".zobj")
+        match reader.readFileBytes(flatRel.view()) {
+            Some(buf) => return verifyObjectBlobBytes(key64, buf.view())
+            None => return false
+        }
+    }
+    return verifyObjectBlob(reader.storeDir.view(), key64)
 }
 
 /// Authenticates and extracts an object blob from `objects/` to `destObjPath`; returns bytes read (0 on error).
@@ -935,7 +1008,38 @@ pub fun writeObjectBlob(cacheRoot: Text, key64: Text, payload: Bytes) -> USize {
         return 0
     }
     let blob = encodeObjectBlob(key64, payload)
-    return writeBytesAtomicSafe(objectBlobPath(cacheRoot, key64).view(), blob.view())
+    let written = writeBytesAtomicSafe(objectBlobPath(cacheRoot, key64).view(), blob.view())
+    if written > 0 {
+        var remoteKey = String.from("objects/")
+        remoteKey.push(key64)
+        remoteKey.push(".zobj")
+        let _ = remoteCachePut(remoteKey.view(), blob.view())
+    }
+    return written
+}
+
+/// Uploads an already-persisted local `ZOB2` object blob (e.g. written directly by
+/// `zeno-daemon`'s C++ LLVM worker) to `ZENO_REMOTE_CACHE` when enabled & writable.
+/// Zero-cost instant return when `ZENO_REMOTE_CACHE` is unset or read-only.
+pub fun syncLocalObjectToRemoteCache(cacheRoot: Text, key64: Text) {
+    if cacheRoot.len() == 0 || !isValidHex64(key64) {
+        return
+    }
+    let cfg = readRemoteCacheConfig()
+    if !cfg.enabled || cfg.readOnly {
+        return
+    }
+    match readBytes(objectBlobPath(cacheRoot, key64).view()) {
+        Ok(blob) => {
+            if verifyObjectBlobBytes(key64, blob.view()) {
+                var remoteKey = String.from("objects/")
+                remoteKey.push(key64)
+                remoteKey.push(".zobj")
+                let _ = remoteCachePut(remoteKey.view(), blob.view())
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 /// Returns `<cache>/objects/<h0h1>/<key64>.irh` storing the pure 64-hex LLVM IR

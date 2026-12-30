@@ -1,28 +1,31 @@
-# 可发布编译包与目标工具链（SDK Layout 3 / `ZPKC` v1 单文件容器）
+# 可发布编译包与目标工具链（SDK Layout 3 / `ZPKC` v2 LZ4 单文件容器）
 
-当前发布格式采用**单文件随机访问容器 `ZPKC` v1**（内部承载拆分格式 v3：`ZPKA` v3 语义接口、`ZPKT` v1 独立 HIR 模板、`ZPKI` v3 语义索引、`ZPKV` v1 便携代码变体与扁平 `objects/*.zobj`），并配合 `layout = 3` 工具链目录（向后兼容读取 `layout = 1 | 2` 及目录态 `.zpkg`）。宿主决定 `bin/zeno`、`libexec/zeno-daemon` 与可选内嵌 `libexec/lld` 如何运行；工程选定的目标决定布局、ABI、标准包与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录、构建机 `clang` 精确哈希及补丁版编译器二进制哈希无关。
+当前发布格式采用**单文件随机访问压缩容器 `ZPKC` v2**（向后兼容读取 `ZPKC` v1 及目录态 `.zpkg`；按条目自动启用纯 Zeno LZ4 块压缩，配合单次打开 `ZpkgArchiveReader` 复用索引；内部承载拆分格式 v3：`ZPKA` v3 语义接口、`ZPKT` v1 独立 HIR 模板、`ZPKI` v3 语义索引、`ZPKV` v1 便携代码变体与扁平 `objects/*.zobj`），并配合 `layout = 3` 工具链目录（向后兼容读取 `layout = 1 | 2`）。宿主决定 `bin/zeno`、`libexec/zeno-daemon` 与可选内嵌 `libexec/lld` 如何运行；工程选定的目标决定布局、ABI、标准包、可选 C/CRT sysroot 与运行时。编译包的身份与绝对路径、用户缓存目录、构建机目录、构建机 `clang` 精确哈希及补丁版编译器二进制哈希无关。
 
 ```text
 zeno-sdk-<triple>/
-├── toolchain.toml                          # layout = 3, host, pkg_abi = "zeno-pkg-abi-1", llvm_major, stdlib_sources, doc_dir, components
-├── CHECKSUMS.sha256                        # 全目录确定性 SHA-256 校验清单（`zeno toolchain verify` 校验）
+├── toolchain.toml                          # layout = 3, host, pkg_abi = "zeno-pkg-abi-1", llvm_major, container_format = "ZPKC-2", components
+├── CHECKSUMS.sha256                        # 全目录确定性 FIPS SHA-256 校验清单（`zeno toolchain verify` / `shasum -a 256 -c` 校验）
+├── CHECKSUMS.sig                           # [可选] 纯 Zeno RFC 8032 Ed25519 签名（`ed25519:<pubHex>:<sigHex>`）
 ├── bin/zeno[.exe]                          # 原生统一 CLI（内置 `zeno package` / `zeno toolchain` / `zeno clean`）
 ├── libexec/
-│   ├── zeno-daemon[.exe]                   # [可选 Full 组件] 配合 lib/libLLVM-* 相对 rpath 搬迁
-│   └── lld (+ ld64.lld / ld.lld / lld-link)# [可选 Full 组件] 环境版本匹配优先、缺失/版本不符时自动回退内嵌 lld
+│   ├── zeno-daemon[.exe]                   # [可选 Full 组件] 配合 lib/libLLVM-* 相对 rpath 搬迁（支持零 clang 进程内 Debug/Release Bitcode）
+│   └── lld (+ ld64.lld / ld.lld / lld-link)# [可选 Full 组件] 环境版本匹配优先、缺失/版本不符时自动回退内嵌 lld，支持直接调用 lld 零 clang 链接
 ├── lib/                                    # [可选 Full 组件] libLLVM-23 与 liblld* 共享库（相对 rpath）
-├── targets/<triple>/                       # 亦可拆分为独立 `zeno-target-<triple>.tar.gz` 离线安装
+├── targets/<triple>/                       # 亦可拆分为独立 `zeno-target-<triple>.tar.{gz,zst}` 离线/在线安装
 │   ├── target.toml                         # triple, pkg_abi, profiles, variants, packages, content sha256
+│   ├── sysroot/                            # [可选] 跨目标 C/CRT sysroot（`--sysroot <dir>`，`directLink` 自动注入 `--sysroot`）
 │   ├── runtime/libzeno-runtime.{a,bc}
-│   └── packages/{core,runtime,alloc,std}.zpkg  # 单文件 ZPKC v1 容器（含 hosted debug/release/debug-g 与 freestanding 变体）
+│   └── packages/{core,runtime,alloc,std}.zpkg  # 单文件 ZPKC v2 LZ4 容器（含 hosted debug/release/debug-g 与 freestanding 变体）
 └── sources/stdlib/{core,runtime,alloc,std}/    # 源码映射供 LSP 跳转与缺包回退重建
 ```
 
-## 单文件 `ZPKC` v1 容器与扁平内部布局
+## 单文件 `ZPKC` v2（LZ4）容器与单次打开索引读取器
 
-每个 `.zpkg` 是单个 8 字节对齐的随机访问容器（`compiler/src/cache/zpkgContainer.zn`）：
-- 64 字节固定头：`"ZPKC"` 魔数、版本 `1`、条目数、目录表偏移/长度、以及覆盖全部载荷+目录表的完整 `Hash256` 校验和。
-- 按需读取：打开文件仅执行两次定向 `seek + read`（读头+目录表，二分查找目标条目后仅读所需区间），无需解压或扫描整包，并逐条校验 `Hash256`。
+每个 `.zpkg` 是单个 8 字节对齐的随机访问容器（`compiler/src/cache/zpkgContainer.zn` + `compiler/src/cache/lz4.zn`）：
+- 64 字节固定头：`"ZPKC"` 魔数、版本 `2`（兼容读取版本 `1`）、条目数、目录表偏移/长度、以及覆盖全部载荷+目录表的完整 `Hash256` 校验和。
+- 按条目自动 LZ4 压缩：条目 ≥ 64B 且压缩可节省 ≥ 16B 时写入 `codec = 1`（LZ4），否则原样存储 `codec = 0`；目录表记录 `offset`、`storedLen`、`rawLen`、`codec` 与解压后明文 `Hash256`。
+- `ZpkgArchiveReader` 单次打开：打开 `.zpkg` 一次即缓存句柄与目录表，一次包加载内的 `.zpv`、全部 `.zobj`、`.zpa`、`.zpt` 共享同一文件句柄与索引（从每包 ~10 次 `open()` 降至 1 次）。
 - 扁平内部路径（零 `artifact/blk/<h2>/` 256 路扇出、零 `.irh`、零 `.zn`、零 `tmp/`）：
   - `Zeno.toml`、`source.id`、`package.id`
   - `artifact/idx/<portableCheckKey>.zpi`（`ZPKI` v3）
@@ -30,7 +33,8 @@ zeno-sdk-<triple>/
   - `artifact/sem/<semHash>.zpa`（`ZPKA` v3，Check/Debug/Release/`-g` 共享唯一副本）
   - `artifact/tmpl/<tmplHash>.zpt`（`ZPKT` v1，零拷贝切片，空则省略）
   - `objects/<key64>.zobj`（扁平对象块）
-  - `deps/<depName>.zpkg/...`（传递依赖闭包直接打包在同一单文件 `.zpkg` 内，通过虚拟路径 `<archive>.zpkg!/deps/<depName>.zpkg` 透明解析）
+  - 胖包模式（默认）：`deps/<depName>.zpkg/...` 打包在同一单文件 `.zpkg` 内，通过虚拟路径 `<archive>.zpkg!/deps/<depName>.zpkg` 透明解析。
+  - 瘦包模式（`--thin`）：依赖写入全局内容寻址仓库 `~/.zeno/cache/v1/zpkg/<pkgId>.zpkg`（可通过 `ZENO_ZPKG_CAS_DIR` 覆盖），主 `.zpkg` 零 `deps/` 嵌入并在 `Zeno.toml` 中引用 `{ path = "cas:<pkgId>.zpkg" }`，天然消除菱形依赖重复。
 
 ## 解耦的发布态包 ABI（`publishedPackageAbiVersion`）
 
@@ -39,14 +43,23 @@ zeno-sdk-<triple>/
   - 原生非 LTO 对象绑定 `"native-obj-v1"`，ThinLTO Bitcode 绑定 `"llvm-bc-<major>"`；
   - 仅在语义序列化、模板、调用约定或布局发生不兼容变更时递增 `publishedPackageAbiVersion`；CLI/LSP/诊断/格式化补丁升级不会导致第三方 `.zpkg` 生态失效。
 
-## 智能 `lld` 链接器发现与内嵌回退
+## 零外部 `clang` 流水线与智能 `lld` 链接器驱动
 
-链接阶段（`compiler/src/backend/linkConfig.zn`）按以下优先级解析快速链接器：
-1. 显式 `--linker` / `ZENO_LINKER`（`bundled` 强制使用 SDK 内嵌 `<sdk>/libexec/<lld>`；`lld` 触发智能 `lld` 解析）；
-2. 显式环境变量 `ZENO_LLD=<绝对路径>`；
-3. **环境变量 / `PATH` 优先**：搜索系统 `ld64.lld` / `ld.lld` / `ld.lld-<major>` / `lld-link`（及 macOS Homebrew 路径）；当 SDK 声明 `llvm_major` 且携带内嵌 `libexec/<lld>` 时，校验系统 `lld --version` 主版本与 `llvm_major` 一致后优先采用系统 `lld`；
-4. **SDK 内嵌回退**：系统缺失 `lld` 或主版本不匹配时，自动回退到 `<sdk>/libexec/<lld>`；
-5. 平台默认回退（Linux 非 ThinLTO 优先 `mold` → `wild` → `lld`，macOS 无 `ld64.lld` 时回退 Apple `ld`）。
+1. **进程内 Release ThinLTO Bitcode**：`zeno-daemon`（`libLLVM-23`）在 `ZENO_INPROC_RELEASE=1` 或 `ZENO_NO_CLANG=1` 下可直接进程内运行 `thinlto-pre-link<O3>` 并产出 Bitcode，无需调用外部 `clang`。
+2. **直接 `lld` 链接驱动**（`compiler/src/backend/directLink.zn`）：在 `--linker=direct-lld`、`ZENO_LINK_DRIVER=lld`、`ZENO_NO_CLANG=1` 或宿主缺少 `clang` 时，直接调用 `ld64.lld`（macOS `SDKROOT`）或 `ld.lld`（Linux 宿主 CRT / `<sdk>/targets/<triple>/sysroot/` / freestanding `-nostdlib -static`），全程零 `clang` 依赖。
+3. **智能 `lld` 发现优先级**（`compiler/src/backend/linkConfig.zn`）：
+   - 显式 `--linker` / `ZENO_LINKER`（`direct-lld` 直接调用 `lld`；`bundled` 强制使用 SDK 内嵌 `<sdk>/libexec/<lld>`；`lld` 触发智能 `lld` 解析）；
+   - 显式环境变量 `ZENO_LLD=<绝对路径>`；
+   - **环境变量 / `PATH` 优先**：搜索系统 `ld64.lld` / `ld.lld` / `ld.lld-<major>` / `lld-link`（及 macOS Homebrew 路径）；当 SDK 声明 `llvm_major` 且携带内嵌 `libexec/<lld>` 时，校验系统 `lld --version` 主版本一致后优先采用系统 `lld`；
+   - **SDK 内嵌回退**：系统缺失 `lld` 或主版本不匹配时，自动回退到 `<sdk>/libexec/<lld>`；
+   - 平台默认回退（Linux 非 ThinLTO 优先 `mold` → `wild` → `lld`，macOS 无 `ld64.lld` 时回退 Apple `ld`）。
+
+## 远程内容寻址构建缓存（`ZENO_REMOTE_CACHE`）
+
+通过环境变量即可为 CI/团队开启内容寻址共享构建缓存（`compiler/src/cache/remoteCache.zn`），所有拉取的 `.zobj` / `.zpa` / `.zpt` / `.zpi` / `.zpv` 均经本地加密校验后水合落盘：
+- `ZENO_REMOTE_CACHE=file:///shared/zeno-cas` 或 `https://cache.example.com/zeno/v1`
+- `ZENO_REMOTE_CACHE_TOKEN=<bearer-token>`（可选 HTTP Bearer 鉴权）
+- `ZENO_REMOTE_CACHE_READONLY=1`（只读消费模式，禁止回写）
 
 ## 第三方库打包（`zeno package`）
 
@@ -56,9 +69,9 @@ zeno-sdk-<triple>/
 # 1. 库作者零参数打包（默认当前包根目录、当前 SDK/宿主目标、产出 debug 与 release 分层单文件 .zpkg）
 zeno package
 
-# 2. 完整规范用法
+# 2. 完整规范用法（支持 --thin 瘦包 + CAS 去重）
 zeno package [path] [--target <triple>] [--debug] [--release] [-o <out>] \
-  [--force] [--verify | --no-verify] [--dry-run] [--jobs <N>] [--json]
+  [--thin] [--force] [--verify | --no-verify] [--dry-run] [--jobs <N>] [--json]
 ```
 
 默认输出按 `<target-triple>/<profile>` 分层落在模块自身的 `build/out/` 下（从 `Zeno.toml` 自动读取 `name` 与 `version`；未配置 `version` 时默认 `"0.0.0"`）：
@@ -80,24 +93,35 @@ zeno package [path] [--target <triple>] [--debug] [--release] [-o <out>] \
 SDK 打包、完整性校验与离线目标 sysroot 管理完全内置于编译器驱动（`compiler/src/driver/sdkPublish.zn`）与 `zeno toolchain` 子命令（`compiler/src/cli/toolchainCmd.zn`，零 Python 二进制解码器）：
 
 ```sh
-# 检查已安装工具链元信息、目标变体与内嵌组件
+# 生成纯 Zeno RFC 8032 Ed25519 签名密钥对（私钥 0600 + .pub 公钥）
+zeno toolchain keygen -o release.key [--force] [--json]
+
+# 检查已安装工具链元信息、目标变体、sysroot 与项目 zeno-toolchain.toml 锁定
 zeno toolchain info [dir] [--json]
 
-# 校验 CHECKSUMS.sha256、所有 targets/<triple>/target.toml 内容摘要与全部 ZPKC v1 容器
-zeno toolchain verify [dir] [--json]
+# 校验 CHECKSUMS.sha256、Ed25519 CHECKSUMS.sig（可指定公钥强制校验）、target.toml 与全部 ZPKC v1/v2 容器
+zeno toolchain verify [dir] [--public-key <hex|file>] [--json]
+
+# 校验并安装 SDK（支持本地目录、.tar.gz/.tar.zst/.zip、HTTP(S) URL 或 Release tag）
+zeno toolchain install <dir|archive|url|tag> [--name <name>] [--dir <base>] \
+  [--public-key <hex|file>] [--no-activate] [--force] [--json]
+
+# 安装 ~/.zeno/bin/zeno shim（按 ZENO_TOOLCHAIN > 向上查找 zeno-toolchain.toml > active-toolchain 路由）
+zeno toolchain shim [--dir <dir>] [--json]
 
 # 管理 ~/.zeno/toolchains/ 下的多版本工具链
 zeno toolchain list [--json]
 zeno toolchain use <name-or-path> [--json]
 
-# 列出或离线安装独立目标 sysroot（zeno-target-<triple>）
+# 列出或安装独立目标 sysroot（支持目录、.tar.gz/.tar.zst/.zip、URL 或目标三元组）
 zeno toolchain target list [dir] [--json]
-zeno toolchain target add <target-dir> [--toolchain <dir>] [--force] [--json]
+zeno toolchain target add <dir|archive|url|triple> [--toolchain <dir>] [--force] [--json]
 
 # 原生打包 layout = 3 SDK（预编 hosted debug/release/debug-g 与 freestanding core/alloc，
-# 并可选内嵌 daemon/libLLVM/lld 与同步拆分独立 target sysroot）
+# 并可选内嵌 daemon/libLLVM/lld、跨目标 --sysroot、Ed25519 --sign-key 与独立 --split-target）
 zeno toolchain pack --compiler out/bootstrap/zeno --stdlib lib/zeno -o out/host-sdk \
   [--daemon out/debug/zeno-daemon --bundle-llvm --bundle-lld] \
+  [--sysroot /path/to/sysroot] [--sign-key release.key] \
   [--split-target out/target-sysroot] [--force] [--json]
 ```
 

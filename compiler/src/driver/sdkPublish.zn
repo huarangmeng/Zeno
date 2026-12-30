@@ -10,13 +10,15 @@ use alloc.json.parseJson
 use core.traits.Ordering
 use std.env
 use std.fs.{
-    FileKind, canonicalize, chmod, copyFile, createDirAll, exists, metadata, readDir,
+    FileKind, canonicalize, chmod, copyFile, createDirAll, exists, metadata, readBytes, readDir,
     readToString, removeDirAll, removeFile, rename, symlink, walkDir, writeAtomic,
 }
 use std.path.PathBuf
 use std.process.Command
+use std.random
 use std.temp.TempDir
 use compiler.backend.linkConfig.{detectClangMajorVersion, isWindowsTriple, resolveClangPath}
+use compiler.cache.ed25519.{bytesToHex, ed25519PublicKeyFromSeed, ed25519Sign, hexToBytes}
 use compiler.cache.packageArtifact.publishedPackageAbiVersion
 use compiler.cache.store.{canonicalPathOrRaw, ensureParentDir}
 use compiler.cache.zpkgContainer.{
@@ -32,11 +34,13 @@ use compiler.driver.packagePublish.{
 use compiler.manifest.{defaultHostTriple, supportedTargetTriple}
 use compiler.toolchain.{
     TargetSysrootInfo, computeFileSha256Hex, computeTargetContentDigest, currentToolchainLayout,
-    readTargetSysrootInfo, readToolchainManifestInfo, verifyToolchainIntegrity,
+    readTargetSysrootInfo, readToolchainManifestInfo, setActiveToolchain, toolchainsBaseDir,
+    verifyToolchainIntegrity, verifyToolchainIntegrityWithKey, zenoHomeDir,
 }
 
 const unixModeExec: U32 = 493
 const unixModeFile: U32 = 420
+const unixModeSecret: U32 = 384
 
 pub struct SdkPackRequest {
     pub compilerPath: String
@@ -48,6 +52,8 @@ pub struct SdkPackRequest {
     pub bundleLld: Bool
     pub lldPath: String
     pub splitTargetDir: String
+    pub sysrootDir: String
+    pub signKeyPath: String
     pub includeDebugInfo: Bool
     pub includeFreestanding: Bool
     pub verify: Bool
@@ -67,9 +73,37 @@ pub struct SdkPackResult {
     pub pkgAbi: String
     pub targetContentDigest: String
     pub checksumsCount: USize
+    pub signed: Bool
+    pub publicKeyHex: String
     pub variants: Vec<String>
     pub components: Vec<String>
     pub verified: Bool
+}
+
+pub struct KeygenResult {
+    pub ok: Bool
+    pub error: String
+    pub keyPath: String
+    pub pubPath: String
+    pub publicKeyHex: String
+}
+
+pub struct ToolchainInstallResult {
+    pub ok: Bool
+    pub exitCode: I32
+    pub error: String
+    pub name: String
+    pub installDir: String
+    pub host: String
+    pub layout: I64
+    pub signatureValid: Bool
+    pub activated: Bool
+}
+
+pub struct ShimInstallResult {
+    pub ok: Bool
+    pub error: String
+    pub shimPath: String
 }
 
 pub struct TargetInstallResult {
@@ -96,6 +130,8 @@ fun failedSdkResult(code: I32, msg: Text) -> SdkPackResult {
         pkgAbi: String.from(publishedPackageAbiVersion),
         targetContentDigest: String.empty(),
         checksumsCount: 0,
+        signed: false,
+        publicKeyHex: String.empty(),
         variants: Vec::<String>.withCapacity(0),
         components: Vec::<String>.withCapacity(0),
         verified: false,
@@ -258,7 +294,7 @@ pub fun writeChecksumsFile(rootDir: Text) -> Option<USize> {
                             continue
                         }
                         let rel = full.view().dropFirst(canonBase.len() + 1)
-                        if rel == "CHECKSUMS.sha256" {
+                        if rel == "CHECKSUMS.sha256" || rel == "CHECKSUMS.sig" {
                             continue
                         }
                         rels.push(String.from(rel))
@@ -994,6 +1030,9 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
     if !bundleDaemonAndLld(sdkDir.view(), req, triple.view(), llvmMajor, mut components, mut bundleErr) {
         return failedSdkResult(1, bundleErr.view())
     }
+    if req.sysrootDir.len() > 0 {
+        components.push(String.from("sysroot"))
+    }
 
     let targetDir = pathJoin(pathJoin(sdkDir.view(), "targets").view(), triple.view())
     let runtimeDir = pathJoin(targetDir.view(), "runtime")
@@ -1013,7 +1052,7 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
     tcToml.push(publishedPackageAbiVersion)
     tcToml.push("\"\nllvm_major = \"")
     tcToml.push(llvmMajor)
-    tcToml.push("\"\nstdlib_sources = \"sources/stdlib\"\ndoc_dir = \"share/doc\"\nartifact_format = 3\ncontainer_format = \"ZPKC-1\"\ncomponents = ")
+    tcToml.push("\"\nstdlib_sources = \"sources/stdlib\"\ndoc_dir = \"share/doc\"\nartifact_format = 3\ncontainer_format = \"ZPKC-2\"\ncomponents = ")
     tcToml.push(formatTomlStringArray(components).view())
     tcToml.pushChar('\n')
     if writeAtomic(pathJoin(sdkDir.view(), "toolchain.toml").view(), tcToml.asBytes()) is Err(_) {
@@ -1327,6 +1366,18 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         }
     }
 
+    // Optional cross-target C/CRT sysroot (`--sysroot <dir>` -> `targets/<triple>/sysroot/`).
+    if req.sysrootDir.len() > 0 {
+        let sysrootSrc = canonicalPathOrRaw(req.sysrootDir.view())
+        if !exists(sysrootSrc.view()) {
+            return failedSdkResult(1, "sysroot directory does not exist")
+        }
+        let dstSysroot = pathJoin(targetDir.view(), "sysroot")
+        if !copyDirRecursive(sysrootSrc.view(), dstSysroot.view()) {
+            return failedSdkResult(1, "failed to copy target sysroot directory")
+        }
+    }
+
     // Compute deterministic target sysroot content digest and write final target.toml.
     let contentDigest = match computeTargetContentDigest(targetDir.view()) {
         Some(h) => move h
@@ -1364,6 +1415,20 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         None => return failedSdkResult(1, "failed to generate CHECKSUMS.sha256")
     }
 
+    // Optional pure-Zeno RFC 8032 Ed25519 signature over CHECKSUMS.sha256 (`CHECKSUMS.sig`).
+    var signed = false
+    var signedPubKeyHex = String.empty()
+    if req.signKeyPath.len() > 0 {
+        var signErr = String.empty()
+        match signChecksumsDir(sdkDir.view(), req.signKeyPath.view(), mut signErr) {
+            Some(pubHex) => {
+                signed = true
+                signedPubKeyHex = move pubHex
+            }
+            None => return failedSdkResult(1, signErr.view())
+        }
+    }
+
     // Relocate SDK to invalidate any producer path assumptions and run full self-verification.
     let relocated = pathJoin(workDir.view(), "relocated")
     if rename(sdkDir.view(), relocated.view()) is Err(_) {
@@ -1371,8 +1436,8 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
     }
 
     if req.verify {
-        // 1. Verify full integrity (CHECKSUMS.sha256 + target.toml content + ZPKC v1 hashes).
-        let intReport = verifyToolchainIntegrity(relocated.view())
+        // 1. Verify full integrity (CHECKSUMS.sha256 + optional Ed25519 CHECKSUMS.sig + target.toml + ZPKC v1/v2).
+        let intReport = verifyToolchainIntegrityWithKey(relocated.view(), signedPubKeyHex.view())
         if !intReport.ok {
             var msg = String.from("toolchain integrity check failed")
             if intReport.errors.len() > 0 {
@@ -1562,13 +1627,13 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         }
 
         // 2e. Final integrity verification after restoring all files.
-        let postReport = verifyToolchainIntegrity(relocated.view())
+        let postReport = verifyToolchainIntegrityWithKey(relocated.view(), signedPubKeyHex.view())
         if !postReport.ok {
             return failedSdkResult(1, "post-verification integrity check failed")
         }
     }
 
-    // Optional split-target sysroot emission (standalone `targets/<triple>/` + `CHECKSUMS.sha256`).
+    // Optional split-target sysroot emission (standalone `targets/<triple>/` + `CHECKSUMS.sha256` [+ `CHECKSUMS.sig`]).
     if splitDest.len() > 0 {
         let splitStage = pathJoin(workDir.view(), "split-target-stage")
         let srcTarget = pathJoin(pathJoin(relocated.view(), "targets").view(), triple.view())
@@ -1578,6 +1643,12 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         }
         if writeChecksumsFile(splitStage.view()).isNone() {
             return failedSdkResult(1, "failed to generate split target CHECKSUMS.sha256")
+        }
+        if req.signKeyPath.len() > 0 {
+            var splitSignErr = String.empty()
+            if signChecksumsDir(splitStage.view(), req.signKeyPath.view(), mut splitSignErr).isNone() {
+                return failedSdkResult(1, splitSignErr.view())
+            }
         }
         let splitParent = match PathBuf.from(splitDest.view()).parent() {
             Some(p) => String.from(p.asText())
@@ -1605,9 +1676,521 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         pkgAbi: String.from(publishedPackageAbiVersion),
         targetContentDigest: move contentDigest,
         checksumsCount: checksumsCount,
+        signed: signed,
+        publicKeyHex: move signedPubKeyHex,
         variants: move builtVariants,
         components: move components,
         verified: req.verify,
+    }
+}
+
+fun loadEd25519SeedBytes(keyPath: Text, mut errOut: String) -> Option<Buffer> {
+    let raw = match readToString(keyPath) {
+        Ok(t) => move t
+        Err(_) => {
+            errOut = String.from("cannot read Ed25519 signing key file: ")
+            errOut.push(keyPath)
+            return None
+        }
+    }
+    var trimmed = raw.view().trim()
+    if trimmed.startsWith("ed25519-seed:") {
+        trimmed = trimmed.dropFirst(13)
+    } else if trimmed.startsWith("seed:") {
+        trimmed = trimmed.dropFirst(5)
+    }
+    if trimmed.len() != 64 {
+        errOut = String.from("invalid Ed25519 signing key (expected 64 hex chars)")
+        return None
+    }
+    match hexToBytes(trimmed) {
+        Some(b) => return Some(move b)
+        None => {
+            errOut = String.from("invalid hex in Ed25519 signing key")
+            return None
+        }
+    }
+}
+
+/// Signs `<dir>/CHECKSUMS.sha256` with the 32-byte Ed25519 seed in `signKeyPath`
+/// and writes `<dir>/CHECKSUMS.sig` (`ed25519:<pubHex>:<sigHex>\n`).
+pub fun signChecksumsDir(dir: Text, signKeyPath: Text, mut errOut: String) -> Option<String> {
+    let seed = match loadEd25519SeedBytes(signKeyPath, mut errOut) {
+        Some(b) => move b
+        None => return None
+    }
+    let checksumsPath = pathJoin(dir, "CHECKSUMS.sha256")
+    let cBytes = match readBytes(checksumsPath.view()) {
+        Ok(b) => move b
+        Err(_) => {
+            errOut = String.from("cannot read CHECKSUMS.sha256 for signing")
+            return None
+        }
+    }
+    let pubKey = match ed25519PublicKeyFromSeed(seed.view()) {
+        Some(p) => move p
+        None => {
+            errOut = String.from("failed to derive Ed25519 public key")
+            return None
+        }
+    }
+    let sig = match ed25519Sign(seed.view(), cBytes.view()) {
+        Some(s) => move s
+        None => {
+            errOut = String.from("failed to compute Ed25519 signature")
+            return None
+        }
+    }
+    let pubHex = bytesToHex(pubKey.view())
+    let sigHex = bytesToHex(sig.view())
+    var sigText = String.from("ed25519:")
+    sigText.push(pubHex.view())
+    sigText.pushChar(':')
+    sigText.push(sigHex.view())
+    sigText.pushChar('\n')
+    let sigPath = pathJoin(dir, "CHECKSUMS.sig")
+    if writeAtomic(sigPath.view(), sigText.asBytes()) is Err(_) {
+        errOut = String.from("cannot write CHECKSUMS.sig")
+        return None
+    }
+    return Some(move pubHex)
+}
+
+/// Generates a fresh RFC 8032 Ed25519 signing keypair using host cryptographic entropy:
+/// writes private 64-hex seed to `destKeyPath` (mode 0600 on Unix) and public key
+/// (`ed25519:<pubHex>\n`) to `<destKeyPath>.pub`.
+pub fun generateEd25519KeyPair(destKeyPath: Text, force: Bool) -> KeygenResult {
+    if destKeyPath.len() == 0 {
+        return KeygenResult {
+            ok: false,
+            error: String.from("missing key output path (-o)"),
+            keyPath: String.empty(),
+            pubPath: String.empty(),
+            publicKeyHex: String.empty(),
+        }
+    }
+    let dest = canonicalPathOrRaw(destKeyPath)
+    if exists(dest.view()) && !force {
+        return KeygenResult {
+            ok: false,
+            error: String.from("key file already exists (pass --force to overwrite)"),
+            keyPath: move dest,
+            pubPath: String.empty(),
+            publicKeyHex: String.empty(),
+        }
+    }
+    var seedBuf = Buffer.withCapacity(32)
+    for _ in 0..32 {
+        seedBuf.push(0u8)
+    }
+    var mutSeed = seedBuf.viewMut()
+    if random.fill(mut mutSeed) is Err(_) {
+        return KeygenResult {
+            ok: false,
+            error: String.from("host cryptographic RNG failed"),
+            keyPath: move dest,
+            pubPath: String.empty(),
+            publicKeyHex: String.empty(),
+        }
+    }
+    let pubKey = match ed25519PublicKeyFromSeed(seedBuf.view()) {
+        Some(p) => move p
+        None => {
+            return KeygenResult {
+                ok: false,
+                error: String.from("failed to derive Ed25519 public key"),
+                keyPath: move dest,
+                pubPath: String.empty(),
+                publicKeyHex: String.empty(),
+            }
+        }
+    }
+    let seedHex = bytesToHex(seedBuf.view())
+    let pubHex = bytesToHex(pubKey.view())
+    var seedLine = String.from(seedHex.view())
+    seedLine.pushChar('\n')
+    ensureParentDir(dest.view())
+    if writeAtomic(dest.view(), seedLine.asBytes()) is Err(_) {
+        return KeygenResult {
+            ok: false,
+            error: String.from("failed to write private signing key"),
+            keyPath: move dest,
+            pubPath: String.empty(),
+            publicKeyHex: String.empty(),
+        }
+    }
+    let _ = chmod(dest.view(), unixModeSecret)
+
+    var pubPath = String.from(dest.view())
+    pubPath.push(".pub")
+    var pubLine = String.from("ed25519:")
+    pubLine.push(pubHex.view())
+    pubLine.pushChar('\n')
+    if writeAtomic(pubPath.view(), pubLine.asBytes()) is Err(_) {
+        return KeygenResult {
+            ok: false,
+            error: String.from("failed to write public key sidecar"),
+            keyPath: move dest,
+            pubPath: move pubPath,
+            publicKeyHex: move pubHex,
+        }
+    }
+    let _ = chmod(pubPath.view(), unixModeFile)
+
+    return KeygenResult {
+        ok: true,
+        error: String.empty(),
+        keyPath: move dest,
+        pubPath: move pubPath,
+        publicKeyHex: move pubHex,
+    }
+}
+
+fun isArchiveFileSpec(path: Text) -> Bool {
+    return path.endsWith(".tar.gz") || path.endsWith(".tgz") ||
+        path.endsWith(".tar.zst") || path.endsWith(".zip")
+}
+
+fun downloadUrlToFile(url: Text, destFile: Text, mut errOut: String) -> Bool {
+    var cmd = Command.new("curl")
+    cmd.arg("-fsSL")
+    cmd.arg("-o")
+    cmd.arg(destFile)
+    cmd.arg(url)
+    match cmd.output() {
+        Ok(res) => {
+            if res.status.success() && exists(destFile) {
+                return true
+            }
+            errOut = String.from("failed to download ")
+            errOut.push(url)
+            return false
+        }
+        Err(_) => {
+            errOut = String.from("cannot spawn curl to download ")
+            errOut.push(url)
+            return false
+        }
+    }
+}
+
+fun extractArchiveToDir(archivePath: Text, destDir: Text, mut errOut: String) -> Bool {
+    if createDirAll(destDir) is Err(_) {
+        errOut = String.from("cannot create extraction directory")
+        return false
+    }
+    if archivePath.endsWith(".tar.zst") {
+        var zstdArgs = Vec::<String>.withCapacity(5)
+        zstdArgs.push(String.from("--zstd"))
+        zstdArgs.push(String.from("-xf"))
+        zstdArgs.push(String.from(archivePath))
+        zstdArgs.push(String.from("-C"))
+        zstdArgs.push(String.from(destDir))
+        if runSimpleCommand("tar", zstdArgs, "") {
+            return true
+        }
+        // Fallback: decompress via `zstd -d -f <archive> -o <tmp.tar>` then `tar -xf`.
+        let tarTmp = pathJoin(destDir, ".zeno-unpack.tar")
+        var decArgs = Vec::<String>.withCapacity(4)
+        decArgs.push(String.from("-d"))
+        decArgs.push(String.from("-f"))
+        decArgs.push(String.from(archivePath))
+        decArgs.push(String.from("-o"))
+        decArgs.push(String.from(tarTmp.view()))
+        if !runSimpleCommand("zstd", decArgs, "") {
+            errOut = String.from("failed to decompress .tar.zst archive (install zstd)")
+            return false
+        }
+        var tarArgs = Vec::<String>.withCapacity(4)
+        tarArgs.push(String.from("-xf"))
+        tarArgs.push(String.from(tarTmp.view()))
+        tarArgs.push(String.from("-C"))
+        tarArgs.push(String.from(destDir))
+        let ok = runSimpleCommand("tar", tarArgs, "")
+        let _ = removeFile(tarTmp.view())
+        if !ok {
+            errOut = String.from("failed to extract decompressed tar archive")
+        }
+        return ok
+    }
+    if archivePath.endsWith(".tar.gz") || archivePath.endsWith(".tgz") {
+        var args = Vec::<String>.withCapacity(4)
+        args.push(String.from("-xzf"))
+        args.push(String.from(archivePath))
+        args.push(String.from("-C"))
+        args.push(String.from(destDir))
+        if !runSimpleCommand("tar", args, "") {
+            errOut = String.from("failed to extract .tar.gz archive")
+            return false
+        }
+        return true
+    }
+    if archivePath.endsWith(".zip") {
+        var args = Vec::<String>.withCapacity(4)
+        args.push(String.from("-q"))
+        args.push(String.from(archivePath))
+        args.push(String.from("-d"))
+        args.push(String.from(destDir))
+        if !runSimpleCommand("unzip", args, "") {
+            errOut = String.from("failed to extract .zip archive")
+            return false
+        }
+        return true
+    }
+    errOut = String.from("unsupported archive format")
+    return false
+}
+
+fun unwrapExtractedDir(extractDir: Text, markerFile: Text) -> String {
+    if exists(pathJoin(extractDir, markerFile).view()) {
+        return String.from(extractDir)
+    }
+    match readDir(extractDir) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                if entries.at(i).kind == FileKind.Directory {
+                    let cand = pathJoin(extractDir, entries.at(i).name.view())
+                    if exists(pathJoin(cand.view(), markerFile).view()) {
+                        return move cand
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from(extractDir)
+}
+
+fun defaultReleaseBaseUrl() -> String {
+    match env.var("ZENO_RELEASE_BASE") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 {
+                return String.from(trimmed)
+            }
+        }
+        None => {}
+    }
+    return String.from("https://github.com/huarangmeng/Zeno/releases/download")
+}
+
+fun inferToolchainName(sourceSpec: Text, hostTriple: Text, pkgAbi: Text) -> String {
+    var base = String.from(sourceSpec)
+    var lastSlash: USize = base.len()
+    for i in 0..base.len() {
+        let ch = base.view().byteAt(i)
+        if ch == b'/' || ch == b'\\' {
+            lastSlash = i
+        }
+    }
+    if lastSlash < base.len() && lastSlash + 1 < base.len() {
+        base = String.from(base.view().dropFirst(lastSlash + 1))
+    }
+    let suffixes: Array<Text, 4> = [".tar.zst", ".tar.gz", ".tgz", ".zip"]
+    for i in 0..suffixes.len() {
+        if base.view().endsWith(suffixes[i]) && base.len() > suffixes[i].len() {
+            base = String.from(base.view().slice(0, base.len() - suffixes[i].len()))
+            break
+        }
+    }
+    if base.len() > 0 && base.view() != "." && base.view() != ".." {
+        return move base
+    }
+    var fallback = String.from(if hostTriple.len() > 0 { hostTriple } else { "zeno" })
+    if pkgAbi.len() > 0 {
+        fallback.pushChar('-')
+        fallback.push(pkgAbi)
+    }
+    return move fallback
+}
+
+fun failedToolchainInstall(code: I32, msg: Text) -> ToolchainInstallResult {
+    return ToolchainInstallResult {
+        ok: false,
+        exitCode: code,
+        error: String.from(msg),
+        name: String.empty(),
+        installDir: String.empty(),
+        host: String.empty(),
+        layout: 0,
+        signatureValid: false,
+        activated: false,
+    }
+}
+
+/// Installs a Zeno SDK from a local directory, `.tar.gz`/`.tar.zst`/`.zip` archive,
+/// `http(s)://` URL, or release tag (`sdk-seed`, `v0.3.0`, etc.) into `<baseDir>/<name>/`,
+/// verifying `CHECKSUMS.sha256`, optional RFC 8032 Ed25519 `CHECKSUMS.sig` (`--public-key`),
+/// `target.toml`, and every `ZPKC` container BEFORE installing.
+pub fun installToolchain(
+    sourceSpec: Text,
+    nameOpt: Text,
+    baseDirOpt: Text,
+    verifyPubKeySpec: Text,
+    activate: Bool,
+    force: Bool,
+) -> ToolchainInstallResult {
+    if sourceSpec.len() == 0 {
+        return failedToolchainInstall(2, "missing toolchain source (<dir|archive|url|tag>)")
+    }
+    let baseDir = if baseDirOpt.len() > 0 {
+        canonicalPathOrRaw(baseDirOpt)
+    } else {
+        toolchainsBaseDir()
+    }
+    if baseDir.len() == 0 {
+        return failedToolchainInstall(1, "cannot determine toolchains base directory")
+    }
+    if createDirAll(baseDir.view()) is Err(_) {
+        return failedToolchainInstall(1, "cannot create toolchains directory")
+    }
+    let workGuard = match TempDir.createIn(baseDir.view(), ".tc-install") {
+        Ok(td) => move td
+        Err(_) => return failedToolchainInstall(1, "cannot create temporary staging directory")
+    }
+    let workDir = String.from(workGuard.path())
+    var srcRoot = String.empty()
+    let isUrl = sourceSpec.startsWith("http://") || sourceSpec.startsWith("https://")
+    if isUrl {
+        let ext: Text = if sourceSpec.endsWith(".tar.zst") {
+            "archive.tar.zst"
+        } else if sourceSpec.endsWith(".zip") {
+            "archive.zip"
+        } else {
+            "archive.tar.gz"
+        }
+        let dlFile = pathJoin(workDir.view(), ext)
+        var dlErr = String.empty()
+        if !downloadUrlToFile(sourceSpec, dlFile.view(), mut dlErr) {
+            return failedToolchainInstall(1, dlErr.view())
+        }
+        let unpackDir = pathJoin(workDir.view(), "unpacked")
+        var exErr = String.empty()
+        if !extractArchiveToDir(dlFile.view(), unpackDir.view(), mut exErr) {
+            return failedToolchainInstall(1, exErr.view())
+        }
+        srcRoot = unwrapExtractedDir(unpackDir.view(), "toolchain.toml")
+    } else if exists(sourceSpec) && isArchiveFileSpec(sourceSpec) {
+        let unpackDir = pathJoin(workDir.view(), "unpacked")
+        var exErr = String.empty()
+        if !extractArchiveToDir(canonicalPathOrRaw(sourceSpec).view(), unpackDir.view(), mut exErr) {
+            return failedToolchainInstall(1, exErr.view())
+        }
+        srcRoot = unwrapExtractedDir(unpackDir.view(), "toolchain.toml")
+    } else if exists(sourceSpec) {
+        srcRoot = canonicalPathOrRaw(sourceSpec)
+    } else {
+        // Treat as release tag (e.g. `sdk-seed` or `v0.3.0`) for current host triple.
+        let host = defaultHostTriple()
+        let baseUrl = defaultReleaseBaseUrl()
+        var url = String.from(baseUrl.view())
+        url.pushChar('/')
+        url.push(sourceSpec)
+        url.push("/zeno-sdk-")
+        url.push(host.view())
+        url.push(if isWindowsTriple(host.view()) { ".zip" } else { ".tar.gz" })
+        let dlName: Text = if isWindowsTriple(host.view()) { "archive.zip" } else { "archive.tar.gz" }
+        let dlFile = pathJoin(workDir.view(), dlName)
+        var dlErr = String.empty()
+        if !downloadUrlToFile(url.view(), dlFile.view(), mut dlErr) {
+            return failedToolchainInstall(1, dlErr.view())
+        }
+        let unpackDir = pathJoin(workDir.view(), "unpacked")
+        var exErr = String.empty()
+        if !extractArchiveToDir(dlFile.view(), unpackDir.view(), mut exErr) {
+            return failedToolchainInstall(1, exErr.view())
+        }
+        srcRoot = unwrapExtractedDir(unpackDir.view(), "toolchain.toml")
+    }
+
+    let report = verifyToolchainIntegrityWithKey(srcRoot.view(), verifyPubKeySpec)
+    if !report.ok {
+        var msg = String.from("toolchain verification failed")
+        if report.errors.len() > 0 {
+            msg.push(": ")
+            msg.push(report.errors.at(0).view())
+        }
+        return failedToolchainInstall(1, msg.view())
+    }
+    let info = readToolchainManifestInfo(srcRoot.view())
+    let installName = if nameOpt.len() > 0 {
+        String.from(nameOpt)
+    } else {
+        inferToolchainName(sourceSpec, info.host.view(), info.pkgAbi.view())
+    }
+    let destDir = pathJoin(baseDir.view(), installName.view())
+    if exists(destDir.view()) && !force {
+        var msg = String.from("toolchain already installed (pass --force to overwrite): ")
+        msg.push(destDir.view())
+        return failedToolchainInstall(1, msg.view())
+    }
+    let stageCopy = pathJoin(workDir.view(), "staged-sdk")
+    if !copyDirRecursive(srcRoot.view(), stageCopy.view()) {
+        return failedToolchainInstall(1, "failed to stage toolchain directory")
+    }
+    if !isWindowsTriple(info.host.view()) {
+        normalizeUnixPermissions(stageCopy.view())
+    }
+    if !replaceFileOrDirAtomic(stageCopy.view(), destDir.view(), force) {
+        return failedToolchainInstall(1, "failed to install verified toolchain")
+    }
+    var activated = false
+    if activate {
+        activated = setActiveToolchain(destDir.view()).isSome()
+    }
+    return ToolchainInstallResult {
+        ok: true,
+        exitCode: 0,
+        error: String.empty(),
+        name: move installName,
+        installDir: move destDir,
+        host: move info.host,
+        layout: info.layout,
+        signatureValid: report.signatureValid,
+        activated: activated,
+    }
+}
+
+/// Installs an executable POSIX `zeno` shim under `shimDirOpt` (default `~/.zeno/bin/zeno`)
+/// that dispatches transparently via:
+///   1. `$ZENO_TOOLCHAIN`
+///   2. Upward `zeno-toolchain.toml` (`path = "..."` or `channel = "..."`)
+///   3. `~/.zeno/active-toolchain`
+pub fun installToolchainShim(shimDirOpt: Text) -> ShimInstallResult {
+    let shimDir = if shimDirOpt.len() > 0 {
+        canonicalPathOrRaw(shimDirOpt)
+    } else {
+        let home = zenoHomeDir()
+        if home.len() == 0 {
+            return ShimInstallResult {
+                ok: false,
+                error: String.from("cannot resolve ZENO_HOME / HOME for shim directory"),
+                shimPath: String.empty(),
+            }
+        }
+        pathJoin(home.view(), "bin")
+    }
+    if createDirAll(shimDir.view()) is Err(_) {
+        return ShimInstallResult {
+            ok: false,
+            error: String.from("cannot create shim directory"),
+            shimPath: String.empty(),
+        }
+    }
+    let shimPath = pathJoin(shimDir.view(), "zeno")
+    let script: Text = "#!/bin/sh\nset -e\nZENO_HOME_DIR=\"${{ZENO_HOME:-$HOME/.zeno}}\"\nTC_DIR=\"\"\nif [ -n \"${{ZENO_TOOLCHAIN:-}}\" ]; then\n  TC_DIR=\"$ZENO_TOOLCHAIN\"\nelse\n  CUR=\"$PWD\"\n  while [ -n \"$CUR\" ]; do\n    if [ -f \"$CUR/zeno-toolchain.toml\" ]; then\n      PIN_PATH=$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$CUR/zeno-toolchain.toml\" | head -n 1)\n      if [ -n \"$PIN_PATH\" ]; then\n        case \"$PIN_PATH\" in\n          /*) TC_DIR=\"$PIN_PATH\" ;;\n          *) TC_DIR=\"$CUR/$PIN_PATH\" ;;\n        esac\n      else\n        PIN_CHAN=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$CUR/zeno-toolchain.toml\" | head -n 1)\n        if [ -n \"$PIN_CHAN\" ]; then\n          TC_DIR=\"$ZENO_HOME_DIR/toolchains/$PIN_CHAN\"\n        fi\n      fi\n      break\n    fi\n    PARENT=$(dirname \"$CUR\")\n    if [ \"$PARENT\" = \"$CUR\" ]; then break; fi\n    CUR=\"$PARENT\"\n  done\nfi\nif [ -z \"$TC_DIR\" ] && [ -f \"$ZENO_HOME_DIR/active-toolchain\" ]; then\n  TC_DIR=$(head -n 1 \"$ZENO_HOME_DIR/active-toolchain\" | tr -d '\\r\\n')\nfi\nif [ -z \"$TC_DIR\" ] || [ ! -x \"$TC_DIR/bin/zeno\" ]; then\n  echo \"zeno shim: no active or pinned toolchain found (run 'zeno toolchain install <sdk>' or 'zeno toolchain use <name>')\" >&2\n  exit 1\nfi\nexec \"$TC_DIR/bin/zeno\" \"$@\"\n"
+    if writeAtomic(shimPath.view(), script.asBytes()) is Err(_) {
+        return ShimInstallResult {
+            ok: false,
+            error: String.from("cannot write zeno shim script"),
+            shimPath: move shimPath,
+        }
+    }
+    let _ = chmod(shimPath.view(), unixModeExec)
+    return ShimInstallResult {
+        ok: true,
+        error: String.empty(),
+        shimPath: move shimPath,
     }
 }
 
@@ -1624,8 +2207,8 @@ fun failedTargetInstall(toolchainDir: Text, code: I32, msg: Text) -> TargetInsta
     }
 }
 
-/// Installs an offline target sysroot directory (either `<src>/target.toml` or
-/// `<src>/targets/<triple>/target.toml`) into `<toolchainDir>/targets/<triple>/`,
+/// Installs a target sysroot from a local directory, `.tar.gz`/`.tar.zst`/`.zip` archive,
+/// `http(s)://` URL, or bare supported target triple into `<toolchainDir>/targets/<triple>/`,
 /// cryptographically verifying all `.zpkg` containers & `target.toml` content digest
 /// and refreshing `<toolchainDir>/CHECKSUMS.sha256`.
 pub fun installTargetSysroot(
@@ -1637,7 +2220,60 @@ pub fun installTargetSysroot(
     if !tc.valid {
         return failedTargetInstall(toolchainDir, 1, "destination is not a valid Zeno toolchain directory (missing toolchain.toml)")
     }
-    let srcCanon = canonicalPathOrRaw(sourcePath)
+    let workGuard = match TempDir.create("zeno-target-src") {
+        Ok(td) => move td
+        Err(_) => return failedTargetInstall(toolchainDir, 1, "cannot create temporary extraction directory")
+    }
+    let workDir = String.from(workGuard.path())
+    var srcCanon = String.empty()
+    let isUrl = sourcePath.startsWith("http://") || sourcePath.startsWith("https://")
+    if isUrl {
+        let dlName: Text = if sourcePath.endsWith(".tar.zst") {
+            "target.tar.zst"
+        } else if sourcePath.endsWith(".zip") {
+            "target.zip"
+        } else {
+            "target.tar.gz"
+        }
+        let dlFile = pathJoin(workDir.view(), dlName)
+        var dlErr = String.empty()
+        if !downloadUrlToFile(sourcePath, dlFile.view(), mut dlErr) {
+            return failedTargetInstall(toolchainDir, 1, dlErr.view())
+        }
+        let unpackDir = pathJoin(workDir.view(), "unpacked")
+        var exErr = String.empty()
+        if !extractArchiveToDir(dlFile.view(), unpackDir.view(), mut exErr) {
+            return failedTargetInstall(toolchainDir, 1, exErr.view())
+        }
+        srcCanon = move unpackDir
+    } else if exists(sourcePath) && isArchiveFileSpec(sourcePath) {
+        let unpackDir = pathJoin(workDir.view(), "unpacked")
+        var exErr = String.empty()
+        if !extractArchiveToDir(canonicalPathOrRaw(sourcePath).view(), unpackDir.view(), mut exErr) {
+            return failedTargetInstall(toolchainDir, 1, exErr.view())
+        }
+        srcCanon = move unpackDir
+    } else if !exists(sourcePath) && supportedTargetTriple(sourcePath) {
+        let baseUrl = defaultReleaseBaseUrl()
+        var url = String.from(baseUrl.view())
+        url.push("/sdk-seed/zeno-target-")
+        url.push(sourcePath)
+        url.push(if isWindowsTriple(sourcePath) { ".zip" } else { ".tar.gz" })
+        let dlName: Text = if isWindowsTriple(sourcePath) { "target.zip" } else { "target.tar.gz" }
+        let dlFile = pathJoin(workDir.view(), dlName)
+        var dlErr = String.empty()
+        if !downloadUrlToFile(url.view(), dlFile.view(), mut dlErr) {
+            return failedTargetInstall(toolchainDir, 1, dlErr.view())
+        }
+        let unpackDir = pathJoin(workDir.view(), "unpacked")
+        var exErr = String.empty()
+        if !extractArchiveToDir(dlFile.view(), unpackDir.view(), mut exErr) {
+            return failedTargetInstall(toolchainDir, 1, exErr.view())
+        }
+        srcCanon = move unpackDir
+    } else {
+        srcCanon = canonicalPathOrRaw(sourcePath)
+    }
     if !exists(srcCanon.view()) {
         return failedTargetInstall(toolchainDir, 1, "target sysroot path does not exist")
     }
@@ -1646,7 +2282,8 @@ pub fun installTargetSysroot(
     if exists(pathJoin(srcCanon.view(), "target.toml").view()) {
         targetSrcDir = String.from(srcCanon.view())
     } else {
-        let targetsSub = pathJoin(srcCanon.view(), "targets")
+        let unwrapped = unwrapExtractedDir(srcCanon.view(), "targets")
+        let targetsSub = pathJoin(unwrapped.view(), "targets")
         if exists(targetsSub.view()) {
             match readDir(targetsSub.view()) {
                 Ok(entries) => {
@@ -1661,6 +2298,12 @@ pub fun installTargetSysroot(
                     }
                 }
                 Err(_) => {}
+            }
+        }
+        if targetSrcDir.len() == 0 {
+            let directUnwrap = unwrapExtractedDir(srcCanon.view(), "target.toml")
+            if exists(pathJoin(directUnwrap.view(), "target.toml").view()) {
+                targetSrcDir = move directUnwrap
             }
         }
     }

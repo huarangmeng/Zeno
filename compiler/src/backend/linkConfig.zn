@@ -5,6 +5,7 @@ use std.fs.{FileKind, createDirAll, exists, metadata, readToString}
 use std.path.PathBuf
 use std.process.Command
 use compiler.backend.workerClient.{resolveBackendWorkerPath, shouldUseBackendWorker}
+use compiler.cache.remoteCache.readRemoteCacheConfig
 use compiler.cache.store.{
     VerifiedObject,
     cachedToolContentDigest,
@@ -361,11 +362,95 @@ pub fun shouldUseDebugDylib(options: CliOptions, profile: TargetProfile, triple:
         isWindowsTriple(triple) || options.emitKind.view() != "bin" {
         return false
     }
+    if options.linker.view() == "direct-lld" {
+        return false
+    }
+    match env.var("ZENO_LINK_DRIVER") {
+        Some(v) => { if v.view().trim() == "lld" { return false } }
+        None => {}
+    }
+    match env.var("ZENO_NO_CLANG") {
+        Some(v) => { if v.view() == "1" { return false } }
+        None => {}
+    }
     match env.var("ZENO_DEBUG_STATIC") {
         Some(v) => { if v.view() == "1" { return false } }
         None => {}
     }
     return true
+}
+
+pub fun isClangBinaryAvailable(clangPath: Text) -> Bool {
+    if clangPath.len() == 0 {
+        return false
+    }
+    if clangPath.contains("/") || clangPath.contains("\\") {
+        match metadata(clangPath) {
+            Ok(info) => return info.kind == FileKind.File || info.kind == FileKind.Symlink
+            Err(_) => return false
+        }
+    }
+    return findExecutableInPath(clangPath).isSome()
+}
+
+/// Resolves the concrete executable path to `ld64.lld` / `ld.lld` / `lld-link`
+/// for direct zero-clang linking (environment-first version-matched `lld`,
+/// falling back to SDK-bundled `<sdk>/libexec/<lld>`).
+pub fun resolveDirectLldPath(explicitLinker: Text, programPath: Text, triple: Text) -> String {
+    let sdkRoot = installedRoot(programPath)
+    if explicitLinker == "bundled" {
+        let bundled = installedBundledLld(sdkRoot.view(), triple)
+        if bundled.len() > 0 {
+            return move bundled
+        }
+    }
+    match env.var("ZENO_LINKER") {
+        Some(v) => {
+            if v.view().trim() == "bundled" {
+                let bundled = installedBundledLld(sdkRoot.view(), triple)
+                if bundled.len() > 0 {
+                    return move bundled
+                }
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_LLD") {
+        Some(custom) => {
+            let trimmed = custom.view().trim()
+            if trimmed.len() > 0 {
+                match metadata(trimmed) {
+                    Ok(info) => {
+                        if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                            return String.from(trimmed)
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        None => {}
+    }
+    let bundled = installedBundledLld(sdkRoot.view(), triple)
+    let expectedMajor = installedLlvmMajor(sdkRoot.view())
+    let sysCandidates = findSystemLldCandidates(triple, expectedMajor.view())
+    if bundled.len() > 0 && expectedMajor.len() > 0 {
+        for i in 0..sysCandidates.len() {
+            let cand = sysCandidates.at(i)
+            let major = detectLldMajorVersion(cand.path.view())
+            if major.view() == expectedMajor.view() {
+                return String.from(cand.path.view())
+            }
+        }
+        return move bundled
+    }
+    if sysCandidates.len() > 0 {
+        return String.from(sysCandidates.at(0).path.view())
+    }
+    if bundled.len() > 0 {
+        return move bundled
+    }
+    return String.empty()
 }
 
 fun findExecutableInPath(name: Text) -> Option<String> {
@@ -834,7 +919,10 @@ pub fun stableAbsoluteLinkPath(path: Text) -> String {
 
 pub fun resolveLinkCommandBinary(clangPath: Text) -> String {
     if clangPath.contains("/") || clangPath.contains("\\") {
-        return canonicalPathOrRaw(clangPath)
+        // Canonicalize parent directory ONLY — NEVER dereference the final
+        // symlink (e.g. `ld64.lld -> lld` or `ld.lld -> lld`), because `lld`
+        // selects its Mach-O / ELF / COFF driver flavor from `argv[0]`!
+        return stableAbsoluteLinkPath(clangPath)
     }
     return String.from(clangPath)
 }
@@ -1030,7 +1118,7 @@ pub fun buildLinkArgsWithLinkerJobs(
         args.push(String.from("-Wl,-no_deduplicate"))
     }
     appendPgoLinkFlags(mut args)
-    if profile == TargetProfile.Hosted {
+    if profile == TargetProfile.Hosted || runtimePath.len() > 0 {
         if isWindowsTriple(triple) {
             if triple.contains("msvc") {
                 args.push(String.from("-Wl,/STACK:16777216"))
@@ -1139,7 +1227,7 @@ pub fun probeUnitCacheKeysWithDigests(
     appendEnvVarToDigest(mut idD, "MACOSX_DEPLOYMENT_TARGET")
     appendEnvVarToDigest(mut idD, "DEVELOPER_DIR")
     let unitIdentity = idD.finishHex()
-    let hasObjectsDir = exists(objectsDir(cache).view())
+    let hasObjectsDir = exists(objectsDir(cache).view()) || readRemoteCacheConfig().enabled
 
     for i in 0..contentHashes.len() {
         var kd = Digest256.new()

@@ -22,6 +22,7 @@ use std.time.Instant
 use compiler.arena.CodegenUnitArena
 use compiler.backend.cguCost.{loadCguCostHistoryMicros, saveCguCostHistoryMicros}
 use compiler.backend.debugDylib.{buildDebugDylibExecutableLinkArgs, prepareUpstreamDebugDylibs}
+use compiler.backend.directLink.resolveDirectLldLinkPlan
 use compiler.backend.link.{UnitCompileOutcome, compileUnitJob, linkCompiledUnitObjects}
 use compiler.backend.linkConfig.{
     ToolchainResult, appendCliExtraLinkArgs, buildLinkArgsWithLinkerJobs,
@@ -44,7 +45,8 @@ use compiler.backend.inprocBridge.{
 use compiler.driver.compileConfig.{CompileConfig, OptimizationLevel, usesThinLto}
 use compiler.cache.store.{
     VerifiedObject,
-    canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, restoreObjectBlob, writeObjectIrHash,
+    canonicalPathOrRaw, packageArtifactDir, readObjectIrHash, restoreObjectBlob,
+    syncLocalObjectToRemoteCache, writeObjectIrHash,
 }
 use compiler.cli.options.{CliOptions, appendDiagnostics, emitToolStderr, ensureParentDirectory, isReleaseProfile}
 use compiler.diag.{Diagnostic, hasErrorDiagnostic}
@@ -1606,6 +1608,12 @@ pub fun runOverlappedUnitCodegen(
             }
             let wallNs = wallStart.elapsed().nanos
             if buildRoot.len() > 0 {
+                for di in 0..dirtyUnitIds.len() {
+                    let uid = dirtyUnitIds.at(di)
+                    if uid < objectKeys.len() {
+                        syncLocalObjectToRemoteCache(buildRoot, objectKeys.at(uid).view())
+                    }
+                }
                 saveCguCostHistoryMicros(buildRoot, count, prevHistory, measuredMicros)
             }
             if options.explain || options.timings {
@@ -1796,13 +1804,35 @@ pub fun finishStagedOverlappedLink(
     if !staged.ok {
         return failedOverlappedOutcome(move diagnostics, llvmNs)
     }
+    var finalLinkBin = String.from(clangPath)
     var finalLinkArgs = move staged.linkArgs
     var finalLinkHash = move staged.linkInputHash
     var finalExtraDirs = move staged.extraUpstreamObjectStoreDirs
     var finalExtraKeys = move staged.extraUpstreamObjectKeys
     var extraCacheRead: USize = 0
     var dylibLinkNs: U64 = 0
-    if shouldUseDebugDylib(options, staged.profile, staged.triple.view()) &&
+    let directPlan = resolveDirectLldLinkPlan(
+        options,
+        clangPath,
+        staged.triple.view(),
+        staged.profile,
+        staged.runtimePath.view(),
+        staged.actualOutput.view(),
+        options.compile,
+        buildRoot,
+    )
+    if directPlan.active {
+        finalLinkBin = move directPlan.linkerExe
+        finalLinkArgs = move directPlan.linkArgs
+        finalLinkHash = computeLinkInputFingerprint(
+            buildRoot,
+            finalLinkBin.view(),
+            staged.runtimePath.view(),
+            finalLinkArgs,
+            staged.orderedStoreDirs,
+            staged.orderedObjectKeys,
+        )
+    } else if shouldUseDebugDylib(options, staged.profile, staged.triple.view()) &&
         staged.upstreamPackageGroups.len() > 0 && buildRoot.len() > 0 {
         let prep = prepareUpstreamDebugDylibs(
             options,
@@ -1847,7 +1877,7 @@ pub fun finishStagedOverlappedLink(
         options,
         buildRoot,
         receipt,
-        clangPath,
+        finalLinkBin.view(),
         staged.actualOutput.view(),
         finalLinkArgs,
         finalLinkHash.view(),
@@ -1918,6 +1948,7 @@ pub fun runOverlappedUnitsAndLink(
         ensureParentDirectory(actualOutput.view())
         let useDebugDylib = shouldUseDebugDylib(options, profile, triple) &&
             upstreamPackageGroups.len() > 0
+        var effectiveLinkBin = String.from(clangPath)
         var linkArgs = buildLinkArgsWithLinkerJobs(
             triple,
             profile,
@@ -1929,10 +1960,24 @@ pub fun runOverlappedUnitsAndLink(
             options.jobs,
         )
         appendCliExtraLinkArgs(mut linkArgs, options)
+        let directAllHit = resolveDirectLldLinkPlan(
+            options,
+            clangPath,
+            triple,
+            profile,
+            runtimePath,
+            actualOutput.view(),
+            options.compile,
+            buildRoot,
+        )
+        if directAllHit.active {
+            effectiveLinkBin = move directAllHit.linkerExe
+            linkArgs = move directAllHit.linkArgs
+        }
         let canonRootBuild = canonicalPathOrRaw(buildRoot)
         var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
         var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
-        if useDebugDylib {
+        if !directAllHit.active && useDebugDylib {
             let prep = prepareUpstreamDebugDylibs(
                 options,
                 buildRoot,
@@ -1975,7 +2020,7 @@ pub fun runOverlappedUnitsAndLink(
         }
         let linkInputHash = computeLinkInputFingerprint(
             buildRoot,
-            clangPath,
+            effectiveLinkBin.view(),
             runtimePath,
             linkArgs,
             orderedStoreDirs,
@@ -1985,7 +2030,7 @@ pub fun runOverlappedUnitsAndLink(
             persistZln3LinkPlan(
                 buildRoot,
                 receipt,
-                clangPath,
+                effectiveLinkBin.view(),
                 linkArgs,
                 orderedStoreDirs,
                 orderedObjectKeys,
@@ -2411,6 +2456,14 @@ pub fun compilePackageUnitsOverlapped(
                 }
             }
             let wallNs = wallStart.elapsed().nanos
+            if pkgStoreDir.len() > 0 {
+                for di in 0..dirtyUnitIds.len() {
+                    let uid = dirtyUnitIds.at(di)
+                    if uid < objectKeys.len() {
+                        syncLocalObjectToRemoteCache(pkgStoreDir, objectKeys.at(uid).view())
+                    }
+                }
+            }
             for uid in 0..count {
                 if unitIrHashes.at(uid).len() == 0 && pkgStoreDir.len() > 0 {
                     let cachedHash = readObjectIrHash(pkgStoreDir, objectKeys.at(uid).view())
