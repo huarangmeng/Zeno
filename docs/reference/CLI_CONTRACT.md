@@ -235,7 +235,7 @@ zeno clean [path] [--deps] [--global] [--all] [--cache-dir <dir>] [--json]
 
 ### 2.10 `zeno verify`
 
-运行统一形式化验证引擎（内置确定性纯 Zeno 线性/等价类/位掩码/中点/量词内核 + 可选外部 SMT-LIB2 求解器 + 内容寻址验证账本 + Trust Ledger）：
+按选定范围生成并检查证明义务。以下为现行命令。V6 的覆盖等级、独立证书与发布协议仍是[目标设计](FORMAL_VERIFICATION_ARCHITECTURE.md)。
 
 ```sh
 zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit-trust] \
@@ -243,16 +243,14 @@ zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit
   [--jobs <1..32>] [--cache-dir <dir>] [--manifest <Zeno.toml>] [--json]
 ```
 
-- 默认 `--solver=none` 仅使用内置 100% 确定性纯 Zeno 求解内核（零外部依赖，含溢出检查线性算术内核、全机器位宽与精确回绕语义、带类型守卫的幽灵集合公理、`spec fun` 有界展开、泛型 Trait 契约派发、纯闭包摘要、`mut` 可变借用 Prophecy 与切片区间 `writes a[lo..hi]`、接口里氏替换、自动证明的循环不变式推断、默认内置的 MIR CFG Loop-Cut 单公式 WP、精确轻量有界循环展开反例检测与 `Mutex<T>`/`await` 并发不变式检查）；`--solver=auto|z3|cvc5` 仅在 `zeno verify` 中对内置内核返回 `unknown` 的义务通过常驻增量 SMT 会话（`push`/`pop`，支持 Array `select`/`store`、精确 BitVec 回绕与量词 `:pattern` 触发器，默认单条超时 `3000ms`，可通过 `Zeno.toml [verify] timeoutMs` 或 `ZENO_VERIFY_TIMEOUT_MS` 调整）调用外部 SMT-LIB2 求解器（支持 `--jobs N` 并行分片并按原序确定性归并），绝不影响 `zeno check`/`build` 接受判定。
-- `--tier 0|1|2`（可由 `Zeno.toml [verify] tier` 默认指定）：
-  - **Tier 0**（默认）：仅在存在 `refuted` 义务或 `--check-ledger` 不匹配时返回退出码 `1`；
-  - **Tier 1**：额外阻断契约、接口里氏替换、帧写入与 `@NoPanic` 硬义务上的 `unknown`；
-  - **Tier 2**：阻断任意 `unknown` 并禁止 `trust assume`；启用 `--solver=z3` 时自动激活独立纯 Zeno Z3 证明证书检查器（`smtProofCheck`），开启 `(set-option :produce-proofs true)` 与 `(get-proof)` 校验 `(asserted P)` 断言匹配、推理规则与 Farkas 系数，校验失败 fail-closed 降级为 `unknown`（将 Z3 移出 TCB）。
-- MIR CFG Loop-Cut 单公式 WP、精确轻量有界模型检测（BMC 默认深度 6，仅将具体可达循环缺陷从 `unknown` 升级为 `refuted` 并给出迭代反例，绝不误标 `proved`）与反例 `example` 合成均作为默认内置能力自动运行，不对外暴露引擎内部调参开关。
-- 默认在查询缓存目录下启用**函数级内容寻址增量证明缓存**、**跨包 `.zcs` 契约摘要**与**义务级 SMT 缓存**（仅依赖函数自身源码与被调函数的公开契约/不变式/getter 摘要，修改函数实现体不失效其余函数；如需冷验，与 `check`/`build`/`test` 一致使用 `zeno clean` 或独立 `--cache-dir`）。
-- 每条未证出（`unknown`）或证伪（`refuted`）义务附带面向人类与 AI 的 `hint`、`suggestedClause` 与 `activeAssumptions`（文本与 `--json` 及 `zeno query context --function --json` 均输出），摘要包含 `trustBudget`；求解超时永远保持 `unknown`，绝不误报为 `refuted`；求解器返回 `sat` 时提取具体参数反例并自动合成可重放 `example counterexample_...` 片段。
-- `--emit-ledger <file>` 写出绑定目标 triple、指针位宽、验证器版本、义务内容哈希与 `trustDeps` 的验证账本 JSON；`--check-ledger <file>` 可在无外部求解器环境下离线校验账本一致性，源码/契约/目标变更导致哈希漂移时立即失败。
-- `--audit-trust` 输出该包全部 `trust-block`、`trust-extern` 与 `trust-assume` 清单；`--json` 输出 `tool: "zeno-verify"` 结构化报告。
+- 默认 `--solver=none` 使用内置确定性推理。先基于 AST/HIR 处理契约、算术、集合、帧、循环与接口等义务。对未知项自动尝试有界反例搜索（默认深度 6），未发现反例不构成无界证明。
+- `--solver=auto|z3|cvc5` 可对余下未知项使用 SMT-LIB2 增量会话，支持 `--jobs N` 分片和按序归并。单项超时默认 3000 ms，可用清单 `[verify] timeoutMs` 或 `ZENO_VERIFY_TIMEOUT_MS` 调整。超时保留未知。外部求解器不参与普通 `check` / `build` 接受判定。
+- `--tier 0|1|2` 覆盖[清单默认值](MANIFEST.md)。所有等级均阻断 `refuted`、请求核对时的账本不匹配和策略禁止的假设。Tier 0 为默认。Tier 1 还阻断标为 `rejected` 的未证硬义务。Tier 2 阻断报告内任一 `unknown` 和 `trust assume`，并在实际使用 Z3 时启用 `smtProofCheck`。该检查核对断言与部分推理结构，未完整重算算术组合、重写和量词实例化。当前 `proofsVerified` 不能证明求解器已退出可信基础。
+- CLI 在上述处理后对未知后置条件补做 MIR CFG 最弱前置条件（WP）推理，并重新判级。现有 `.zcs` 在有界搜索及 SMT 前写出，账本在这次 WP 前生成与核对。最终报告、摘要和账本可能不一致。
+- 默认使用函数缓存、跨包 `.zcs` 摘要和义务级 SMT 缓存。写集合变化存在漏失效风险，包级摘要变化也可能触发无关函数重验。独立 `--cache-dir` 可对比冷验，但无法补全传递信任。
+- `--json` 输出 `tool: "zeno-verify"` 的结构化报告。未证义务可附 `hint`、`suggestedClause`、`activeAssumptions` 或反例片段。生成片段不表示已实跑。`eliminatedChecks` 按标为消除的义务计数，含后置条件和循环义务，不能当作实际删除的指令数。
+- `--emit-ledger <file>` 写出目标、指针位宽、验证器版本、义务哈希、状态与 `trustDeps` 等字段。`--check-ledger <file>` 可离线核对目标及本次未证义务是否有对应已证哈希。本次已证的义务可缺少历史匹配，未逐项验证全部头字段、双向集合一致性或推理过程。
+- `--audit-trust` 展示本次收集的 `trust-block`、`trust-extern` 与 `trust-assume`。过滤范围或上游依赖可能使清单不完整。发布前须了解[现行限制与 M0 发布门槛](FORMAL_VERIFICATION.md#8-现行限制与-m0-发布门槛)。
 
 ### 2.11 `zeno daemon`
 

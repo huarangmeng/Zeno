@@ -75,7 +75,7 @@ hosted 禁止 `hardware`、`inlineAsm` 和 `interrupts`。kernel 和 embedded �
 
 可选的 `[verify]` 表控制 `zeno verify` 的默认门禁等级，命令行显式参数优先级高于清单：
 
-- `tier`：取整数 `0`、`1` 或 `2`（默认 `0`）。Tier 0 仅在 `refuted` 义务时失败；Tier 1 额外阻断契约、接口里氏替换、帧写入与 `@NoPanic` 硬义务上的 `unknown`；Tier 2 阻断任意 `unknown`、禁止 `trust assume`，并在启用 `--solver=z3` 时自动激活独立证明证书校验。
+- `tier`：取整数 `0`、`1` 或 `2`（默认 `0`）。Tier 0 阻断 `refuted`，Tier 1 还阻断标为拒绝的硬义务上的 `unknown`，Tier 2 阻断报告内全部 `unknown` 与 `trust assume`。账本不匹配和禁止的假设在各级均导致失败。Tier 2 使用 Z3 时会检查部分证书规则，当前不保证独立重放或信任依赖完整。详见 [CLI 契约](CLI_CONTRACT.md#210-zeno-verify)。
 - `auditTrust`：布尔值，默认输出 Trust Ledger 审计清单（默认 `false`）。
-- `allowTrustAssume`：布尔值，为 `false` 时任何 `trust assume` 都会导致验证失败（默认 `true`，Tier 2 下强制关闭）。
+- `allowTrustAssume`：布尔值，为 `false` 时本次报告记录的任一 `trust assume` 都会导致验证失败（默认 `true`，Tier 2 下强制关闭）。
 - `timeoutMs`：正整数，单个 SMT 义务求解超时毫秒数（默认 `3000`，可由 `ZENO_VERIFY_TIMEOUT_MS` 覆盖）。
