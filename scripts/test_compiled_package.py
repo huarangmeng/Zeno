@@ -514,7 +514,7 @@ def verify(exe):
             )
             _, rc_st1, rc_bin1 = build(exe, rc_app, root / "rc-cold-1", False, False, base_env=rc_env_rw)
             assert subprocess.check_output([rc_bin1], cwd=root).replace(b"\r\n", b"\n") == b"remote-cache-ok\n"
-            assert cas_stats["puts"] >= 1, f"expected remote cache uploads, got {cas_stats}"
+            assert cas_stats["puts"] >= 1, f"expected remote cache uploads, got {cas_stats}, rc_st1={rc_st1}"
 
             # Brand-new empty local cache dir in READONLY mode MUST hydrate from HTTP remote cache!
             rc_env_ro = dict(rc_env_rw, ZENO_REMOTE_CACHE_READONLY="1")

@@ -12,9 +12,11 @@
 
 use std.env
 use std.fs.{createDirAll, exists, readBytes, removeFile, writeAtomic}
+use std.net.connectHostBlocking
 use std.path.PathBuf
 use std.process.Command
 use std.temp.TempDir
+use std.time.Duration
 
 pub struct RemoteCacheConfig {
     pub enabled: Bool
@@ -104,6 +106,205 @@ fun ensureParentForFile(path: Text) {
     }
 }
 
+struct ParsedHttpUrl {
+    host: String
+    port: U16
+    path: String
+}
+
+struct HttpResponse {
+    statusCode: U32
+    body: Buffer
+}
+
+fun parsePortU16(text: Text) -> Option<U16> {
+    if text.len() == 0 || text.len() > 5 {
+        return None
+    }
+    var acc: U32 = 0
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        acc = acc * 10 + ((b - b'0') as U32)
+    }
+    if acc == 0 || acc > 65535 {
+        return None
+    }
+    return Some(U16.truncate(acc as U64))
+}
+
+fun parseHttpUrl(url: Text) -> Option<ParsedHttpUrl> {
+    if !url.startsWith("http://") {
+        return None
+    }
+    let rest = url.dropFirst(7)
+    var slashIdx = rest.len()
+    for i in 0..rest.len() {
+        if rest.byteAt(i) == b'/' {
+            slashIdx = i
+            break
+        }
+    }
+    let authority = rest.slice(0, slashIdx)
+    if authority.len() == 0 {
+        return None
+    }
+    let pathText: Text = if slashIdx < rest.len() { rest.dropFirst(slashIdx) } else { "/" }
+    var colonIdx = authority.len()
+    for i in 0..authority.len() {
+        if authority.byteAt(i) == b':' {
+            colonIdx = i
+        }
+    }
+    var host = String.empty()
+    var port: U16 = 80u16
+    if colonIdx < authority.len() {
+        host = String.from(authority.slice(0, colonIdx))
+        port = match parsePortU16(authority.dropFirst(colonIdx + 1)) {
+            Some(p) => p
+            None => return None
+        }
+    } else {
+        host = String.from(authority)
+    }
+    if host.len() == 0 {
+        return None
+    }
+    return Some(ParsedHttpUrl {
+        host: move host,
+        port: port,
+        path: String.from(pathText),
+    })
+}
+
+fun findHeaderEnd(raw: Bytes) -> Option<USize> {
+    if raw.len() < 4 {
+        return None
+    }
+    var i: USize = 0
+    while i + 3 < raw.len() {
+        if raw.at(i) == 13u8 && raw.at(i + 1) == 10u8 &&
+            raw.at(i + 2) == 13u8 && raw.at(i + 3) == 10u8 {
+            return Some(i + 4)
+        }
+        i += 1
+    }
+    return None
+}
+
+fun parseHttpStatusCode(raw: Bytes, hdrEnd: USize) -> U32 {
+    // Parse "HTTP/1.x <code> ..."
+    var sp1: USize = hdrEnd
+    var i: USize = 0
+    while i < hdrEnd {
+        let b = raw.at(i)
+        if b == b' ' {
+            sp1 = i
+            break
+        }
+        if b == 13u8 || b == 10u8 {
+            return 0
+        }
+        i += 1
+    }
+    if sp1 + 3 >= hdrEnd {
+        return 0
+    }
+    var code: U32 = 0
+    var d: USize = 0
+    while d < 3 {
+        let b = raw.at(sp1 + 1 + d)
+        if b < b'0' || b > b'9' {
+            return 0
+        }
+        code = code * 10 + ((b - b'0') as U32)
+        d += 1
+    }
+    return code
+}
+
+/// Native pure-Zeno HTTP/1.1 GET/PUT client over `std.net.TcpStream` for `http://`
+/// endpoints (zero subprocess forks, zero temp files, 100% cross-platform including Windows).
+fun httpRequestBlocking(
+    method: Text,
+    url: Text,
+    token: Text,
+    body: Bytes,
+) -> Option<HttpResponse> {
+    let parsed = match parseHttpUrl(url) {
+        Some(u) => move u
+        None => return None
+    }
+    var stream = match connectHostBlocking(parsed.host.view(), parsed.port) {
+        Ok(s) => move s
+        Err(_) => return None
+    }
+    let _ = stream.setReadTimeout(Some(Duration.fromSecs(10)))
+    let _ = stream.setWriteTimeout(Some(Duration.fromSecs(15)))
+
+    var req = String.withCapacity(256 + parsed.path.len() + token.len())
+    req.push(method)
+    req.pushChar(' ')
+    req.push(parsed.path.view())
+    req.push(" HTTP/1.1\r\nHost: ")
+    req.push(parsed.host.view())
+    req.pushChar(':')
+    req.pushFormat(parsed.port)
+    req.push("\r\n")
+    if token.len() > 0 {
+        req.push("Authorization: Bearer ")
+        req.push(token)
+        req.push("\r\n")
+    }
+    if body.len() > 0 || method == "PUT" {
+        req.push("Content-Length: ")
+        req.pushFormat(body.len())
+        req.push("\r\n")
+    }
+    req.push("Connection: close\r\n\r\n")
+
+    if stream.writeAllBlocking(req.asBytes()) is Err(_) {
+        return None
+    }
+    if body.len() > 0 {
+        if stream.writeAllBlocking(body) is Err(_) {
+            return None
+        }
+    }
+
+    var raw = Buffer.withCapacity(4096)
+    var chunk = Buffer.withCapacity(16384)
+    for _ in 0..16384 {
+        chunk.push(0u8)
+    }
+    loop {
+        var mutChunk = chunk.viewMut()
+        match stream.readBlocking(mut mutChunk) {
+            Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                raw.extendFromSlice(chunk.view().slice(0, n))
+            }
+            Err(_) => return None
+        }
+    }
+    let rv = raw.view()
+    let hdrEnd = match findHeaderEnd(rv) {
+        Some(idx) => idx
+        None => return None
+    }
+    let statusCode = parseHttpStatusCode(rv, hdrEnd)
+    var respBody = Buffer.withCapacity(rv.len() - hdrEnd)
+    respBody.extendFromSlice(rv.slice(hdrEnd, rv.len()))
+    return Some(HttpResponse {
+        statusCode: statusCode,
+        body: move respBody,
+    })
+}
+
 /// Fetches a content-addressed blob from `ZENO_REMOTE_CACHE` if configured.
 pub fun remoteCacheGet(relKey: Text) -> Option<Buffer> {
     if relKey.len() == 0 {
@@ -118,6 +319,18 @@ pub fun remoteCacheGet(relKey: Text) -> Option<Buffer> {
         match readBytes(target.view()) {
             Ok(b) => return Some(move b)
             Err(_) => return None
+        }
+    }
+    if target.view().startsWith("http://") {
+        let empty = Buffer.withCapacity(0)
+        match httpRequestBlocking("GET", target.view(), cfg.token.view(), empty.view()) {
+            Some(resp) => {
+                if resp.statusCode == 200u32 {
+                    return Some(move resp.body)
+                }
+                return None
+            }
+            None => return None
         }
     }
     let guard = match TempDir.create("zeno-rc-get") {
@@ -170,6 +383,12 @@ pub fun remoteCachePut(relKey: Text, data: Bytes) -> Bool {
         ensureParentForFile(target.view())
         return writeAtomic(target.view(), data) is Ok(_)
     }
+    if target.view().startsWith("http://") {
+        match httpRequestBlocking("PUT", target.view(), cfg.token.view(), data) {
+            Some(resp) => return resp.statusCode >= 200u32 && resp.statusCode < 300u32
+            None => return false
+        }
+    }
     let guard = match TempDir.create("zeno-rc-put") {
         Ok(td) => move td
         Err(_) => return false
@@ -207,4 +426,12 @@ pub fun remoteCachePut(relKey: Text, data: Bytes) -> Bool {
 example remoteCacheUrlJoining {
     expect joinRemoteKey("https://cache.local/v1", "objects/abc.zobj").view() == "https://cache.local/v1/objects/abc.zobj"
     expect joinRemoteKey("/tmp/cas/", "artifact/sem/x.zpa").view() == "/tmp/cas/artifact/sem/x.zpa"
+    match parseHttpUrl("http://127.0.0.1:8080/v1/objects/abc.zobj") {
+        Some(u) => {
+            expect u.host.view() == "127.0.0.1"
+            expect u.port == 8080u16
+            expect u.path.view() == "/v1/objects/abc.zobj"
+        }
+        None => { expect false }
+    }
 }
