@@ -35,6 +35,13 @@ def main():
         root = Path(tmp)
         project = root / "compiler"
         shutil.copytree(args.project, project, ignore=shutil.ignore_patterns("build", "out"))
+        verify_kernel_src = args.project.resolve().parent / "packages" / "verifyKernel"
+        if verify_kernel_src.is_dir():
+            shutil.copytree(
+                verify_kernel_src,
+                root / "packages" / "verifyKernel",
+                ignore=shutil.ignore_patterns("build", "out"),
+            )
         f = project / "src/cli/parseArgs.zn"
         source = f.read_text()
         marker = "unknown option '"
