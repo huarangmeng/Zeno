@@ -40,6 +40,11 @@ tier = 0
 strict = false
 auditTrust = false
 allowTrustAssume = true
+
+[resources]
+mode = "embed"
+include = ["**/*"]
+exclude = []
 ```
 
 ## 包和目标
@@ -79,3 +84,12 @@ hosted 禁止 `hardware`、`inlineAsm` 和 `interrupts`。kernel 和 embedded �
 - `auditTrust`：布尔值，默认输出 Trust Ledger 审计清单（默认 `false`）。
 - `allowTrustAssume`：布尔值，为 `false` 时本次报告记录的任一 `trust assume` 都会导致验证失败（默认 `true`，Tier 2 下强制关闭）。
 - `timeoutMs`：正整数，单个 SMT 义务求解超时毫秒数（默认 `3000`，可由 `ZENO_VERIFY_TIMEOUT_MS` 覆盖）。
+
+## 资源打包配置（`[resources]`）
+
+每个包（`application` 或 `library`）的非代码静态资源目录固定为包根目录下的 `res/`；只要 `res/` 存在即自动纳入，无需额外配置。可选的 `[resources]` 表仅用于按需调整载体模式与路径过滤：
+
+- `mode`：最终应用资源载体，取 `"embed"`（默认，经纯 Zeno 最小 `res.o` 直出至只读数据段）或 `"external"`（旁路生成 `<name>.zres` 并运行时只读 `mmap`）。该字段由根 `application` 决定最终载体，库包仅提供自身 `res/` 内容；
+- `include` / `exclude`：可选相对路径 glob 字符串数组（默认包含全部文件并自动忽略 `.DS_Store`、`._*`）。
+
+所有资源文件均按原始字节原样存储（不做自动压缩；需要压缩的资源由开发者提前压缩后放入 `res/`），确保编译期零压缩开销、运行时 100% 零拷贝只读访问。多模块资源统一按 `<pkgName>/<posixRelPath>` 命名空间隔离，禁止隐式跨包覆盖；库包打成 `.zpkg` 时自动携带 `res/`，消费方应用编译与打包时自动合并全部依赖模块资源。

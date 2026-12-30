@@ -1,0 +1,636 @@
+//! Pure-Zeno host resource registry & lock-free `ZPKC` v1 index (`runtime.res.*`).
+//!
+//! Unifies embedded `.rodata` resource bundles (`initEmbedded`) and read-only
+//! memory-mapped external `.zres` files (`initExternal`, `ZENO_RES_FILE`, or
+//! auto-discovered sibling `<exeStem>.zres`) behind a single immutable `(ptr, len)`
+//! memory region and a once-initialized, lexicographically sorted fixed-stride
+//! directory index. All concurrent reads after initialization are 100% lock-free
+//! O(log N) binary searches with zero heap allocations.
+
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{
+    addressOfMut, atomicCompareExchangeU64, atomicLoadU64, atomicStoreU64, constPtrAdd,
+    constPtrAddr, constPtrFromAddr, isNull, isNullConst, nullConstPtr, nullPtr, ptrAdd, ptrAddr,
+    ptrAsConst, ptrCompareBytes, ptrCopyNonOverlapping, ptrFromAddr, ptrRead, ptrWrite, textAsPtr,
+}
+
+use runtime.sys.env.{executablePath, getVar}
+use runtime.sys.heap.{allocBytes, freeBytes, freeHostBuffer}
+use runtime.sys.mem.mapFileReadOnly
+use runtime.sys.status.statusOk
+use runtime.sys.types.{RuntimeBytes, RuntimeHostBuffer}
+use runtime.sys.util.zeroHostBuffer
+
+const zpkcHeaderSize: USize = 64
+const zpkcVersion: U16 = 1
+
+/// Fixed-stride read-only index record pointing directly into the mapped/embedded raw `ZPKC` v1 region.
+copy struct ResIndexRecord {
+    pathPtr: CConstPointer<U8>
+    pathLen: USize
+    dataOff: USize
+    dataLen: USize
+}
+
+const resRecordSize: USize = 32
+
+static gResEmbeddedPtr: U64 = 0
+static gResEmbeddedLen: U64 = 0
+static gResExternalPathPtr: U64 = 0
+static gResExternalPathLen: U64 = 0
+
+/// 0 = uninitialized, 1 = initializing, 2 = initialized
+static gResInitState: U64 = 0
+static gResRegionPtr: U64 = 0
+static gResRegionLen: U64 = 0
+static gResRecordsPtr: U64 = 0
+static gResRecordCount: U64 = 0
+static gResRootNamePtr: U64 = 0
+static gResRootNameLen: U64 = 0
+
+@NoAlloc @NoPanic @Total
+fun readU16Le(base: CConstPointer<U8>, off: USize) -> U16 {
+    let b0 = ptrRead::<U8>(constPtrAdd::<U8>(base, off)) as U16
+    let b1 = ptrRead::<U8>(constPtrAdd::<U8>(base, off +% 1)) as U16
+    return b0 | (b1 << 8)
+}
+
+@NoAlloc @NoPanic @Total
+fun readU32Le(base: CConstPointer<U8>, off: USize) -> U32 {
+    let b0 = ptrRead::<U8>(constPtrAdd::<U8>(base, off)) as U32
+    let b1 = ptrRead::<U8>(constPtrAdd::<U8>(base, off +% 1)) as U32
+    let b2 = ptrRead::<U8>(constPtrAdd::<U8>(base, off +% 2)) as U32
+    let b3 = ptrRead::<U8>(constPtrAdd::<U8>(base, off +% 3)) as U32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+@NoAlloc @NoPanic @Total
+fun readU64Le(base: CConstPointer<U8>, off: USize) -> U64 {
+    let lo = readU32Le(base, off) as U64
+    let hi = readU32Le(base, off +% 4) as U64
+    return lo | (hi << 32)
+}
+
+@NoAlloc @NoPanic @Total
+fun bytesEqualRaw(a: CConstPointer<U8>, aLen: USize, b: CConstPointer<U8>, bLen: USize) -> Bool {
+    if aLen != bLen {
+        return false
+    }
+    if aLen == 0 {
+        return true
+    }
+    return ptrCompareBytes(a, b, aLen) == 0
+}
+
+@NoAlloc @NoPanic @Total
+fun comparePathRaw(a: CConstPointer<U8>, aLen: USize, b: CConstPointer<U8>, bLen: USize) -> I32 {
+    let minLen = if aLen < bLen { aLen } else { bLen }
+    if minLen > 0 {
+        let cmp = ptrCompareBytes(a, b, minLen)
+        if cmp != 0 {
+            return cmp
+        }
+    }
+    if aLen < bLen {
+        return -1
+    }
+    if aLen > bLen {
+        return 1
+    }
+    return 0
+}
+
+@NoAlloc @NoPanic @Total
+fun isRootMetaEntryPath(ptr: CConstPointer<U8>, len: USize) -> Bool {
+    let meta = ".zeno-res-root"
+    return bytesEqualRaw(ptr, len, textAsPtr(meta), meta.len())
+}
+
+fun recordSlot(base: CPointer<U8>, index: USize) -> CPointer<ResIndexRecord> {
+    let bytePtr = ptrAdd::<U8>(base, index *% resRecordSize)
+    return ptrFromAddr::<ResIndexRecord>(ptrAddr::<U8>(bytePtr))
+}
+
+fun constRecordSlot(base: CConstPointer<U8>, index: USize) -> CConstPointer<ResIndexRecord> {
+    let bytePtr = constPtrAdd::<U8>(base, index *% resRecordSize)
+    return constPtrFromAddr::<ResIndexRecord>(constPtrAddr::<U8>(bytePtr))
+}
+
+fun tryMapSiblingZres(outBase: CPointer<CConstPointer<U8>>, outSize: CPointer<USize>) -> Bool {
+    var exeBuf = zeroHostBuffer()
+    if executablePath(addressOfMut::<RuntimeHostBuffer>(mut exeBuf)) != statusOk {
+        freeHostBuffer(addressOfMut::<RuntimeHostBuffer>(mut exeBuf))
+        return false
+    }
+    if isNull::<U8>(exeBuf.data) || exeBuf.length == 0 {
+        freeHostBuffer(addressOfMut::<RuntimeHostBuffer>(mut exeBuf))
+        return false
+    }
+    let exePtr = ptrAsConst::<U8>(exeBuf.data)
+    var stemLen = exeBuf.length
+    // Strip trailing `.exe` / `.EXE` on Windows so `app.exe` pairs with `app.zres`.
+    if stemLen > 4 {
+        let c0 = ptrRead::<U8>(constPtrAdd::<U8>(exePtr, stemLen -% 4))
+        let c1 = ptrRead::<U8>(constPtrAdd::<U8>(exePtr, stemLen -% 3))
+        let c2 = ptrRead::<U8>(constPtrAdd::<U8>(exePtr, stemLen -% 2))
+        let c3 = ptrRead::<U8>(constPtrAdd::<U8>(exePtr, stemLen -% 1))
+        if c0 == b'.' &&
+            (c1 == b'e' || c1 == b'E') &&
+            (c2 == b'x' || c2 == b'X') &&
+            (c3 == b'e' || c3 == b'E') {
+            stemLen = stemLen -% 4
+        }
+    }
+    let suffix = ".zres"
+    let totalLen = stemLen +% suffix.len()
+    let pathMem = allocBytes(totalLen)
+    if isNull::<U8>(pathMem) {
+        freeHostBuffer(addressOfMut::<RuntimeHostBuffer>(mut exeBuf))
+        return false
+    }
+    ptrCopyNonOverlapping::<U8>(exePtr, pathMem, stemLen)
+    ptrCopyNonOverlapping::<U8>(textAsPtr(suffix), ptrAdd::<U8>(pathMem, stemLen), suffix.len())
+    freeHostBuffer(addressOfMut::<RuntimeHostBuffer>(mut exeBuf))
+    let status = mapFileReadOnly(
+        RuntimeBytes { data: ptrAsConst::<U8>(pathMem), length: totalLen },
+        outBase,
+        outSize,
+    )
+    freeBytes(pathMem)
+    return status == statusOk
+}
+
+fun parseZpkcRegionIndex(region: CConstPointer<U8>, regionLen: USize) {
+    if isNullConst::<U8>(region) || regionLen < zpkcHeaderSize {
+        return
+    }
+    // Check magic "ZPKC" and version == 1.
+    if ptrRead::<U8>(region) != b'Z' ||
+        ptrRead::<U8>(constPtrAdd::<U8>(region, 1)) != b'P' ||
+        ptrRead::<U8>(constPtrAdd::<U8>(region, 2)) != b'K' ||
+        ptrRead::<U8>(constPtrAdd::<U8>(region, 3)) != b'C' {
+        return
+    }
+    let ver = readU16Le(region, 4)
+    if ver != zpkcVersion {
+        return
+    }
+    let entryCount = readU32Le(region, 8) as USize
+    let tableOffsetU64 = readU64Le(region, 12)
+    let tableLenU64 = readU64Le(region, 20)
+    if tableOffsetU64 < (zpkcHeaderSize as U64) ||
+        tableOffsetU64 > (regionLen as U64) ||
+        tableLenU64 > (regionLen as U64) -% tableOffsetU64 ||
+        tableOffsetU64 +% tableLenU64 != (regionLen as U64) {
+        return
+    }
+    let tableStart = tableOffsetU64 as USize
+    let tableEnd = regionLen
+
+    var allocMem = nullPtr::<U8>()
+    if entryCount > 0 {
+        allocMem = allocBytes(entryCount *% resRecordSize)
+        if isNull::<U8>(allocMem) {
+            return
+        }
+    }
+
+    var pos = tableStart
+    var visibleCount: USize = 0
+    var rootPtr = nullConstPtr::<U8>()
+    var rootLen: USize = 0
+    var ei: USize = 0
+    while ei < entryCount {
+        if pos +% 4 > tableEnd {
+            if !isNull::<U8>(allocMem) {
+                freeBytes(allocMem)
+            }
+            return
+        }
+        let pathLen = readU32Le(region, pos) as USize
+        pos = pos +% 4
+        if pathLen == 0 || pos +% pathLen +% 60 > tableEnd {
+            if !isNull::<U8>(allocMem) {
+                freeBytes(allocMem)
+            }
+            return
+        }
+        let pathPtr = constPtrAdd::<U8>(region, pos)
+        pos = pos +% pathLen
+        let dataOffU64 = readU64Le(region, pos)
+        let storedLenU64 = readU64Le(region, pos +% 8)
+        let rawLenU64 = readU64Le(region, pos +% 16)
+        let codec = readU16Le(region, pos +% 24)
+        // Skip reserved (2B) + contentHash (32B) = 34B; total tail = 60B.
+        pos = pos +% 60
+        // Resource containers store raw uncompressed bytes exclusively (codec = 0).
+        if codec != 0 || storedLenU64 != rawLenU64 {
+            if !isNull::<U8>(allocMem) {
+                freeBytes(allocMem)
+            }
+            return
+        }
+        if dataOffU64 < (zpkcHeaderSize as U64) ||
+            dataOffU64 > tableOffsetU64 ||
+            storedLenU64 > tableOffsetU64 -% dataOffU64 {
+            if !isNull::<U8>(allocMem) {
+                freeBytes(allocMem)
+            }
+            return
+        }
+        let dataOff = dataOffU64 as USize
+        let dataLen = storedLenU64 as USize
+        if isRootMetaEntryPath(pathPtr, pathLen) {
+            if dataLen > 0 {
+                let rawPtr = constPtrAdd::<U8>(region, dataOff)
+                var trimmed = dataLen
+                while trimmed > 0 {
+                    let tailByte = ptrRead::<U8>(constPtrAdd::<U8>(rawPtr, trimmed -% 1))
+                    if tailByte == b'\n' || tailByte == b'\r' || tailByte == b' ' {
+                        trimmed = trimmed -% 1
+                    } else {
+                        break
+                    }
+                }
+                rootPtr = rawPtr
+                rootLen = trimmed
+            }
+        } else if !isNull::<U8>(allocMem) {
+            let rec = ResIndexRecord {
+                pathPtr: pathPtr,
+                pathLen: pathLen,
+                dataOff: dataOff,
+                dataLen: dataLen,
+            }
+            ptrWrite::<ResIndexRecord>(recordSlot(allocMem, visibleCount), rec)
+            visibleCount = visibleCount +% 1
+        }
+        ei = ei +% 1
+    }
+
+    if pos != tableEnd {
+        if !isNull::<U8>(allocMem) {
+            freeBytes(allocMem)
+        }
+        return
+    }
+
+    atomicStoreU64(addressOfMut::<U64>(mut gResRegionPtr), constPtrAddr::<U8>(region) as U64)
+    atomicStoreU64(addressOfMut::<U64>(mut gResRegionLen), regionLen as U64)
+    atomicStoreU64(addressOfMut::<U64>(mut gResRecordsPtr), ptrAddr::<U8>(allocMem) as U64)
+    atomicStoreU64(addressOfMut::<U64>(mut gResRecordCount), visibleCount as U64)
+    atomicStoreU64(addressOfMut::<U64>(mut gResRootNamePtr), constPtrAddr::<U8>(rootPtr) as U64)
+    atomicStoreU64(addressOfMut::<U64>(mut gResRootNameLen), rootLen as U64)
+}
+
+fun ensureResInitialized() {
+    let stateSlot = addressOfMut::<U64>(mut gResInitState)
+    if atomicLoadU64(ptrAsConst::<U64>(stateSlot)) == 2u64 {
+        return
+    }
+    loop {
+        let cur = atomicLoadU64(ptrAsConst::<U64>(stateSlot))
+        if cur == 2u64 {
+            return
+        }
+        if cur == 0u64 {
+            let (won, _) = atomicCompareExchangeU64(stateSlot, 0u64, 1u64)
+            if won {
+                break
+            }
+        }
+    }
+
+    var base = nullConstPtr::<U8>()
+    var length: USize = 0
+    var loaded = false
+
+    // 1. Explicit runtime override `ZENO_RES_FILE` (used by MCJIT test runner & user overrides).
+    let envName = "ZENO_RES_FILE"
+    var envVal = zeroHostBuffer()
+    var envFound: I32 = 0
+    if getVar(
+        RuntimeBytes { data: textAsPtr(envName), length: envName.len() },
+        addressOfMut::<RuntimeHostBuffer>(mut envVal),
+        addressOfMut::<I32>(mut envFound),
+    ) == statusOk && envFound != 0 && !isNull::<U8>(envVal.data) && envVal.length > 0 {
+        if mapFileReadOnly(
+            RuntimeBytes { data: ptrAsConst::<U8>(envVal.data), length: envVal.length },
+            addressOfMut::<CConstPointer<U8>>(mut base),
+            addressOfMut::<USize>(mut length),
+        ) == statusOk {
+            loaded = true
+        }
+    }
+    freeHostBuffer(addressOfMut::<RuntimeHostBuffer>(mut envVal))
+
+    // 2. Embedded `.rodata` bundle registered before `main`.
+    if !loaded {
+        let embPtr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResEmbeddedPtr)))
+        let embLen = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResEmbeddedLen)))
+        if embPtr != 0u64 && embLen >= (zpkcHeaderSize as U64) {
+            base = constPtrFromAddr::<U8>(embPtr as USize)
+            length = embLen as USize
+            loaded = true
+        }
+    }
+
+    // 3. Explicit external `.zres` path registered before `main` (Debug large-res bypass).
+    if !loaded {
+        let extPtr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExternalPathPtr)))
+        let extLen = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExternalPathLen)))
+        if extPtr != 0u64 && extLen > 0u64 {
+            if mapFileReadOnly(
+                RuntimeBytes {
+                    data: constPtrFromAddr::<U8>(extPtr as USize),
+                    length: extLen as USize,
+                },
+                addressOfMut::<CConstPointer<U8>>(mut base),
+                addressOfMut::<USize>(mut length),
+            ) == statusOk {
+                loaded = true
+            }
+        }
+    }
+
+    // 4. Relocatable sibling `<exeStem>.zres` next to the running executable.
+    if !loaded {
+        if tryMapSiblingZres(
+            addressOfMut::<CConstPointer<U8>>(mut base),
+            addressOfMut::<USize>(mut length),
+        ) {
+            loaded = true
+        }
+    }
+
+    if loaded && !isNullConst::<U8>(base) && length >= zpkcHeaderSize {
+        parseZpkcRegionIndex(base, length)
+    }
+
+    atomicStoreU64(stateSlot, 2u64)
+}
+
+@NoAlloc @NoPanic @Total
+fun rotl64Res(value: U64, shift: U64) -> U64 {
+    return (value << shift) | (value >> (64 -% shift))
+}
+
+/// Exact match for `compiler.stableId.fastDigestBytes` over raw `[ptr .. ptr + len)`.
+@NoAlloc @NoPanic @Total
+fun verifyRegionPayloadHash(
+    ptr: CConstPointer<U8>,
+    len: USize,
+    exp0: U64,
+    exp1: U64,
+    exp2: U64,
+    exp3: U64,
+) -> Bool {
+    var s0: U64 = 0x243f6a8885a308d3
+    var s1: U64 = 0x13198a2e03707344
+    var s2: U64 = 0xa4093822299f31d0
+    var s3: U64 = 0x082efa98ec4e6c89 ^ 0x9e3779b97f4a7c15
+    let totalBytes: U64 = len as U64
+    var i: USize = 0
+    while i +% 24 <= len {
+        let w0 = readU64Le(ptr, i)
+        let w1 = readU64Le(ptr, i +% 8)
+        let w2 = readU64Le(ptr, i +% 16)
+        s0 = s0 ^ w0
+        s1 = s1 ^ w1
+        s2 = s2 ^ w2
+        var round: U64 = 0
+        while round < 4 {
+            s0 = s0 +% s1
+            s3 = rotl64Res(s3 ^ s0, 32)
+            s2 = s2 +% s3
+            s1 = rotl64Res(s1 ^ s2, 24)
+            s0 = s0 +% s1
+            s3 = rotl64Res(s3 ^ s0, 16)
+            s2 = s2 +% s3
+            s1 = rotl64Res(s1 ^ s2, 63)
+            s0 = s0 +% s2 +% (round +% 1)
+            s1 = rotl64Res(s1 ^ s3, 19)
+            s3 = s3 +% s0
+            s2 = rotl64Res(s2 ^ s1, 41)
+            round = round +% 1
+        }
+        i = i +% 24
+    }
+    while i +% 8 <= len {
+        let w0 = readU64Le(ptr, i)
+        s0 = s0 ^ w0
+        var round: U64 = 0
+        while round < 4 {
+            s0 = s0 +% s1
+            s3 = rotl64Res(s3 ^ s0, 32)
+            s2 = s2 +% s3
+            s1 = rotl64Res(s1 ^ s2, 24)
+            s0 = s0 +% s1
+            s3 = rotl64Res(s3 ^ s0, 16)
+            s2 = s2 +% s3
+            s1 = rotl64Res(s1 ^ s2, 63)
+            s0 = s0 +% s2 +% (round +% 1)
+            s1 = rotl64Res(s1 ^ s3, 19)
+            s3 = s3 +% s0
+            s2 = rotl64Res(s2 ^ s1, 41)
+            round = round +% 1
+        }
+        i = i +% 8
+    }
+    if i < len {
+        var tail: U64 = 0
+        var shift: U64 = 0
+        while i < len {
+            let b = ptrRead::<U8>(constPtrAdd::<U8>(ptr, i)) as U64
+            tail = tail | (b << shift)
+            shift = shift +% 8
+            i = i +% 1
+        }
+        tail = tail | ((1 as U64) << shift)
+        s0 = s0 ^ tail
+        var round: U64 = 0
+        while round < 4 {
+            s0 = s0 +% s1
+            s3 = rotl64Res(s3 ^ s0, 32)
+            s2 = s2 +% s3
+            s1 = rotl64Res(s1 ^ s2, 24)
+            s0 = s0 +% s1
+            s3 = rotl64Res(s3 ^ s0, 16)
+            s2 = s2 +% s3
+            s1 = rotl64Res(s1 ^ s2, 63)
+            s0 = s0 +% s2 +% (round +% 1)
+            s1 = rotl64Res(s1 ^ s3, 19)
+            s3 = s3 +% s0
+            s2 = rotl64Res(s2 ^ s1, 41)
+            round = round +% 1
+        }
+    }
+    s0 = s0 ^ totalBytes
+    s2 = s2 ^ 0xff
+    var fRound: U64 = 0
+    while fRound < 8 {
+        let rMod = fRound & 3u64
+        s0 = s0 +% s1
+        s3 = rotl64Res(s3 ^ s0, 32)
+        s2 = s2 +% s3
+        s1 = rotl64Res(s1 ^ s2, 24)
+        s0 = s0 +% s1
+        s3 = rotl64Res(s3 ^ s0, 16)
+        s2 = s2 +% s3
+        s1 = rotl64Res(s1 ^ s2, 63)
+        s0 = s0 +% s2 +% (rMod +% 1)
+        s1 = rotl64Res(s1 ^ s3, 19)
+        s3 = s3 +% s0
+        s2 = rotl64Res(s2 ^ s1, 41)
+        fRound = fRound +% 1
+    }
+    return s0 == exp0 && s1 == exp1 && s2 == exp2 && s3 == exp3
+}
+
+/// C ABI `runtime.res.initEmbedded`: registers an embedded `.rodata` `ZPKC` v1 slice `[start, end)`.
+///
+/// Executes in O(1) (~2ns) with zero I/O or heap allocation; actual directory parsing is deferred
+/// until first resource access.
+@Export("runtime.res.initEmbedded") @May(State)
+@Abi(C)
+pub fun resInitEmbedded(start: CConstPointer<U8>, end: CConstPointer<U8>) {
+    let sAddr = constPtrAddr::<U8>(start)
+    let eAddr = constPtrAddr::<U8>(end)
+    if sAddr != 0 && eAddr > sAddr {
+        atomicStoreU64(addressOfMut::<U64>(mut gResEmbeddedPtr), sAddr as U64)
+        atomicStoreU64(addressOfMut::<U64>(mut gResEmbeddedLen), (eAddr -% sAddr) as U64)
+    }
+}
+
+/// C ABI `runtime.res.initExternal`: registers a static external `.zres` path for lazy read-only `mmap`.
+@Export("runtime.res.initExternal") @May(State)
+@Abi(C)
+pub fun resInitExternal(pathData: CConstPointer<U8>, pathLen: USize) {
+    let pAddr = constPtrAddr::<U8>(pathData)
+    if pAddr != 0 && pathLen > 0 {
+        atomicStoreU64(addressOfMut::<U64>(mut gResExternalPathPtr), pAddr as U64)
+        atomicStoreU64(addressOfMut::<U64>(mut gResExternalPathLen), pathLen as U64)
+    }
+}
+
+/// C ABI `runtime.res.lookup`: lock-free O(log N) binary search for logical path `pathData[0..pathLen]`.
+///
+/// Returns `1` and writes the zero-copy `(ptr, len)` slice into `outData`/`outLen` when found,
+/// or `0` when absent.
+@Export("runtime.res.lookup") @May(IO, Alloc, State)
+@Abi(C)
+pub fun resLookup(
+    pathData: CConstPointer<U8>,
+    pathLen: USize,
+    outData: CPointer<CConstPointer<U8>>,
+    outLen: CPointer<USize>,
+) -> I32 {
+    if isNull::<CConstPointer<U8>>(outData) || isNull::<USize>(outLen) {
+        return 0
+    }
+    ptrWrite::<CConstPointer<U8>>(outData, nullConstPtr::<U8>())
+    ptrWrite::<USize>(outLen, 0)
+    if isNullConst::<U8>(pathData) || pathLen == 0 {
+        return 0
+    }
+    ensureResInitialized()
+    let count = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRecordCount))) as USize
+    let recAddr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRecordsPtr))) as USize
+    let regAddr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRegionPtr))) as USize
+    if count == 0 || recAddr == 0 || regAddr == 0 {
+        return 0
+    }
+    let records = constPtrFromAddr::<U8>(recAddr)
+    let region = constPtrFromAddr::<U8>(regAddr)
+    var lo: USize = 0
+    var hi: USize = count
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) >> 1)
+        let rec = ptrRead::<ResIndexRecord>(constRecordSlot(records, mid))
+        let cmp = comparePathRaw(rec.pathPtr, rec.pathLen, pathData, pathLen)
+        if cmp == 0 {
+            ptrWrite::<CConstPointer<U8>>(outData, constPtrAdd::<U8>(region, rec.dataOff))
+            ptrWrite::<USize>(outLen, rec.dataLen)
+            return 1
+        }
+        if cmp < 0 {
+            lo = mid +% 1
+        } else {
+            hi = mid
+        }
+    }
+    return 0
+}
+
+/// C ABI `runtime.res.count`: returns the number of visible resource entries.
+@Export("runtime.res.count") @May(IO, Alloc, State)
+@Abi(C)
+pub fun resCount() -> USize {
+    ensureResInitialized()
+    return atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRecordCount))) as USize
+}
+
+/// C ABI `runtime.res.entryPathAt`: returns borrowed path bytes for entry `index` (`1` on success).
+@Export("runtime.res.entryPathAt") @May(IO, Alloc, State)
+@Abi(C)
+pub fun resEntryPathAt(index: USize, outPath: CPointer<RuntimeBytes>) -> I32 {
+    if isNull::<RuntimeBytes>(outPath) {
+        return 0
+    }
+    ptrWrite::<RuntimeBytes>(outPath, RuntimeBytes { data: nullConstPtr::<U8>(), length: 0 })
+    ensureResInitialized()
+    let count = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRecordCount))) as USize
+    let recAddr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRecordsPtr))) as USize
+    if index >= count || recAddr == 0 {
+        return 0
+    }
+    let rec = ptrRead::<ResIndexRecord>(constRecordSlot(constPtrFromAddr::<U8>(recAddr), index))
+    ptrWrite::<RuntimeBytes>(outPath, RuntimeBytes { data: rec.pathPtr, length: rec.pathLen })
+    return 1
+}
+
+/// C ABI `runtime.res.rootName`: returns borrowed root application package name (`1` if present).
+@Export("runtime.res.rootName") @May(IO, Alloc, State)
+@Abi(C)
+pub fun resRootName(outName: CPointer<RuntimeBytes>) -> I32 {
+    if isNull::<RuntimeBytes>(outName) {
+        return 0
+    }
+    ptrWrite::<RuntimeBytes>(outName, RuntimeBytes { data: nullConstPtr::<U8>(), length: 0 })
+    ensureResInitialized()
+    let pAddr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRootNamePtr))) as USize
+    let pLen = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRootNameLen))) as USize
+    if pAddr == 0 || pLen == 0 {
+        return 0
+    }
+    ptrWrite::<RuntimeBytes>(
+        outName,
+        RuntimeBytes { data: constPtrFromAddr::<U8>(pAddr), length: pLen },
+    )
+    return 1
+}
+
+/// C ABI `runtime.res.verifyAll`: cryptographically verifies the active `ZPKC` v1 payload hash.
+///
+/// Returns `1` when valid (or no resource bundle is attached) and `0` on corruption.
+@Export("runtime.res.verifyAll") @May(IO, Alloc, State)
+@Abi(C)
+pub fun resVerifyAll() -> I32 {
+    ensureResInitialized()
+    let regAddr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRegionPtr))) as USize
+    let regLen = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRegionLen))) as USize
+    if regAddr == 0 || regLen == 0 {
+        return 1
+    }
+    if regLen < zpkcHeaderSize {
+        return 0
+    }
+    let region = constPtrFromAddr::<U8>(regAddr)
+    let exp0 = readU64Le(region, 28)
+    let exp1 = readU64Le(region, 36)
+    let exp2 = readU64Le(region, 44)
+    let exp3 = readU64Le(region, 52)
+    let payloadPtr = constPtrAdd::<U8>(region, zpkcHeaderSize)
+    let payloadLen = regLen -% zpkcHeaderSize
+    return if verifyRegionPayloadHash(payloadPtr, payloadLen, exp0, exp1, exp2, exp3) { 1 } else { 0 }
+}

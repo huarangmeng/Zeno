@@ -79,6 +79,7 @@ def read_zpkg_container(pkg_file: Path, return_meta: bool = False):
     assert ver == 1, f"expected ZPKC v1, got v{ver}"
     assert tbl_off + tbl_len == len(raw), pkg_file
     entries = {}
+    codecs = {}
     compressed_entries = 0
     total_stored = 0
     total_raw = 0
@@ -92,6 +93,7 @@ def read_zpkg_container(pkg_file: Path, return_meta: bool = False):
         off, stored_len, raw_len, codec, _res = struct.unpack_from("<QQQHH", raw, pos)
         pos += 60  # off(8) + storedLen(8) + rawLen(8) + codec(2) + res(2) + hash256(32)
         blob = raw[off : off + stored_len]
+        codecs[rel] = codec
         if codec == 1:
             compressed_entries += 1
             entries[rel] = _lz4_decompress_block(blob, raw_len)
@@ -107,6 +109,7 @@ def read_zpkg_container(pkg_file: Path, return_meta: bool = False):
             compressed_entries=compressed_entries,
             total_stored=total_stored,
             total_raw=total_raw,
+            codecs=codecs,
         )
     return entries
 
@@ -540,6 +543,9 @@ def verify(exe):
             _, _, direct_bin = build(exe, direct_app, root / "direct-lld-run", False, False, base_env=direct_env)
             assert subprocess.check_output([direct_bin], cwd=root).replace(b"\r\n", b"\n") == b"direct-lld-ok\n"
 
+        # 9f. Multi-module application packaging (`zeno package` for kind="application") & `res/` system!
+        verify_app_packaging_and_resources(exe, root, triple, env)
+
         # 10. When running against an installed layout-3 SDK, test toolchain CLI + install/shim + debug -g + freestanding!
         if is_sdk:
             tc_info = json.loads(
@@ -623,8 +629,273 @@ def verify(exe):
 
         print(
             "PASS: ZPKC v1 LZ4 .zpkg, thin CAS dedup, HTTP remote cache, Ed25519 keygen, "
-            "direct lld, tamper detection, and layout-3 SDK (install/shim/pin/debug-g/freestanding)"
+            "direct lld, tamper detection, app packaging & multi-module res/, and layout-3 SDK"
         )
+
+
+def verify_app_packaging_and_resources(exe: Path, root: Path, triple: str, env: dict):
+    exe_ext = ".exe" if "windows" in triple.lower() else ""
+    app_ws = root / "app-res-ws"
+    ui_src = app_ws / "uiKit"
+    db_src = app_ws / "dbKit"
+    my_app = app_ws / "myApp"
+
+    # 1. Library `uiKit` with raw `res/` files + exclude pattern, packaged into single-file `.zpkg`.
+    write(
+        ui_src,
+        "uiKit",
+        "library",
+        "",
+        "use std.res\n"
+        'pub fun themeCss() -> String {\n'
+        '    match res.getText("uiKit/theme.css") {\n'
+        "        Some(s) => return move s\n"
+        '        None => return String.from("MISSING_UI")\n'
+        "    }\n"
+        "}\n",
+    )
+    with (ui_src / "Zeno.toml").open("a") as f:
+        f.write('\n[resources]\nexclude = ["*.tmp"]\n')
+    (ui_src / "res").mkdir()
+    (ui_src / "res/theme.css").write_text("body[color:#fff]")
+    logo_bytes = b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03"
+    (ui_src / "res/logo.bin").write_bytes(logo_bytes)
+    (ui_src / "res/ignore.tmp").write_text("must-be-excluded")
+
+    vendor_dir = my_app / "vendor"
+    vendor_dir.mkdir(parents=True)
+    ui_zpkg = vendor_dir / "uiKit.zpkg"
+    subprocess.run([exe, "package", ui_src, "-o", ui_zpkg], env=env, check=True)
+
+    ui_entries, ui_meta = read_zpkg_container(ui_zpkg, return_meta=True)
+    assert ui_entries.get("res/theme.css") == b"body[color:#fff]", sorted(ui_entries)
+    assert ui_entries.get("res/logo.bin") == logo_bytes, sorted(ui_entries)
+    assert "res/ignore.tmp" not in ui_entries, sorted(ui_entries)
+    # Resources MUST be stored raw (codec == 0, uncompressed) inside `.zpkg`!
+    assert ui_meta["codecs"]["res/theme.css"] == 0, ui_meta["codecs"]
+    assert ui_meta["codecs"]["res/logo.bin"] == 0, ui_meta["codecs"]
+    # Delete `uiKit` sources completely to prove source-free `.zpkg` resource propagation!
+    shutil.rmtree(ui_src)
+
+    # 2. Local path library `dbKit` with `res/schema.sql`.
+    write(
+        db_src,
+        "dbKit",
+        "library",
+        "",
+        "use std.res\n"
+        "pub fun schemaSql() -> String {\n"
+        '    match res.getTextIn("dbKit", "schema.sql") {\n'
+        "        Some(s) => return move s\n"
+        '        None => return String.from("MISSING_DB")\n'
+        "    }\n"
+        "}\n"
+        "example dbKitResWorksInTests {\n"
+        '    expect schemaSql().view() == "CREATE TABLE t(id INT);"\n'
+        "    expect res.verifyAll()\n"
+        "}\n",
+    )
+    (db_src / "res").mkdir()
+    (db_src / "res/schema.sql").write_text("CREATE TABLE t(id INT);")
+
+    # 2b. Verify `zeno test` works cleanly with multi-module `res/` (path dependency + app res)!
+    test_app = app_ws / "testApp"
+    (test_app / "src").mkdir(parents=True)
+    (test_app / "Zeno.toml").write_text(
+        '[package]\nname = "testApp"\nversion = "0.1.0"\nkind = "application"\n'
+        '[dependencies]\nstd = "builtin"\n'
+        'dbKit = { path = "../dbKit" }\n'
+    )
+    (test_app / "res").mkdir()
+    (test_app / "res/app.txt").write_text("from-test-app")
+    (test_app / "src/main.zn").write_text(
+        "use std.res\n"
+        "use dbKit.lib.schemaSql\n"
+        "pub fun main() {}\n"
+        "example multiModuleResourcesInTest {\n"
+        '    let appOk = match res.appText("app.txt") {\n'
+        '        Some(v) => v.view() == "from-test-app"\n'
+        "        None => false\n"
+        "    }\n"
+        "    expect appOk\n"
+        '    expect schemaSql().view() == "CREATE TABLE t(id INT);"\n'
+        "    expect res.verifyAll()\n"
+        "}\n"
+    )
+    subprocess.run([exe, "test", db_src], env=env, check=True)
+    subprocess.run([exe, "test", test_app], env=env, check=True)
+
+    # 3. Root application `myApp` consuming both `uiKit.zpkg` and local `dbKit` plus its own `res/`.
+    (my_app / "src").mkdir(parents=True)
+    (my_app / "Zeno.toml").write_text(
+        '[package]\nname = "myApp"\nversion = "1.0.0"\nkind = "application"\n'
+        '[resources]\nexclude = ["*.tmp"]\n'
+        '[dependencies]\nstd = "builtin"\n'
+        'uiKit = { path = "vendor/uiKit.zpkg" }\n'
+        'dbKit = { path = "../dbKit" }\n'
+    )
+    (my_app / "res").mkdir()
+    (my_app / "res/config.toml").write_text("title=hello-zeno")
+    (my_app / "res/scratch.tmp").write_text("excluded-app-temp")
+    (my_app / "src/main.zn").write_text(
+        "use std.io\n"
+        "use std.res\n"
+        "use uiKit.lib.themeCss\n"
+        "use dbKit.lib.schemaSql\n"
+        "fun collectSummary() -> String {\n"
+        '    let cfg = match res.appText("config.toml") {\n'
+        "        Some(s) => move s\n"
+        '        None => return String.from("MISSING_CFG")\n'
+        "    }\n"
+        "    let css = themeCss()\n"
+        "    let sql = schemaSql()\n"
+        '    let logo = match res.open("uiKit/logo.bin") {\n'
+        "        Some(d) => d\n"
+        '        None => return String.from("MISSING_LOGO")\n'
+        "    }\n"
+        "    let v = logo.view()\n"
+        "    if v.len() != 12 || v.at(0) != 0x89 || v.at(11) != 0x03 {\n"
+        '        return String.from("BAD_LOGO")\n'
+        "    }\n"
+        '    if res.exists("myApp/scratch.tmp") || res.exists("uiKit/ignore.tmp") {\n'
+        '        return String.from("BAD_EXCLUDE")\n'
+        "    }\n"
+        '    if !res.appExists("config.toml") || res.appList("").len() != 1 || res.list("uiKit/").len() != 2 {\n'
+        '        return String.from("BAD_LIST")\n'
+        "    }\n"
+        "    if !res.verifyAll() {\n"
+        '        return String.from("BAD_VERIFY")\n'
+        "    }\n"
+        '    var out = String.from("APP_RES_OK|")\n'
+        "    out.push(cfg.view())\n"
+        '    out.push("|")\n'
+        "    out.push(css.view())\n"
+        '    out.push("|")\n'
+        "    out.push(sql.view())\n"
+        '    out.push("|logo=")\n'
+        "    out.pushFormat(logo.len())\n"
+        "    return move out\n"
+        "}\n"
+        "pub fun main() {\n"
+        "    io.println(collectSummary().view())\n"
+        "}\n"
+    )
+    expected_out = b"APP_RES_OK|title=hello-zeno|body[color:#fff]|CREATE TABLE t(id INT);|logo=12\n"
+
+    # 5. `zeno package --dry-run` from `myApp` root plans build/out/<triple>/release/myApp[.exe].
+    dry = json.loads(
+        subprocess.check_output([exe, "package", "--dry-run", "--json"], cwd=my_app, env=env)
+    )
+    assert dry["status"] == "dry_run" and dry["kind"] == "application" and dry["res_mode"] == "embed", dry
+    assert [o["profile"] for o in dry["outputs"]] == ["release"], dry
+    expected_rel_exe = my_app / "build/out" / triple / "release" / f"myApp{exe_ext}"
+    assert Path(dry["outputs"][0]["path"]).resolve() == expected_rel_exe.resolve(), dry
+    assert not (my_app / "build/out").exists(), "app dry-run must not create build/out"
+
+    # 6. Zero-arg `zeno package` (default: release + embed) -> single self-contained relocatable binary!
+    pkg_embed = json.loads(subprocess.check_output([exe, "package", "--json"], cwd=my_app, env=env))
+    assert pkg_embed["status"] == "ok" and pkg_embed["kind"] == "application" and pkg_embed["res_mode"] == "embed", pkg_embed
+    assert expected_rel_exe.is_file(), pkg_embed
+    assert not (expected_rel_exe.parent / "myApp.zres").exists(), "embed mode must not emit sibling .zres"
+    iso_embed = root / "isolated-embed"
+    iso_embed.mkdir()
+    copied_embed = iso_embed / f"relocatedEmbed{exe_ext}"
+    shutil.copy2(expected_rel_exe, copied_embed)
+    assert subprocess.check_output([copied_embed], cwd=iso_embed).replace(b"\r\n", b"\n") == expected_out
+
+    # 7. `zeno package --debug` -> static relocatable Debug executable with embedded resources!
+    pkg_dbg = json.loads(
+        subprocess.check_output([exe, "package", "--debug", "--json"], cwd=my_app, env=env)
+    )
+    expected_dbg_exe = my_app / "build/out" / triple / "debug" / f"myApp{exe_ext}"
+    assert expected_dbg_exe.is_file(), pkg_dbg
+    iso_dbg = root / "isolated-debug"
+    iso_dbg.mkdir()
+    copied_dbg = iso_dbg / f"relocatedDebug{exe_ext}"
+    shutil.copy2(expected_dbg_exe, copied_dbg)
+    assert subprocess.check_output([copied_dbg], cwd=iso_dbg).replace(b"\r\n", b"\n") == expected_out
+
+    # 8. `zeno package --res-mode external --force` -> binary + sibling `<name>.zres` (mmap / MapViewOfFile)!
+    pkg_ext = json.loads(
+        subprocess.check_output(
+            [exe, "package", "--res-mode", "external", "--force", "--json"],
+            cwd=my_app,
+            env=env,
+        )
+    )
+    assert pkg_ext["status"] == "ok" and pkg_ext["res_mode"] == "external", pkg_ext
+    ext_zres = expected_rel_exe.parent / "myApp.zres"
+    assert expected_rel_exe.is_file() and ext_zres.is_file(), pkg_ext
+    assert Path(pkg_ext["outputs"][0]["res_path"]).resolve() == ext_zres.resolve(), pkg_ext
+    zres_entries, zres_meta = read_zpkg_container(ext_zres, return_meta=True)
+    assert zres_entries.get(".zeno-res-root") == b"myApp", sorted(zres_entries)
+    assert zres_entries.get("myApp/config.toml") == b"title=hello-zeno", sorted(zres_entries)
+    assert zres_entries.get("uiKit/theme.css") == b"body[color:#fff]", sorted(zres_entries)
+    assert zres_entries.get("dbKit/schema.sql") == b"CREATE TABLE t(id INT);", sorted(zres_entries)
+    assert all(c == 0 for c in zres_meta["codecs"].values()), f".zres must be 100% uncompressed: {zres_meta}"
+
+    # Relocate AND rename both executable & sibling `.zres` to prove 100% relocatability!
+    iso_ext = root / "isolated-external"
+    iso_ext.mkdir()
+    renamed_exe = iso_ext / f"customName{exe_ext}"
+    renamed_zres = iso_ext / "customName.zres"
+    shutil.copy2(expected_rel_exe, renamed_exe)
+    shutil.copy2(ext_zres, renamed_zres)
+    assert subprocess.check_output([renamed_exe], cwd=iso_ext).replace(b"\r\n", b"\n") == expected_out
+
+    # Tampering with a single byte inside `.zres` MUST fail `verifyAll()`!
+    tampered = bytearray(renamed_zres.read_bytes())
+    payload_pos = tampered.find(b"hello-zeno")
+    assert payload_pos >= 0
+    tampered[payload_pos] ^= 0x01
+    renamed_zres.write_bytes(bytes(tampered))
+    tampered_out = subprocess.check_output([renamed_exe], cwd=iso_ext).replace(b"\r\n", b"\n")
+    assert tampered_out == b"BAD_VERIFY\n", f"expected BAD_VERIFY after tampering .zres, got {tampered_out!r}"
+
+    # 9. Incremental compile performance: editing a resource file MUST NOT invalidate `check`
+    #    and MUST compile 0 code CGUs on rebuild!
+    inc_cache = root / "app-res-inc-cache"
+    inc_bin1 = root / f"inc-bin1{exe_ext}"
+    inc_bin2 = root / f"inc-bin2{exe_ext}"
+    inc_stats2 = root / "inc-stats2.json"
+    subprocess.run(
+        [exe, "build", my_app, "--cache-dir", inc_cache, "-o", inc_bin1],
+        env=env,
+        check=True,
+    )
+    assert subprocess.check_output([inc_bin1], cwd=root).replace(b"\r\n", b"\n") == expected_out
+    subprocess.run([exe, "check", my_app, "--cache-dir", inc_cache], env=env, check=True)
+
+    # Modify ONLY `myApp/res/config.toml` (zero `.zn` edits!)
+    (my_app / "res/config.toml").write_text("title=updated-zeno")
+    chk_after = subprocess.run(
+        [exe, "check", my_app, "--cache-dir", inc_cache, "--explain-rebuild"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "verified check snapshot" in chk_after.stderr, f"res edit invalidated check snapshot: {chk_after.stderr}"
+
+    subprocess.run(
+        [exe, "build", my_app, "--cache-dir", inc_cache, "-o", inc_bin2],
+        env=dict(env, ZENO_STATS_JSON=str(inc_stats2)),
+        check=True,
+    )
+    inc_st2 = json.loads(inc_stats2.read_text())
+    assert inc_st2["objects_compiled"] == 0, (
+        f"editing only res/ must recompile 0 code CGUs, got {inc_st2}"
+    )
+    expected_updated = b"APP_RES_OK|title=updated-zeno|body[color:#fff]|CREATE TABLE t(id INT);|logo=12\n"
+    assert subprocess.check_output([inc_bin2], cwd=root).replace(b"\r\n", b"\n") == expected_updated
+
+    # 10. Direct `lld` + embedded `res.o` link test when host `lld` is available!
+    if _detect_host_lld():
+        direct_res_env = dict(env, ZENO_LINK_DRIVER="lld")
+        _, _, direct_res_bin = build(
+            exe, my_app, root / "app-res-direct-lld", False, False, base_env=direct_res_env
+        )
+        assert subprocess.check_output([direct_res_bin], cwd=root).replace(b"\r\n", b"\n") == expected_updated
 
 
 if __name__ == "__main__":

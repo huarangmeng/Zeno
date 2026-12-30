@@ -1,5 +1,6 @@
 // Compilation session: one resolved input snapshot drives check/api/test/build.
 use core.mem.replace
+use std.env
 use std.fs.{readBytes, removeFile, tryExists, writeAtomic, writeText}
 use std.io.{eprintln, print, println}
 use std.process.Command
@@ -9,8 +10,12 @@ use compiler.arena.CompilationArena
 use compiler.backend.codegenUnits.{
     resolvedReleaseThinLtoUnitCount, resolvedUnitCount, shouldEmitMultiUnit,
 }
+use compiler.cache.resPack.{
+    PreparedAppResources, ResourcePackageInput, emptyPreparedResources, prepareAppResources,
+}
 use compiler.cache.snapshotStore.{probeCheckSnapshot, publishCheckSnapshot}
 use compiler.cache.store.CacheLayout
+use compiler.cache.zpkgContainer.{isZpkgStoreSpec, readStoreFileText}
 use compiler.driver.buildState.{
     buildReceiptForSnapshot, buildReceiptWithStage, discoverBuildSnapshotInputs, discoverCheckSnapshotInputs,
     discoverTestSnapshotInputs, elapsed, explain, printTimingNanos, publishBuildReceiptWithHint,
@@ -47,7 +52,7 @@ use compiler.backend.workerClient.{
 use compiler.stableId.{fastDigestBytes, hash256ToHex, shortFingerprintText}
 use compiler.driver.compileConfig.usesThinLto
 use compiler.cli.options.{
-    CliOptions, DiagnosticFormat, appendDiagnostics, cloneFileTable, defaultOutputPath,
+    CliOptions, DiagnosticFormat, appendDiagnostics, cloneCliOptions, cloneFileTable, defaultOutputPath,
     defaultOutputPathIn, emitToolStderr, ensureParentDirectory, formatPublicApi, isReleaseProfile,
     readTextFile, reportDiagnostics, reportDiagnosticsCaptured, usageError,
 }
@@ -56,7 +61,7 @@ use compiler.hir.{
     HirExampleEntry, ResolveRequest, ResolvedPackage, ResolvedSymbolKind, SemaResult, SemaTimings,
     SourceOverlay, defaultResolveRequest, defaultSemaOptions,
 }
-use compiler.manifest.{Manifest, zeroSpan}
+use compiler.manifest.{Manifest, ResourceMode, ResourcesConfig, parseManifestFile, parseManifestText, zeroSpan}
 use compiler.mir.{MirPrelowerCache, emptyMirPrelowerCache}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.resolve.resolveEditorRequestWithCaches
@@ -308,26 +313,42 @@ fun runSourceCommandInner(
     request.readOnlySummaryCache = readOnlySummaries || request.overlays.len() > 0
     telemetry.manifestNs = manifestStart.elapsed().nanos
     elapsed(options, "manifest", manifestStart)
+    var optionsMut = cloneCliOptions(options)
 
-    if command == "test" && !options.testList && !options.hasOverlay && !options.hasEdits {
+    if command == "test" && !optionsMut.testList && !optionsMut.hasOverlay && !optionsMut.hasEdits {
         var testManifest = if request.singleFile {
             prepareSingleFileManifest(request.manifest, request)
         } else {
             cloneManifest(request.manifest)
         }
         testManifest.target.profile = .Hosted
+        let testRootDirEarly = if request.singleFile { String.empty() } else { projectRootDir(optionsMut) }
+        let testResEarly = prepareResourcesForRequest(
+            request,
+            testRootDirEarly.view(),
+            testManifest,
+            layout.buildRoot.view(),
+            .External,
+            false,
+        )
+        if !testResEarly.ok {
+            projectDiagnostics.push(makeError(.InvalidConfig, testResEarly.error.view(), "package", "resources", zeroSpan(0)))
+            return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+        }
+        if testResEarly.hasResources {
+            optionsMut.externalZresPath = String.from(testResEarly.zresPath.view())
+        }
         let cachedPackageName = String.from(testManifest.package.name.view())
         let cachedOutputPath = testHarnessOutputPathForOptions(
             layout.buildRoot.view(),
             cachedPackageName.view(),
             testManifest.target.triple.view(),
-            options,
+            optionsMut,
         )
-        let cachedRootDir = if request.singleFile { String.empty() } else { projectRootDir(options) }
-        let cachedInputs = discoverTestSnapshotInputs(options, request, cachedRootDir.view())
+        let cachedInputs = discoverTestSnapshotInputs(optionsMut, request, testRootDirEarly.view())
         let probed = buildReceiptForSnapshot(
             layout.buildRoot.view(),
-            options,
+            optionsMut,
             testManifest,
             cachedInputs,
             cachedOutputPath.view(),
@@ -338,23 +359,23 @@ fun runSourceCommandInner(
             var cachedFiles = FileTable.new()
             match verifyPairedTestArtifactHit(
                 cachedOutputPath.view(),
-                options,
+                optionsMut,
                 probed.token.view() == "hit",
                 mut cachedFiles,
             ) {
                 Some(cachedEntries) => {
                     if probed.token.view() == "hit" {
                         telemetry.cacheHitKind = String.from("test-hit")
-                        explain(options, "zeno reuse: verified test harness, rechecked=0 objects=0 links=0")
+                        explain(optionsMut, "zeno reuse: verified test harness, rechecked=0 objects=0 links=0")
                     } else {
                         telemetry.cacheHitKind = String.from("test-relinked")
-                        explain(options, "zeno reuse: repaired test harness via relink, rechecked=0 objects=0")
+                        explain(optionsMut, "zeno reuse: repaired test harness via relink, rechecked=0 objects=0")
                     }
                     return runTestHarness(
                         move cachedEntries,
                         cachedOutputPath.view(),
                         cachedPackageName.view(),
-                        options,
+                        optionsMut,
                         cachedFiles,
                         mut projectDiagnostics,
                         mut telemetry,
@@ -457,16 +478,40 @@ fun runSourceCommandInner(
         }
         if kind == "bin" {
             output = executableOutputPath(output.view(), buildManifest.target.triple.view(), false)
+            if !request.singleFile {
+                let resRootDir = projectRootDir(optionsMut)
+                let reqMode = resolveEffectiveResMode(buildManifest.resources.mode)
+                let allowBypass = !isReleaseProfile(optionsMut) && !isAppPackageEnv()
+                let preparedRes = prepareResourcesForRequest(
+                    request,
+                    resRootDir.view(),
+                    buildManifest,
+                    layout.buildRoot.view(),
+                    reqMode,
+                    allowBypass,
+                )
+                if !preparedRes.ok {
+                    projectDiagnostics.push(makeError(.InvalidConfig, preparedRes.error.view(), "package", "resources", zeroSpan(0)))
+                    return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+                }
+                if preparedRes.hasResources {
+                    if preparedRes.effectiveMode == ResourceMode.Embed {
+                        optionsMut.embeddedResObjPath = String.from(preparedRes.embeddedObjPath.view())
+                    } else {
+                        optionsMut.externalZresPath = String.from(preparedRes.zresPath.view())
+                    }
+                }
+            }
         }
-        let skipBuildReceipt = kind == "ir-manifest" || kind == "c-header" || options.hasIrManifest || options.hasCHeader
+        let skipBuildReceipt = kind == "ir-manifest" || kind == "c-header" || optionsMut.hasIrManifest || optionsMut.hasCHeader
         let cacheStart = Instant.now()
         let discStart = Instant.now()
-        snapshotInputs = discoverBuildSnapshotInputs(options, request)
+        snapshotInputs = discoverBuildSnapshotInputs(optionsMut, request)
         telemetry.discoverNs = discStart.elapsed().nanos
         if !skipBuildReceipt {
             let probe = buildReceiptWithStage(
                 layout.buildRoot.view(),
-                options,
+                optionsMut,
                 buildManifest,
                 snapshotInputs,
                 output.view(),
@@ -486,24 +531,27 @@ fun runSourceCommandInner(
             telemetry.probeSourceOpens = stage.probeOpens
             telemetry.probeSourceBytes = stage.probeBytes
             telemetry.stageRetainedBytes = stage.retained
-            elapsed(options, "cache", cacheStart)
+            elapsed(optionsMut, "cache", cacheStart)
             if receipt.view() == "hit" || receipt.view() == "relinked" {
+                if kind == "bin" && optionsMut.externalZresPath.len() > 0 {
+                    let _ = syncExternalZresBesideExe(optionsMut.externalZresPath.view(), output.view())
+                }
                 telemetry.filesDiscovered = snapshotInputs.len()
                 if receipt.view() == "hit" {
                     telemetry.cacheHitKind = String.from("build-hit")
-                    explain(options, "zeno reuse: verified output, rechecked=0 objects=0 links=0")
+                    explain(optionsMut, "zeno reuse: verified output, rechecked=0 objects=0 links=0")
                 } else {
                     telemetry.cacheHitKind = String.from("relinked")
                     telemetry.linkTimeNs = cacheElapsedNs
-                    explain(options, "zeno reuse: verified objects, rechecked=0 objects=0 links=1")
+                    explain(optionsMut, "zeno reuse: verified objects, rechecked=0 objects=0 links=1")
                 }
-                if options.format == DiagnosticFormat.Text {
+                if optionsMut.format == DiagnosticFormat.Text {
                     emitStdoutLine(output.view(), capture, mut outStdout)
                 }
-                return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, options.format, capture, mut outStdout, mut outStderr)
+                return reportDiagnosticsCaptured(mut projectDiagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
             }
             if receipt.len() == 0 {
-                explain(options, "zeno rebuild: cache unavailable")
+                explain(optionsMut, "zeno rebuild: cache unavailable")
             }
         }
     }
@@ -741,7 +789,7 @@ fun runSourceCommandInner(
             mut session,
             state,
             package,
-            options,
+            optionsMut,
             unitCount,
             buildRootDir,
             clangPath.view(),
@@ -837,7 +885,7 @@ fun runSourceCommandInner(
         var upstreamDiagFiles = FileTable.new()
         let ok = compileMultiUnitProduct(
             scheduler.share(),
-            options, package, move sema, move prelowered, move plan,
+            optionsMut, package, move sema, move prelowered, move plan,
             mut upstream.pendingObjects, move upstream.cachedManifestEntries,
             mut diagnostics, mut upstreamDiagFiles,
             output.view(), receipt.view(), layout.buildRoot.view(), mut telemetry,
@@ -845,18 +893,25 @@ fun runSourceCommandInner(
         if !ok {
             asyncCache.discard()
             if upstreamDiagFiles.len() > 0 {
-                return reportDiagnosticsCaptured(mut diagnostics, upstreamDiagFiles, options.format, capture, mut outStdout, mut outStderr)
+                return reportDiagnosticsCaptured(mut diagnostics, upstreamDiagFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
             }
-            return reportDiagnosticsCaptured(mut diagnostics, files, options.format, capture, mut outStdout, mut outStderr)
+            return reportDiagnosticsCaptured(mut diagnostics, files, optionsMut.format, capture, mut outStdout, mut outStderr)
+        }
+        if optionsMut.emitKind.view() == "bin" && optionsMut.externalZresPath.len() > 0 {
+            if !syncExternalZresBesideExe(optionsMut.externalZresPath.view(), output.view()) {
+                diagnostics.push(makeError(.InvalidConfig, "failed to write external .zres beside executable", "package", "resources", zeroSpan(0)))
+                asyncCache.discard()
+                return reportDiagnosticsCaptured(mut diagnostics, files, optionsMut.format, capture, mut outStdout, mut outStderr)
+            }
         }
         // Priority 1: Publish essential build receipt before committing auxiliary query/module indexes.
         if !isManifestOnly && receipt.len() == 64 {
             let publishStart = Instant.now()
             telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
                 layout.buildRoot.view(),
-                options,
+                optionsMut,
                 package.rootManifest,
-                discoverBuildSnapshotInputs(options, request),
+                discoverBuildSnapshotInputs(optionsMut, request),
                 output.view(),
                 receipt.view(),
                 telemetry.objectsCompiled > 0,
@@ -968,11 +1023,11 @@ fun runSourceCommandInner(
         return runApiCommand(options, sema, files, mut diagnostics, capture, mut outStdout, mut outStderr)
     }
     if command == "test" {
-        let testRootDir = if request.singleFile { String.empty() } else { projectRootDir(options) }
-        let testInputs = discoverTestSnapshotInputs(options, request, testRootDir.view())
+        let testRootDir = if request.singleFile { String.empty() } else { projectRootDir(optionsMut) }
+        let testInputs = discoverTestSnapshotInputs(optionsMut, request, testRootDir.view())
         let _ = package.releaseSourceAndParseArenas()
         return runTestCommand(
-            options, layout, package, move sema, move preloweredMir, testInputs, files,
+            optionsMut, layout, package, move sema, move preloweredMir, testInputs, files,
             mut diagnostics, mut telemetry, capture, mut outStdout, mut outStderr,
         )
     }
@@ -980,9 +1035,15 @@ fun runSourceCommandInner(
         let isBenchmarkBuild = command == "build-benchmark"
         let _ = package.releaseSourceAndParseArenas()
         let status = runBuildCommand(
-            options, package, move sema, move preloweredMir, files, mut diagnostics, output.view(),
+            optionsMut, package, move sema, move preloweredMir, files, mut diagnostics, output.view(),
             isBenchmarkBuild, receipt.view(), mut telemetry, capture, mut outStdout, mut outStderr,
         )
+        if status == 0 && optionsMut.emitKind.view() == "bin" && optionsMut.externalZresPath.len() > 0 {
+            if !syncExternalZresBesideExe(optionsMut.externalZresPath.view(), output.view()) {
+                diagnostics.push(makeError(.InvalidConfig, "failed to write external .zres beside executable", "package", "resources", zeroSpan(0)))
+                return reportDiagnosticsCaptured(mut diagnostics, files, optionsMut.format, capture, mut outStdout, mut outStderr)
+            }
+        }
         if status == 0 && receipt.len() == 64 {
             let publishStart = Instant.now()
             var publishManifest = cloneManifest(package.rootManifest)
@@ -992,9 +1053,9 @@ fun runSourceCommandInner(
             }
             telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
                 layout.buildRoot.view(),
-                options,
+                optionsMut,
                 publishManifest,
-                discoverBuildSnapshotInputs(options, request),
+                discoverBuildSnapshotInputs(optionsMut, request),
                 output.view(),
                 receipt.view(),
                 telemetry.objectsCompiled > 0,
@@ -1090,6 +1151,169 @@ fun reportUnreadableApi(path: Text, mut diagnostics: Vec<Diagnostic>) {
     message.push(path)
     message.push("'")
     diagnostics.push(makeError(.ApiMismatch, message.view(), "api", "io", zeroSpan(0)))
+}
+
+fun isAppPackageEnv() -> Bool {
+    match env.var("ZENO_PACKAGE_APP") {
+        Some(v) => return v.view() == "1"
+        None => return false
+    }
+}
+
+fun resolveEffectiveResMode(manifestMode: ResourceMode) -> ResourceMode {
+    match env.var("ZENO_RES_MODE") {
+        Some(v) => {
+            if v.view() == "external" {
+                return .External
+            }
+            if v.view() == "embed" {
+                return .Embed
+            }
+        }
+        None => {}
+    }
+    return manifestMode
+}
+
+fun siblingZresPathForExe(exePath: Text) -> String {
+    var stem = exePath
+    if stem.len() > 4 {
+        let tail = stem.dropFirst(stem.len() - 4)
+        if tail == ".exe" || tail == ".EXE" {
+            stem = stem.slice(0, stem.len() - 4)
+        }
+    }
+    var out = String.withCapacity(stem.len() + 5)
+    out.push(stem)
+    out.push(".zres")
+    return move out
+}
+
+fun syncExternalZresBesideExe(srcZres: Text, exePath: Text) -> Bool {
+    if srcZres.len() == 0 || exePath.len() == 0 {
+        return true
+    }
+    let dest = siblingZresPathForExe(exePath)
+    if dest.view() == srcZres {
+        return true
+    }
+    match readBytes(srcZres) {
+        Ok(srcBytes) => {
+            ensureParentDirectory(dest.view())
+            return writeAtomic(dest.view(), srcBytes.view()) is Ok(_)
+        }
+        Err(_) => return false
+    }
+}
+
+fun isBuiltinStdlibNameRes(name: Text) -> Bool {
+    return name == "core" || name == "runtime" || name == "alloc" || name == "std"
+}
+
+fun prepareResourcesForRequest(
+    request: ResolveRequest,
+    rootDir: Text,
+    manifest: Manifest,
+    buildRoot: Text,
+    requestedMode: ResourceMode,
+    allowBypass: Bool,
+) -> PreparedAppResources {
+    if request.singleFile || buildRoot.len() == 0 || manifest.package.name.len() == 0 {
+        return emptyPreparedResources()
+    }
+    var pkgs = Vec::<ResourcePackageInput>.withCapacity(8)
+    var seenNames = Vec::<String>.withCapacity(8)
+    if request.hasPackageGraph && request.packageGraph.packages.len() > 0 {
+        var i: USize = 0
+        while i < request.packageGraph.packages.len() {
+            let node = request.packageGraph.packages.at(i)
+            let pName = node.name.view()
+            let pRoot = node.root.view()
+            if pName.len() > 0 && pRoot.len() > 0 && !isBuiltinStdlibNameRes(pName) {
+                var dup = false
+                var si: USize = 0
+                while si < seenNames.len() {
+                    if seenNames.at(si).view() == pName {
+                        dup = true
+                        break
+                    }
+                    si += 1
+                }
+                if !dup {
+                    seenNames.push(String.from(pName))
+                    var resCfg = ResourcesConfig {
+                        specified: false,
+                        mode: .Embed,
+                        modeSpecified: false,
+                        include: Vec::<String>.withCapacity(0),
+                        exclude: Vec::<String>.withCapacity(0),
+                    }
+                    if pName == manifest.package.name.view() {
+                        resCfg = ResourcesConfig {
+                            specified: manifest.resources.specified,
+                            mode: manifest.resources.mode,
+                            modeSpecified: manifest.resources.modeSpecified,
+                            include: manifest.resources.include.clone(),
+                            exclude: manifest.resources.exclude.clone(),
+                        }
+                    } else if isZpkgStoreSpec(pRoot) {
+                        match readStoreFileText(pRoot, "Zeno.toml") {
+                            Some(mTxt) => {
+                                let pm = parseManifestText(0, mTxt.view())
+                                if pm.hasManifest {
+                                    resCfg = ResourcesConfig {
+                                        specified: pm.manifest.resources.specified,
+                                        mode: pm.manifest.resources.mode,
+                                        modeSpecified: pm.manifest.resources.modeSpecified,
+                                        include: pm.manifest.resources.include.clone(),
+                                        exclude: pm.manifest.resources.exclude.clone(),
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    } else {
+                        let pm = parseManifestFile(0, pathJoin(pRoot, "Zeno.toml").view())
+                        if pm.hasManifest {
+                            resCfg = ResourcesConfig {
+                                specified: pm.manifest.resources.specified,
+                                mode: pm.manifest.resources.mode,
+                                modeSpecified: pm.manifest.resources.modeSpecified,
+                                include: pm.manifest.resources.include.clone(),
+                                exclude: pm.manifest.resources.exclude.clone(),
+                            }
+                        }
+                    }
+                    pkgs.push(ResourcePackageInput {
+                        packageName: String.from(pName),
+                        rootDir: String.from(pRoot),
+                        resources: move resCfg,
+                    })
+                }
+            }
+            i += 1
+        }
+    } else if rootDir.len() > 0 {
+        pkgs.push(ResourcePackageInput {
+            packageName: String.from(manifest.package.name.view()),
+            rootDir: String.from(rootDir),
+            resources: ResourcesConfig {
+                specified: manifest.resources.specified,
+                mode: manifest.resources.mode,
+                modeSpecified: manifest.resources.modeSpecified,
+                include: manifest.resources.include.clone(),
+                exclude: manifest.resources.exclude.clone(),
+            },
+        })
+    }
+    return prepareAppResources(
+        manifest.package.name.view(),
+        requestedMode,
+        move pkgs,
+        buildRoot,
+        manifest.target.triple.view(),
+        allowBypass,
+    )
 }
 
 fun runBuildCommand(
@@ -1329,6 +1553,7 @@ fun runTestHarnessRange(
     shardNames: Vec<String>,
     shardStart: USize,
     shardEnd: USize,
+    externalZresPath: Text,
 ) -> TestShardResult {
     let shardLen = shardEnd - shardStart
     var statuses = Vec::<U8>.withCapacity(shardLen)
@@ -1345,6 +1570,9 @@ fun runTestHarnessRange(
     var rangeStart = shardStart
     while rangeStart < shardEnd {
         var runner = Command.new(outputPath)
+        if externalZresPath.len() > 0 {
+            runner.env("ZENO_RES_FILE", externalZresPath)
+        }
         var startArg = String.from("--zeno-test-start=")
         startArg.push(usizeToText(rangeStart).view())
         runner.arg(startArg.view())
@@ -1543,7 +1771,7 @@ fun runTestHarness(
         for i in 0..totalCount {
             names.push(String.from(entries.at(i).name.view()))
         }
-        let outcome = runTestHarnessRange(outputPath, move names, 0, totalCount)
+        let outcome = runTestHarnessRange(outputPath, move names, 0, totalCount, options.externalZresPath.view())
         if !mergeShardResult(move outcome, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails, mut totalExecuted) {
             anySpawnFailed = true
         }
@@ -1573,8 +1801,9 @@ fun runTestHarness(
                 shardNames.push(String.from(entries.at(idx).name.view()))
             }
             let ownedOutPath = String.from(outputPath)
-            match Thread.spawn(|| [move ownedOutPath, move shardNames] {
-                runTestHarnessRange(ownedOutPath.view(), shardNames, sStart, sEnd)
+            let ownedZresPath = String.from(options.externalZresPath.view())
+            match Thread.spawn(|| [move ownedOutPath, move shardNames, move ownedZresPath] {
+                runTestHarnessRange(ownedOutPath.view(), shardNames, sStart, sEnd, ownedZresPath.view())
             }) {
                 Ok(handle) => {
                     let _ = handles.replaceAt(s, Some(move handle))
@@ -1584,7 +1813,7 @@ fun runTestHarness(
                     for idx in sStart..sEnd {
                         retryNames.push(String.from(entries.at(idx).name.view()))
                     }
-                    let inlineOutcome = runTestHarnessRange(outputPath, move retryNames, sStart, sEnd)
+                    let inlineOutcome = runTestHarnessRange(outputPath, move retryNames, sStart, sEnd, options.externalZresPath.view())
                     let _ = fallbackResults.replaceAt(s, Some(move inlineOutcome))
                 }
             }
@@ -1596,7 +1825,7 @@ fun runTestHarness(
         for idx in s0Start..s0End {
             names0.push(String.from(entries.at(idx).name.view()))
         }
-        let outcome0 = runTestHarnessRange(outputPath, move names0, s0Start, s0End)
+        let outcome0 = runTestHarnessRange(outputPath, move names0, s0Start, s0End, options.externalZresPath.view())
         if !mergeShardResult(move outcome0, mut statuses, mut failureKinds, mut failureMessages, mut failureDetails, mut totalExecuted) {
             anySpawnFailed = true
         }

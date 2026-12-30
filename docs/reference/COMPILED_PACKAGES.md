@@ -33,6 +33,7 @@ zeno-sdk-<triple>/
   - `artifact/sem/<semHash>.zpa`（`ZPKA` v3，Check/Debug/Release/`-g` 共享唯一副本）
   - `artifact/tmpl/<tmplHash>.zpt`（`ZPKT` v1，零拷贝切片，空则省略）
   - `objects/<key64>.zobj`（扁平对象块）
+  - `res/<posixRelPath>`（可选：当库包存在 `res/` 资源时自动携带，供消费方 App 零重压合并）
   - 胖包模式（默认）：`deps/<depName>.zpkg/...` 打包在同一单文件 `.zpkg` 内，通过虚拟路径 `<archive>.zpkg!/deps/<depName>.zpkg` 透明解析。
   - 瘦包模式（`--thin`）：依赖写入全局内容寻址仓库 `~/.zeno/cache/v1/zpkg/<pkgId>.zpkg`（可通过 `ZENO_ZPKG_CAS_DIR` 覆盖），主 `.zpkg` 零 `deps/` 嵌入并在 `Zeno.toml` 中引用 `{ path = "cas:<pkgId>.zpkg" }`，天然消除菱形依赖重复。
 
@@ -87,6 +88,29 @@ zeno package [path] [--target <triple>] [--debug] [--release] [-o <out>] \
 
 - `-o <out>`：目录路径按 `<out>/<target>/<profile>/<name>-<version>.zpkg` 分层输出；`.zpkg` 文件路径（如 `-o vendor/kit.zpkg`）输出共享 `.zpa`/`.zpt` 的多变体合并单文件 `.zpkg`。
 - `--force` / `--verify` / `--no-verify` / `--dry-run` 语义保持不变；消费工程在 `[dependencies]` 中写 `kit = { path = "vendor/kit.zpkg" }` 即可无缝支持 `check`、`search --deps`、`build [--debug|--release]`，且单字节篡改即被校验拒绝。
+
+## 应用打包与多模块资源体系（`zeno package` + `std.res`）
+
+在 `kind = "application"` 的 `Zeno.toml` 目录执行 `zeno package`（或传 `[path]`）可将主模块、全部传递依赖模块（本地路径、Git、预编译 `.zpkg`、标准库与运行时）及各模块 `res/` 静态资源打包为可搬迁运行产物，输出严格落在对应模块的 `build/out/` 下：
+
+```sh
+# 应用根目录零参数打包（默认 --release、静态链接、embed 单文件自包含）
+zeno package
+
+# 可选参数：切换 Debug（强制静态链接）、外置 .zres 资源包、自定义输出路径或干跑
+zeno package [path] [--target <triple>] [--debug] [--release] \
+  [--res-mode embed|external] [-o <out>] [--force] [--no-verify] [--dry-run] [--jobs <N>] [--json]
+```
+
+默认产物结构（位于 `<appRoot>/build/out/<target-triple>/<profile>/`）：
+- **`embed` 模式（默认）**：单个可搬迁原生可执行文件 `<name>[.exe]`，多模块汇总后的原始字节 `ZPKC` v1 资源镜像经纯 Zeno 最小目标文件生成器（ELF64 / Mach-O64 / COFF64，零重定位、绕过 LLVM IR 与 ThinLTO）直接链接进只读数据段（`.rodata` / `__TEXT,__const` / `.rdata`）。
+- **`external` 模式（`[resources].mode = "external"` 或 `--res-mode external`）**：同目录产出静态可执行文件 `<name>[.exe]` 与旁路 `<name>.zres`（原始字节 `ZPKC` v1 容器）；运行时通过可执行文件路径自动定位同目录 `<exeStem>.zres` 并一次性只读 `mmap`（Windows `MapViewOfFile`）。
+
+性能与增量契约：
+- **固定 `res/` 目录与零压缩原样存储**：每个包的资源固定读取 `<pkgRoot>/res/`，全部按原始字节原样封装（不做自动压缩，需要压缩的资源由开发者预先压缩后放入 `res/`），编译期零压缩 CPU 开销；
+- **编译期正交解耦**：`res/` 不进入任何模块源码/语义/代码缓存键；改代码时通过 `(relPath, mtime, size)` 轻量指纹复用已有 `.zres`/`.o`；改资源时 0 源码重编；普通 `zeno build`（Debug）在总资源超过 4 MiB 时自动走缓存旁路 `.zres` 避免大块只读段拖慢链接；来自 `.zpkg` 的 `res/*` 直接 raw-copy 合并；
+- **运行时 100% 零拷贝只读视图**：`embed` 与 `external` 统一映射为不可变 `(ptr, len)` 内存区间，启动阶段零扫描（`runtime.res.initEmbedded` 仅记起止指针），首次访问经无锁 CAS 建立字典序固定步长只读索引表，此后多线程完全无锁 O(log N) 二分查找；`std.res.open` / `appOpen` 返回 16 字节 `ResData` 直接指向 `.rodata`/`mmap`（零堆分配、零拷贝）。
+- **命名空间隔离**：全部资源统一按 `<pkgName>/<posixRelPath>` 寻址，容器内记录 `.zeno-res-root` 供 `std.res.app(...)` / `appText(...)` / `appOpen(...)` 便捷访问根应用自身资源；默认 `--verify` 对搬迁后的产物执行静态依赖与资源容器完整性校验。
 
 ## 原生 SDK 打包与工具链生命周期管理（`zeno toolchain`）
 

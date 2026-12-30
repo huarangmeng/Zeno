@@ -406,6 +406,39 @@ zeno_runtime_time_monotonic_nanos(uint64_t *out_nanos) ZENO_RUNTIME_NOEXCEPT ZEN
 ZENO_RUNTIME_API int32_t
 zeno_runtime_time_wall_unix_secs(uint64_t *out_secs) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.time.wallUnixSecs");
 
+/* =========================================================================
+ * Application Resources (`std.res`)
+ * ========================================================================= */
+
+ZENO_RUNTIME_API void
+zeno_runtime_res_init_embedded(const uint8_t *start, const uint8_t *end)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.initEmbedded");
+
+ZENO_RUNTIME_API void
+zeno_runtime_res_init_external(const uint8_t *path_data, size_t path_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.initExternal");
+
+ZENO_RUNTIME_API int32_t
+zeno_runtime_res_lookup(const uint8_t *path_data,
+                        size_t path_length,
+                        const uint8_t **out_data,
+                        size_t *out_length)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.lookup");
+
+ZENO_RUNTIME_API size_t
+zeno_runtime_res_count(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.count");
+
+ZENO_RUNTIME_API int32_t
+zeno_runtime_res_entry_path_at(size_t index, zeno_runtime_bytes *out_path)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.entryPathAt");
+
+ZENO_RUNTIME_API int32_t
+zeno_runtime_res_root_name(zeno_runtime_bytes *out_name)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.rootName");
+
+ZENO_RUNTIME_API int32_t
+zeno_runtime_res_verify_all(void) ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.verifyAll");
+
 #ifdef __cplusplus
 }
 #endif

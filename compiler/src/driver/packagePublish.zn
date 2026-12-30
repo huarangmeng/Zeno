@@ -22,36 +22,41 @@ use alloc.json.parseJson
 use core.traits.Ordering
 use std.env
 use std.fs.{
-    createDirAll, exists, readBytes, readToString, removeDirAll, removeFile, rename, writeAtomic,
+    FileKind, createDirAll, exists, metadata, readBytes, readToString, removeDirAll, removeFile,
+    rename, writeAtomic,
 }
 use std.path.PathBuf
 use std.process.Command
 use std.temp.TempDir
+use compiler.backend.linkConfig.executableOutputPath
 use compiler.cache.packageArtifact.{
     decodeArtifactIndex, decodeVariantManifest, readArtifactBlob,
 }
+use compiler.cache.resPack.collectLibraryZpkgResourceEntries
 use compiler.cache.store.{
     canonicalPathOrRaw, globalZpkgCasDir, objectBlobPath,
 }
 use compiler.cache.zpkgContainer.{
     ZpkgInputEntry, isZpkgStoreSpec, joinPackageStorePath, listStoreFilesUnder,
     readStoreFileBytes, readStoreFileText, splitVirtualStoreSpec, storeFileExists,
-    writeZpkgContainer,
+    verifyZpkgContainer, writeZpkgContainer,
 }
 use compiler.daemon.protocol.jsonU64Field
 use compiler.driver.compileConfig.{BuildProfile, buildProfileName}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.manifest.{
-    DependencySource, Manifest, PackageKind, defaultHostTriple, parseManifestFile,
+    DependencySource, Manifest, PackageKind, ResourceMode, defaultHostTriple, parseManifestFile,
     parseManifestText, supportedTargetTriple,
 }
 use compiler.stableId.{Digest256, fastDigestBytes, hash256ToHex}
+use compiler.targetSpec.TargetSpec
 use compiler.toolchain.{installedHostTriple, installedRoot}
 use compiler.toml.{TomlKind, TomlValue, parseToml}
 
 pub struct PackagePublishRequest {
     pub projectDir: String
     pub targetTriple: String
+    pub resMode: String
     pub includeDebug: Bool
     pub includeRelease: Bool
     pub hasExplicitOutput: Bool
@@ -76,6 +81,7 @@ pub struct PackageOutputPlan {
 pub struct PackageVariantResult {
     pub profileLabel: String
     pub outputPath: String
+    pub resPath: String
     pub packageId: String
     pub closurePackages: USize
     pub verified: Bool
@@ -89,9 +95,11 @@ pub struct PackagePublishResult {
     pub exitCode: I32
     pub error: String
     pub packageName: String
+    pub packageKind: String
     pub packageVersion: String
     pub packageRoot: String
     pub targetTriple: String
+    pub resMode: String
     pub dryRun: Bool
     pub closurePackageNames: Vec<String>
     pub outputs: Vec<PackageVariantResult>
@@ -113,9 +121,11 @@ fun failedPublishResult(exitCode: I32, message: Text) -> PackagePublishResult {
         exitCode: exitCode,
         error: String.from(message),
         packageName: String.empty(),
+        packageKind: String.empty(),
         packageVersion: String.empty(),
         packageRoot: String.empty(),
         targetTriple: String.empty(),
+        resMode: String.empty(),
         dryRun: false,
         closurePackageNames: Vec::<String>.withCapacity(0),
         outputs: Vec::<PackageVariantResult>.withCapacity(0),
@@ -1148,6 +1158,11 @@ fun buildAndPublishSingleOutput(
             }
             var nEntries = perNodeEntries.atMut(i)
             var nSeen = perNodeSeen.atMut(i)
+            if !collectLibraryZpkgResourceEntries(node.path.view(), "", mut nEntries, mut nSeen) {
+                errOut = String.from("failed to collect res/ resources for ")
+                errOut.push(node.name.view())
+                return None
+            }
             addUniqueZpkgEntry(mut nEntries, mut nSeen, "Zeno.toml", stringToBuffer(rewritten.view()))
             let pkgId = computePackageIdForEntries(nEntries, "")
             var pkgIdText = String.from(pkgId.view())
@@ -1209,6 +1224,11 @@ fun buildAndPublishSingleOutput(
                     errOut.push(node.name.view())
                     return None
                 }
+            }
+            if !collectLibraryZpkgResourceEntries(node.path.view(), prefix, mut allEntries, mut seenEntryPaths) {
+                errOut = String.from("failed to collect res/ resources for ")
+                errOut.push(node.name.view())
+                return None
             }
             addUniqueZpkgEntry(
                 mut allEntries,
@@ -1293,6 +1313,7 @@ fun buildAndPublishSingleOutput(
     return Some(PackageVariantResult {
         profileLabel: String.from(plan.profileLabel.view()),
         outputPath: String.from(dest),
+        resPath: String.empty(),
         packageId: move rootPkgId,
         closurePackages: nodes.len(),
         verified: req.verify,
@@ -1302,7 +1323,472 @@ fun buildAndPublishSingleOutput(
     })
 }
 
-/// Executes a complete third-party `.zpkg` packaging request (or `--dry-run` plan).
+fun appSiblingZresPath(exePath: Text) -> String {
+    var stem = exePath
+    if stem.len() > 4 {
+        let tail = stem.dropFirst(stem.len() - 4)
+        if tail == ".exe" || tail == ".EXE" {
+            stem = stem.slice(0, stem.len() - 4)
+        }
+    }
+    var out = String.withCapacity(stem.len() + 5)
+    out.push(stem)
+    out.push(".zres")
+    return move out
+}
+
+pub fun planAppOutputs(
+    packageRoot: Text,
+    packageName: Text,
+    targetTriple: Text,
+    includeDebug: Bool,
+    includeRelease: Bool,
+    hasExplicitOutput: Bool,
+    explicitOutput: Text,
+) -> Vec<PackageOutputPlan> {
+    // Applications default to release when neither --debug nor --release is passed.
+    let wantDebug = includeDebug
+    let wantRelease = includeRelease || !includeDebug
+    var plans = Vec::<PackageOutputPlan>.withCapacity(2)
+    let exeName = executableOutputPath(packageName, targetTriple, false)
+    if hasExplicitOutput && explicitOutput.len() > 0 {
+        let endsWithSep = explicitOutput.endsWith("/") || explicitOutput.endsWith("\\")
+        var isExistingDir = false
+        if exists(explicitOutput) {
+            match metadata(explicitOutput) {
+                Ok(info) => {
+                    if info.kind == FileKind.Directory {
+                        isExistingDir = true
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if !endsWithSep && !isExistingDir && !(wantDebug && wantRelease) {
+            let dest = executableOutputPath(canonicalPathOrRaw(explicitOutput).view(), targetTriple, false)
+            let label: Text = if wantRelease { "release" } else { "debug" }
+            let ex = exists(dest.view())
+            plans.push(PackageOutputPlan {
+                profileLabel: String.from(label),
+                includeDebug: wantDebug,
+                includeRelease: wantRelease,
+                outputPath: move dest,
+                existsBefore: ex,
+            })
+            return move plans
+        }
+        let outBase = canonicalPathOrRaw(explicitOutput)
+        let targetDir = pathJoin(outBase.view(), targetTriple)
+        if wantDebug {
+            let dest = pathJoin(pathJoin(targetDir.view(), buildProfileName(.Debug)).view(), exeName.view())
+            let ex = exists(dest.view())
+            plans.push(PackageOutputPlan {
+                profileLabel: String.from(buildProfileName(.Debug)),
+                includeDebug: true,
+                includeRelease: false,
+                outputPath: move dest,
+                existsBefore: ex,
+            })
+        }
+        if wantRelease {
+            let dest = pathJoin(pathJoin(targetDir.view(), buildProfileName(.Release)).view(), exeName.view())
+            let ex = exists(dest.view())
+            plans.push(PackageOutputPlan {
+                profileLabel: String.from(buildProfileName(.Release)),
+                includeDebug: false,
+                includeRelease: true,
+                outputPath: move dest,
+                existsBefore: ex,
+            })
+        }
+        return move plans
+    }
+
+    let outBase = pathJoin(packageRoot, "build/out")
+    let targetDir = pathJoin(outBase.view(), targetTriple)
+    if wantDebug {
+        let dest = pathJoin(pathJoin(targetDir.view(), buildProfileName(.Debug)).view(), exeName.view())
+        let ex = exists(dest.view())
+        plans.push(PackageOutputPlan {
+            profileLabel: String.from(buildProfileName(.Debug)),
+            includeDebug: true,
+            includeRelease: false,
+            outputPath: move dest,
+            existsBefore: ex,
+        })
+    }
+    if wantRelease {
+        let dest = pathJoin(pathJoin(targetDir.view(), buildProfileName(.Release)).view(), exeName.view())
+        let ex = exists(dest.view())
+        plans.push(PackageOutputPlan {
+            profileLabel: String.from(buildProfileName(.Release)),
+            includeDebug: false,
+            includeRelease: true,
+            outputPath: move dest,
+            existsBefore: ex,
+        })
+    }
+    return move plans
+}
+
+fun hasValidNativeBinaryMagic(bytes: Bytes, triple: Text) -> Bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    let target = TargetSpec.parse(triple)
+    if target.isWindows() {
+        return bytes.at(0) == b'M' && bytes.at(1) == b'Z'
+    }
+    if target.isDarwin() {
+        let b0 = bytes.at(0)
+        let b1 = bytes.at(1)
+        let b2 = bytes.at(2)
+        let b3 = bytes.at(3)
+        let macho64Le = b0 == 0xCF && b1 == 0xFA && b2 == 0xED && b3 == 0xFE
+        let machoFat = b0 == 0xCA && b1 == 0xFE && b2 == 0xBA && b3 == 0xBE
+        return macho64Le || machoFat
+    }
+    return bytes.at(0) == 0x7F && bytes.at(1) == b'E' && bytes.at(2) == b'L' && bytes.at(3) == b'F'
+}
+
+fun verifyRelocatedAppArtifact(
+    stagedExe: Text,
+    stagedZres: Text,
+    targetTriple: Text,
+    mut errOut: String,
+) -> Bool {
+    let exeBytes = match readBytes(stagedExe) {
+        Ok(b) => move b
+        Err(_) => {
+            errOut = String.from("packaged application binary missing or unreadable")
+            return false
+        }
+    }
+    if !hasValidNativeBinaryMagic(exeBytes.view(), targetTriple) {
+        errOut = String.from("packaged application binary has invalid native executable header")
+        return false
+    }
+    if stagedZres.len() > 0 && exists(stagedZres) {
+        if verifyZpkgContainer(stagedZres).isNone() {
+            errOut = String.from("packaged external .zres container failed cryptographic verification")
+            return false
+        }
+    }
+    // On POSIX, verify the packaged executable does NOT depend on local dev build/dylib or ~/.zeno/cache!
+    let target = TargetSpec.parse(targetTriple)
+    if target.isDarwin() {
+        var cmd = Command.new("otool")
+        cmd.arg("-L")
+        cmd.arg(stagedExe)
+        match cmd.output() {
+            Ok(res) => {
+                if res.status.success() {
+                    match String.fromUtf8(res.stdout) {
+                        Ok(txt) => {
+                            if txt.view().contains("libzeno_pkg_") || txt.view().contains("libzeno_runtime_") {
+                                errOut = String.from("packaged application binary still depends on local dev dylib")
+                                return false
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    } else if target.isLinux() {
+        var cmd = Command.new("ldd")
+        cmd.arg(stagedExe)
+        match cmd.output() {
+            Ok(res) => {
+                if res.status.success() {
+                    match String.fromUtf8(res.stdout) {
+                        Ok(txt) => {
+                            if txt.view().contains("libzeno_pkg_") || txt.view().contains("libzeno_runtime_") {
+                                errOut = String.from("packaged application binary still depends on local dev dylib")
+                                return false
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return true
+}
+
+fun buildAndPublishSingleAppOutput(
+    req: PackagePublishRequest,
+    rootCanon: Text,
+    targetTriple: Text,
+    resModeStr: Text,
+    plan: PackageOutputPlan,
+    mut errOut: String,
+) -> Option<PackageVariantResult> {
+    let dest = plan.outputPath.view()
+    let destPb = PathBuf.from(dest)
+    let destParent = match destPb.parent() {
+        Some(p) => if p.asText().len() > 0 { String.from(p.asText()) } else { String.from(".") }
+        None => String.from(".")
+    }
+    if createDirAll(destParent.view()) is Err(_) {
+        errOut = String.from("cannot create destination directory: ")
+        errOut.push(destParent.view())
+        return None
+    }
+    let stageDir = match TempDir.createIn(destParent.view(), ".app-stage") {
+        Ok(d) => move d
+        Err(_) => {
+            errOut = String.from("cannot create staging directory in ")
+            errOut.push(destParent.view())
+            return None
+        }
+    }
+    let stageRoot = String.from(stageDir.path())
+    let destLeaf = match destPb.fileName() {
+        Some(n) => String.from(n)
+        None => String.from("app")
+    }
+    let stageExe = pathJoin(stageRoot.view(), destLeaf.view())
+    let stageZres = appSiblingZresPath(stageExe.view())
+    let statsPath = pathJoin(stageRoot.view(), "stats.json")
+
+    var cmd = Command.new(req.compilerExe.view())
+    cmd.arg("build")
+    cmd.arg(rootCanon)
+    if plan.includeRelease {
+        cmd.arg("--release")
+    } else {
+        cmd.arg("--debug")
+    }
+    if req.jobs > 0 {
+        cmd.arg("--jobs")
+        cmd.arg(String.fromFormat(req.jobs).view())
+    }
+    if req.cacheDir.len() > 0 {
+        cmd.arg("--cache-dir")
+        cmd.arg(req.cacheDir.view())
+    }
+    cmd.arg("-o")
+    cmd.arg(stageExe.view())
+    let _ = cmd.env("ZENO_HOST_TRIPLE", targetTriple)
+    let _ = cmd.env("ZENO_PACKAGE_APP", "1")
+    let _ = cmd.env("ZENO_DEBUG_STATIC", "1")
+    let _ = cmd.env("ZENO_RES_MODE", resModeStr)
+    let _ = cmd.env("ZENO_STATS_JSON", statsPath.view())
+    let _ = cmd.env("ZENO_DAEMON_NESTED", "1")
+    var reusedCount: USize = 0
+    match cmd.output() {
+        Ok(res) => {
+            if !res.status.success() {
+                if res.stderr.len() > 0 {
+                    match String.fromUtf8(res.stderr) {
+                        Ok(s) => { errOut = move s }
+                        Err(_) => { errOut = String.from("application build failed") }
+                    }
+                } else {
+                    errOut = String.from("application build failed")
+                }
+                return None
+            }
+            match readToString(statsPath.view()) {
+                Ok(text) => {
+                    match parseJson(text.view()) {
+                        Ok(val) => {
+                            match jsonU64Field(val, "packages_reused") {
+                                Some(n) => { reusedCount = n as USize }
+                                None => {}
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        Err(_) => {
+            errOut = String.from("cannot spawn zeno compiler for application packaging")
+            return None
+        }
+    }
+
+    let hasExternalZres = resModeStr == "external" && exists(stageZres.view())
+    if req.verify {
+        if !verifyRelocatedAppArtifact(
+            stageExe.view(),
+            if hasExternalZres { stageZres.view() } else { "" },
+            targetTriple,
+            mut errOut,
+        ) {
+            return None
+        }
+    }
+
+    // Compute deterministic artifact digest over the staged binary (+ sibling .zres if external).
+    var idDigest = Digest256.new()
+    idDigest.updateField("ZAPP_ARTIFACT_V1")
+    match readBytes(stageExe.view()) {
+        Ok(b) => idDigest.updateBytesFast(b.view())
+        Err(_) => {
+            errOut = String.from("cannot read staged application binary")
+            return None
+        }
+    }
+    if hasExternalZres {
+        match readBytes(stageZres.view()) {
+            Ok(zb) => idDigest.updateBytesFast(zb.view())
+            Err(_) => {
+                errOut = String.from("cannot read staged external .zres")
+                return None
+            }
+        }
+    }
+    let artifactId = idDigest.finishHex()
+
+    let existed = exists(dest)
+    let destZres = appSiblingZresPath(dest)
+    if !replaceFileOrDirAtomic(stageExe.view(), dest, req.force) {
+        errOut = String.from("failed to publish destination application binary: ")
+        errOut.push(dest)
+        return None
+    }
+    var finalResPath = String.empty()
+    if hasExternalZres {
+        if !replaceFileOrDirAtomic(stageZres.view(), destZres.view(), true) {
+            errOut = String.from("failed to publish destination external .zres: ")
+            errOut.push(destZres.view())
+            return None
+        }
+        finalResPath = move destZres
+    } else if exists(destZres.view()) {
+        let _ = removeFile(destZres.view())
+    }
+
+    return Some(PackageVariantResult {
+        profileLabel: String.from(plan.profileLabel.view()),
+        outputPath: String.from(dest),
+        resPath: move finalResPath,
+        packageId: move artifactId,
+        closurePackages: 1,
+        verified: req.verify,
+        reusedPackages: reusedCount,
+        existsBefore: plan.existsBefore,
+        overwroteExisting: existed && req.force,
+    })
+}
+
+fun publishApplicationPackage(
+    req: PackagePublishRequest,
+    rootCanon: Text,
+    manifest: Manifest,
+) -> PackagePublishResult {
+    if req.thin {
+        return failedPublishResult(2, "--thin is only valid for library .zpkg packages")
+    }
+    let targetTriple = resolvePackageTargetTriple(
+        req.targetTriple.view(),
+        manifest,
+        req.compilerExe.view(),
+    )
+    let pkgName = String.from(manifest.package.name.view())
+    let pkgVersion = effectivePackageVersion(manifest.package.hasVersion, manifest.package.version.view())
+    let resModeStr: Text = if req.resMode.len() > 0 {
+        req.resMode.view()
+    } else if manifest.resources.mode == ResourceMode.External {
+        "external"
+    } else {
+        "embed"
+    }
+    let plans = planAppOutputs(
+        rootCanon,
+        pkgName.view(),
+        targetTriple.view(),
+        req.includeDebug,
+        req.includeRelease,
+        req.hasExplicitOutput,
+        req.explicitOutput.view(),
+    )
+    var closureNames = Vec::<String>.withCapacity(1)
+    closureNames.push(String.from(pkgName.view()))
+
+    if req.dryRun {
+        var dryOutputs = Vec::<PackageVariantResult>.withCapacity(plans.len())
+        for i in 0..plans.len() {
+            let p = plans.at(i)
+            dryOutputs.push(PackageVariantResult {
+                profileLabel: String.from(p.profileLabel.view()),
+                outputPath: String.from(p.outputPath.view()),
+                resPath: if resModeStr == "external" { appSiblingZresPath(p.outputPath.view()) } else { String.empty() },
+                packageId: String.empty(),
+                closurePackages: 1,
+                verified: false,
+                reusedPackages: 0,
+                existsBefore: p.existsBefore,
+                overwroteExisting: p.existsBefore && req.force,
+            })
+        }
+        return PackagePublishResult {
+            ok: true,
+            exitCode: 0,
+            error: String.empty(),
+            packageName: move pkgName,
+            packageKind: String.from("application"),
+            packageVersion: move pkgVersion,
+            packageRoot: String.from(rootCanon),
+            targetTriple: move targetTriple,
+            resMode: String.from(resModeStr),
+            dryRun: true,
+            closurePackageNames: move closureNames,
+            outputs: move dryOutputs,
+        }
+    }
+
+    if !req.force {
+        for i in 0..plans.len() {
+            let p = plans.at(i)
+            if p.existsBefore {
+                var msg = String.from("destination already exists (pass --force to overwrite): ")
+                msg.push(p.outputPath.view())
+                return failedPublishResult(1, msg.view())
+            }
+        }
+    }
+
+    var results = Vec::<PackageVariantResult>.withCapacity(plans.len())
+    for i in 0..plans.len() {
+        var stepErr = String.empty()
+        match buildAndPublishSingleAppOutput(
+            req,
+            rootCanon,
+            targetTriple.view(),
+            resModeStr,
+            plans.at(i),
+            mut stepErr,
+        ) {
+            Some(vr) => results.push(move vr)
+            None => return failedPublishResult(1, stepErr.view())
+        }
+    }
+
+    return PackagePublishResult {
+        ok: true,
+        exitCode: 0,
+        error: String.empty(),
+        packageName: move pkgName,
+        packageKind: String.from("application"),
+        packageVersion: move pkgVersion,
+        packageRoot: String.from(rootCanon),
+        targetTriple: move targetTriple,
+        resMode: String.from(resModeStr),
+        dryRun: false,
+        closurePackageNames: move closureNames,
+        outputs: move results,
+    }
+}
+
+/// Executes a complete `.zpkg` (library) or native executable (application) packaging request.
 pub fun publishPackage(req: PackagePublishRequest) -> PackagePublishResult {
     if req.compilerExe.len() == 0 {
         return failedPublishResult(1, "cannot resolve compiler executable path")
@@ -1326,6 +1812,12 @@ pub fun publishPackage(req: PackagePublishRequest) -> PackagePublishResult {
         var msg = String.from("invalid Zeno.toml in ")
         msg.push(rootCanon.view())
         return failedPublishResult(1, msg.view())
+    }
+    if rootParsed.manifest.package.kind == PackageKind.Application {
+        return publishApplicationPackage(req, rootCanon.view(), rootParsed.manifest)
+    }
+    if req.resMode.len() > 0 {
+        return failedPublishResult(2, "--res-mode is only valid for application packages")
     }
 
     var active = Vec::<String>.withCapacity(8)
@@ -1366,6 +1858,7 @@ pub fun publishPackage(req: PackagePublishRequest) -> PackagePublishResult {
             dryOutputs.push(PackageVariantResult {
                 profileLabel: String.from(p.profileLabel.view()),
                 outputPath: String.from(p.outputPath.view()),
+                resPath: String.empty(),
                 packageId: String.empty(),
                 closurePackages: nodes.len(),
                 verified: false,
@@ -1379,9 +1872,11 @@ pub fun publishPackage(req: PackagePublishRequest) -> PackagePublishResult {
             exitCode: 0,
             error: String.empty(),
             packageName: move pkgName,
+            packageKind: String.from("library"),
             packageVersion: move pkgVersion,
             packageRoot: move rootCanon,
             targetTriple: move targetTriple,
+            resMode: String.empty(),
             dryRun: true,
             closurePackageNames: move closureNames,
             outputs: move dryOutputs,
@@ -1421,9 +1916,11 @@ pub fun publishPackage(req: PackagePublishRequest) -> PackagePublishResult {
         exitCode: 0,
         error: String.empty(),
         packageName: move pkgName,
+        packageKind: String.from("library"),
         packageVersion: move pkgVersion,
         packageRoot: move rootCanon,
         targetTriple: move targetTriple,
+        resMode: String.empty(),
         dryRun: false,
         closurePackageNames: move closureNames,
         outputs: move results,
@@ -1498,4 +1995,66 @@ example packagePublishNamingAndPlan {
     expect singleOut.at(0).profileLabel.view() == "debug+release"
     expect singleOut.at(0).includeDebug && singleOut.at(0).includeRelease
     expect singleOut.at(0).outputPath.view().endsWith("/vendor/kit.zpkg")
+}
+
+example appPackagePlanAndNaming {
+    expect appSiblingZresPath("/out/myApp").view() == "/out/myApp.zres"
+    expect appSiblingZresPath("C:\\out\\myApp.exe").view() == "C:\\out\\myApp.zres"
+
+    // Default for applications: single release binary under build/out/<triple>/release/<name>
+    let defRel = planAppOutputs(
+        "/ws/myApp",
+        "myApp",
+        "aarch64-apple-darwin",
+        false,
+        false,
+        false,
+        "",
+    )
+    expect defRel.len() == 1
+    expect defRel.at(0).profileLabel.view() == "release"
+    expect defRel.at(0).includeRelease && !defRel.at(0).includeDebug
+    expect defRel.at(0).outputPath.view().endsWith("/build/out/aarch64-apple-darwin/release/myApp")
+
+    // Windows debug target gets .exe suffix
+    let winDbg = planAppOutputs(
+        "/ws/myApp",
+        "myApp",
+        "x86_64-pc-windows-gnu",
+        true,
+        false,
+        false,
+        "",
+    )
+    expect winDbg.len() == 1
+    expect winDbg.at(0).profileLabel.view() == "debug"
+    expect winDbg.at(0).includeDebug && !winDbg.at(0).includeRelease
+    expect winDbg.at(0).outputPath.view().endsWith("/build/out/x86_64-pc-windows-gnu/debug/myApp.exe")
+
+    // Both profiles requested explicitly
+    let both = planAppOutputs(
+        "/ws/myApp",
+        "myApp",
+        "x86_64-unknown-linux-gnu",
+        true,
+        true,
+        false,
+        "",
+    )
+    expect both.len() == 2
+    expect both.at(0).profileLabel.view() == "debug"
+    expect both.at(1).profileLabel.view() == "release"
+
+    // Explicit -o file path
+    let custom = planAppOutputs(
+        "/ws/myApp",
+        "myApp",
+        "aarch64-apple-darwin",
+        false,
+        true,
+        true,
+        "/tmp/customApp",
+    )
+    expect custom.len() == 1
+    expect custom.at(0).outputPath.view().endsWith("/customApp")
 }

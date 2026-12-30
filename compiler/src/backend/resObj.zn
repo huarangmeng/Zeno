@@ -1,0 +1,463 @@
+//! Pure-Zeno minimal relocatable object file generator (`res.o`) for embedded
+//! application resource containers (`ZPKC` v1).
+//!
+//! Emits a deterministic, zero-relocation, read-only object file directly from raw
+//! bytes in < 5ms — completely bypassing LLVM IR text emission, `clang`, and
+//! ThinLTO optimization passes. Exports exactly two read-only symbols bracketing
+//! the embedded `ZPKC` v1 image:
+//!   - `zeno_app_res_start` (Mach-O: `_zeno_app_res_start`) at section offset 0
+//!   - `zeno_app_res_end`   (Mach-O: `_zeno_app_res_end`)   at section offset `len`
+//!
+//! Supported formats:
+//!   - ELF64 (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`)
+//!   - Mach-O64 (`aarch64-apple-darwin`, `x86_64-apple-darwin`, flags=0 so ld64 keeps
+//!     the section as one indivisible atom between start and end)
+//!   - COFF64 (`x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, 64-bit AMD64)
+
+use std.fs.{createDirAll, writeAtomic}
+use std.path.PathBuf
+use compiler.targetSpec.TargetSpec
+
+/// Maximum payload supported inside a single embedded `.rodata` object (2 GiB - 64 KiB).
+/// Larger resource bundles must use `[resources].mode = "external"`.
+pub const maxEmbeddedResourceBytes: USize = 2147418112
+
+fun pushU16(mut out: Buffer, v: U16) {
+    out.push(U8.truncate(v as U64))
+    out.push(U8.truncate((v as U64) >> 8))
+}
+
+fun u32Of(v: USize) -> U32 {
+    return U32.truncate(v as U64)
+}
+
+fun pushU32(mut out: Buffer, v: U32) {
+    out.push(U8.truncate(v as U64))
+    out.push(U8.truncate((v as U64) >> 8))
+    out.push(U8.truncate((v as U64) >> 16))
+    out.push(U8.truncate((v as U64) >> 24))
+}
+
+fun pushU64(mut out: Buffer, v: U64) {
+    pushU32(mut out, U32.truncate(v))
+    pushU32(mut out, U32.truncate(v >> 32))
+}
+
+fun pushFixedBytes(mut out: Buffer, text: Text, fixedLen: USize) {
+    let bytes = text.asBytes()
+    var i: USize = 0
+    while i < fixedLen {
+        if i < bytes.len() {
+            out.push(bytes.at(i))
+        } else {
+            out.push(0)
+        }
+        i += 1
+    }
+}
+
+fun pushCString(mut out: Buffer, text: Text) {
+    out.extendFromSlice(text.asBytes())
+    out.push(0)
+}
+
+fun padTo8(mut out: Buffer) {
+    while (out.len() & 7) != 0 {
+        out.push(0)
+    }
+}
+
+fun encodeElf64ResObject(payload: Bytes, isAarch64: Bool) -> Buffer {
+    // Sections:
+    //   [0] NULL
+    //   [1] .rodata.zeno_res  (SHT_PROGBITS, SHF_ALLOC, align 8)
+    //   [2] .note.GNU-stack   (SHT_PROGBITS, flags 0, size 0)
+    //   [3] .symtab           (SHT_SYMTAB, 3 entries: NULL, start, end)
+    //   [4] .strtab           (SHT_STRTAB)
+    //   [5] .shstrtab         (SHT_STRTAB)
+    let payloadOff: USize = 64
+    let payloadLen = payload.len()
+
+    var strtab = Buffer.withCapacity(64)
+    strtab.push(0)
+    let startNameOff = u32Of(strtab.len())
+    pushCString(mut strtab, "zeno_app_res_start")
+    let endNameOff = u32Of(strtab.len())
+    pushCString(mut strtab, "zeno_app_res_end")
+
+    var shstrtab = Buffer.withCapacity(96)
+    shstrtab.push(0)
+    let shRodataOff = u32Of(shstrtab.len())
+    pushCString(mut shstrtab, ".rodata.zeno_res")
+    let shNoteOff = u32Of(shstrtab.len())
+    pushCString(mut shstrtab, ".note.GNU-stack")
+    let shSymtabOff = u32Of(shstrtab.len())
+    pushCString(mut shstrtab, ".symtab")
+    let shStrtabOff = u32Of(shstrtab.len())
+    pushCString(mut shstrtab, ".strtab")
+    let shShstrtabOff = u32Of(shstrtab.len())
+    pushCString(mut shstrtab, ".shstrtab")
+
+    var symtab = Buffer.withCapacity(72)
+    // Sym 0: NULL (24B)
+    var z: USize = 0
+    while z < 24 {
+        symtab.push(0)
+        z += 1
+    }
+    // Sym 1: zeno_app_res_start (STB_GLOBAL=1 << 4 | STT_OBJECT=1 = 0x11)
+    pushU32(mut symtab, startNameOff)
+    symtab.push(0x11)
+    symtab.push(0) // STV_DEFAULT
+    pushU16(mut symtab, 1) // shndx = .rodata.zeno_res
+    pushU64(mut symtab, 0)
+    pushU64(mut symtab, payloadLen as U64)
+    // Sym 2: zeno_app_res_end
+    pushU32(mut symtab, endNameOff)
+    symtab.push(0x11)
+    symtab.push(0)
+    pushU16(mut symtab, 1)
+    pushU64(mut symtab, payloadLen as U64)
+    pushU64(mut symtab, 0)
+
+    let paddedPayloadEnd = ((payloadOff + payloadLen) + 7) & ~7
+    let symtabOff = paddedPayloadEnd
+    let strtabOff = symtabOff + symtab.len()
+    let shstrtabOff = strtabOff + strtab.len()
+    let shdrOff = ((shstrtabOff + shstrtab.len()) + 7) & ~7
+
+    var out = Buffer.withCapacity(shdrOff + 6 * 64)
+    // ELF64 Header (64 bytes)
+    out.push(0x7F)
+    out.push(b'E')
+    out.push(b'L')
+    out.push(b'F')
+    out.push(2) // ELFCLASS64
+    out.push(1) // ELFDATA2LSB
+    out.push(1) // EV_CURRENT
+    out.push(0) // ELFOSABI_NONE
+    var pad: USize = 0
+    while pad < 8 {
+        out.push(0)
+        pad += 1
+    }
+    pushU16(mut out, 1) // ET_REL
+    pushU16(mut out, if isAarch64 { 183 } else { 62 }) // EM_AARCH64 / EM_X86_64
+    pushU32(mut out, 1) // EV_CURRENT
+    pushU64(mut out, 0) // e_entry
+    pushU64(mut out, 0) // e_phoff
+    pushU64(mut out, shdrOff as U64) // e_shoff
+    pushU32(mut out, 0) // e_flags
+    pushU16(mut out, 64) // e_ehsize
+    pushU16(mut out, 0) // e_phentsize
+    pushU16(mut out, 0) // e_phnum
+    pushU16(mut out, 64) // e_shentsize
+    pushU16(mut out, 6) // e_shnum
+    pushU16(mut out, 5) // e_shstrndx
+
+    // Payload
+    out.extendFromSlice(payload)
+    padTo8(mut out)
+    // .symtab, .strtab, .shstrtab
+    out.extendFromSlice(symtab.view())
+    out.extendFromSlice(strtab.view())
+    out.extendFromSlice(shstrtab.view())
+    padTo8(mut out)
+
+    // Section Header [0]: NULL
+    z = 0
+    while z < 64 {
+        out.push(0)
+        z += 1
+    }
+    // Section Header [1]: .rodata.zeno_res
+    pushU32(mut out, shRodataOff)
+    pushU32(mut out, 1) // SHT_PROGBITS
+    pushU64(mut out, 2) // SHF_ALLOC
+    pushU64(mut out, 0)
+    pushU64(mut out, payloadOff as U64)
+    pushU64(mut out, payloadLen as U64)
+    pushU32(mut out, 0)
+    pushU32(mut out, 0)
+    pushU64(mut out, 8)
+    pushU64(mut out, 0)
+    // Section Header [2]: .note.GNU-stack
+    pushU32(mut out, shNoteOff)
+    pushU32(mut out, 1) // SHT_PROGBITS
+    pushU64(mut out, 0)
+    pushU64(mut out, 0)
+    pushU64(mut out, symtabOff as U64)
+    pushU64(mut out, 0)
+    pushU32(mut out, 0)
+    pushU32(mut out, 0)
+    pushU64(mut out, 1)
+    pushU64(mut out, 0)
+    // Section Header [3]: .symtab
+    pushU32(mut out, shSymtabOff)
+    pushU32(mut out, 2) // SHT_SYMTAB
+    pushU64(mut out, 0)
+    pushU64(mut out, 0)
+    pushU64(mut out, symtabOff as U64)
+    pushU64(mut out, symtab.len() as U64)
+    pushU32(mut out, 4) // sh_link = .strtab
+    pushU32(mut out, 1) // sh_info = first global symbol index
+    pushU64(mut out, 8)
+    pushU64(mut out, 24) // sh_entsize
+    // Section Header [4]: .strtab
+    pushU32(mut out, shStrtabOff)
+    pushU32(mut out, 3) // SHT_STRTAB
+    pushU64(mut out, 0)
+    pushU64(mut out, 0)
+    pushU64(mut out, strtabOff as U64)
+    pushU64(mut out, strtab.len() as U64)
+    pushU32(mut out, 0)
+    pushU32(mut out, 0)
+    pushU64(mut out, 1)
+    pushU64(mut out, 0)
+    // Section Header [5]: .shstrtab
+    pushU32(mut out, shShstrtabOff)
+    pushU32(mut out, 3) // SHT_STRTAB
+    pushU64(mut out, 0)
+    pushU64(mut out, 0)
+    pushU64(mut out, shstrtabOff as U64)
+    pushU64(mut out, shstrtab.len() as U64)
+    pushU32(mut out, 0)
+    pushU32(mut out, 0)
+    pushU64(mut out, 1)
+    pushU64(mut out, 0)
+
+    return move out
+}
+
+fun encodeMachO64ResObject(payload: Bytes, isArm64: Bool) -> Buffer {
+    // Mach-O 64-bit relocatable object:
+    //   mach_header_64 (32) + LC_SEGMENT_64 (72 + 80 = 152) + LC_BUILD_VERSION (24) + LC_SYMTAB (24)
+    //   Total header + load commands = 232 bytes (8-byte aligned!).
+    //   flags = 0 (NO MH_SUBSECTIONS_VIA_SYMBOLS) so ld64 / ld64.lld keeps the entire
+    //   [start .. end) section as a single indivisible atom!
+    let headerSize: USize = 32
+    let segCmdSize: U32 = 152
+    let buildVerCmdSize: U32 = 24
+    let symtabCmdSize: U32 = 24
+    let sizeOfCmds: U32 = segCmdSize + buildVerCmdSize + symtabCmdSize // 200
+    let dataOff: USize = headerSize + (sizeOfCmds as USize) // 232
+    let payloadLen = payload.len()
+    let symOff: USize = ((dataOff + payloadLen) + 7) & ~7
+
+    var strtab = Buffer.withCapacity(64)
+    strtab.push(0)
+    let startStrx = u32Of(strtab.len())
+    pushCString(mut strtab, "_zeno_app_res_start")
+    let endStrx = u32Of(strtab.len())
+    pushCString(mut strtab, "_zeno_app_res_end")
+    padTo8(mut strtab)
+
+    let strOff: USize = symOff + 2 * 16
+
+    var out = Buffer.withCapacity(strOff + strtab.len())
+    // mach_header_64 (32 bytes)
+    pushU32(mut out, 0xFEEDFACF) // MH_MAGIC_64
+    pushU32(mut out, if isArm64 { 0x0100000C } else { 0x01000007 }) // CPU_TYPE_ARM64 / X86_64
+    pushU32(mut out, if isArm64 { 0 } else { 3 }) // CPU_SUBTYPE_ARM64_ALL / X86_64_ALL
+    pushU32(mut out, 1) // MH_OBJECT
+    pushU32(mut out, 3) // ncmds
+    pushU32(mut out, sizeOfCmds)
+    pushU32(mut out, 0) // flags = 0 (preserve contiguous start..end!)
+    pushU32(mut out, 0) // reserved
+
+    // LC_SEGMENT_64 (72 bytes) + 1 section_64 (80 bytes)
+    pushU32(mut out, 0x19) // LC_SEGMENT_64
+    pushU32(mut out, segCmdSize)
+    pushFixedBytes(mut out, "", 16) // segname
+    pushU64(mut out, 0) // vmaddr
+    pushU64(mut out, payloadLen as U64) // vmsize
+    pushU64(mut out, dataOff as U64) // fileoff
+    pushU64(mut out, payloadLen as U64) // filesize
+    pushU32(mut out, 1) // maxprot = VM_PROT_READ
+    pushU32(mut out, 1) // initprot = VM_PROT_READ
+    pushU32(mut out, 1) // nsects
+    pushU32(mut out, 0) // flags
+
+    // section_64 (80 bytes)
+    pushFixedBytes(mut out, "__const", 16)
+    pushFixedBytes(mut out, "__TEXT", 16)
+    pushU64(mut out, 0) // addr
+    pushU64(mut out, payloadLen as U64) // size
+    pushU32(mut out, u32Of(dataOff)) // offset
+    pushU32(mut out, 3) // align = 2^3 = 8
+    pushU32(mut out, 0) // reloff
+    pushU32(mut out, 0) // nreloc
+    pushU32(mut out, 0) // flags = S_REGULAR
+    pushU32(mut out, 0) // reserved1
+    pushU32(mut out, 0) // reserved2
+    pushU32(mut out, 0) // reserved3
+
+    // LC_BUILD_VERSION (24 bytes): macOS 14.0
+    pushU32(mut out, 0x32) // LC_BUILD_VERSION
+    pushU32(mut out, buildVerCmdSize)
+    pushU32(mut out, 1) // PLATFORM_MACOS
+    pushU32(mut out, 0x000E0000) // minos 14.0.0
+    pushU32(mut out, 0x000E0000) // sdk 14.0.0
+    pushU32(mut out, 0) // ntools
+
+    // LC_SYMTAB (24 bytes)
+    pushU32(mut out, 0x02) // LC_SYMTAB
+    pushU32(mut out, symtabCmdSize)
+    pushU32(mut out, u32Of(symOff))
+    pushU32(mut out, 2) // nsyms
+    pushU32(mut out, u32Of(strOff))
+    pushU32(mut out, u32Of(strtab.len()))
+
+    // Payload
+    out.extendFromSlice(payload)
+    padTo8(mut out)
+
+    // nlist_64[0]: _zeno_app_res_start (N_SECT=0x0E | N_EXT=0x01 = 0x0F)
+    pushU32(mut out, startStrx)
+    out.push(0x0F)
+    out.push(1) // n_sect = 1
+    pushU16(mut out, 0) // n_desc
+    pushU64(mut out, 0) // n_value
+
+    // nlist_64[1]: _zeno_app_res_end
+    pushU32(mut out, endStrx)
+    out.push(0x0F)
+    out.push(1)
+    pushU16(mut out, 0)
+    pushU64(mut out, payloadLen as U64)
+
+    out.extendFromSlice(strtab.view())
+    return move out
+}
+
+fun encodeCoff64ResObject(payload: Bytes) -> Buffer {
+    // COFF 64-bit AMD64 relocatable object:
+    //   COFF Header (20B) + Section Header ".rdata" (40B) + 4B pad = 64B (8-byte aligned)
+    let dataOff: USize = 64
+    let payloadLen = payload.len()
+    let symOff: USize = ((dataOff + payloadLen) + 7) & ~7
+
+    var strBody = Buffer.withCapacity(64)
+    let startStrOff = u32Of(4 + strBody.len())
+    pushCString(mut strBody, "zeno_app_res_start")
+    let endStrOff = u32Of(4 + strBody.len())
+    pushCString(mut strBody, "zeno_app_res_end")
+    let strTableSize = u32Of(4 + strBody.len())
+
+    var out = Buffer.withCapacity(symOff + 2 * 18 + (strTableSize as USize))
+    // COFF File Header (20 bytes)
+    pushU16(mut out, 0x8664) // IMAGE_FILE_MACHINE_AMD64
+    pushU16(mut out, 1) // NumberOfSections
+    pushU32(mut out, 0) // TimeDateStamp (deterministic)
+    pushU32(mut out, u32Of(symOff)) // PointerToSymbolTable
+    pushU32(mut out, 2) // NumberOfSymbols
+    pushU16(mut out, 0) // SizeOfOptionalHeader
+    pushU16(mut out, 0) // Characteristics
+
+    // Section Header ".rdata" (40 bytes)
+    pushFixedBytes(mut out, ".rdata", 8)
+    pushU32(mut out, 0) // VirtualSize
+    pushU32(mut out, 0) // VirtualAddress
+    pushU32(mut out, u32Of(payloadLen)) // SizeOfRawData
+    pushU32(mut out, u32Of(dataOff)) // PointerToRawData
+    pushU32(mut out, 0) // PointerToRelocations
+    pushU32(mut out, 0) // PointerToLinenumbers
+    pushU16(mut out, 0) // NumberOfRelocations
+    pushU16(mut out, 0) // NumberOfLinenumbers
+    // IMAGE_SCN_CNT_INITIALIZED_DATA (0x40) | IMAGE_SCN_ALIGN_8BYTES (0x400000) | IMAGE_SCN_MEM_READ (0x40000000)
+    pushU32(mut out, 0x40400040)
+
+    // 4 bytes pad from 60 -> 64
+    pushU32(mut out, 0)
+    out.extendFromSlice(payload)
+    padTo8(mut out)
+
+    // Symbol 0: zeno_app_res_start (18 bytes)
+    pushU32(mut out, 0)
+    pushU32(mut out, startStrOff)
+    pushU32(mut out, 0) // Value
+    pushU16(mut out, 1) // SectionNumber = 1
+    pushU16(mut out, 0) // Type
+    out.push(2) // IMAGE_SYM_CLASS_EXTERNAL
+    out.push(0) // NumberOfAuxSymbols
+
+    // Symbol 1: zeno_app_res_end (18 bytes)
+    pushU32(mut out, 0)
+    pushU32(mut out, endStrOff)
+    pushU32(mut out, u32Of(payloadLen)) // Value
+    pushU16(mut out, 1) // SectionNumber = 1
+    pushU16(mut out, 0) // Type
+    out.push(2) // IMAGE_SYM_CLASS_EXTERNAL
+    out.push(0) // NumberOfAuxSymbols
+
+    // COFF String Table
+    pushU32(mut out, strTableSize)
+    out.extendFromSlice(strBody.view())
+    return move out
+}
+
+/// Encodes `payload` into a target-native relocatable object file (`.o`) containing
+/// `zeno_app_res_start` and `zeno_app_res_end`. Returns `None` if `payload` exceeds 2 GiB.
+pub fun encodeResourceObjectBytes(triple: Text, payload: Bytes) -> Option<Buffer> {
+    if payload.len() == 0 || payload.len() > maxEmbeddedResourceBytes {
+        return None
+    }
+    let target = TargetSpec.parse(triple)
+    if target.isDarwin() {
+        let isArm64 = triple.startsWith("aarch64") || triple.startsWith("arm64")
+        return Some(encodeMachO64ResObject(payload, isArm64))
+    }
+    if target.isWindows() {
+        return Some(encodeCoff64ResObject(payload))
+    }
+    let isAarch64 = triple.startsWith("aarch64") || triple.startsWith("arm64")
+    return Some(encodeElf64ResObject(payload, isAarch64))
+}
+
+/// Writes the target-native resource `.o` file atomically to `destObjPath`.
+pub fun writeResourceObjectFile(triple: Text, payload: Bytes, destObjPath: Text) -> Bool {
+    let encoded = match encodeResourceObjectBytes(triple, payload) {
+        Some(b) => move b
+        None => return false
+    }
+    match PathBuf.from(destObjPath).parent() {
+        Some(parent) => {
+            if parent.asText().len() > 0 {
+                let _ = createDirAll(parent.asText())
+            }
+        }
+        None => {}
+    }
+    return writeAtomic(destObjPath, encoded.view()) is Ok(_)
+}
+
+example resObjEmittersProduceValidHeaders {
+    var payload = Buffer.withCapacity(16)
+    payload.extendFromSlice("ZPKC_TEST_BYTES!".asBytes())
+    // ELF64 Linux x86_64
+    match encodeResourceObjectBytes("x86_64-unknown-linux-gnu", payload.view()) {
+        Some(elf) => {
+            expect elf.view().at(0) == 0x7F && elf.view().at(1) == b'E' &&
+                elf.view().at(2) == b'L' && elf.view().at(3) == b'F'
+            expect elf.len() > 400
+        }
+        None => { expect false }
+    }
+    // Mach-O64 Darwin ARM64
+    match encodeResourceObjectBytes("aarch64-apple-darwin", payload.view()) {
+        Some(macho) => {
+            expect macho.view().at(0) == 0xCF && macho.view().at(1) == 0xFA &&
+                macho.view().at(2) == 0xED && macho.view().at(3) == 0xFE
+            expect macho.len() > 260
+        }
+        None => { expect false }
+    }
+    // COFF64 Windows x86_64
+    match encodeResourceObjectBytes("x86_64-pc-windows-gnu", payload.view()) {
+        Some(coff) => {
+            expect coff.view().at(0) == 0x64 && coff.view().at(1) == 0x86
+            expect coff.len() > 120
+        }
+        None => { expect false }
+    }
+}

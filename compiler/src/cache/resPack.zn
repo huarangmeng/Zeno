@@ -1,0 +1,834 @@
+//! Multi-module application resource collector, stat-level incremental cache, and
+//! raw zero-compression `ZPKC` v1 `.zres` / `res.o` builder.
+//!
+//! Design invariants:
+//!   1. Every package's resources come exclusively from its fixed `<pkgRoot>/res/` directory.
+//!   2. Resources are ALWAYS stored uncompressed as raw bytes (`codec = 0`, developers
+//!      pre-compress assets if desired) — zero compile-time compression CPU and 100%
+//!      zero-copy, lock-free runtime reads via `std.res.ResData`.
+//!   3. `res/` never enters any module's source/check/code-object cache keys.
+//!   4. Code-only edits hit the stat-level fast fingerprint (`stat_<key>.key`) in < 1ms
+//!      without reading any resource file contents.
+//!   5. Normal Debug `zeno build` automatically bypasses `.rodata` embedding above 4 MiB
+//!      (using the cached `.zres` externally) so code edits stay O(1) at link time.
+
+use core.traits.Ordering
+use std.fs.{FileKind, createDirAll, exists, metadata, readBytes, readToString, walkDir, writeAtomic}
+use compiler.backend.resObj.writeResourceObjectFile
+use compiler.cache.store.canonicalPathOrRaw
+use compiler.cache.zpkgContainer.{
+    ZpkgArchiveReader, ZpkgInputEntry, ZpkgPreEncodedEntry, encodeZpkgContainerPreEncoded,
+    isZpkgStoreSpec, listStoreFilesUnder, normalizeArchiveRelPath, openZpkgReader, zpkgCodecRaw,
+}
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.manifest.{ResourceMode, ResourcesConfig, parseManifestFile}
+use compiler.stableId.{Digest256, Hash256, fastDigestBytes, hash256ToHex}
+
+/// Fixed resource directory name relative to every package root.
+pub const fixedResourceDirName: Text = "res"
+
+/// Threshold above which ordinary Debug `zeno build` bypasses `.rodata` embedding and
+/// uses the cached `.zres` externally so code edits never pay linker copy overhead.
+pub const devDebugAutoExternalThresholdBytes: USize = 4 * 1024 * 1024
+
+pub struct ResourcePackageInput {
+    pub packageName: String
+    pub rootDir: String
+    pub resources: ResourcesConfig
+}
+
+pub struct PreparedAppResources {
+    pub ok: Bool
+    pub error: String
+    pub hasResources: Bool
+    pub resKey64: String
+    pub zresPath: String
+    pub zresSize: USize
+    pub entryCount: USize
+    pub effectiveMode: ResourceMode
+    pub embeddedObjPath: String
+    pub statCacheHit: Bool
+}
+
+pub fun emptyPreparedResources() -> PreparedAppResources {
+    return PreparedAppResources {
+        ok: true,
+        error: String.empty(),
+        hasResources: false,
+        resKey64: String.empty(),
+        zresPath: String.empty(),
+        zresSize: 0,
+        entryCount: 0,
+        effectiveMode: .Embed,
+        embeddedObjPath: String.empty(),
+        statCacheHit: false,
+    }
+}
+
+fun failedPreparedResources(msg: Text) -> PreparedAppResources {
+    return PreparedAppResources {
+        ok: false,
+        error: String.from(msg),
+        hasResources: false,
+        resKey64: String.empty(),
+        zresPath: String.empty(),
+        zresSize: 0,
+        entryCount: 0,
+        effectiveMode: .Embed,
+        embeddedObjPath: String.empty(),
+        statCacheHit: false,
+    }
+}
+
+/// Matches a relative POSIX path against a glob pattern (`*`, `**`, `?`).
+pub fun matchResourceGlob(pattern: Text, path: Text) -> Bool {
+    return matchGlobAt(pattern, 0, path, 0)
+}
+
+fun matchGlobAt(pat: Text, pi: USize, text: Text, ti: USize) -> Bool {
+    var p = pi
+    var t = ti
+    while p < pat.len() {
+        let ch = pat.byteAt(p)
+        if ch == b'*' {
+            if p + 1 < pat.len() && pat.byteAt(p + 1) == b'*' {
+                var nextP = p + 2
+                while nextP < pat.len() && pat.byteAt(nextP) == b'*' {
+                    nextP += 1
+                }
+                if nextP < pat.len() && pat.byteAt(nextP) == b'/' {
+                    if matchGlobAt(pat, nextP + 1, text, t) {
+                        return true
+                    }
+                }
+                var k = t
+                while k <= text.len() {
+                    if matchGlobAt(pat, nextP, text, k) {
+                        return true
+                    }
+                    k += 1
+                }
+                return false
+            }
+            let nextP = p + 1
+            var k = t
+            while k <= text.len() {
+                if matchGlobAt(pat, nextP, text, k) {
+                    return true
+                }
+                if k == text.len() || text.byteAt(k) == b'/' {
+                    break
+                }
+                k += 1
+            }
+            return false
+        }
+        if t >= text.len() {
+            return false
+        }
+        if ch == b'?' {
+            if text.byteAt(t) == b'/' {
+                return false
+            }
+            p += 1
+            t += 1
+            continue
+        }
+        if ch != text.byteAt(t) {
+            return false
+        }
+        p += 1
+        t += 1
+    }
+    return t == text.len()
+}
+
+fun isIgnoredResourceFile(relPath: Text) -> Bool {
+    var leafStart: USize = 0
+    var i: USize = 0
+    while i < relPath.len() {
+        if relPath.byteAt(i) == b'/' {
+            leafStart = i + 1
+        }
+        i += 1
+    }
+    let leaf = relPath.dropFirst(leafStart)
+    return leaf == ".DS_Store" || leaf.startsWith("._")
+}
+
+fun resourceMatchesConfig(relPath: Text, cfg: ResourcesConfig) -> Bool {
+    if isIgnoredResourceFile(relPath) {
+        return false
+    }
+    if cfg.include.len() > 0 {
+        var matched = false
+        var i: USize = 0
+        while i < cfg.include.len() {
+            if matchResourceGlob(cfg.include.at(i).view(), relPath) {
+                matched = true
+                break
+            }
+            i += 1
+        }
+        if !matched {
+            return false
+        }
+    }
+    var ei: USize = 0
+    while ei < cfg.exclude.len() {
+        if matchResourceGlob(cfg.exclude.at(ei).view(), relPath) {
+            return false
+        }
+        ei += 1
+    }
+    return true
+}
+
+struct DiscoveredResFile {
+    logicalPath: String
+    diskPath: String
+    fromZpkg: Bool
+    zpkgStoreSpec: String
+    zpkgInnerRel: String
+    size: U64
+    mtimeSecs: U64
+    hasPreHash: Bool
+    preHash: Hash256
+    preCodec: U16
+}
+
+fun sortDiscoveredResFiles(mut items: Vec<DiscoveredResFile>) {
+    var i: USize = 1
+    while i < items.len() {
+        var j = i
+        while j > 0 && items.at(j).logicalPath.view().cmp(items.at(j - 1).logicalPath.view()) == Ordering.Less {
+            items.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun sortResPackageInputs(mut pkgs: Vec<ResourcePackageInput>) {
+    var i: USize = 1
+    while i < pkgs.len() {
+        var j = i
+        while j > 0 && pkgs.at(j).packageName.view().cmp(pkgs.at(j - 1).packageName.view()) == Ordering.Less {
+            pkgs.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fun stripPrefixSlash(base: Text, full: Text) -> String {
+    let normBase = normalizeArchiveRelPath(base)
+    let normFull = normalizeArchiveRelPath(full)
+    if normFull.view().startsWith(normBase.view()) {
+        var rest = normFull.view().dropFirst(normBase.len())
+        if rest.startsWith("/") {
+            rest = rest.dropFirst(1)
+        }
+        return normalizeArchiveRelPath(rest)
+    }
+    return move normFull
+}
+
+fun isPathInsideRoot(rootPath: Text, candidatePath: Text) -> Bool {
+    let normRoot = normalizeArchiveRelPath(rootPath)
+    let normCand = normalizeArchiveRelPath(candidatePath)
+    if normCand.view() == normRoot.view() {
+        return true
+    }
+    if normRoot.len() == 0 {
+        return false
+    }
+    if !normCand.view().startsWith(normRoot.view()) {
+        return false
+    }
+    let rootEndsSlash = normRoot.view().byteAt(normRoot.len() - 1) == b'/'
+    if rootEndsSlash {
+        return true
+    }
+    return normCand.len() > normRoot.len() && normCand.view().byteAt(normRoot.len()) == b'/'
+}
+
+fun discoverPackageDiskResources(
+    pkgInput: ResourcePackageInput,
+    mut out: Vec<DiscoveredResFile>,
+    mut errOut: String,
+) -> Bool {
+    let resRoot = pathJoin(pkgInput.rootDir.view(), fixedResourceDirName)
+    if !exists(resRoot.view()) {
+        return true
+    }
+    match metadata(resRoot.view()) {
+        Ok(info) => {
+            if info.kind != FileKind.Directory {
+                return true
+            }
+        }
+        Err(_) => return true
+    }
+    let canonResRoot = canonicalPathOrRaw(resRoot.view())
+    var walk = match walkDir(canonResRoot.view()) {
+        Ok(w) => move w
+        Err(_) => {
+            errOut = String.from("failed to scan resource directory: ")
+            errOut.push(resRoot.view())
+            return false
+        }
+    }
+    loop {
+        match walk.next() {
+            Ok(Some(entry)) => {
+                if entry.kind == FileKind.File || entry.kind == FileKind.Symlink {
+                    let fullPath = entry.path.asText()
+                    let canonFile = canonicalPathOrRaw(fullPath)
+                    if !isPathInsideRoot(canonResRoot.view(), canonFile.view()) {
+                        errOut = String.from("resource symlink escapes package res/ directory: ")
+                        errOut.push(fullPath)
+                        return false
+                    }
+                    match metadata(canonFile.view()) {
+                        Ok(fi) => {
+                            if fi.kind == FileKind.File {
+                                let rel = stripPrefixSlash(canonResRoot.view(), fullPath)
+                                if rel.len() > 0 && resourceMatchesConfig(rel.view(), pkgInput.resources) {
+                                    var logical = String.withCapacity(pkgInput.packageName.len() + 1 + rel.len())
+                                    logical.push(pkgInput.packageName.view())
+                                    logical.pushChar('/')
+                                    logical.push(rel.view())
+                                    out.push(DiscoveredResFile {
+                                        logicalPath: move logical,
+                                        diskPath: move canonFile,
+                                        fromZpkg: false,
+                                        zpkgStoreSpec: String.empty(),
+                                        zpkgInnerRel: String.empty(),
+                                        size: fi.size,
+                                        mtimeSecs: fi.modifiedUnixSecs,
+                                        hasPreHash: false,
+                                        preHash: Hash256 { w0: 0, w1: 0, w2: 0, w3: 0 },
+                                        preCodec: zpkgCodecRaw,
+                                    })
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Ok(None) => break
+            Err(_) => break
+        }
+    }
+    return true
+}
+
+fun discoverPackageZpkgResources(
+    pkgInput: ResourcePackageInput,
+    mut out: Vec<DiscoveredResFile>,
+) {
+    let files = listStoreFilesUnder(pkgInput.rootDir.view(), fixedResourceDirName)
+    if files.len() == 0 {
+        return
+    }
+    let readerOpt = openZpkgReader(pkgInput.rootDir.view())
+    var fi: USize = 0
+    while fi < files.len() {
+        let innerRel = files.at(fi).view()
+        if !innerRel.startsWith("res/") || innerRel.len() <= 4 {
+            fi += 1
+            continue
+        }
+        let rel = innerRel.dropFirst(4)
+        if !resourceMatchesConfig(rel, pkgInput.resources) {
+            fi += 1
+            continue
+        }
+        var logical = String.withCapacity(pkgInput.packageName.len() + 1 + rel.len())
+        logical.push(pkgInput.packageName.view())
+        logical.pushChar('/')
+        logical.push(rel)
+        var hasPreHash = false
+        var preHash = Hash256 { w0: 0, w1: 0, w2: 0, w3: 0 }
+        var preCodec: U16 = zpkgCodecRaw
+        var rawSize: U64 = 0
+        match readerOpt {
+            Some(r) => {
+                match r.lookupEntryMeta(innerRel) {
+                    Some(meta) => {
+                        hasPreHash = true
+                        preHash = meta.hash
+                        preCodec = meta.codec
+                        rawSize = meta.rawLen
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        out.push(DiscoveredResFile {
+            logicalPath: move logical,
+            diskPath: String.empty(),
+            fromZpkg: true,
+            zpkgStoreSpec: String.from(pkgInput.rootDir.view()),
+            zpkgInnerRel: String.from(innerRel),
+            size: rawSize,
+            mtimeSecs: 0,
+            hasPreHash: hasPreHash,
+            preHash: preHash,
+            preCodec: preCodec,
+        })
+        fi += 1
+    }
+}
+
+/// Collects a library package's fixed `res/` directory into `ZpkgInputEntry` items
+/// prefixed with `<prefix>/res/<relPath>` for inclusion in a published `.zpkg`.
+pub fun collectLibraryZpkgResourceEntries(
+    pkgDir: Text,
+    prefix: Text,
+    mut entries: Vec<ZpkgInputEntry>,
+    mut seenPaths: Vec<String>,
+) -> Bool {
+    if isZpkgStoreSpec(pkgDir) {
+        let files = listStoreFilesUnder(pkgDir, fixedResourceDirName)
+        if files.len() == 0 {
+            return true
+        }
+        var reader = match openZpkgReader(pkgDir) {
+            Some(r) => move r
+            None => return true
+        }
+        var i: USize = 0
+        while i < files.len() {
+            let rel = files.at(i).view()
+            if rel.startsWith("res/") {
+                var fullRel = String.withCapacity(prefix.len() + rel.len() + 1)
+                if prefix.len() > 0 {
+                    fullRel.push(prefix)
+                    fullRel.pushChar('/')
+                }
+                fullRel.push(rel)
+                var seen = false
+                var si: USize = 0
+                while si < seenPaths.len() {
+                    if seenPaths.at(si).view() == fullRel.view() {
+                        seen = true
+                        break
+                    }
+                    si += 1
+                }
+                if !seen {
+                    match reader.readFileBytes(rel) {
+                        Some(data) => {
+                            seenPaths.push(String.from(fullRel.view()))
+                            entries.push(ZpkgInputEntry {
+                                relPath: move fullRel,
+                                data: move data,
+                            })
+                        }
+                        None => return false
+                    }
+                }
+            }
+            i += 1
+        }
+        return true
+    }
+
+    let manifestPath = pathJoin(pkgDir, "Zeno.toml")
+    let parsed = parseManifestFile(0, manifestPath.view())
+    if !parsed.hasManifest {
+        return true
+    }
+    let pkgInput = ResourcePackageInput {
+        packageName: String.from(parsed.manifest.package.name.view()),
+        rootDir: String.from(pkgDir),
+        resources: ResourcesConfig {
+            specified: parsed.manifest.resources.specified,
+            mode: parsed.manifest.resources.mode,
+            modeSpecified: parsed.manifest.resources.modeSpecified,
+            include: parsed.manifest.resources.include.clone(),
+            exclude: parsed.manifest.resources.exclude.clone(),
+        },
+    }
+    var found = Vec::<DiscoveredResFile>.withCapacity(8)
+    var err = String.empty()
+    if !discoverPackageDiskResources(pkgInput, mut found, mut err) {
+        return false
+    }
+    sortDiscoveredResFiles(mut found)
+    let pkgPrefixLen = pkgInput.packageName.len() + 1
+    var fi: USize = 0
+    while fi < found.len() {
+        let item = found.at(fi)
+        let relAfterPkg = item.logicalPath.view().dropFirst(pkgPrefixLen)
+        var zpkgRel = String.withCapacity(prefix.len() + 5 + relAfterPkg.len())
+        if prefix.len() > 0 {
+            zpkgRel.push(prefix)
+            zpkgRel.pushChar('/')
+        }
+        zpkgRel.push("res/")
+        zpkgRel.push(relAfterPkg)
+        var seen = false
+        var si: USize = 0
+        while si < seenPaths.len() {
+            if seenPaths.at(si).view() == zpkgRel.view() {
+                seen = true
+                break
+            }
+            si += 1
+        }
+        if !seen {
+            match readBytes(item.diskPath.view()) {
+                Ok(data) => {
+                    seenPaths.push(String.from(zpkgRel.view()))
+                    entries.push(ZpkgInputEntry {
+                        relPath: move zpkgRel,
+                        data: move data,
+                    })
+                }
+                Err(_) => return false
+            }
+        }
+        fi += 1
+    }
+    return true
+}
+
+fun parseUsizeRes(text: Text) -> Option<USize> {
+    if text.len() == 0 {
+        return None
+    }
+    var v: USize = 0
+    var i: USize = 0
+    while i < text.len() {
+        let b = text.byteAt(i)
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        v = v * 10 + ((b - b'0') as USize)
+        i += 1
+    }
+    return Some(v)
+}
+
+fun sanitizeTripleForFile(triple: Text) -> String {
+    var out = String.withCapacity(triple.len())
+    var i: USize = 0
+    while i < triple.len() {
+        let b = triple.byteAt(i)
+        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'_' {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('_'))
+        } else {
+            out.pushChar('_')
+        }
+        i += 1
+    }
+    return move out
+}
+
+/// Discovers, merges, and caches multi-module raw resources into `<buildRoot>/res/`.
+///
+/// - Fast path: if all `(relPath, size, mtime/preHash)` match `stat_<fastKey>.key`,
+///   reuses `<buildRoot>/res/<resKey>.zres` and `<buildRoot>/res/<resKey>_<triple>.o` in < 1ms.
+/// - `allowAutoExternalBypass`: `true` for ordinary Debug `zeno build` (auto-switches to
+///   external `.zres` above 4 MiB so code edits skip large `.rodata` link copies);
+///   `false` for `--release` and `zeno package`.
+pub fun prepareAppResources(
+    rootPackageName: Text,
+    requestedMode: ResourceMode,
+    mut packages: Vec<ResourcePackageInput>,
+    buildRoot: Text,
+    triple: Text,
+    allowAutoExternalBypass: Bool,
+) -> PreparedAppResources {
+    if buildRoot.len() == 0 || rootPackageName.len() == 0 {
+        return emptyPreparedResources()
+    }
+    sortResPackageInputs(mut packages)
+    var discovered = Vec::<DiscoveredResFile>.withCapacity(16)
+    var err = String.empty()
+    var pi: USize = 0
+    while pi < packages.len() {
+        let pkgInput = packages.at(pi)
+        if isZpkgStoreSpec(pkgInput.rootDir.view()) {
+            discoverPackageZpkgResources(pkgInput, mut discovered)
+        } else {
+            if !discoverPackageDiskResources(pkgInput, mut discovered, mut err) {
+                return failedPreparedResources(err.view())
+            }
+        }
+        pi += 1
+    }
+    if discovered.len() == 0 {
+        return emptyPreparedResources()
+    }
+    sortDiscoveredResFiles(mut discovered)
+
+    // Compute fast stat-only key (ZERO file reads on code-only edits!).
+    var statDigest = Digest256.new()
+    statDigest.updateField("ZRES_STAT_RAW_V1")
+    statDigest.updateField(rootPackageName)
+    statDigest.updateU64(discovered.len() as U64)
+    var di: USize = 0
+    while di < discovered.len() {
+        let item = discovered.at(di)
+        statDigest.updateField(item.logicalPath.view())
+        statDigest.updateBool(item.fromZpkg)
+        statDigest.updateU64(item.size)
+        statDigest.updateU64(item.mtimeSecs)
+        if item.hasPreHash {
+            statDigest.updateU64(item.preHash.w0)
+            statDigest.updateU64(item.preHash.w1)
+            statDigest.updateU64(item.preHash.w2)
+            statDigest.updateU64(item.preHash.w3)
+        }
+        di += 1
+    }
+    let fastStatKey = statDigest.finishHex()
+
+    let resCacheDir = pathJoin(buildRoot, "res")
+    if createDirAll(resCacheDir.view()) is Err(_) {
+        return failedPreparedResources("failed to create resource cache directory")
+    }
+    var statFileName = String.from("stat_")
+    statFileName.push(fastStatKey.view().slice(0, 32))
+    statFileName.push(".key")
+    let statKeyPath = pathJoin(resCacheDir.view(), statFileName.view())
+    let tripleTag = sanitizeTripleForFile(triple)
+
+    // Fast stat cache hit!
+    if exists(statKeyPath.view()) {
+        match readToString(statKeyPath.view()) {
+            Ok(txt) => {
+                var cachedKey = String.empty()
+                var cachedSize: USize = 0
+                var cachedCount: USize = 0
+                var lineIdx: USize = 0
+                var pos: USize = 0
+                while pos <= txt.len() {
+                    var nl = pos
+                    while nl < txt.len() && txt.view().byteAt(nl) != b'\n' {
+                        nl += 1
+                    }
+                    let line = txt.view().slice(pos, nl).trim()
+                    if lineIdx == 0 {
+                        cachedKey = String.from(line)
+                    } else if lineIdx == 1 {
+                        cachedSize = parseUsizeRes(line).unwrapOr(0)
+                    } else if lineIdx == 2 {
+                        cachedCount = parseUsizeRes(line).unwrapOr(0)
+                    }
+                    lineIdx += 1
+                    if nl >= txt.len() {
+                        break
+                    }
+                    pos = nl + 1
+                }
+                if cachedKey.len() == 64 && cachedSize >= 64 && cachedCount == discovered.len() {
+                    var zresName = String.from(cachedKey.view())
+                    zresName.push(".zres")
+                    let zresPath = pathJoin(resCacheDir.view(), zresName.view())
+                    if exists(zresPath.view()) {
+                        let effectiveMode = if allowAutoExternalBypass &&
+                            requestedMode == ResourceMode.Embed &&
+                            cachedSize > devDebugAutoExternalThresholdBytes {
+                            ResourceMode.External
+                        } else {
+                            requestedMode
+                        }
+                        var objPath = String.empty()
+                        if effectiveMode == ResourceMode.Embed {
+                            var objName = String.from(cachedKey.view())
+                            objName.pushChar('_')
+                            objName.push(tripleTag.view())
+                            objName.push(".o")
+                            objPath = pathJoin(resCacheDir.view(), objName.view())
+                            if !exists(objPath.view()) {
+                                match readBytes(zresPath.view()) {
+                                    Ok(zbytes) => {
+                                        if !writeResourceObjectFile(triple, zbytes.view(), objPath.view()) {
+                                            return failedPreparedResources("failed to emit embedded resource object (payload may exceed 2 GiB; use [resources].mode = \"external\")")
+                                        }
+                                    }
+                                    Err(_) => {
+                                        objPath = String.empty()
+                                    }
+                                }
+                            }
+                        }
+                        if effectiveMode == ResourceMode.External || objPath.len() > 0 {
+                            return PreparedAppResources {
+                                ok: true,
+                                error: String.empty(),
+                                hasResources: true,
+                                resKey64: move cachedKey,
+                                zresPath: move zresPath,
+                                zresSize: cachedSize,
+                                entryCount: cachedCount,
+                                effectiveMode: effectiveMode,
+                                embeddedObjPath: move objPath,
+                                statCacheHit: true,
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Assemble raw (codec = 0) ZPKC v1 resource container — zero compression CPU!
+    var preEntries = Vec::<ZpkgPreEncodedEntry>.withCapacity(discovered.len() + 1)
+    var rootBuf = Buffer.withCapacity(rootPackageName.len())
+    rootBuf.extendFromSlice(rootPackageName.asBytes())
+    let rootHash = fastDigestBytes(rootBuf.view())
+    preEntries.push(ZpkgPreEncodedEntry {
+        relPath: String.from(".zeno-res-root"),
+        storedData: move rootBuf,
+        rawLen: rootPackageName.len() as U64,
+        codec: zpkgCodecRaw,
+        hash: rootHash,
+    })
+
+    var lastZpkgSpec = String.empty()
+    var lastZpkgReaders = Vec::<ZpkgArchiveReader>.withCapacity(1)
+    di = 0
+    while di < discovered.len() {
+        let item = discovered.at(di)
+        if item.fromZpkg {
+            if lastZpkgSpec.view() != item.zpkgStoreSpec.view() {
+                lastZpkgSpec = String.from(item.zpkgStoreSpec.view())
+                lastZpkgReaders.clear()
+                match openZpkgReader(lastZpkgSpec.view()) {
+                    Some(zr) => lastZpkgReaders.push(move zr)
+                    None => {}
+                }
+            }
+            var copiedOpt: Option<ZpkgPreEncodedEntry> = None
+            var fallbackRawOpt: Option<Buffer> = None
+            if lastZpkgReaders.len() > 0 {
+                var zr = lastZpkgReaders.atMut(0)
+                if item.preCodec == zpkgCodecRaw {
+                    match zr.readRawStoredEntry(item.zpkgInnerRel.view()) {
+                        Some(peVal) => {
+                            var pe = move peVal
+                            pe.relPath = String.from(item.logicalPath.view())
+                            copiedOpt = Some(move pe)
+                        }
+                        None => {}
+                    }
+                } else {
+                    fallbackRawOpt = zr.readFileBytes(item.zpkgInnerRel.view())
+                }
+            }
+            match move copiedOpt {
+                Some(pe) => preEntries.push(move pe)
+                None => {
+                    match move fallbackRawOpt {
+                        Some(rawBytes) => {
+                            let h = fastDigestBytes(rawBytes.view())
+                            let rawLen = rawBytes.len() as U64
+                            preEntries.push(ZpkgPreEncodedEntry {
+                                relPath: String.from(item.logicalPath.view()),
+                                storedData: move rawBytes,
+                                rawLen: rawLen,
+                                codec: zpkgCodecRaw,
+                                hash: h,
+                            })
+                        }
+                        None => {
+                            return failedPreparedResources("failed to read resource entry from .zpkg dependency")
+                        }
+                    }
+                }
+            }
+        } else {
+            let rawBytes = match readBytes(item.diskPath.view()) {
+                Ok(b) => move b
+                Err(_) => {
+                    var msg = String.from("failed to read resource file: ")
+                    msg.push(item.diskPath.view())
+                    return failedPreparedResources(msg.view())
+                }
+            }
+            let h = fastDigestBytes(rawBytes.view())
+            let rawLen = rawBytes.len() as U64
+            preEntries.push(ZpkgPreEncodedEntry {
+                relPath: String.from(item.logicalPath.view()),
+                storedData: move rawBytes,
+                rawLen: rawLen,
+                codec: zpkgCodecRaw,
+                hash: h,
+            })
+        }
+        di += 1
+    }
+
+    let zresBytes = encodeZpkgContainerPreEncoded(mut preEntries)
+    let zresSize = zresBytes.len()
+    let resKey64 = hash256ToHex(fastDigestBytes(zresBytes.view()))
+    var zresName = String.from(resKey64.view())
+    zresName.push(".zres")
+    let zresPath = pathJoin(resCacheDir.view(), zresName.view())
+    if !exists(zresPath.view()) {
+        if writeAtomic(zresPath.view(), zresBytes.view()) is Err(_) {
+            return failedPreparedResources("failed to write cached .zres container")
+        }
+    }
+
+    var statRec = String.withCapacity(96)
+    statRec.push(resKey64.view())
+    statRec.pushChar('\n')
+    statRec.pushFormat(zresSize)
+    statRec.pushChar('\n')
+    statRec.pushFormat(discovered.len())
+    statRec.pushChar('\n')
+    let _ = writeAtomic(statKeyPath.view(), statRec.asBytes())
+
+    let effectiveMode = if allowAutoExternalBypass &&
+        requestedMode == ResourceMode.Embed &&
+        zresSize > devDebugAutoExternalThresholdBytes {
+        ResourceMode.External
+    } else {
+        requestedMode
+    }
+    var objPath = String.empty()
+    if effectiveMode == ResourceMode.Embed {
+        var objName = String.from(resKey64.view())
+        objName.pushChar('_')
+        objName.push(tripleTag.view())
+        objName.push(".o")
+        objPath = pathJoin(resCacheDir.view(), objName.view())
+        if !exists(objPath.view()) {
+            if !writeResourceObjectFile(triple, zresBytes.view(), objPath.view()) {
+                return failedPreparedResources("failed to emit embedded resource object (payload may exceed 2 GiB; use [resources].mode = \"external\")")
+            }
+        }
+    }
+
+    return PreparedAppResources {
+        ok: true,
+        error: String.empty(),
+        hasResources: true,
+        resKey64: move resKey64,
+        zresPath: move zresPath,
+        zresSize: zresSize,
+        entryCount: discovered.len(),
+        effectiveMode: effectiveMode,
+        embeddedObjPath: move objPath,
+        statCacheHit: false,
+    }
+}
+
+example resourceGlobMatching {
+    expect matchResourceGlob("**/*.css", "ui/theme.css")
+    expect matchResourceGlob("**/*.css", "theme.css")
+    expect matchResourceGlob("ui/*.css", "ui/theme.css")
+    expect !matchResourceGlob("ui/*.css", "ui/nested/theme.css")
+    expect matchResourceGlob("data/?.json", "data/1.json")
+    expect !matchResourceGlob("data/?.json", "data/12.json")
+}

@@ -46,6 +46,14 @@ pub struct ZpkgInputEntry {
     pub data: Buffer
 }
 
+pub struct ZpkgPreEncodedEntry {
+    pub relPath: String
+    pub storedData: Buffer
+    pub rawLen: U64
+    pub codec: U16
+    pub hash: Hash256
+}
+
 pub struct ZpkgTableEntry {
     pub relPath: String
     pub offset: U64
@@ -458,7 +466,8 @@ pub fun encodeZpkgContainer(mut entries: Vec<ZpkgInputEntry>) -> Buffer {
 
         var codec: U16 = zpkgCodecRaw
         var storedLen: USize = rawLen
-        if rawLen >= 64 {
+        let isResEntry = e.relPath.view().startsWith("res/") || e.relPath.view().contains("/res/")
+        if !isResEntry && rawLen >= 64 {
             let compressed = lz4Compress(rawView)
             if compressed.len() + 16 < rawLen {
                 codec = zpkgCodecLz4
@@ -520,6 +529,90 @@ pub fun encodeZpkgContainer(mut entries: Vec<ZpkgInputEntry>) -> Buffer {
 
 pub fun writeZpkgContainer(destPath: Text, mut entries: Vec<ZpkgInputEntry>) -> USize {
     let image = encodeZpkgContainer(mut entries)
+    return localWriteBytesAtomic(destPath, image.view())
+}
+
+fun sortPreEncodedEntries(mut entries: Vec<ZpkgPreEncodedEntry>) {
+    var i: USize = 1
+    while i < entries.len() {
+        var j = i
+        while j > 0 && entries.at(j).relPath.view().cmp(entries.at(j - 1).relPath.view()) == Ordering.Less {
+            entries.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+/// Encodes already-compressed or raw entries into a deterministic, 8-byte aligned,
+/// authenticated `ZPKC` v1 container without decompressing or re-compressing payloads.
+pub fun encodeZpkgContainerPreEncoded(mut entries: Vec<ZpkgPreEncodedEntry>) -> Buffer {
+    for i in 0..entries.len() {
+        entries.atMut(i).relPath = normalizeArchiveRelPath(entries.at(i).relPath.view())
+    }
+    sortPreEncodedEntries(mut entries)
+
+    var totalStored: USize = 0
+    for i in 0..entries.len() {
+        totalStored += entries.at(i).storedData.len() + 8
+    }
+    var body = Buffer.withCapacity(totalStored + entries.len() * 96 + 256)
+    var metas = Vec::<ZpkgTableEntry>.withCapacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries.at(i)
+        let off = (zpkgHeaderSize + body.len()) as U64
+        let storedView = e.storedData.view()
+        body.extendFromSlice(storedView)
+        while (body.len() & 7) != 0 {
+            body.push(0)
+        }
+        metas.push(ZpkgTableEntry {
+            relPath: String.from(e.relPath.view()),
+            offset: off,
+            storedLen: storedView.len() as U64,
+            rawLen: e.rawLen,
+            codec: e.codec,
+            hash: e.hash,
+        })
+    }
+
+    let tableOffset = (zpkgHeaderSize + body.len()) as U64
+    let tableStart = body.len()
+    for i in 0..metas.len() {
+        let m = metas.at(i)
+        let pBytes = m.relPath.asBytes()
+        pushLeU32(mut body, U32.truncate(pBytes.len() as U64))
+        for pi in 0..pBytes.len() {
+            body.push(pBytes.at(pi))
+        }
+        pushLeU64(mut body, m.offset)
+        pushLeU64(mut body, m.storedLen)
+        pushLeU64(mut body, m.rawLen)
+        pushLeU16(mut body, m.codec)
+        pushLeU16(mut body, 0u16)
+        pushHash256(mut body, m.hash)
+    }
+    let tableLen = (body.len() - tableStart) as U64
+    let payloadHash = fastDigestBytes(body.view())
+
+    var out = Buffer.withCapacity(zpkgHeaderSize + body.len())
+    out.push(b'Z')
+    out.push(b'P')
+    out.push(b'K')
+    out.push(b'C')
+    pushLeU16(mut out, zpkgVersion)
+    pushLeU16(mut out, 0)
+    pushLeU32(mut out, U32.truncate(metas.len() as U64))
+    pushLeU64(mut out, tableOffset)
+    pushLeU64(mut out, tableLen)
+    pushHash256(mut out, payloadHash)
+    pushLeU32(mut out, 0)
+    out.extendFromSlice(body.view())
+    return move out
+}
+
+pub fun writeZpkgContainerPreEncoded(destPath: Text, mut entries: Vec<ZpkgPreEncodedEntry>) -> USize {
+    let image = encodeZpkgContainerPreEncoded(mut entries)
     return localWriteBytesAtomic(destPath, image.view())
 }
 
@@ -791,6 +884,53 @@ impl ZpkgArchiveReader {
         }
         let targetRel = composeInnerRel(self.innerPrefix.view(), relPath)
         return findEntryInIndex(self.index, targetRel.view()).isSome()
+    }
+
+    /// Reads the raw stored bytes + codec + contentHash of an entry from a `ZPKC` v1
+    /// archive WITHOUT decompressing or re-hashing (zero-recompression raw copy).
+    pub fun readRawStoredEntry(mut self, relPath: Text) -> Option<ZpkgPreEncodedEntry> {
+        if !self.isVirtualArchive || relPath.len() == 0 || self.files.len() == 0 {
+            return None
+        }
+        let targetRel = composeInnerRel(self.innerPrefix.view(), relPath)
+        let entryIdx = match findEntryInIndex(self.index, targetRel.view()) {
+            Some(ei) => ei
+            None => return None
+        }
+        let entry = self.index.entries.at(entryIdx)
+        var f = self.files.atMut(0)
+        let stored = match readRangeFromOpenFile(mut f, entry.offset, entry.storedLen as USize) {
+            Some(b) => move b
+            None => return None
+        }
+        return Some(ZpkgPreEncodedEntry {
+            relPath: String.from(relPath),
+            storedData: move stored,
+            rawLen: entry.rawLen,
+            codec: entry.codec,
+            hash: entry.hash,
+        })
+    }
+
+    /// Looks up cached metadata (codec, rawLen, storedLen, contentHash) without disk I/O.
+    pub fun lookupEntryMeta(self, relPath: Text) -> Option<ZpkgTableEntry> {
+        if !self.isVirtualArchive || relPath.len() == 0 {
+            return None
+        }
+        let targetRel = composeInnerRel(self.innerPrefix.view(), relPath)
+        let entryIdx = match findEntryInIndex(self.index, targetRel.view()) {
+            Some(ei) => ei
+            None => return None
+        }
+        let e = self.index.entries.at(entryIdx)
+        return Some(ZpkgTableEntry {
+            relPath: String.from(e.relPath.view()),
+            offset: e.offset,
+            storedLen: e.storedLen,
+            rawLen: e.rawLen,
+            codec: e.codec,
+            hash: e.hash,
+        })
     }
 }
 

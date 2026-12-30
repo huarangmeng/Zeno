@@ -4,12 +4,16 @@
 //! reserve+commit mappings and translates host errors into runtime status codes.
 @!Os(Windows)
 
-use core.ffi.CPointer
-use core.raw.{addressOfMut, nullPtr}
+use core.ffi.{CConstPointer, CPointer}
+use core.raw.{addressOfMut, isNull, nullConstPtr, nullPtr, ptrAddr, ptrAsConst, ptrCast, ptrWrite}
 
 use runtime.sys.error.{lastError, statusFromError}
 use runtime.sys.pal.contract.MemBackend
-use runtime.sys.status.{statusInvalidArgument, statusOk}
+use runtime.sys.pal.windows.wide.{encodeWideText, freeEncodedWide, zeroWideScratch}
+use runtime.sys.status.{statusInvalidArgument, statusNotFound, statusOk}
+use runtime.sys.types.RuntimeBytes
+
+const winMaxUsize: USize = 18446744073709551615
 
 /// `VirtualAlloc`: reserves and/or commits pages at `hint` with `flags` and `protection`.
 ///
@@ -31,6 +35,42 @@ trust extern "C" fun cVirtualFree(base: CPointer<U8>, size: USize, flags: U32) -
 /// protection of the first page. Returns a nonzero value on success or `0` on failure.
 @Export("VirtualProtect")
 trust extern "C" fun cVirtualProtect(base: CPointer<U8>, size: USize, protection: U32, oldProtection: CPointer<U32>) -> I32
+
+@Export("CreateFileW")
+trust extern "C" fun cMemCreateFileW(
+    fileName: CConstPointer<U16>,
+    desiredAccess: U32,
+    shareMode: U32,
+    securityAttributes: CPointer<U8>,
+    creationDisposition: U32,
+    flagsAndAttributes: U32,
+    templateFile: CPointer<U8>,
+) -> CPointer<U8>
+
+@Export("GetFileSizeEx")
+trust extern "C" fun cMemGetFileSizeEx(handle: CPointer<U8>, outSize: CPointer<I64>) -> I32
+
+@Export("CreateFileMappingW")
+trust extern "C" fun cMemCreateFileMappingW(
+    fileHandle: CPointer<U8>,
+    attributes: CPointer<U8>,
+    protect: U32,
+    maxSizeHigh: U32,
+    maxSizeLow: U32,
+    name: CConstPointer<U16>,
+) -> CPointer<U8>
+
+@Export("MapViewOfFile")
+trust extern "C" fun cMemMapViewOfFile(
+    mappingHandle: CPointer<U8>,
+    desiredAccess: U32,
+    offsetHigh: U32,
+    offsetLow: U32,
+    bytesToMap: USize,
+) -> CPointer<U8>
+
+@Export("CloseHandle")
+trust extern "C" fun cMemCloseHandle(handle: CPointer<U8>) -> I32
 
 /// Maps runtime protection bits to a Win32 `PAGE_*` protection constant.
 ///
@@ -114,6 +154,73 @@ impl MemBackend for OsMem {
         if ok == 0 {
             return statusFromError(lastError())
         }
+        return statusOk
+    }
+
+    /// Maps an existing file read-only (`CreateFileMappingW` + `MapViewOfFile`) and closes handles.
+    fun mapFileReadOnly(
+        path: RuntimeBytes,
+        outBase: CPointer<CConstPointer<U8>>,
+        outSize: CPointer<USize>,
+    ) -> I32 {
+        if isNull::<CConstPointer<U8>>(outBase) || isNull::<USize>(outSize) {
+            return statusInvalidArgument
+        }
+        ptrWrite::<CConstPointer<U8>>(outBase, nullConstPtr::<U8>())
+        ptrWrite::<USize>(outSize, 0)
+        if path.length == 0 {
+            return statusNotFound
+        }
+        var scratch = zeroWideScratch
+        let encoded = encodeWideText(
+            path,
+            ptrCast::<Array<U16, 260>, U16>(addressOfMut::<Array<U16, 260>>(mut scratch)),
+        )
+        if encoded.status != statusOk {
+            return encoded.status
+        }
+        // GENERIC_READ = 0x80000000, FILE_SHARE_READ = 1, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 128
+        let hFile: CPointer<U8> = trust {
+            cMemCreateFileW(
+                ptrAsConst::<U16>(encoded.data),
+                0x80000000,
+                1,
+                nullPtr::<U8>(),
+                3,
+                128,
+                nullPtr::<U8>(),
+            )
+        }
+        freeEncodedWide(encoded)
+        if isNull::<U8>(hFile) || ptrAddr::<U8>(hFile) == winMaxUsize {
+            return statusFromError(lastError())
+        }
+        var fileSize: I64 = 0
+        let gotSize: I32 = trust { cMemGetFileSizeEx(hFile, addressOfMut::<I64>(mut fileSize)) }
+        if gotSize == 0 || fileSize <= 0 {
+            let err = if gotSize == 0 { statusFromError(lastError()) } else { statusNotFound }
+            let _ = trust { cMemCloseHandle(hFile) }
+            return err
+        }
+        // PAGE_READONLY = 2
+        let hMap: CPointer<U8> = trust {
+            cMemCreateFileMappingW(hFile, nullPtr::<U8>(), 2, 0, 0, nullConstPtr::<U16>())
+        }
+        if isNull::<U8>(hMap) {
+            let err = statusFromError(lastError())
+            let _ = trust { cMemCloseHandle(hFile) }
+            return err
+        }
+        // FILE_MAP_READ = 4
+        let view: CPointer<U8> = trust { cMemMapViewOfFile(hMap, 4, 0, 0, 0) }
+        let mapErr = if isNull::<U8>(view) { statusFromError(lastError()) } else { statusOk }
+        let _ = trust { cMemCloseHandle(hMap) }
+        let _ = trust { cMemCloseHandle(hFile) }
+        if mapErr != statusOk {
+            return mapErr
+        }
+        ptrWrite::<CConstPointer<U8>>(outBase, ptrAsConst::<U8>(view))
+        ptrWrite::<USize>(outSize, fileSize as USize)
         return statusOk
     }
 }
