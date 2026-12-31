@@ -129,7 +129,7 @@ Debug 根包直接生成逻辑代码生成单元（CGU），不依赖 `llvm-spli
 <root>/build/                      # 当前根模块统一构建输出与缓存
  ├── debug/<app>                   # 默认 Debug 最终产物
  ├── release/<app>                 # 默认 Release 最终产物
- ├── out/<triple>/<profile>/       # `zeno package` 分层发布输出（库 `<name>-<version>.zpkg` 或应用 `<name>[.exe]` + 可选 `<name>.zres`）
+ ├── out/<triple>/                   # `zeno package` 发布输出（库 `<name>-<version>.zpkg`；应用 `<profile>/<name>[.exe]` + 可选 `<name>.zres`）
  ├── res/                          # 静态资源封装缓存（stat 指纹、原始 `.zres` 与最小 `.rodata` `res.o`）
  ├── test/<pkg>.harness            # 测试 harness 可执行文件与 .tests 清单
  ├── benchmark/                    # 基准 harness 可执行文件
