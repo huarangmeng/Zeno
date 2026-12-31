@@ -757,7 +757,7 @@ def test_stdlib_and_compiler_verify(compiler: str, tmpdir: Path):
 
     # Gate 3: full compiler package must have 0 refuted, >= 5800 proved (>= 5000 unique proved spans), and ZERO trust!
     comp_res = run_cmd(
-        [compiler, "verify", str(ROOT / "compiler"), "--audit-trust", "--json"],
+        [compiler, "verify", str(ROOT / "compiler/engine"), "--audit-trust", "--json"],
         check=True,
     )
     comp_data = json.loads(comp_res.stdout)
@@ -2345,15 +2345,15 @@ def test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler: str, tmpdir: Pat
 
 
 def test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler: str, tmpdir: Path):
-    # 1) Architectural boundary: `compiler/src/` MUST have ZERO SMT/BMC/Z3/cvc5 dependencies!
+    # 1) Architectural boundary: `compiler/engine/src/` MUST have ZERO SMT/BMC/Z3/cvc5 dependencies!
     for rel in (
-        "compiler/src/verify/smt.zn",
-        "compiler/src/verify/smtProofCheck.zn",
-        "compiler/src/verify/vcBmc.zn",
-        "compiler/src/cli/verifyCmd.zn",
+        "compiler/engine/src/verify/smt.zn",
+        "compiler/engine/src/verify/smtProofCheck.zn",
+        "compiler/engine/src/verify/vcBmc.zn",
+        "compiler/engine/src/cli/verifyCmd.zn",
     ):
-        assert not (ROOT / rel).exists(), f"M3 boundary violated: {rel} still exists in compiler/src/"
-    for zn in (ROOT / "compiler/src").rglob("*.zn"):
+        assert not (ROOT / rel).exists(), f"M3 boundary violated: {rel} still exists in compiler/engine/src/"
+    for zn in (ROOT / "compiler/engine/src").rglob("*.zn"):
         txt = zn.read_text(encoding="utf-8")
         assert "verifyZ3ProofCertificate" not in txt, f"SMT proof checker leaked into {zn}"
         assert "spawnPersistentSmtSession" not in txt, f"SMT worker leaked into {zn}"
@@ -2462,19 +2462,19 @@ def test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler: str, tmpdir: Pa
         d_par = json.loads(r_par.stdout)
         assert d_par["summary"]["refuted"] == 0 and d_par["summary"]["unknown"] == 0, d_par["summary"]
 
-    print("  [ok] M3 packages/verify isolation, out-of-line proofs/ & proof impl, 0-read normal build, and D0 WarmSmtWorkerPool")
+    print("  [ok] M3 compiler/verify isolation, out-of-line proofs/ & proof impl, 0-read normal build, and D0 WarmSmtWorkerPool")
 
 
 def test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler: str, tmpdir: Path):
     # 1) `verifyKernel` TCB budget (< 3,000 LOC, zero `trust`, zero `std`/`compiler` deps) + self-verification!
-    vk_files = sorted((ROOT / "packages/verifyKernel/src").glob("*.zn"))
+    vk_files = sorted((ROOT / "compiler/verifyKernel/src").glob("*.zn"))
     vk_loc = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in vk_files)
     assert vk_loc < 3000, f"verifyKernel LOC {vk_loc} exceeded strict 3,000-LOC budget!"
     for f in vk_files:
         txt = f.read_text(encoding="utf-8")
         assert "trust {" not in txt and "trust extern" not in txt, f"forbidden trust in {f}"
     r_vk = run_cmd(
-        [compiler, "verify", str(ROOT / "packages/verifyKernel"), "--filter", "verifyKernel.bigInt.BigInt.zero", "--tier=2", "--solver=none", "--json"],
+        [compiler, "verify", str(ROOT / "compiler/verifyKernel"), "--filter", "verifyKernel.bigInt.BigInt.zero", "--tier=2", "--solver=none", "--json"],
         check=True,
     )
     d_vk = json.loads(r_vk.stdout)
@@ -2488,7 +2488,7 @@ def test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler: str, tmpdir: Path):
         "compiler.backend.layoutAbi.alignLayoutSize",
     ):
         r_la = run_cmd(
-            [compiler, "verify", str(ROOT / "compiler"), "--filter", fn_pat, "--tier=2", "--solver=none", "--json"],
+            [compiler, "verify", str(ROOT / "compiler/engine"), "--filter", fn_pat, "--tier=2", "--solver=none", "--json"],
             check=True,
         )
         d_la = json.loads(r_la.stdout)

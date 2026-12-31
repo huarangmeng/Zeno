@@ -399,7 +399,7 @@ def verify(exe):
                 ) == (6, 0, 0), stats
             assert subprocess.check_output([binary], cwd=root).replace(b"\r\n", b"\n") == expected
 
-        # 8. Consume combined vendor/kit.zpkg across search, check, debug, release, and tamper rejection.
+        # 8. Consume combined vendor/kit.zpkg across search, check, test, debug, debug -g, --jobs 1, release, and tamper rejection.
         manifest.write_text(installed_manifest)
         search_cache = root / "discovery-cache"
         query = json.loads(
@@ -429,6 +429,89 @@ def verify(exe):
                     stats["package_objects_compiled"],
                 ) == (6, 0, 0), stats
             assert subprocess.check_output([binary], cwd=root).replace(b"\r\n", b"\n") == expected
+
+        # 8b. `zeno test` on a project consuming a source-free `.zpkg` MUST reuse `.zpkg` cleanly!
+        zpkg_test_app = root / "zpkg-test-consumer"
+        write(
+            zpkg_test_app,
+            "zpkgTestConsumer",
+            "application",
+            'kit = { path = "../user/vendor/kit.zpkg" }',
+            "use kit.lib.pair\nuse kit.project.counted\n"
+            "pub fun main() {}\n"
+            "example consumesPrecompiledZpkgInTest {\n"
+            "    let p = pair::<I32>(7)\n"
+            "    let c = counted::<I32>(11, 4)\n"
+            "    expect p.0 == 7 && p.1 == 42 && c.0 == 11 && c.1 == 7\n"
+            "}\n",
+        )
+        (zpkg_test_app / "src/lib.zn").rename(zpkg_test_app / "src/main.zn")
+        test_zpkg_stats = root / "zpkg-test-stats.json"
+        subprocess.run(
+            [exe, "test", zpkg_test_app, "--cache-dir", root / "zpkg-test-cache"],
+            cwd=root,
+            env=dict(env, ZENO_STATS_JSON=str(test_zpkg_stats)),
+            check=True,
+        )
+        tzs = json.loads(test_zpkg_stats.read_text())
+        assert tzs["packages_reused"] >= 2, tzs
+
+        # 8c. `-g` debug-info fallback AND `--jobs 1` MUST both work cleanly against `.zpkg`!
+        _, dbg_g_stats, dbg_g_bin = build(exe, app, root / "zpkg-dbg-g", False, False, debug_info=True)
+        assert dbg_g_stats["packages_reused"] >= 2, dbg_g_stats
+        assert subprocess.check_output([dbg_g_bin], cwd=root).replace(b"\r\n", b"\n") == expected
+        j1_bin = root / ("zpkg-j1.exe" if "windows" in triple.lower() else "zpkg-j1")
+        j1_stats = root / "zpkg-j1-stats.json"
+        subprocess.run(
+            [exe, "build", app, "--release", "--jobs", "1", "--cache-dir", root / "zpkg-j1-cache", "-o", j1_bin],
+            cwd=root,
+            env=dict(env, ZENO_STATS_JSON=str(j1_stats)),
+            check=True,
+        )
+        j1s = json.loads(j1_stats.read_text())
+        assert j1s["packages_reused"] >= 2, j1s
+        assert subprocess.check_output([j1_bin], cwd=root).replace(b"\r\n", b"\n") == expected
+
+        # 8d. Depending on a `kind = "application"` package MUST be rejected cleanly!
+        bad_app_dep = root / "dep-app-target"
+        write(bad_app_dep, "depAppTarget", "application", "", "pub fun main() {}\n")
+        (bad_app_dep / "src/lib.zn").rename(bad_app_dep / "src/main.zn")
+        bad_consumer = root / "dep-app-consumer"
+        write(
+            bad_consumer,
+            "depAppConsumer",
+            "application",
+            'depAppTarget = { path = "../dep-app-target" }',
+            "pub fun main() {}\n",
+        )
+        (bad_consumer / "src/lib.zn").rename(bad_consumer / "src/main.zn")
+        bad_dep_res = subprocess.run(
+            [exe, "check", bad_consumer, "--cache-dir", root / "bad-app-dep-cache"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_dep_res.returncode != 0 and 'kind = "application"' in (bad_dep_res.stderr + bad_dep_res.stdout), (
+            bad_dep_res.returncode,
+            bad_dep_res.stdout,
+            bad_dep_res.stderr,
+        )
+
+        # 8e. Release multi-CGU `.zpkg` (>= 256 exported functions) splits into 8 Release `.zobj` CGUs!
+        big_lib = root / "bigMultiCguLib"
+        big_fns = [f"pub fun fn_{idx}(x: I32) -> I32 {{ return x +% {idx} }}\n" for idx in range(270)]
+        write(big_lib, "bigMultiCguLib", "library", "", "".join(big_fns))
+        big_zpkg = root / "bigMultiCguLib.zpkg"
+        subprocess.run(
+            [exe, "package", big_lib, "--release", "-o", big_zpkg],
+            cwd=root,
+            env=env,
+            check=True,
+        )
+        big_entries = read_zpkg_container(big_zpkg)
+        big_zobjs = [k for k in big_entries if k.startswith("objects/") and k.endswith(".zobj")]
+        assert len(big_zobjs) == 8, f"expected 8 Release CGU .zobj files for 270-fn library, got {len(big_zobjs)}"
 
         # 9. Tampering with a single byte inside single-file ZPKC v1 `.zpkg` MUST be rejected!
         tampered_bytes = bytearray(package.read_bytes())

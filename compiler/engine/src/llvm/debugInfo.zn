@@ -1,0 +1,322 @@
+//! Deterministic DWARF LineTablesOnly metadata emission for LLVM IR (`-g` / `--debug-info`).
+//!
+//! Uses logical relative source paths and `directory: "."` so debug metadata is
+//! byte-for-byte deterministic across machines and working directories.
+
+use compiler.diag.{FileId, FileTable, Span}
+
+pub struct DebugFileEntry {
+    pub fileId: FileId
+    pub mdId: USize
+    pub relPath: String
+}
+
+pub copy struct DebugLocEntry {
+    pub line: U32
+    pub col: U32
+    pub scopeId: USize
+    pub mdId: USize
+}
+
+pub struct DebugInfoState {
+    pub nextMdId: USize
+    pub primaryFile: String
+    pub files: Vec<DebugFileEntry>
+    pub subprogramDefs: Vec<String>
+    pub locs: Vec<DebugLocEntry>
+    pub currentSubprogramId: USize
+    pub currentLocId: USize
+    pub usedBranchWeights: Bool
+}
+
+pub fun defaultDebugInfoState() -> DebugInfoState {
+    return DebugInfoState {
+        nextMdId: 8,
+        primaryFile: String.empty(),
+        files: Vec::<DebugFileEntry>.withCapacity(4),
+        subprogramDefs: Vec::<String>.withCapacity(16),
+        locs: Vec::<DebugLocEntry>.withCapacity(64),
+        currentSubprogramId: 0,
+        currentLocId: 0,
+        usedBranchWeights: false,
+    }
+}
+
+fun pushEscapedDiString(mut out: String, text: Text) {
+    out.pushChar('"')
+    for i in 0..text.len() {
+        let b = text.byteAt(i)
+        if b == b'"' {
+            out.push("\\\"")
+        } else if b == b'\\' {
+            out.push("\\\\")
+        } else if b == b'\n' || b == b'\r' {
+            out.pushChar(' ')
+        } else {
+            out.push(text.slice(i, i + 1))
+        }
+    }
+    out.pushChar('"')
+}
+
+fun findLastSubstr(haystack: Text, needle: Text) -> Option<USize> {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return None
+    }
+    var found: Option<USize> = None
+    let limit = haystack.len() - needle.len() + 1
+    for i in 0..limit {
+        var matched = true
+        for j in 0..needle.len() {
+            if haystack.byteAt(i + j) != needle.byteAt(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            found = Some(i)
+        }
+    }
+    return found
+}
+
+pub fun logicalDebugPath(rawPath: Text) -> String {
+    if rawPath.len() == 0 {
+        return String.from("module.zn")
+    }
+    var norm = String.withCapacity(rawPath.len())
+    for i in 0..rawPath.len() {
+        let b = rawPath.byteAt(i)
+        if b == b'\\' {
+            norm.pushChar('/')
+        } else {
+            norm.push(rawPath.slice(i, i + 1))
+        }
+    }
+    let view = norm.view()
+    if !view.startsWith("/") {
+        if view.startsWith("./") {
+            return String.from(view.dropFirst(2))
+        }
+        return String.from(view)
+    }
+    // Strip host absolute prefix down to a deterministic workspace-relative path.
+    let markers: Array<Text, 7> = ["/src/", "/tests/", "/examples/", "/lib/", "/compiler/", "/apps/", "/packages/"]
+    for m in 0..(7 as USize) {
+        let marker = markers[m]
+        match findLastSubstr(view, marker) {
+            Some(pos) => {
+                return String.from(view.dropFirst(pos + 1))
+            }
+            None => {}
+        }
+    }
+    var lastSlash: Option<USize> = None
+    for i in 0..view.len() {
+        if view.byteAt(i) == b'/' {
+            lastSlash = Some(i)
+        }
+    }
+    match lastSlash {
+        Some(pos) => {
+            if pos + 1 < view.len() {
+                return String.from(view.dropFirst(pos + 1))
+            }
+        }
+        None => {}
+    }
+    return String.from("module.zn")
+}
+
+pub fun shouldAttachDbgToLine(line: Text) -> Bool {
+    let len = line.len()
+    if len < 4 {
+        return false
+    }
+    let bytes = line.asBytes()
+    // Must be an indented IR instruction (2 spaces), not a label or 4-space switch table entry.
+    if bytes.at(0) != b' ' || bytes.at(1) != b' ' || bytes.at(2) == b' ' || bytes.at(2) == b';' {
+        return false
+    }
+    let last = bytes.at(len - 1)
+    if last == b'[' || last == b']' || last == b'{' || last == b'}' || last == b':' || last == b',' {
+        return false
+    }
+    if line.contains(" = phi ") || line.contains(" = alloca ") || line.contains("!dbg") {
+        return false
+    }
+    return true
+}
+
+impl DebugInfoState {
+    pub fun reset(mut self, enabled: Bool, sourceFiles: FileTable) {
+        self.nextMdId = 8
+        self.files.clear()
+        self.subprogramDefs.clear()
+        self.locs.clear()
+        self.currentSubprogramId = 0
+        self.currentLocId = 0
+        self.usedBranchWeights = false
+        if enabled && sourceFiles.len() > 0 {
+            self.primaryFile = logicalDebugPath(sourceFiles.path(0))
+        } else {
+            self.primaryFile = String.from("module.zn")
+        }
+    }
+
+    pub fun fileMdId(mut self, fileId: FileId, sourceFiles: FileTable) -> USize {
+        for i in 0..self.files.len() {
+            if self.files.at(i).fileId == fileId {
+                return self.files.at(i).mdId
+            }
+        }
+        let rawPath = sourceFiles.path(fileId)
+        let rel = logicalDebugPath(rawPath)
+        if self.primaryFile.len() == 0 {
+            self.primaryFile = String.from(rel.view())
+        }
+        if rel.view() == self.primaryFile.view() {
+            self.files.push(DebugFileEntry {
+                fileId: fileId,
+                mdId: 3,
+                relPath: move rel,
+            })
+            return 3
+        }
+        let mdId = self.nextMdId
+        self.nextMdId += 1
+        self.files.push(DebugFileEntry {
+            fileId: fileId,
+            mdId: mdId,
+            relPath: move rel,
+        })
+        return mdId
+    }
+
+    pub fun beginFunction(mut self, enabled: Bool, sourceFiles: FileTable, fnName: Text, linkageName: Text, span: Span) -> USize {
+        if !enabled {
+            self.currentSubprogramId = 0
+            self.currentLocId = 0
+            return 0
+        }
+        let fileMd = self.fileMdId(span.file, sourceFiles)
+        let line: U32 = if span.begin.line > 0 { U32.truncate(span.begin.line as U64) } else { 1 }
+        let spId = self.nextMdId
+        self.nextMdId += 1
+
+        var def = String.withCapacity(160)
+        def.pushChar('!')
+        def.pushFormat(spId)
+        def.push(" = distinct !DISubprogram(name: ")
+        pushEscapedDiString(mut def, fnName)
+        def.push(", linkageName: ")
+        pushEscapedDiString(mut def, linkageName)
+        def.push(", scope: !")
+        def.pushFormat(fileMd)
+        def.push(", file: !")
+        def.pushFormat(fileMd)
+        def.push(", line: ")
+        def.pushFormat(line)
+        def.push(", type: !4, scopeLine: ")
+        def.pushFormat(line)
+        def.push(", spFlags: DISPFlagDefinition, unit: !0)\n")
+        self.subprogramDefs.push(move def)
+        self.currentSubprogramId = spId
+        self.currentLocId = 0
+        return spId
+    }
+
+    pub fun setLocation(mut self, span: Span) {
+        let scopeId = self.currentSubprogramId
+        if scopeId == 0 {
+            return
+        }
+        let line: U32 = if span.begin.line > 0 { U32.truncate(span.begin.line as U64) } else { 1 }
+        let col: U32 = U32.truncate(span.begin.column as U64)
+        let count = self.locs.len()
+        if count > 0 {
+            let last = self.locs.at(count - 1)
+            if last.scopeId == scopeId && last.line == line && last.col == col {
+                self.currentLocId = last.mdId
+                return
+            }
+            // Scan backwards within current function's locs for deterministic dedup.
+            var idx = count
+            while idx > 0 {
+                idx -= 1
+                let entry = self.locs.at(idx)
+                if entry.scopeId != scopeId {
+                    break
+                }
+                if entry.line == line && entry.col == col {
+                    self.currentLocId = entry.mdId
+                    return
+                }
+            }
+        }
+        let mdId = self.nextMdId
+        self.nextMdId += 1
+        self.locs.push(DebugLocEntry {
+            line: line,
+            col: col,
+            scopeId: scopeId,
+            mdId: mdId,
+        })
+        self.currentLocId = mdId
+    }
+
+    pub fun endFunction(mut self) {
+        self.currentSubprogramId = 0
+        self.currentLocId = 0
+    }
+
+    pub fun appendMetadata(self, enabled: Bool, mut out: String) {
+        if self.usedBranchWeights {
+            out.push("\n!6 = !{{!\"branch_weights\", i32 1, i32 2000}}\n")
+            out.push("!7 = !{{!\"branch_weights\", i32 2000, i32 1}}\n")
+        }
+        if !enabled || self.subprogramDefs.len() == 0 {
+            return
+        }
+        let primary: Text = if self.primaryFile.len() > 0 {
+            self.primaryFile.view()
+        } else {
+            "module.zn"
+        }
+        out.push("\n!llvm.dbg.cu = !{{!0}}\n")
+        out.push("!llvm.module.flags = !{{!1, !2}}\n")
+        out.push("!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"zeno 0.3.0\", isOptimized: false, runtimeVersion: 0, emissionKind: LineTablesOnly)\n")
+        out.push("!1 = !{{i32 2, !\"Dwarf Version\", i32 4}}\n")
+        out.push("!2 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n")
+        out.push("!3 = !DIFile(filename: ")
+        pushEscapedDiString(mut out, primary)
+        out.push(", directory: \".\")\n")
+        out.push("!4 = !DISubroutineType(types: !5)\n")
+        out.push("!5 = !{{}}\n")
+        for i in 0..self.files.len() {
+            let f = self.files.at(i)
+            if f.mdId != 3 {
+                out.pushChar('!')
+                out.pushFormat(f.mdId)
+                out.push(" = !DIFile(filename: ")
+                pushEscapedDiString(mut out, f.relPath.view())
+                out.push(", directory: \".\")\n")
+            }
+        }
+        for i in 0..self.subprogramDefs.len() {
+            out.push(self.subprogramDefs.at(i).view())
+        }
+        for i in 0..self.locs.len() {
+            let loc = self.locs.at(i)
+            out.pushChar('!')
+            out.pushFormat(loc.mdId)
+            out.push(" = !DILocation(line: ")
+            out.pushFormat(loc.line)
+            out.push(", column: ")
+            out.pushFormat(loc.col)
+            out.push(", scope: !")
+            out.pushFormat(loc.scopeId)
+            out.push(")\n")
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Zeno Benchmark：库、执行协议与性能比较的顶层设计
 
-**状态：已收敛为语言一等 `benchmark` 声明 + 内建 `std.bench` + `packages/cli` 内置离线比较/基线提升（原独立 `packages/bench` 包已整合移除）。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前实现包含：一等上下文语法 `benchmark name(mut b: Bencher) { ... }`、`benchmark/**/*.zn` 单元与 `[benchmark.dependencies]`、`zeno benchmark check <pkg>`、内建 `std.bench`（`Bencher` / 实时终端表 / `--save <dir>` 写出 `zeno.bench.report/1`）、以及 `packages/cli/src/bench/` 中的版本化报告读写、配对 bootstrap 比较、基线提升和门禁策略（由 `zeno benchmark` / `compare` / `promote` 直接驱动）。常规 `build`/`check`/`test` 完全不扫描、不加载 `benchmark/` 目录。代码示意表达调用和所有权契约，部分早先草图已按最终方案演进。
+**状态：已收敛为语言一等 `benchmark` 声明 + 内建 `std.bench` + `apps/cli` 内置离线比较/基线提升（原独立 `packages/bench` 包已整合移除）。** 适用对象是基准作者、库维护者、编译器与 SDK 维护者、性能 CI 使用者。当前实现包含：一等上下文语法 `benchmark name(mut b: Bencher) { ... }`、`benchmark/**/*.zn` 单元与 `[benchmark.dependencies]`、`zeno benchmark check <pkg>`、内建 `std.bench`（`Bencher` / 实时终端表 / `--save <dir>` 写出 `zeno.bench.report/1`）、以及 `apps/cli/src/bench/` 中的版本化报告读写、配对 bootstrap 比较、基线提升和门禁策略（由 `zeno benchmark` / `compare` / `promote` 直接驱动）。常规 `build`/`check`/`test` 完全不扫描、不加载 `benchmark/` 目录。代码示意表达调用和所有权契约，部分早先草图已按最终方案演进。
 
 ## 1. 总决策：把“如何测”与“如何作出结论”分开
 

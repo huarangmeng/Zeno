@@ -1,0 +1,728 @@
+//! P2-2: Lightweight Bounded Model Checking (BMC) Counterexample Engine.
+//!
+//! Unrolls `while` loops up to `bmcDepth` concrete iterations for functions that retain
+//! `Unknown` obligations after inductive verification, distinguishing real bugs from missing
+//! loop invariants. Soundness invariant: BMC ONLY upgrades `Unknown` -> `Refuted` when a
+//! concrete reachable bounded execution path violates a goal (with iteration-stamped witness
+//! model + runnable `example` snippet); BMC NEVER marks any obligation `Proved`.
+
+use compiler.ast.{
+    AssignOperator, AstArena, BinaryOperator, BlockId, ContractClauseKind, FunctionDecl, NodeId,
+    noBlock, noNode, noPattern, noType,
+}
+use compiler.diag.Span
+use compiler.hir.{HirModule, ResolvedPackage, noHirDecl, noHirFn}
+use compiler.sema.annotations.renderContractExpr
+use compiler.verify.solver.{areAssumptionsContradictory, solveObligationDeterministic}
+use verify.smt.{ResolvedSolver, checkSinglePropCounterexampleWithSmt}
+use compiler.verify.vcIr.{
+    CompileAction, ObligationKind, ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcTermId,
+    VerificationReport, formatVcProp, intWidthBounds, isIntegerWidth, isUnsignedWidth, noVcProp,
+    noVcTerm, tallyVerificationReport,
+}
+use compiler.verify.vcLower.{lowerExprToVcProp, lowerExprToVcTerm}
+use compiler.verify.vcState.{
+    ClosureSummary, FnVerifyEnv, HirMethodTable, MutexGuardInfo, PathState, ProphecyBorrow,
+    ResolvedCallInfo, ResolvedEnumInit, VarBinding, WriteRule, cloneBindings, clonePathState,
+    cloneStrings, lookupBinding, rootPlaceName, stripMonoSuffix, unwrapParensAndAccess,
+    updateBindingTerm, vcWidthForAstType,
+}
+
+fun blockHasWhileLoop(ast: AstArena, blockId: BlockId, depth: USize) -> Bool {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 12 { return false }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .While(_) => return true
+            .Expression(op) => {
+                if exprHasWhileLoop(ast, op.operand, depth + 1) { return true }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fun exprHasWhileLoop(ast: AstArena, nodeId: NodeId, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 12 { return false }
+    match ast.exprs.at(nodeId).kind {
+        .If(ie) => {
+            if blockHasWhileLoop(ast, ie.thenBlock, depth + 1) { return true }
+            if ie.hasElseBlock && blockHasWhileLoop(ast, ie.elseBlock, depth + 1) { return true }
+            if ie.hasElseIf && exprHasWhileLoop(ast, ie.elseIf, depth + 1) { return true }
+        }
+        .Block(bRef) => return blockHasWhileLoop(ast, bRef.block, depth + 1)
+        _ => {}
+    }
+    return false
+}
+
+fun upgradeMatchingUnknownWithBmc(
+    mut report: VerificationReport,
+    fnName: Text,
+    kind: ObligationKind,
+    span: Span,
+    iterDepth: U32,
+    modelSummary: Text,
+    replayExample: Text,
+) -> Bool {
+    // 1. Prefer exact span + function match on an `Unknown` obligation.
+    var matchedIdx: Option<USize> = None
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if ob.status != ProofStatus.Unknown { continue }
+        if ob.fnName.view() == fnName && ob.span.file == span.file && ob.span.begin.line == span.begin.line {
+            matchedIdx = Some(i)
+            break
+        }
+    }
+    // 2. Fallback: match by function name + obligation kind.
+    if matchedIdx is None {
+        for i in 0..report.obligations.len() {
+            let ob = report.obligations.at(i)
+            if ob.status != ProofStatus.Unknown { continue }
+            if ob.fnName.view() == fnName && ob.kind == kind {
+                matchedIdx = Some(i)
+                break
+            }
+        }
+    }
+    match matchedIdx {
+        Some(idx) => {
+            var ob = report.obligations.atMut(idx)
+            ob.status = .Refuted
+            ob.action = .Rejected
+            ob.rule = String.from("bmc-depth-counterexample")
+            var ce = String.from("bmc unroll depth=")
+            ce.pushFormat(iterDepth)
+            if modelSummary.len() > 0 {
+                ce.push(": ")
+                ce.push(modelSummary)
+            }
+            ob.counterexample = move ce
+            if replayExample.len() > 0 {
+                ob.counterexampleExample = String.from(replayExample)
+            } else {
+                var ex = String.from("example bmc_counterexample {{ // violated at loop unroll depth ")
+                ex.pushFormat(iterDepth)
+                ex.push(": ")
+                ex.push(ob.goalText.view())
+                ex.push(" }}")
+                ob.counterexampleExample = move ex
+            }
+            report.bmcRefutedCount += 1
+            return true
+        }
+        None => return false
+    }
+}
+
+fun bmcCheckGoal(
+    goal: VcPropId,
+    kind: ObligationKind,
+    span: Span,
+    iterDepth: U32,
+    env: FnVerifyEnv,
+    state: PathState,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    mut report: VerificationReport,
+) -> Bool {
+    if goal == noVcProp { return false }
+    if areAssumptionsContradictory(report.arena, state.assumptions, env.ptrBits) {
+        return false
+    }
+    let det = solveObligationDeterministic(report.arena, state.assumptions, goal, env.ptrBits)
+    if det.status == ProofStatus.Proved { return false }
+    if det.status == ProofStatus.Refuted {
+        return upgradeMatchingUnknownWithBmc(
+            mut report, env.fnName.view(), kind, span, iterDepth, "deterministic-refutation", "",
+        )
+    }
+    if solver.available {
+        let gTxt = formatVcProp(report.arena, goal, 0)
+        let (isRef, model, ex) = checkSinglePropCounterexampleWithSmt(
+            report.arena, state.assumptions, goal, env.ptrBits, solver, timeoutMs, env.fnName.view(), gTxt.view(),
+        )
+        if isRef {
+            return upgradeMatchingUnknownWithBmc(
+                mut report, env.fnName.view(), kind, span, iterDepth, model.view(), ex.view(),
+            )
+        }
+    }
+    return false
+}
+
+fun bmcCheckExprSafety(
+    ast: AstArena,
+    nodeId: NodeId,
+    iterDepth: U32,
+    env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    mut report: VerificationReport,
+    depth: USize,
+) {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 24 { return }
+    let expr = ast.exprs.at(nodeId)
+    match expr.kind {
+        .Binary(b) => {
+            bmcCheckExprSafety(ast, b.left, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+            bmcCheckExprSafety(ast, b.right, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+            if b.op == .Divide || b.op == .Remainder {
+                let rt = lowerExprToVcTerm(ast, b.right, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                if rt != noVcTerm && isIntegerWidth(report.arena.term(rt).width) {
+                    let zero = report.arena.addConstInt(0, .MathInt)
+                    let goal = report.arena.addCmp(.Ne, rt, zero)
+                    let _ = bmcCheckGoal(goal, .DivisionByZero, expr.span, iterDepth, env, state, solver, timeoutMs, mut report)
+                }
+            } else if b.op == .Subtract {
+                let lt = lowerExprToVcTerm(ast, b.left, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                let rt = lowerExprToVcTerm(ast, b.right, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                if lt != noVcTerm && rt != noVcTerm && isUnsignedWidth(report.arena.term(lt).width) {
+                    let goal = report.arena.addCmp(.Ge, lt, rt)
+                    let _ = bmcCheckGoal(goal, .ArithmeticOverflow, expr.span, iterDepth, env, state, solver, timeoutMs, mut report)
+                }
+            }
+        }
+        .Index(idx) => {
+            bmcCheckExprSafety(ast, idx.object, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+            bmcCheckExprSafety(ast, idx.index, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+            let objT = lowerExprToVcTerm(ast, idx.object, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            let idxT = lowerExprToVcTerm(ast, idx.index, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            if objT != noVcTerm && idxT != noVcTerm {
+                var args = Vec::<VcTermId>.withCapacity(1)
+                args.push(objT)
+                let lenT = report.arena.addCall(".len", move args, .USize)
+                let zero = report.arena.addConstInt(0, .MathInt)
+                let goal = report.arena.addPropBin(.And, report.arena.addCmp(.Ge, idxT, zero), report.arena.addCmp(.Lt, idxT, lenT))
+                let _ = bmcCheckGoal(goal, .BoundsCheck, expr.span, iterDepth, env, state, solver, timeoutMs, mut report)
+            }
+        }
+        .Call(c) => {
+            for ai in 0..c.arguments.len() {
+                bmcCheckExprSafety(ast, c.arguments.at(ai), iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+            }
+            if c.arguments.len() == 1 && c.callee != noNode && c.callee < ast.exprs.len() {
+                match ast.exprs.at(c.callee).kind {
+                    .Field(f) => {
+                        let mn = f.name.name.view()
+                        if mn == "at" || mn == "atMut" {
+                            let objT = lowerExprToVcTerm(ast, f.object, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                            let idxT = lowerExprToVcTerm(ast, c.arguments.at(0), env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                            if objT != noVcTerm && idxT != noVcTerm {
+                                var args = Vec::<VcTermId>.withCapacity(1)
+                                args.push(objT)
+                                let lenT = report.arena.addCall(".len", move args, .USize)
+                                let zero = report.arena.addConstInt(0, .MathInt)
+                                let goal = report.arena.addPropBin(.And, report.arena.addCmp(.Ge, idxT, zero), report.arena.addCmp(.Lt, idxT, lenT))
+                                let _ = bmcCheckGoal(goal, .BoundsCheck, expr.span, iterDepth, env, state, solver, timeoutMs, mut report)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Paren(op) | .Try(op) | .Await(op) => bmcCheckExprSafety(ast, op.operand, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+        .Cast(c) => bmcCheckExprSafety(ast, c.operand, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+        .Unary(u) => bmcCheckExprSafety(ast, u.operand, iterDepth, env, hirTable, state, entryBindings, solver, timeoutMs, mut report, depth + 1)
+        _ => {}
+    }
+}
+
+fun bmcWalkBlock(
+    ast: AstArena,
+    blockId: BlockId,
+    bmcDepth: U32,
+    iterDepth: U32,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    mut env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    entryBindings: Vec<VarBinding>,
+    mut states: Vec<PathState>,
+    mut report: VerificationReport,
+    recDepth: USize,
+) {
+    if blockId == noBlock || blockId >= ast.blocks.len() || recDepth > 24 || states.len() == 0 {
+        return
+    }
+    let blk = ast.block(blockId)
+    for si in 0..blk.statements.len() {
+        if states.len() == 0 { break }
+        let st = ast.statement(blk.statements.at(si))
+        var nextStates = Vec::<PathState>.withCapacity(states.len())
+        for sti in 0..states.len() {
+            if nextStates.len() >= 8 { break }
+            var cur = clonePathState(states.at(sti))
+            match st.kind {
+                .Binding(binding) => {
+                    if binding.hasInitializer && binding.initializer != noNode && !binding.isSpec {
+                        bmcCheckExprSafety(ast, binding.initializer, iterDepth, env, hirTable, cur, entryBindings, solver, timeoutMs, mut report, 0)
+                        match ast.patterns.at(binding.pattern as USize).kind {
+                            .Binding(ident) => {
+                                let initT = lowerExprToVcTerm(ast, binding.initializer, env, hirTable, cur.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                var w = if binding.hasType { vcWidthForAstType(ast, binding.typeId) } else { VcIntWidth.MathInt }
+                                if w == .MathInt && initT != noVcTerm { w = report.arena.term(initT).width }
+                                env.nextVersion += 1
+                                let vT = report.arena.addVar(env.nextLocalId, env.nextVersion, ident.name.view(), w)
+                                env.nextLocalId += 1
+                                updateBindingTerm(mut cur.bindings, ident.name.view(), env.nextVersion, vT, w)
+                                if initT != noVcTerm {
+                                    cur.assumptions.push(report.arena.addCmp(.Eq, vT, initT))
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    nextStates.push(move cur)
+                }
+                .Assignment(assign) => {
+                    bmcCheckExprSafety(ast, assign.value, iterDepth, env, hirTable, cur, entryBindings, solver, timeoutMs, mut report, 0)
+                    let tFull = renderContractExpr(ast, assign.target)
+                    let tRoot = rootPlaceName(ast, assign.target)
+                    if tFull.len() > 0 {
+                        let bindKey: Text = if tFull.view() != tRoot.view() { tFull.view() } else { tRoot.view() }
+                        let oldT: VcTermId = match lookupBinding(cur.bindings, bindKey) {
+                            Some(ob) => ob.termId
+                            None => lowerExprToVcTerm(ast, assign.target, env, hirTable, cur.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        }
+                        let w: VcIntWidth = if oldT != noVcTerm { report.arena.term(oldT).width } else { .MathInt }
+                        let valT = lowerExprToVcTerm(ast, assign.value, env, hirTable, cur.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        if assign.op == AssignOperator.Subtract && oldT != noVcTerm && valT != noVcTerm && isUnsignedWidth(w) {
+                            let g = report.arena.addCmp(.Ge, oldT, valT)
+                            let _ = bmcCheckGoal(g, .ArithmeticOverflow, st.span, iterDepth, env, cur, solver, timeoutMs, mut report)
+                        }
+                        let rhsT: VcTermId = if assign.op == .Assign {
+                            valT
+                        } else if assign.op == .Add && oldT != noVcTerm {
+                            report.arena.addBinary(.Add, oldT, valT, w)
+                        } else if assign.op == .AddWrapping && oldT != noVcTerm {
+                            report.arena.addBinary(.AddWrap, oldT, valT, w)
+                        } else if assign.op == .Subtract && oldT != noVcTerm {
+                            report.arena.addBinary(.Sub, oldT, valT, w)
+                        } else if assign.op == .SubtractWrapping && oldT != noVcTerm {
+                            report.arena.addBinary(.SubWrap, oldT, valT, w)
+                        } else {
+                            valT
+                        }
+                        env.nextVersion += 1
+                        let newV = report.arena.addVar(0, env.nextVersion, bindKey, w)
+                        updateBindingTerm(mut cur.bindings, bindKey, env.nextVersion, newV, w)
+                        if rhsT != noVcTerm {
+                            cur.assumptions.push(report.arena.addCmp(.Eq, newV, rhsT))
+                        }
+                    }
+                    nextStates.push(move cur)
+                }
+                .SpecAssert(sa) => {
+                    let g = lowerExprToVcProp(ast, sa.expr, env, hirTable, cur.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    let _ = bmcCheckGoal(g, .StaticAssert, st.span, iterDepth, env, cur, solver, timeoutMs, mut report)
+                    cur.assumptions.push(g)
+                    nextStates.push(move cur)
+                }
+                .Return(ret) => {
+                    if ret.hasValue && ret.value != noNode {
+                        bmcCheckExprSafety(ast, ret.value, iterDepth, env, hirTable, cur, entryBindings, solver, timeoutMs, mut report, 0)
+                    }
+                    let resT: VcTermId = if ret.hasValue && ret.value != noNode {
+                        lowerExprToVcTerm(ast, ret.value, env, hirTable, cur.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                    } else {
+                        report.arena.addResult(env.returnWidth)
+                    }
+                    for ei in 0..env.ensuresExprs.len() {
+                        let g = lowerExprToVcProp(ast, env.ensuresExprs.at(ei).0, env, hirTable, cur.bindings, entryBindings, resT, mut report.arena, 0)
+                        let _ = bmcCheckGoal(g, .Postcondition, st.span, iterDepth, env, cur, solver, timeoutMs, mut report)
+                    }
+                }
+                .Break(_) | .Continue(_) => {}
+                .While(w) => {
+                    let effK: U32 = if bmcDepth > 12 { 12 } else { bmcDepth }
+                    var loopStates = Vec::<PathState>.withCapacity(4)
+                    loopStates.push(move cur)
+                    var step: U32 = 0
+                    while step < effK && loopStates.len() > 0 {
+                        var bodyIn = Vec::<PathState>.withCapacity(loopStates.len())
+                        for li in 0..loopStates.len() {
+                            let ls = loopStates.at(li)
+                            bmcCheckExprSafety(ast, w.condition, step, env, hirTable, ls, entryBindings, solver, timeoutMs, mut report, 0)
+                            let condP = lowerExprToVcProp(ast, w.condition, env, hirTable, ls.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                            // 1) Exit branch after `step` iterations (`!cond`).
+                            if nextStates.len() < 8 {
+                                var exS = clonePathState(ls)
+                                exS.assumptions.push(report.arena.addNot(condP))
+                                if !areAssumptionsContradictory(report.arena, exS.assumptions, env.ptrBits) {
+                                    nextStates.push(move exS)
+                                }
+                            }
+                            // 2) Continue branch into iteration `step + 1` (`cond`).
+                            if bodyIn.len() < 4 {
+                                var bdS = clonePathState(ls)
+                                bdS.assumptions.push(condP)
+                                if !areAssumptionsContradictory(report.arena, bdS.assumptions, env.ptrBits) {
+                                    bodyIn.push(move bdS)
+                                }
+                            }
+                        }
+                        if bodyIn.len() == 0 { break }
+                        bmcWalkBlock(ast, w.body, bmcDepth, step + 1, solver, timeoutMs, mut env, hirTable, entryBindings, mut bodyIn, mut report, recDepth + 1)
+                        loopStates = move bodyIn
+                        step += 1
+                    }
+                    // Allow exiting cleanly right after iteration `effK` as well.
+                    for li in 0..loopStates.len() {
+                        if nextStates.len() >= 8 { break }
+                        var exS = clonePathState(loopStates.at(li))
+                        let condP = lowerExprToVcProp(ast, w.condition, env, hirTable, exS.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                        exS.assumptions.push(report.arena.addNot(condP))
+                        if !areAssumptionsContradictory(report.arena, exS.assumptions, env.ptrBits) {
+                            nextStates.push(move exS)
+                        }
+                    }
+                }
+                .Expression(op) => {
+                    if op.operand != noNode && op.operand < ast.exprs.len() {
+                        match ast.exprs.at(op.operand).kind {
+                            .If(ie) => {
+                                bmcCheckExprSafety(ast, ie.condition, iterDepth, env, hirTable, cur, entryBindings, solver, timeoutMs, mut report, 0)
+                                let condP = lowerExprToVcProp(ast, ie.condition, env, hirTable, cur.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+                                var tStates = Vec::<PathState>.withCapacity(2)
+                                var ts = clonePathState(cur)
+                                ts.assumptions.push(condP)
+                                if !areAssumptionsContradictory(report.arena, ts.assumptions, env.ptrBits) {
+                                    tStates.push(move ts)
+                                    bmcWalkBlock(ast, ie.thenBlock, bmcDepth, iterDepth, solver, timeoutMs, mut env, hirTable, entryBindings, mut tStates, mut report, recDepth + 1)
+                                }
+                                for ti in 0..tStates.len() {
+                                    if nextStates.len() < 8 { nextStates.push(clonePathState(tStates.at(ti))) }
+                                }
+                                var eStates = Vec::<PathState>.withCapacity(2)
+                                var es = clonePathState(cur)
+                                es.assumptions.push(report.arena.addNot(condP))
+                                if !areAssumptionsContradictory(report.arena, es.assumptions, env.ptrBits) {
+                                    eStates.push(move es)
+                                    if ie.hasElseBlock && ie.elseBlock != noBlock {
+                                        bmcWalkBlock(ast, ie.elseBlock, bmcDepth, iterDepth, solver, timeoutMs, mut env, hirTable, entryBindings, mut eStates, mut report, recDepth + 1)
+                                    }
+                                }
+                                for ei in 0..eStates.len() {
+                                    if nextStates.len() < 8 { nextStates.push(clonePathState(eStates.at(ei))) }
+                                }
+                            }
+                            _ => {
+                                bmcCheckExprSafety(ast, op.operand, iterDepth, env, hirTable, cur, entryBindings, solver, timeoutMs, mut report, 0)
+                                nextStates.push(move cur)
+                            }
+                        }
+                    } else {
+                        nextStates.push(move cur)
+                    }
+                }
+                _ => {
+                    nextStates.push(move cur)
+                }
+            }
+        }
+        states = move nextStates
+    }
+}
+
+fun hasUnknownObligationForFn(report: VerificationReport, fnName: Text) -> Bool {
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if ob.status == ProofStatus.Unknown && ob.fnName.view() == fnName {
+            return true
+        }
+    }
+    return false
+}
+
+fun exprIsExactForBmc(ast: AstArena, nodeId: NodeId, depth: USize) -> Bool {
+    if nodeId == noNode || nodeId >= ast.exprs.len() || depth > 24 { return false }
+    match ast.exprs.at(nodeId).kind {
+        .Literal(_) | .Name(_) => return true
+        .Binary(b) => return exprIsExactForBmc(ast, b.left, depth + 1) && exprIsExactForBmc(ast, b.right, depth + 1)
+        .Unary(u) => return exprIsExactForBmc(ast, u.operand, depth + 1)
+        .Paren(p) => return exprIsExactForBmc(ast, p.operand, depth + 1)
+        .Cast(c) => return exprIsExactForBmc(ast, c.operand, depth + 1)
+        .Index(idx) => return exprIsExactForBmc(ast, idx.object, depth + 1) && exprIsExactForBmc(ast, idx.index, depth + 1)
+        .Field(f) => return exprIsExactForBmc(ast, f.object, depth + 1)
+        .Call(c) => {
+            if c.callee == noNode || c.callee >= ast.exprs.len() { return false }
+            match ast.exprs.at(c.callee).kind {
+                .Field(f) => {
+                    let mn = f.name.name.view()
+                    if mn == "len" && c.arguments.len() == 0 {
+                        return exprIsExactForBmc(ast, f.object, depth + 1)
+                    }
+                    if (mn == "at" || mn == "atMut") && c.arguments.len() == 1 {
+                        return exprIsExactForBmc(ast, f.object, depth + 1) &&
+                            exprIsExactForBmc(ast, c.arguments.at(0), depth + 1)
+                    }
+                    return false
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fun blockIsExactForBmc(ast: AstArena, blockId: BlockId, depth: USize) -> Bool {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 12 { return false }
+    let blk = ast.block(blockId)
+    for i in 0..blk.statements.len() {
+        let st = ast.statement(blk.statements.at(i))
+        match st.kind {
+            .Binding(b) => {
+                if !b.isSpec && b.hasInitializer && b.initializer != noNode {
+                    match ast.patterns.at(b.pattern as USize).kind {
+                        .Binding(_) => {
+                            if !exprIsExactForBmc(ast, b.initializer, 0) { return false }
+                        }
+                        _ => return false
+                    }
+                }
+            }
+            .Assignment(a) => {
+                if !exprIsExactForBmc(ast, a.target, 0) || !exprIsExactForBmc(ast, a.value, 0) {
+                    return false
+                }
+            }
+            .SpecAssert(sa) => {
+                if !exprIsExactForBmc(ast, sa.expr, 0) { return false }
+            }
+            .Return(ret) => {
+                if ret.hasValue && ret.value != noNode && !exprIsExactForBmc(ast, ret.value, 0) {
+                    return false
+                }
+            }
+            .While(w) => {
+                if !exprIsExactForBmc(ast, w.condition, 0) { return false }
+                if !blockIsExactForBmc(ast, w.body, depth + 1) { return false }
+            }
+            .Expression(op) => {
+                if op.operand == noNode || op.operand >= ast.exprs.len() { return false }
+                match ast.exprs.at(op.operand).kind {
+                    .If(ie) => {
+                        if ie.hasElseIf { return false }
+                        if !exprIsExactForBmc(ast, ie.condition, 0) { return false }
+                        if !blockIsExactForBmc(ast, ie.thenBlock, depth + 1) { return false }
+                        if ie.hasElseBlock && ie.elseBlock != noBlock &&
+                            !blockIsExactForBmc(ast, ie.elseBlock, depth + 1) {
+                            return false
+                        }
+                    }
+                    _ => {
+                        if !exprIsExactForBmc(ast, op.operand, 0) { return false }
+                    }
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+fun runBmcOnFunction(
+    ast: AstArena,
+    fnDecl: FunctionDecl,
+    fnName: Text,
+    bmcDepth: U32,
+    hirTable: HirMethodTable,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    mut report: VerificationReport,
+) {
+    if !fnDecl.hasBody || fnDecl.body == noBlock { return }
+    if !blockHasWhileLoop(ast, fnDecl.body, 0) { return }
+    if !hasUnknownObligationForFn(report, fnName) { return }
+    // Soundness guard: only run default BMC on free functions whose loop control flow & expressions
+    // are modeled exactly (prevents false refutations from unassumed struct invariants, calls,
+    // matches, mut-borrows, or early breaks).
+    for pi in 0..fnDecl.signature.parameters.len() {
+        if fnDecl.signature.parameters.at(pi).isSelf { return }
+    }
+    if !blockIsExactForBmc(ast, fnDecl.body, 0) { return }
+
+    var paramNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+    var entryBindings = Vec::<VarBinding>.withCapacity(fnDecl.signature.parameters.len())
+    for pi in 0..fnDecl.signature.parameters.len() {
+        let p = fnDecl.signature.parameters.at(pi)
+        let pName: Text = if p.isSelf { "self" } else { p.name.name.view() }
+        paramNames.push(String.from(pName))
+        let pWidth = vcWidthForAstType(ast, p.typeId)
+        let tId = report.arena.addVar(U32.truncate((pi + 1) as U64), 0, pName, pWidth)
+        entryBindings.push(VarBinding {
+            name: String.from(pName),
+            localId: U32.truncate((pi + 1) as U64),
+            version: 0,
+            width: pWidth,
+            termId: tId,
+            declId: noHirDecl,
+            typeParamName: String.empty(),
+            mutexInnerTypeName: String.empty(),
+        })
+    }
+
+    var reqExprs = Vec::<NodeId>.withCapacity(2)
+    var ensExprs = Vec::<(NodeId, Span)>.withCapacity(2)
+    for ci in 0..fnDecl.contracts.len() {
+        let cl = fnDecl.contracts.at(ci)
+        if cl.kind == ContractClauseKind.Requires && cl.expr != noNode {
+            reqExprs.push(cl.expr)
+        } else if cl.kind == ContractClauseKind.Ensures && cl.expr != noNode {
+            ensExprs.push((cl.expr, cl.span))
+        }
+    }
+
+    var env = FnVerifyEnv {
+        fnDefId: String.from(fnName),
+        fnName: String.from(fnName),
+        ownerTypeName: String.empty(),
+        ownerDeclId: noHirDecl,
+        paramNames: cloneStrings(paramNames),
+        genericBounds: Vec::<(String, String)>.withCapacity(0),
+        takesSelf: false,
+        selfIsMut: false,
+        returnsSelfType: false,
+        returnDeclId: noHirDecl,
+        returnTypeName: String.empty(),
+        selfEntryTerm: noVcTerm,
+        isNoPanic: false,
+        isTotal: false,
+        isSpecOrLemma: false,
+        emitZpf1: false,
+        fastBuildMode: false,
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        hasExplicitWrites: false,
+        writeRules: Vec::<WriteRule>.withCapacity(0),
+        ensuresExprs: move ensExprs,
+        decreasesExprs: Vec::<(NodeId, Span)>.withCapacity(0),
+        typeInvariants: Vec::<(NodeId, Span)>.withCapacity(0),
+        returnWidth: if fnDecl.signature.hasReturnType && fnDecl.signature.returnType.hasType {
+            vcWidthForAstType(ast, fnDecl.signature.returnType.typeId)
+        } else {
+            .MathInt
+        },
+        trustDeps: Vec::<String>.withCapacity(0),
+        immutableSelfMethods: Vec::<String>.withCapacity(0),
+        localWidths: Vec::<(String, VcIntWidth)>.withCapacity(0),
+        resolvedCalls: Vec::<ResolvedCallInfo>.withCapacity(0),
+        resolvedEnumInits: Vec::<ResolvedEnumInit>.withCapacity(0),
+        nextLocalId: U32.truncate((fnDecl.signature.parameters.len() + 1) as U64),
+        nextVersion: 1,
+    }
+
+    var st0 = PathState {
+        bindings: cloneBindings(entryBindings),
+        assumptions: Vec::<VcPropId>.withCapacity(reqExprs.len() + entryBindings.len() * 2),
+        pathTag: String.from("bmc"),
+        prophecies: Vec::<ProphecyBorrow>.withCapacity(0),
+        closures: Vec::<ClosureSummary>.withCapacity(0),
+        activeGuards: Vec::<MutexGuardInfo>.withCapacity(0),
+    }
+    for bi in 0..entryBindings.len() {
+        let bnd = entryBindings.at(bi)
+        let wb = intWidthBounds(bnd.width, env.ptrBits)
+        if wb.hasMin {
+            let minT = report.arena.addConstInt(wb.minVal, .MathInt)
+            st0.assumptions.push(report.arena.addCmp(.Ge, bnd.termId, minT))
+        }
+        if wb.hasMax {
+            let maxT = report.arena.addConstInt(wb.maxVal, .MathInt)
+            st0.assumptions.push(report.arena.addCmp(.Le, bnd.termId, maxT))
+        }
+    }
+    for ri in 0..reqExprs.len() {
+        let p = lowerExprToVcProp(ast, reqExprs.at(ri), env, hirTable, st0.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+        st0.assumptions.push(p)
+    }
+
+    var active = Vec::<PathState>.withCapacity(4)
+    active.push(move st0)
+    bmcWalkBlock(ast, fnDecl.body, bmcDepth, 0, solver, timeoutMs, mut env, hirTable, entryBindings, mut active, mut report, 0)
+    // Check fallthrough postconditions if any.
+    for ai in 0..active.len() {
+        let stEnd = active.at(ai)
+        let resT = report.arena.addResult(env.returnWidth)
+        for ei in 0..env.ensuresExprs.len() {
+            let g = lowerExprToVcProp(ast, env.ensuresExprs.at(ei).0, env, hirTable, stEnd.bindings, entryBindings, resT, mut report.arena, 0)
+            let _ = bmcCheckGoal(g, .Postcondition, fnDecl.span, bmcDepth, env, stEnd, solver, timeoutMs, mut report)
+        }
+    }
+}
+
+/// Runs bounded loop unrolling up to `bmcDepth` iterations across root-package functions with
+/// remaining `Unknown` obligations, upgrading genuine reachable loop bugs to `Refuted`.
+pub fun runBoundedModelCheckingPass(
+    package: ResolvedPackage,
+    hir: HirModule,
+    hirTable: HirMethodTable,
+    bmcDepth: U32,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) {
+    let _ = hir
+    if bmcDepth == 0 || report.unknownCount == 0 { return }
+    let normFilter = stripMonoSuffix(filterPattern)
+    for mi in 0..package.modules.len() {
+        let modInfo = package.modules.at(mi)
+        if !modInfo.parsed || modInfo.osExcluded || modInfo.arena.items.len() == 0 ||
+            modInfo.packageName.view() != package.rootPackage.view() {
+            continue
+        }
+        let ast = modInfo.arena
+        for ii in 0..modInfo.ast.items.len() {
+            let item = ast.item(modInfo.ast.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    var qName = String.from(modInfo.modulePath.view())
+                    qName.pushChar('.')
+                    qName.push(fnDecl.signature.name.name.view())
+                    if normFilter.len() > 0 && !qName.view().contains(normFilter) { continue }
+                    runBmcOnFunction(ast, fnDecl, qName.view(), bmcDepth, hirTable, solver, timeoutMs, mut report)
+                }
+                .Impl(implDecl) => {
+                    let ownerName = if implDecl.targetType != noType && implDecl.targetType < ast.types.len() {
+                        match ast.typeNode(implDecl.targetType).kind {
+                            .Named(nt) => {
+                                if nt.path.len() > 0 { String.from(nt.path.at(nt.path.len() - 1).name.view()) } else { String.empty() }
+                            }
+                            _ => String.empty()
+                        }
+                    } else {
+                        String.empty()
+                    }
+                    for mi2 in 0..implDecl.members.len() {
+                        let mem = implDecl.members.at(mi2)
+                        match mem.kind {
+                            .Function(mDecl) => {
+                                var qName = String.from(modInfo.modulePath.view())
+                                qName.pushChar('.')
+                                if ownerName.len() > 0 {
+                                    qName.push(ownerName.view())
+                                    qName.pushChar('.')
+                                }
+                                qName.push(mDecl.signature.name.name.view())
+                                if normFilter.len() > 0 && !qName.view().contains(normFilter) { continue }
+                                runBmcOnFunction(ast, mDecl, qName.view(), bmcDepth, hirTable, solver, timeoutMs, mut report)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tallyVerificationReport(mut report)
+}

@@ -1,0 +1,1270 @@
+//! HIR method-property, getter-mapping, struct-invariant, and call-site index builder for VC generation.
+//!
+//! Derives method read-only/len-preserving/bounds properties and zero-arg getter field bridges
+//! purely from HIR signatures, contracts, and single-statement bodies (zero hardcoded method lists).
+
+use compiler.ast.{
+    AccessMode, AstArena, BinaryOperator, BlockId, ContractClause, ContractClauseKind,
+    FunctionDecl, NodeId, Visibility, noBlock, noNode, noType,
+}
+use compiler.diag.{FileId, Span}
+use compiler.hir.{
+    HirAccessMode, HirAnnotationKind, HirBinaryOp, HirCallKind, HirDeclId, HirDeclKind,
+    HirExprId, HirExprKind, HirFunction, HirModule, HirStmtKind, HirTrustLevel, HirTypeId,
+    ResolvedPackage, noHirBody, noHirDecl, noHirExpr, noHirFn, noHirType,
+}
+use compiler.sema.annotations.renderContractExpr
+use compiler.sema.imageBindings.StringIndexTable
+use compiler.stableId.Digest256
+use compiler.verify.vcIr.{VcIntWidth, isIntegerWidth, vcIntWidthTag}
+use compiler.verify.vcState.{
+    GetterFieldMapping, GetterMappingKind, HirFnSummary, HirMethodTable, InterfaceMethodContract,
+    ResolvedCallInfo, ResolvedEnumInit, SpecFnSummary, StructInvariantSummary, WriteRule,
+    declModNameKey, extractSingleExprFromBlock, isIdentContByte, noVcIdx, pushUniqueName,
+    rootPlaceName, stripMonoSuffix, stripWs, vcWidthForHirType,
+}
+
+pub fun hirFnReceiverIsReadOnly(hf: HirFunction) -> Bool {
+    if hf.params.len() == 0 || !hf.params.at(0).isSelf {
+        return false
+    }
+    let acc = hf.params.at(0).access
+    return acc == HirAccessMode.Read || acc == HirAccessMode.BorrowShared
+}
+
+pub fun hirFnPreservesSelfLen(hf: HirFunction) -> Bool {
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind != HirAnnotationKind.Ensures { continue }
+        for k in 0..ann.arguments.len() {
+            let compact = stripWs(ann.arguments.at(k).view())
+            let body: Text = if compact.view().startsWith("true==>") {
+                compact.view().dropFirst(7)
+            } else {
+                compact.view()
+            }
+            if body == "self.len()==old(self.len())" ||
+                body == "self.length==old(self.length)" ||
+                body == "self.length==old(self.length())" ||
+                body == "self.len()==old(self.length)" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fun hirFnRequiresIdxLtSelfLen(hir: HirModule, hf: HirFunction) -> Bool {
+    if hf.params.len() != 2 || !hf.params.at(0).isSelf {
+        return false
+    }
+    let idxParam = hf.params.at(1)
+    if !isIntegerWidth(vcWidthForHirType(hir, idxParam.typeId)) {
+        return false
+    }
+    var pat1 = String.from(idxParam.name.view())
+    pat1.push("<self.len()")
+    var pat2 = String.from(idxParam.name.view())
+    pat2.push("<self.length")
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind != HirAnnotationKind.Requires { continue }
+        for k in 0..ann.arguments.len() {
+            let compact = stripWs(ann.arguments.at(k).view())
+            if compact.view() == pat1.view() || compact.view() == pat2.view() {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Returns `true` iff `hf`'s ONLY `requires` precondition is `<param1> < self.len()` (or `.length`),
+/// so a verified `BoundsCheck` obligation completely covers its runtime precondition check.
+pub fun checkHirFnRequiresOnlyIdxLtSelfLen(hir: HirModule, hf: HirFunction) -> Bool {
+    if hf.params.len() != 2 || !hf.params.at(0).isSelf {
+        return false
+    }
+    let idxParam = hf.params.at(1)
+    if !isIntegerWidth(vcWidthForHirType(hir, idxParam.typeId)) {
+        return false
+    }
+    var pat1 = String.from(idxParam.name.view())
+    pat1.push("<self.len()")
+    var pat2 = String.from(idxParam.name.view())
+    pat2.push("<self.length")
+    var reqCount: USize = 0
+    var matched = false
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind != HirAnnotationKind.Requires { continue }
+        for k in 0..ann.arguments.len() {
+            let compact = stripWs(ann.arguments.at(k).view())
+            if compact.len() == 0 { continue }
+            reqCount += 1
+            if reqCount > 1 || compact.view().contains("&&") || compact.view().contains("||") {
+                return false
+            }
+            if compact.view() == pat1.view() || compact.view() == pat2.view() {
+                matched = true
+            }
+        }
+    }
+    return reqCount == 1 && matched
+}
+
+pub fun hirOwnerDeclIdOfType(hir: HirModule, tyIdInit: HirTypeId) -> HirDeclId {
+    var tyId = tyIdInit
+    var hops: USize = 0
+    while tyId != noHirType && (tyId as USize) < hir.types.len() && hops < 8 {
+        let ty = hir.types.at(tyId as USize)
+        if ty.declId != noHirDecl {
+            return ty.declId
+        }
+        if ty.innerType != noHirType && ty.innerType != tyId {
+            tyId = ty.innerType
+            hops += 1
+        } else {
+            break
+        }
+    }
+    return noHirDecl
+}
+
+fun hirSelfFieldName(hir: HirModule, exprIdInit: HirExprId) -> Text {
+    var eid = exprIdInit
+    var hops: USize = 0
+    while eid != noHirExpr && hops < 4 {
+        let e = hir.expr(eid)
+        if e.kind == HirExprKind.Borrow && e.lhs != noHirExpr {
+            eid = e.lhs
+            hops += 1
+            continue
+        }
+        if e.kind == HirExprKind.Field && e.lhs != noHirExpr {
+            var objId = e.lhs
+            if hir.expr(objId).kind == HirExprKind.Borrow && hir.expr(objId).lhs != noHirExpr {
+                objId = hir.expr(objId).lhs
+            }
+            let obj = hir.expr(objId)
+            if obj.kind == HirExprKind.Local && obj.localId == 0 {
+                return hir.resolveSymbol(e.nameId)
+            }
+        }
+        break
+    }
+    return ""
+}
+
+fun hirSelfFieldCallInfo(hir: HirModule, exprIdInit: HirExprId) -> (String, String) {
+    let eid = exprIdInit
+    if eid == noHirExpr { return (String.empty(), String.empty()) }
+    let e = hir.expr(eid)
+    if e.kind == HirExprKind.Call && e.callKind == HirCallKind.Method &&
+        e.lhs != noHirExpr && hir.exprArgCount(eid) == 0 {
+        let fName = hirSelfFieldName(hir, e.lhs)
+        if fName.len() > 0 {
+            var subM = stripMonoSuffix(hir.resolveSymbol(e.nameId))
+            if subM.len() == 0 && e.fnId != noHirFn && (e.fnId as USize) < hir.functions.len() {
+                subM = stripMonoSuffix(hir.functions.at(e.fnId as USize).name.view())
+            }
+            if subM.len() > 0 {
+                return (String.from(fName), String.from(subM))
+            }
+        }
+    }
+    return (String.empty(), String.empty())
+}
+
+fun makeGetterMapping(
+    ownerDeclId: HirDeclId,
+    methodName: Text,
+    kind: GetterMappingKind,
+    fieldName: Text,
+    secondFieldName: Text,
+    subMethodName: Text,
+    rw: VcIntWidth,
+) -> GetterFieldMapping {
+    return GetterFieldMapping {
+        ownerDeclId: ownerDeclId,
+        methodName: String.from(methodName),
+        kind: kind,
+        fieldName: String.from(fieldName),
+        secondFieldName: String.from(secondFieldName),
+        subMethodName: String.from(subMethodName),
+        returnWidth: rw,
+    }
+}
+
+fun hirGetterMapping(
+    hir: HirModule,
+    hf: HirFunction,
+    ownerDeclId: HirDeclId,
+    baseName: Text,
+    rw: VcIntWidth,
+) -> GetterFieldMapping {
+    if hf.params.len() != 1 || !hf.params.at(0).isSelf || !hirFnReceiverIsReadOnly(hf) || baseName.len() == 0 {
+        return makeGetterMapping(ownerDeclId, baseName, .None, "", "", "", rw)
+    }
+    // 1) Check `ensures result == self.<field>` and `ensures result == self.<fieldA> - self.<fieldB>`
+    //    (works even across compiled packages without HIR bodies).
+    for ai in 0..hf.annotations.len() {
+        let ann = hf.annotations.at(ai)
+        if ann.kind != HirAnnotationKind.Ensures { continue }
+        for k in 0..ann.arguments.len() {
+            let compact = stripWs(ann.arguments.at(k).view())
+            let body: Text = if compact.view().startsWith("true==>") {
+                compact.view().dropFirst(7)
+            } else {
+                compact.view()
+            }
+            if body.startsWith("result==self.") && body.len() > 13 {
+                let tail = body.dropFirst(13)
+                var minusPos: USize = 18446744073709551615
+                var simple = true
+                for ci in 0..tail.len() {
+                    let b = tail.byteAt(ci)
+                    if b == b'-' && minusPos == 18446744073709551615 {
+                        minusPos = ci
+                        continue
+                    }
+                    if minusPos == 18446744073709551615 && !isIdentContByte(b) {
+                        simple = false
+                        break
+                    }
+                }
+                if simple && minusPos == 18446744073709551615 {
+                    return makeGetterMapping(ownerDeclId, baseName, .Field, tail, "", "", rw)
+                }
+                if simple && minusPos > 0 && minusPos + 6 < tail.len() {
+                    let fa = tail.slice(0, minusPos)
+                    let rhs = tail.dropFirst(minusPos + 1)
+                    if rhs.startsWith("self.") && rhs.len() > 5 {
+                        let fb = rhs.dropFirst(5)
+                        var rhsSimple = true
+                        for ci in 0..fb.len() {
+                            if !isIdentContByte(fb.byteAt(ci)) {
+                                rhsSimple = false
+                                break
+                            }
+                        }
+                        if rhsSimple {
+                            return makeGetterMapping(ownerDeclId, baseName, .FieldDiff, fa, fb, "", rw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2) Inspect single-statement HIR body:
+    //    - `return self.<field>` (Field)
+    //    - `return self.<fieldA> - self.<fieldB>` or `return self.<fieldA>.<m>() - self.<fieldB>` (FieldDiff)
+    //    - `return self.<field>.<subMethod>()` (FieldCall)
+    if hf.hasBody && hf.bodyId != noHirBody && hir.bodyStmtCount(hf.bodyId) == 1 {
+        let st = hir.bodyStmtAt(hf.bodyId, 0)
+        if st.kind == HirStmtKind.Expr && st.expr != noHirExpr {
+            let retExpr = hir.expr(st.expr)
+            if retExpr.kind == HirExprKind.Return && retExpr.lhs != noHirExpr {
+                let valId = retExpr.lhs
+                let fDirect = hirSelfFieldName(hir, valId)
+                if fDirect.len() > 0 {
+                    return makeGetterMapping(ownerDeclId, baseName, .Field, fDirect, "", "", rw)
+                }
+                let valExpr = hir.expr(valId)
+                if valExpr.kind == HirExprKind.Binary &&
+                    (valExpr.binaryOp == HirBinaryOp.Subtract || valExpr.binaryOp == HirBinaryOp.SubtractWrapping) &&
+                    valExpr.lhs != noHirExpr && valExpr.rhs != noHirExpr {
+                    let fb = hirSelfFieldName(hir, valExpr.rhs)
+                    if fb.len() > 0 {
+                        let fa = hirSelfFieldName(hir, valExpr.lhs)
+                        if fa.len() > 0 {
+                            return makeGetterMapping(ownerDeclId, baseName, .FieldDiff, fa, fb, "", rw)
+                        }
+                        let fc = hirSelfFieldCallInfo(hir, valExpr.lhs)
+                        if fc.0.len() > 0 && fc.1.len() > 0 {
+                            return makeGetterMapping(ownerDeclId, baseName, .FieldDiff, fc.0.view(), fb, fc.1.view(), rw)
+                        }
+                    }
+                }
+                let fcDirect = hirSelfFieldCallInfo(hir, valId)
+                if fcDirect.0.len() > 0 && fcDirect.1.len() > 0 {
+                    return makeGetterMapping(ownerDeclId, baseName, .FieldCall, fcDirect.0.view(), "", fcDirect.1.view(), rw)
+                }
+            }
+        }
+    }
+    return makeGetterMapping(ownerDeclId, baseName, .None, "", "", "", rw)
+}
+
+fun ownerTypeSegmentFromQualified(qualified: Text) -> Text {
+    let base = stripMonoSuffix(qualified)
+    var lastDot: USize = 18446744073709551615
+    var prevDot: USize = 18446744073709551615
+    for i in 0..base.len() {
+        if base.byteAt(i) == b'.' {
+            prevDot = lastDot
+            lastDot = i
+        }
+    }
+    if lastDot == 18446744073709551615 { return "" }
+    let start: USize = if prevDot == 18446744073709551615 { 0 } else { prevDot + 1 }
+    if start < lastDot {
+        let seg = base.slice(start, lastDot)
+        if seg.len() > 0 && seg.byteAt(0) >= b'A' && seg.byteAt(0) <= b'Z' {
+            return seg
+        }
+    }
+    return ""
+}
+
+fun collectStructInvariantSummaries(package: ResolvedPackage, hir: HirModule) -> Vec<StructInvariantSummary> {
+    var out = Vec::<StructInvariantSummary>.withCapacity(8)
+    for pmi in 0..package.modules.len() {
+        let pm = package.modules.at(pmi)
+        if !pm.parsed || pm.osExcluded || pm.arena.items.len() == 0 { continue }
+        let pArena = pm.arena
+        for pii in 0..pm.ast.items.len() {
+            let pItem = pArena.item(pm.ast.items.at(pii))
+            var recName = String.empty()
+            var invClauses = Vec::<String>.withCapacity(0)
+            match pItem.declaration {
+                .Record(rec) => {
+                    if rec.invariants.len() > 0 {
+                        recName = String.from(rec.name.name.view())
+                        for ki in 0..rec.invariants.len() {
+                            let rendered = renderContractExpr(pArena, rec.invariants.at(ki).expr)
+                            if rendered.len() > 0 { invClauses.push(move rendered) }
+                        }
+                    }
+                }
+                .Enum(en) => {
+                    if en.invariants.len() > 0 {
+                        recName = String.from(en.name.name.view())
+                        for ki in 0..en.invariants.len() {
+                            let rendered = renderContractExpr(pArena, en.invariants.at(ki).expr)
+                            if rendered.len() > 0 { invClauses.push(move rendered) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if invClauses.len() > 0 && recName.len() > 0 {
+                var matchedDecl = noHirDecl
+                for di in 0..hir.decls.len() {
+                    let decl = hir.decls.at(di)
+                    if (decl.kind == HirDeclKind.Struct || decl.kind == HirDeclKind.Enum) &&
+                        decl.name.view() == recName.view() &&
+                        decl.moduleId == pmi {
+                        matchedDecl = U32.truncate(di as U64)
+                        break
+                    }
+                }
+                out.push(StructInvariantSummary {
+                    declId: matchedDecl,
+                    typeName: move recName,
+                    clauses: move invClauses,
+                })
+            }
+        }
+    }
+    return move out
+}
+
+fun extractSingleReturnOrExprFromBlock(ast: AstArena, blockId: BlockId) -> NodeId {
+    if blockId == noBlock || blockId >= ast.blocks.len() {
+        return noNode
+    }
+    let blk = ast.block(blockId)
+    if blk.statements.len() != 1 {
+        return noNode
+    }
+    let st = ast.statement(blk.statements.at(0))
+    match st.kind {
+        .Return(r) => {
+            if r.hasValue && r.value != noNode { return r.value }
+            return noNode
+        }
+        .Expression(op) => return op.operand
+        _ => return noNode
+    }
+}
+
+fun renderSpecExpr(ast: AstArena, exprId: NodeId, depth: USize) -> String {
+    if exprId == noNode || exprId >= ast.exprs.len() || depth > 8 {
+        return String.empty()
+    }
+    match ast.exprs.at(exprId).kind {
+        .If(ifExpr) => {
+            let condTxt = renderSpecExpr(ast, ifExpr.condition, depth + 1)
+            let thenNode = extractSingleReturnOrExprFromBlock(ast, ifExpr.thenBlock)
+            let thenTxt = renderSpecExpr(ast, thenNode, depth + 1)
+            var elseTxt = String.empty()
+            if ifExpr.hasElseBlock && ifExpr.elseBlock != noBlock {
+                let elseNode = extractSingleReturnOrExprFromBlock(ast, ifExpr.elseBlock)
+                elseTxt = renderSpecExpr(ast, elseNode, depth + 1)
+            } else if ifExpr.hasElseIf && ifExpr.elseIf != noNode {
+                elseTxt = renderSpecExpr(ast, ifExpr.elseIf, depth + 1)
+            }
+            if condTxt.len() == 0 || thenTxt.len() == 0 || elseTxt.len() == 0 {
+                return String.empty()
+            }
+            var out = String.from("if ")
+            out.push(condTxt.view())
+            out.push(" ")
+            out.pushChar('{')
+            out.pushChar(' ')
+            out.push(thenTxt.view())
+            out.pushChar(' ')
+            out.pushChar('}')
+            out.push(" else ")
+            out.pushChar('{')
+            out.pushChar(' ')
+            out.push(elseTxt.view())
+            out.pushChar(' ')
+            out.pushChar('}')
+            return move out
+        }
+        _ => return renderContractExpr(ast, exprId)
+    }
+}
+
+pub fun extractSpecFnBodyText(ast: AstArena, fnDecl: FunctionDecl) -> String {
+    if !fnDecl.hasBody || fnDecl.body == noBlock || fnDecl.body >= ast.blocks.len() {
+        return String.empty()
+    }
+    let bodyExpr = extractSingleReturnOrExprFromBlock(ast, fnDecl.body)
+    if bodyExpr == noNode {
+        return String.empty()
+    }
+    return renderSpecExpr(ast, bodyExpr, 0)
+}
+
+/// P0-1 soundness check for private helper summary inference:
+/// Only allows strictly pure, call-free, non-wrapping, side-effect-free single expressions
+/// (checked arithmetic `+`/`-`/`*` panics on overflow rather than wrapping, so partial correctness
+/// `result == <expr>` is mathematically sound whenever the function returns normally).
+pub fun isSoundPurePrivateHelperExpr(ast: AstArena, exprId: NodeId, depth: USize) -> Bool {
+    if exprId == noNode || exprId >= ast.exprs.len() || depth > 12 { return false }
+    match ast.exprs.at(exprId).kind {
+        .Literal(_) | .Name(_) => return true
+        .Paren(p) => return isSoundPurePrivateHelperExpr(ast, p.operand, depth + 1)
+        .Field(f) => return isSoundPurePrivateHelperExpr(ast, f.object, depth + 1)
+        .Unary(u) => return isSoundPurePrivateHelperExpr(ast, u.operand, depth + 1)
+        .Binary(b) => {
+            // Reject wrapping arithmetic (`+%`, `-%`, `*%`) and shifts/division that could disagree with linear equality!
+            if b.op == BinaryOperator.AddWrapping || b.op == BinaryOperator.SubtractWrapping ||
+                b.op == BinaryOperator.MultiplyWrapping || b.op == BinaryOperator.ShiftLeft ||
+                b.op == BinaryOperator.ShiftRight {
+                return false
+            }
+            return isSoundPurePrivateHelperExpr(ast, b.left, depth + 1) &&
+                isSoundPurePrivateHelperExpr(ast, b.right, depth + 1)
+        }
+        _ => return false
+    }
+}
+
+fun hasAnyMutParam(fnDecl: FunctionDecl) -> Bool {
+    for pi in 0..fnDecl.signature.parameters.len() {
+        let acc = fnDecl.signature.parameters.at(pi).access
+        if acc == AccessMode.Mut || acc == AccessMode.Move {
+            return true
+        }
+    }
+    return false
+}
+
+fun collectSpecFnsAndInterfaceContracts(
+    package: ResolvedPackage,
+    mut specFns: Vec<SpecFnSummary>,
+    mut ifaceContracts: Vec<InterfaceMethodContract>,
+    mut privateInferredNames: Vec<String>,
+    mut privateInferredParams: Vec<Vec<String>>,
+    mut privateInferredEnsures: Vec<String>,
+) {
+    for mi in 0..package.modules.len() {
+        let m = package.modules.at(mi)
+        if !m.parsed || m.osExcluded || m.arena.items.len() == 0 { continue }
+        let arena = m.arena
+        for ii in 0..m.ast.items.len() {
+            let item = arena.item(m.ast.items.at(ii))
+            match item.declaration {
+                .Function(fnDecl) => {
+                    var hasOpaque = false
+                    var hasTotal = false
+                    for ai in 0..item.annotations.len() {
+                        let an = item.annotations.at(ai).name.name.view()
+                        if an == "Opaque" { hasOpaque = true }
+                        if an == "Total" { hasTotal = true }
+                    }
+                    if fnDecl.isSpec || (fnDecl.isConst && hasTotal && !hasAnyMutParam(fnDecl)) {
+                        let bodyTxt = extractSpecFnBodyText(arena, fnDecl)
+                        if bodyTxt.len() > 0 {
+                            var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+                            for pi in 0..fnDecl.signature.parameters.len() {
+                                let p = fnDecl.signature.parameters.at(pi)
+                                pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                            }
+                            let fnNm = fnDecl.signature.name.name.view()
+                            var callPat = String.from(fnNm)
+                            callPat.pushChar('(')
+                            let isRec = bodyTxt.view().contains(callPat.view())
+                            specFns.push(SpecFnSummary {
+                                name: String.from(fnNm),
+                                ownerTypeName: String.empty(),
+                                paramNames: move pNames,
+                                bodyText: move bodyTxt,
+                                isRecursive: isRec,
+                                isOpaque: hasOpaque,
+                            })
+                        }
+                    } else if fnDecl.visibility == Visibility.Private &&
+                        fnDecl.contracts.len() == 0 && fnDecl.hasBody && fnDecl.body != noBlock &&
+                        !hasAnyMutParam(fnDecl) {
+                        // V5d / P0-1 sound private helper summary inference:
+                        // strictly AST-verified pure, call-free, non-wrapping single-return expression.
+                        let bodyNode = extractSingleReturnOrExprFromBlock(arena, fnDecl.body)
+                        if bodyNode != noNode && isSoundPurePrivateHelperExpr(arena, bodyNode, 0) {
+                            let bodyTxt = renderSpecExpr(arena, bodyNode, 0)
+                            if bodyTxt.len() > 0 && bodyTxt.len() <= 64 {
+                                let fnNm = fnDecl.signature.name.name.view()
+                                var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+                                for pi in 0..fnDecl.signature.parameters.len() {
+                                    let p = fnDecl.signature.parameters.at(pi)
+                                    pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                                }
+                                var ens = String.from("result == (")
+                                ens.push(bodyTxt.view())
+                                ens.pushChar(')')
+                                privateInferredNames.push(String.from(fnNm))
+                                privateInferredParams.push(move pNames)
+                                privateInferredEnsures.push(move ens)
+                            }
+                        }
+                    }
+                }
+                .Interface(iface) => {
+                    let ifaceName = iface.name.name.view()
+                    for imi in 0..iface.members.len() {
+                        match iface.members.at(imi).kind {
+                            .Function(mDecl) => {
+                                var reqs = Vec::<String>.withCapacity(2)
+                                var enss = Vec::<String>.withCapacity(2)
+                                for ci in 0..mDecl.contracts.len() {
+                                    let cl = mDecl.contracts.at(ci)
+                                    if cl.kind == .Requires { reqs.push(renderContractExpr(arena, cl.expr)) }
+                                    else if cl.kind == .Ensures { enss.push(renderContractExpr(arena, cl.expr)) }
+                                }
+                                let (hasW, wRules) = buildWriteRules(arena, mDecl.contracts)
+                                if reqs.len() > 0 || enss.len() > 0 || hasW {
+                                    var pNames = Vec::<String>.withCapacity(mDecl.signature.parameters.len())
+                                    for pi in 0..mDecl.signature.parameters.len() {
+                                        let p = mDecl.signature.parameters.at(pi)
+                                        pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                                    }
+                                    ifaceContracts.push(InterfaceMethodContract {
+                                        interfaceName: String.from(ifaceName),
+                                        methodName: String.from(mDecl.signature.name.name.view()),
+                                        paramNames: move pNames,
+                                        requiresClauses: move reqs,
+                                        ensuresClauses: move enss,
+                                        hasWrites: hasW,
+                                        writeRules: move wRules,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Impl(imp) => {
+                    var tName = String.empty()
+                    if imp.targetType != noType && imp.targetType < arena.types.len() {
+                        match arena.typeNode(imp.targetType).kind {
+                            .Named(nt) => {
+                                if nt.path.len() > 0 {
+                                    tName = String.from(nt.path.at(nt.path.len() - 1).name.view())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for imi in 0..imp.members.len() {
+                        match imp.members.at(imi).kind {
+                            .Function(fnDecl) => {
+                                if fnDecl.isSpec {
+                                    let bodyTxt = extractSpecFnBodyText(arena, fnDecl)
+                                    if bodyTxt.len() > 0 {
+                                        var pNames = Vec::<String>.withCapacity(fnDecl.signature.parameters.len())
+                                        for pi in 0..fnDecl.signature.parameters.len() {
+                                            let p = fnDecl.signature.parameters.at(pi)
+                                            pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.name.view()) })
+                                        }
+                                        let fnNm = fnDecl.signature.name.name.view()
+                                        var callPat = String.from(fnNm)
+                                        callPat.pushChar('(')
+                                        let isRec = bodyTxt.view().contains(callPat.view())
+                                        var memOpaque = false
+                                        let mAnns = imp.members.at(imi).annotations
+                                        for ai in 0..mAnns.len() {
+                                            if mAnns.at(ai).name.name.view() == "Opaque" { memOpaque = true }
+                                        }
+                                        specFns.push(SpecFnSummary {
+                                            name: String.from(fnNm),
+                                            ownerTypeName: String.from(tName.view()),
+                                            paramNames: move pNames,
+                                            bodyText: move bodyTxt,
+                                            isRecursive: isRec,
+                                            isOpaque: memOpaque,
+                                        })
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fun hashWriteRule(mut digest: Digest256, wr: WriteRule) {
+    digest.updateBool(wr.isEmpty)
+    digest.updateField(wr.rootName.view())
+    digest.updateField(wr.fullPath.view())
+    digest.updateBool(wr.hasRange)
+    digest.updateField(wr.rangeStartText.view())
+    digest.updateField(wr.rangeEndText.view())
+    digest.updateBool(wr.rangeInclusive)
+}
+
+pub fun parseHirWriteRule(rawW: Text) -> WriteRule {
+    let trimmed = rawW.trim()
+    if trimmed.len() == 0 || trimmed == "nothing" || trimmed == "()" {
+        return WriteRule {
+            isEmpty: true,
+            rootName: String.empty(),
+            fullPath: String.from("()"),
+            hasRange: false,
+            rangeStartText: String.empty(),
+            rangeEndText: String.empty(),
+            rangeInclusive: false,
+        }
+    }
+    var lbrack: USize = 18446744073709551615
+    for bi in 0..trimmed.len() {
+        if trimmed.byteAt(bi) == b'[' {
+            lbrack = bi
+            break
+        }
+    }
+    if lbrack != 18446744073709551615 && trimmed.endsWith("]") {
+        let basePath = trimmed.slice(0, lbrack).trim()
+        let inner = trimmed.slice(lbrack + 1, trimmed.len() - 1).trim()
+        match inner.find("..=") {
+            Some(pos) => {
+                var rootEnd = basePath.len()
+                for bi in 0..basePath.len() {
+                    if basePath.byteAt(bi) == b'.' {
+                        rootEnd = bi
+                        break
+                    }
+                }
+                return WriteRule {
+                    isEmpty: false,
+                    rootName: String.from(basePath.slice(0, rootEnd)),
+                    fullPath: String.from(basePath),
+                    hasRange: true,
+                    rangeStartText: String.from(inner.slice(0, pos).trim()),
+                    rangeEndText: String.from(inner.dropFirst(pos + 3).trim()),
+                    rangeInclusive: true,
+                }
+            }
+            None => {}
+        }
+        match inner.find("..") {
+            Some(pos) => {
+                var rootEnd = basePath.len()
+                for bi in 0..basePath.len() {
+                    if basePath.byteAt(bi) == b'.' {
+                        rootEnd = bi
+                        break
+                    }
+                }
+                return WriteRule {
+                    isEmpty: false,
+                    rootName: String.from(basePath.slice(0, rootEnd)),
+                    fullPath: String.from(basePath),
+                    hasRange: true,
+                    rangeStartText: String.from(inner.slice(0, pos).trim()),
+                    rangeEndText: String.from(inner.dropFirst(pos + 2).trim()),
+                    rangeInclusive: false,
+                }
+            }
+            None => {}
+        }
+    }
+    var rootEnd = trimmed.len()
+    for bi in 0..trimmed.len() {
+        let b = trimmed.byteAt(bi)
+        if b == b'.' || b == b'[' {
+            rootEnd = bi
+            break
+        }
+    }
+    return WriteRule {
+        isEmpty: false,
+        rootName: String.from(trimmed.slice(0, rootEnd)),
+        fullPath: String.from(trimmed),
+        hasRange: false,
+        rangeStartText: String.empty(),
+        rangeEndText: String.empty(),
+        rangeInclusive: false,
+    }
+}
+
+pub fun recomputeContractSummaryDigest(mut table: HirMethodTable) {
+    var digest = Digest256.new()
+    digest.updateField("ZENO_CONTRACT_SUMMARY_V3")
+    digest.updateU64(table.fnNames.len() as U64)
+    for fi in 0..table.fnNames.len() {
+        let sum = table.fnSummaries.at(fi)
+        digest.updateField(table.fnNames.at(fi).view())
+        digest.updateField(sum.qualifiedName.view())
+        digest.updateField(sum.packageName.view())
+        digest.updateField(sum.ownerTypeName.view())
+        digest.updateBool(sum.ownerDeclId != noHirDecl)
+        digest.updateBool(sum.returnDeclId != noHirDecl)
+        digest.updateU64(sum.paramNames.len() as U64)
+        for pi in 0..sum.paramNames.len() { digest.updateField(sum.paramNames.at(pi).view()) }
+        digest.updateU64(sum.requiresClauses.len() as U64)
+        for ri in 0..sum.requiresClauses.len() { digest.updateField(sum.requiresClauses.at(ri).view()) }
+        digest.updateU64(sum.ensuresClauses.len() as U64)
+        for ei2 in 0..sum.ensuresClauses.len() { digest.updateField(sum.ensuresClauses.at(ei2).view()) }
+        // M0-A: Complete write-set rules MUST enter contract summary digest!
+        digest.updateBool(sum.hasWrites)
+        digest.updateU64(sum.writeRules.len() as U64)
+        for wi in 0..sum.writeRules.len() {
+            hashWriteRule(mut digest, sum.writeRules.at(wi))
+        }
+        // M0-B: Direct trust dependencies and realization state MUST invalidate caller caches!
+        digest.updateBool(sum.realized)
+        digest.updateBool(sum.hasRealizationRecord)
+        digest.updateU64(sum.directTrustDeps.len() as U64)
+        for ti in 0..sum.directTrustDeps.len() { digest.updateField(sum.directTrustDeps.at(ti).view()) }
+    }
+    digest.updateU64(table.structInvariants.len() as U64)
+    for si in 0..table.structInvariants.len() {
+        let sinv = table.structInvariants.at(si)
+        digest.updateField(sinv.typeName.view())
+        digest.updateU64(sinv.clauses.len() as U64)
+        for ci in 0..sinv.clauses.len() { digest.updateField(sinv.clauses.at(ci).view()) }
+    }
+    digest.updateU64(table.getterFields.len() as U64)
+    for gi in 0..table.getterFields.len() {
+        let gm = table.getterFields.at(gi)
+        digest.updateU64(gm.ownerDeclId as U64)
+        digest.updateField(gm.methodName.view())
+        let kindTag: U64 = match gm.kind {
+            .None => 0
+            .Field => 1
+            .FieldDiff => 2
+            .FieldCall => 3
+        }
+        digest.updateU64(kindTag)
+        digest.updateField(gm.fieldName.view())
+        digest.updateField(gm.secondFieldName.view())
+        digest.updateField(gm.subMethodName.view())
+        digest.updateU64(vcIntWidthTag(gm.returnWidth))
+    }
+    digest.updateU64(table.readOnlyNames.len() as U64)
+    for ri in 0..table.readOnlyNames.len() { digest.updateField(table.readOnlyNames.at(ri).view()) }
+    digest.updateU64(table.lenPreservingNames.len() as U64)
+    for li in 0..table.lenPreservingNames.len() { digest.updateField(table.lenPreservingNames.at(li).view()) }
+    digest.updateU64(table.idxLtLenNames.len() as U64)
+    for ii in 0..table.idxLtLenNames.len() { digest.updateField(table.idxLtLenNames.at(ii).view()) }
+    digest.updateU64(table.retWidthNames.len() as U64)
+    for wi in 0..table.retWidthNames.len() {
+        digest.updateField(table.retWidthNames.at(wi).view())
+        digest.updateU64(vcIntWidthTag(table.retWidths.at(wi)))
+    }
+    digest.updateU64(table.enumVariantNames.len() as U64)
+    for vi in 0..table.enumVariantNames.len() { digest.updateField(table.enumVariantNames.at(vi).view()) }
+    digest.updateU64(table.specFns.len() as U64)
+    for sfi in 0..table.specFns.len() {
+        let sf = table.specFns.at(sfi)
+        digest.updateField(sf.name.view())
+        digest.updateField(sf.ownerTypeName.view())
+        digest.updateField(sf.bodyText.view())
+        digest.updateBool(sf.isRecursive)
+    }
+    digest.updateU64(table.interfaceContracts.len() as U64)
+    for ici in 0..table.interfaceContracts.len() {
+        let ic = table.interfaceContracts.at(ici)
+        digest.updateField(ic.interfaceName.view())
+        digest.updateField(ic.methodName.view())
+        for ri in 0..ic.requiresClauses.len() { digest.updateField(ic.requiresClauses.at(ri).view()) }
+        for ei in 0..ic.ensuresClauses.len() { digest.updateField(ic.ensuresClauses.at(ei).view()) }
+        digest.updateBool(ic.hasWrites)
+        digest.updateU64(ic.writeRules.len() as U64)
+        for wi in 0..ic.writeRules.len() {
+            hashWriteRule(mut digest, ic.writeRules.at(wi))
+        }
+    }
+    table.contractSummaryDigest = digest.finishHex()
+}
+
+pub fun buildHirMethodTable(package: ResolvedPackage, hir: HirModule) -> HirMethodTable {
+    let fnCount = hir.functions.len()
+    var fnNames = Vec::<String>.withCapacity(fnCount)
+    var fnSummaries = Vec::<HirFnSummary>.withCapacity(fnCount)
+    var structInvariants = collectStructInvariantSummaries(package, hir)
+    var getterFields = Vec::<GetterFieldMapping>.withCapacity(16)
+    var fnReadOnly = Vec::<Bool>.withCapacity(fnCount)
+    var fnPreservesLen = Vec::<Bool>.withCapacity(fnCount)
+    var fnRequiresIdxLt = Vec::<Bool>.withCapacity(fnCount)
+    var fnRetWidths = Vec::<VcIntWidth>.withCapacity(fnCount)
+
+    // Aggregate universal method properties by simple method name (only used as conservative fallback
+    // when an uninstantiated generic template has no lowered HIR expressions).
+    var seenMethodNames = Vec::<String>.withCapacity(64)
+    var seenMethodIndex = StringIndexTable.new(128)
+    var seenAllReadOnly = Vec::<Bool>.withCapacity(64)
+    var seenHasMut = Vec::<Bool>.withCapacity(64)
+    var seenAllMutPresLen = Vec::<Bool>.withCapacity(64)
+    var seenHasOneArg = Vec::<Bool>.withCapacity(64)
+    var seenAllIdxLtLen = Vec::<Bool>.withCapacity(64)
+    var seenRetWidth = Vec::<VcIntWidth>.withCapacity(64)
+    var seenRetConsistent = Vec::<Bool>.withCapacity(64)
+
+    var fnNameIndex = StringIndexTable.new(fnCount + 16)
+    var fnNameBuckets = Vec::<Vec<USize>>.withCapacity(fnCount / 2 + 16)
+    var fnByQualName = StringIndexTable.new(fnCount + 16)
+    var fnByDefId = StringIndexTable.new(fnCount + 16)
+    var fnWithLocalsByBaseQual = StringIndexTable.new(fnCount + 16)
+
+    for fi in 0..fnCount {
+        let hf = hir.functions.at(fi)
+        let baseName = stripMonoSuffix(hf.name.view())
+        fnNames.push(String.from(baseName))
+        if baseName.len() > 0 {
+            let bIdx = fnNameIndex.get(baseName)
+            if bIdx == noVcIdx {
+                let nextB = fnNameBuckets.len()
+                let _ = fnNameIndex.insert(baseName, nextB)
+                var bucket = Vec::<USize>.withCapacity(2)
+                bucket.push(fi)
+                fnNameBuckets.push(move bucket)
+            } else {
+                fnNameBuckets.atMut(bIdx).push(fi)
+            }
+        }
+        if hf.qualifiedName.len() > 0 && fnByQualName.get(hf.qualifiedName.view()) == noVcIdx {
+            let _ = fnByQualName.insert(hf.qualifiedName.view(), fi)
+        }
+        if hf.defId.len() > 0 && fnByDefId.get(hf.defId.view()) == noVcIdx {
+            let _ = fnByDefId.insert(hf.defId.view(), fi)
+        }
+        let qualBase = stripMonoSuffix(hf.qualifiedName.view())
+        if hf.locals.len() > 0 && qualBase.len() > 0 && fnWithLocalsByBaseQual.get(qualBase) == noVcIdx {
+            let _ = fnWithLocalsByBaseQual.insert(qualBase, fi)
+        }
+        var requiresClauses = Vec::<String>.withCapacity(0)
+        var ensuresClauses = Vec::<String>.withCapacity(0)
+        var fnHasWrites = false
+        var fnWriteRules = Vec::<WriteRule>.withCapacity(0)
+        for ai in 0..hf.annotations.len() {
+            let ann = hf.annotations.at(ai)
+            if ann.kind == HirAnnotationKind.Requires {
+                for k in 0..ann.arguments.len() {
+                    let argTxt = ann.arguments.at(k).view()
+                    if argTxt.len() > 0 { requiresClauses.push(String.from(argTxt)) }
+                }
+            } else if ann.kind == HirAnnotationKind.Ensures {
+                for k in 0..ann.arguments.len() {
+                    let argTxt = ann.arguments.at(k).view()
+                    if argTxt.len() > 0 { ensuresClauses.push(String.from(argTxt)) }
+                }
+            } else if ann.kind == HirAnnotationKind.Writes {
+                fnHasWrites = true
+                for k in 0..ann.arguments.len() {
+                    fnWriteRules.push(parseHirWriteRule(ann.arguments.at(k).view()))
+                }
+            }
+        }
+        var directTrustDeps = Vec::<String>.withCapacity(0)
+        if hf.trustLevel != HirTrustLevel.Safe {
+            var tb = String.from("trust-block:")
+            tb.push(qualBase)
+            pushUniqueName(mut directTrustDeps, tb.view())
+        }
+        if hf.isExtern {
+            var te = String.from("trust-extern:")
+            te.push(qualBase)
+            pushUniqueName(mut directTrustDeps, te.view())
+        }
+        for ai in 0..hf.annotations.len() {
+            let ann = hf.annotations.at(ai)
+            if ann.kind == HirAnnotationKind.TrustAssume {
+                var ta = String.from("trust-assume:")
+                ta.push(qualBase)
+                if ann.arguments.len() > 0 && ann.arguments.at(0).len() > 0 {
+                    ta.pushChar(':')
+                    ta.push(ann.arguments.at(0).view())
+                }
+                pushUniqueName(mut directTrustDeps, ta.view())
+            }
+        }
+        let pkgName: Text = if hf.moduleId < package.modules.len() {
+            package.modules.at(hf.moduleId).packageName.view()
+        } else {
+            package.rootPackage.view()
+        }
+        let needParamNames = ensuresClauses.len() > 0 || requiresClauses.len() > 0 || fnHasWrites
+        var pNames = Vec::<String>.withCapacity(if needParamNames { hf.params.len() } else { 0 })
+        if needParamNames {
+            for pi in 0..hf.params.len() {
+                let p = hf.params.at(pi)
+                pNames.push(if p.isSelf { String.from("self") } else { String.from(p.name.view()) })
+            }
+        }
+        let ownerDeclId: HirDeclId = if hf.params.len() > 0 && hf.params.at(0).isSelf {
+            hirOwnerDeclIdOfType(hir, hf.params.at(0).typeId)
+        } else {
+            noHirDecl
+        }
+        let returnDeclId = hirOwnerDeclIdOfType(hir, hf.returnType)
+        let ownerTypeNm = ownerTypeSegmentFromQualified(hf.qualifiedName.view())
+        fnSummaries.push(HirFnSummary {
+            qualifiedName: String.from(qualBase),
+            packageName: String.from(pkgName),
+            ownerDeclId: ownerDeclId,
+            returnDeclId: returnDeclId,
+            ownerTypeName: String.from(ownerTypeNm),
+            paramNames: move pNames,
+            requiresClauses: move requiresClauses,
+            ensuresClauses: move ensuresClauses,
+            hasWrites: fnHasWrites,
+            writeRules: move fnWriteRules,
+            directTrustDeps: move directTrustDeps,
+            hasBody: hf.hasBody,
+            isExtern: hf.isExtern,
+            realized: false,
+            hasRealizationRecord: false,
+        })
+        let ro = hirFnReceiverIsReadOnly(hf)
+        let pl = hirFnPreservesSelfLen(hf)
+        let il = hirFnRequiresIdxLtSelfLen(hir, hf)
+        let rw = vcWidthForHirType(hir, hf.returnType)
+        if ownerDeclId != noHirDecl && baseName.len() > 0 {
+            let gm = hirGetterMapping(hir, hf, ownerDeclId, baseName, rw)
+            if gm.kind != GetterMappingKind.None {
+                var dup = false
+                for gi in 0..getterFields.len() {
+                    let existing = getterFields.at(gi)
+                    if existing.ownerDeclId == ownerDeclId && existing.methodName.view() == baseName {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    getterFields.push(move gm)
+                }
+            }
+        }
+        fnReadOnly.push(ro)
+        fnPreservesLen.push(pl)
+        fnRequiresIdxLt.push(il)
+        fnRetWidths.push(rw)
+
+        if hf.params.len() > 0 && hf.params.at(0).isSelf && baseName.len() > 0 {
+            let mName = baseName
+            let idx = seenMethodIndex.get(mName)
+            if idx == noVcIdx {
+                let nextIdx = seenMethodNames.len()
+                let _ = seenMethodIndex.insert(mName, nextIdx)
+                seenMethodNames.push(String.from(mName))
+                seenAllReadOnly.push(ro)
+                seenHasMut.push(!ro)
+                seenAllMutPresLen.push(if !ro { pl } else { true })
+                let isOneArg = hf.params.len() == 2
+                seenHasOneArg.push(isOneArg)
+                seenAllIdxLtLen.push(if isOneArg { il } else { true })
+                seenRetWidth.push(rw)
+                seenRetConsistent.push(isIntegerWidth(rw))
+            } else {
+                if !ro {
+                    let _ = seenAllReadOnly.replaceAt(idx, false)
+                    let _ = seenHasMut.replaceAt(idx, true)
+                    if !pl { let _ = seenAllMutPresLen.replaceAt(idx, false) }
+                }
+                if hf.params.len() == 2 {
+                    let _ = seenHasOneArg.replaceAt(idx, true)
+                    if !il { let _ = seenAllIdxLtLen.replaceAt(idx, false) }
+                }
+                if !isIntegerWidth(rw) || seenRetWidth.at(idx) != rw {
+                    let _ = seenRetConsistent.replaceAt(idx, false)
+                }
+            }
+        }
+    }
+
+    var readOnlyNames = Vec::<String>.withCapacity(32)
+    var lenPreservingNames = Vec::<String>.withCapacity(16)
+    var idxLtLenNames = Vec::<String>.withCapacity(8)
+    var retWidthNames = Vec::<String>.withCapacity(32)
+    var retWidths = Vec::<VcIntWidth>.withCapacity(32)
+    for si in 0..seenMethodNames.len() {
+        let nm = seenMethodNames.at(si).view()
+        if seenAllReadOnly.at(si) { readOnlyNames.push(String.from(nm)) }
+        if seenHasMut.at(si) && seenAllMutPresLen.at(si) { lenPreservingNames.push(String.from(nm)) }
+        if seenHasOneArg.at(si) && seenAllIdxLtLen.at(si) { idxLtLenNames.push(String.from(nm)) }
+        if seenRetConsistent.at(si) {
+            retWidthNames.push(String.from(nm))
+            retWidths.push(seenRetWidth.at(si))
+        }
+    }
+
+    // Collect all declared enum variant names from HIR and index struct/enum decls by (moduleId, name).
+    var enumVariantNames = Vec::<String>.withCapacity(32)
+    var enumVariantSet = StringIndexTable.new(64)
+    var declByModAndName = StringIndexTable.new(hir.decls.len() + 16)
+    for di in 0..hir.decls.len() {
+        let decl = hir.decls.at(di)
+        if decl.kind == HirDeclKind.Struct || decl.kind == HirDeclKind.Enum {
+            let dKey = declModNameKey(decl.moduleId, decl.name.view())
+            if declByModAndName.get(dKey.view()) == noVcIdx {
+                let _ = declByModAndName.insert(dKey.view(), di)
+            }
+        }
+        if decl.kind == HirDeclKind.Enum {
+            for vi in 0..decl.variants.len() {
+                let vn = decl.variants.at(vi).name.view()
+                if vn.len() > 0 && enumVariantSet.insert(vn, 1) {
+                    enumVariantNames.push(String.from(vn))
+                }
+            }
+        }
+    }
+
+    // Index resolved HIR call sites and enum initializers by FileId for O(calls_in_file) slicing.
+    var callFileIds = Vec::<FileId>.withCapacity(128)
+    var calls = Vec::<ResolvedCallInfo>.withCapacity(128)
+    var callsByFile = Vec::<Vec<USize>>.withCapacity(package.files.len() + 4)
+    var enumInitFileIds = Vec::<FileId>.withCapacity(64)
+    var enumInits = Vec::<ResolvedEnumInit>.withCapacity(64)
+    var enumInitsByFile = Vec::<Vec<USize>>.withCapacity(package.files.len() + 4)
+    let exprCount = hir.exprCount()
+    var ei: USize = 0
+    while ei < exprCount {
+        let eid = U32.truncate(ei as U64)
+        let he = hir.expr(eid)
+        if he.kind == HirExprKind.Call && he.fnId != noHirFn && (he.fnId as USize) < fnCount {
+            let sp = hir.exprSpan(eid)
+            let fi = he.fnId as USize
+            let callIdx = calls.len()
+            callFileIds.push(sp.file)
+            calls.push(ResolvedCallInfo {
+                beginByte: sp.begin.byte,
+                endByte: sp.end.byte,
+                fnId: he.fnId,
+                isReadOnlyReceiver: fnReadOnly.at(fi),
+                preservesSelfLen: fnPreservesLen.at(fi),
+                requiresIdxLtLen: fnRequiresIdxLt.at(fi),
+                returnWidth: fnRetWidths.at(fi),
+            })
+            let fIdx = sp.file as USize
+            while callsByFile.len() <= fIdx {
+                callsByFile.push(Vec::<USize>.withCapacity(0))
+            }
+            callsByFile.atMut(fIdx).push(callIdx)
+        } else if he.kind == HirExprKind.EnumInit {
+            let vName = hir.resolveSymbol(he.nameId)
+            if vName.len() > 0 {
+                let sp = hir.exprSpan(eid)
+                let initIdx = enumInits.len()
+                enumInitFileIds.push(sp.file)
+                enumInits.push(ResolvedEnumInit {
+                    beginByte: sp.begin.byte,
+                    endByte: sp.end.byte,
+                    variantName: String.from(vName),
+                })
+                let fIdx = sp.file as USize
+                while enumInitsByFile.len() <= fIdx {
+                    enumInitsByFile.push(Vec::<USize>.withCapacity(0))
+                }
+                enumInitsByFile.atMut(fIdx).push(initIdx)
+            }
+        }
+        ei += 1
+    }
+
+    // Collect `spec fun` definitions, interface contracts (for Liskov checking), and lightweight
+    // private single-return helper summaries across parsed modules.
+    var specFns = Vec::<SpecFnSummary>.withCapacity(8)
+    var interfaceContracts = Vec::<InterfaceMethodContract>.withCapacity(8)
+    var privNames = Vec::<String>.withCapacity(8)
+    var privParams = Vec::<Vec<String>>.withCapacity(8)
+    var privEnsures = Vec::<String>.withCapacity(8)
+    collectSpecFnsAndInterfaceContracts(
+        package, mut specFns, mut interfaceContracts, mut privNames, mut privParams, mut privEnsures,
+    )
+    // Attach inferred summaries to private single-return helpers that have no explicit `ensures`.
+    for pi in 0..privNames.len() {
+        let pNm = privNames.at(pi).view()
+        let bIdx = fnNameIndex.get(pNm)
+        if bIdx != noVcIdx && bIdx < fnNameBuckets.len() {
+            let bucket = fnNameBuckets.at(bIdx)
+            for bi in 0..bucket.len() {
+                let fi = bucket.at(bi)
+                let sum = fnSummaries.at(fi)
+                if sum.ownerDeclId == noHirDecl && sum.ownerTypeName.len() == 0 && sum.ensuresClauses.len() == 0 {
+                    var sumMut = fnSummaries.atMut(fi)
+                    if sumMut.paramNames.len() == 0 {
+                        let pList = privParams.at(pi)
+                        for k in 0..pList.len() {
+                            sumMut.paramNames.push(String.from(pList.at(k).view()))
+                        }
+                    }
+                    sumMut.ensuresClauses.push(String.from(privEnsures.at(pi).view()))
+                    break
+                }
+            }
+        }
+    }
+
+    var table = HirMethodTable {
+        fnNames: move fnNames,
+        fnSummaries: move fnSummaries,
+        structInvariants: move structInvariants,
+        getterFields: move getterFields,
+        readOnlyNames: move readOnlyNames,
+        lenPreservingNames: move lenPreservingNames,
+        idxLtLenNames: move idxLtLenNames,
+        retWidthNames: move retWidthNames,
+        retWidths: move retWidths,
+        enumVariantNames: move enumVariantNames,
+        callFileIds: move callFileIds,
+        calls: move calls,
+        enumInitFileIds: move enumInitFileIds,
+        enumInits: move enumInits,
+        specFns: move specFns,
+        interfaceContracts: move interfaceContracts,
+        contractSummaryDigest: String.empty(),
+        callsByFile: move callsByFile,
+        enumInitsByFile: move enumInitsByFile,
+        fnNameIndex: move fnNameIndex,
+        fnNameBuckets: move fnNameBuckets,
+        fnByQualName: move fnByQualName,
+        fnByDefId: move fnByDefId,
+        fnWithLocalsByBaseQual: move fnWithLocalsByBaseQual,
+        declByModAndName: move declByModAndName,
+    }
+    recomputeContractSummaryDigest(mut table)
+    return move table
+}
+
+pub fun buildWriteRules(ast: AstArena, clauses: Vec<ContractClause>) -> (Bool, Vec<WriteRule>) {
+    var hasWrites = false
+    var rules = Vec::<WriteRule>.withCapacity(2)
+    for ci in 0..clauses.len() {
+        let cl = clauses.at(ci)
+        if cl.kind == ContractClauseKind.Writes {
+            hasWrites = true
+            for wi in 0..cl.writes.len() {
+                let wt = cl.writes.at(wi)
+                if wt.isEmpty {
+                    rules.push(WriteRule {
+                        isEmpty: true,
+                        rootName: String.empty(),
+                        fullPath: String.from("()"),
+                        hasRange: false,
+                        rangeStartText: String.empty(),
+                        rangeEndText: String.empty(),
+                        rangeInclusive: false,
+                    })
+                } else {
+                    var effPlace = wt.place
+                    if wt.hasRange && effPlace != noNode && effPlace < ast.exprs.len() {
+                        match ast.exprs.at(effPlace).kind {
+                            .Index(idxExpr) => { effPlace = idxExpr.object }
+                            _ => {}
+                        }
+                    }
+                    rules.push(WriteRule {
+                        isEmpty: false,
+                        rootName: rootPlaceName(ast, effPlace),
+                        fullPath: renderContractExpr(ast, effPlace),
+                        hasRange: wt.hasRange,
+                        rangeStartText: if wt.hasRange && wt.rangeStart != noNode { renderContractExpr(ast, wt.rangeStart) } else { String.empty() },
+                        rangeEndText: if wt.hasRange && wt.rangeEnd != noNode { renderContractExpr(ast, wt.rangeEnd) } else { String.empty() },
+                        rangeInclusive: wt.rangeInclusive,
+                    })
+                }
+            }
+        }
+    }
+    return (hasWrites, move rules)
+}
+
+pub fun collectFnResolvedCalls(hirTable: HirMethodTable, fnSpan: Span) -> Vec<ResolvedCallInfo> {
+    var out = Vec::<ResolvedCallInfo>.withCapacity(8)
+    let fIdx = fnSpan.file as USize
+    if fIdx < hirTable.callsByFile.len() {
+        let indices = hirTable.callsByFile.at(fIdx)
+        for j in 0..indices.len() {
+            let rc = hirTable.calls.at(indices.at(j))
+            if rc.beginByte >= fnSpan.begin.byte && rc.endByte <= fnSpan.end.byte {
+                out.push(rc)
+            }
+        }
+        return move out
+    }
+    if hirTable.callsByFile.len() == 0 {
+        for i in 0..hirTable.calls.len() {
+            if hirTable.callFileIds.at(i) == fnSpan.file {
+                let rc = hirTable.calls.at(i)
+                if rc.beginByte >= fnSpan.begin.byte && rc.endByte <= fnSpan.end.byte {
+                    out.push(rc)
+                }
+            }
+        }
+    }
+    return move out
+}
+
+pub fun collectFnResolvedEnumInits(hirTable: HirMethodTable, fnSpan: Span) -> Vec<ResolvedEnumInit> {
+    var out = Vec::<ResolvedEnumInit>.withCapacity(8)
+    let fIdx = fnSpan.file as USize
+    if fIdx < hirTable.enumInitsByFile.len() {
+        let indices = hirTable.enumInitsByFile.at(fIdx)
+        for j in 0..indices.len() {
+            let ei = hirTable.enumInits.at(indices.at(j))
+            if ei.beginByte >= fnSpan.begin.byte && ei.endByte <= fnSpan.end.byte {
+                out.push(ResolvedEnumInit {
+                    beginByte: ei.beginByte,
+                    endByte: ei.endByte,
+                    variantName: String.from(ei.variantName.view()),
+                })
+            }
+        }
+        return move out
+    }
+    if hirTable.enumInitsByFile.len() == 0 {
+        for i in 0..hirTable.enumInits.len() {
+            if hirTable.enumInitFileIds.at(i) == fnSpan.file {
+                let ei = hirTable.enumInits.at(i)
+                if ei.beginByte >= fnSpan.begin.byte && ei.endByte <= fnSpan.end.byte {
+                    out.push(ResolvedEnumInit {
+                        beginByte: ei.beginByte,
+                        endByte: ei.endByte,
+                        variantName: String.from(ei.variantName.view()),
+                    })
+                }
+            }
+        }
+    }
+    return move out
+}

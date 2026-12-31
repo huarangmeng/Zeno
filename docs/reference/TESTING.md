@@ -48,8 +48,8 @@ ZENO_RUNTIME_DIR="$PWD/out/unit-runtime" out/debug/zeno test lib/zeno/runtime --
 | 1 | `lib/zeno/core` | 无 | freestanding | 无堆、无宿主的基础抽象和编译器内建声明 | 修改后重新检查/测试 `core`；影响编译器内建时必须扩大 |
 | 2 | `lib/zeno/runtime`、`lib/zeno/alloc` | 两者都只依赖 `core`，可并行 | `runtime` hosted，`alloc` freestanding | `runtime` 提供 C ABI 宿主能力；`alloc` 提供拥有型容器与文本/JSON | 修改 `runtime` 必须先重编 `libzeno-runtime.a`（Release 还需 `.bc`） |
 | 3 | `lib/zeno/std` | `core` + `alloc` + `runtime` | hosted | IO、文件、进程、同步、任务等标准库 | 测试必须使用当前源码对应的宿主运行时归档 |
-| 4 | `compiler`（内部引擎） | `core` + `alloc` + `std` | hosted | 编译器被 CLI 链接为内核 | 编译器变化必须重建 CLI |
-| 5 | `packages/cli` | `core` + `alloc` + `std` + `compiler` + `bench` | hosted | 用户入口 `zeno`，负责命令分发、构建运行、离线比较和基线 | 任何 CLI 或编译器变更后测试前都要重建 CLI |
+| 4 | `compiler/engine`（`compiler` 库） + `compiler/verifyKernel` + `compiler/verify` | `core` + `alloc` + `std` | hosted | 编译器核心库与验证库，由 CLI/引擎应用链接 | 编译器库变化必须重建 CLI |
+| 5 | `apps/cli`、`apps/zeno-core`、`apps/llvm-worker` | `core` + `alloc` + `std` + `compiler`（`cli` 另含 `verify`） | hosted | 用户入口 `zeno`（含常驻服务与基准分析）、自举最小引擎与隔离 `libLLVM-23` worker | 任何 CLI 或编译器变更后测试前都要重建 CLI |
 | 6 | 基准应用、`examples` | 被测包 + `bench`/`std` | hosted | 端到端可执行产物 | 由当前 CLI 构建并用当前运行时执行 |
 
 编译器与运行时互相依赖：`runtime` 源码由现有编译器编译，而编译器二进制又链接宿主运行时归档。普通迭代先重编受影响的运行时或 CLI；自举链用代数解决这个环：
@@ -83,8 +83,8 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 | `lib/zeno/std` 单模块 | L1：`zeno test lib/zeno/std --filter tests.<module>.`（必要时先重编 runtime） | 改 IO、进程、任务、同步、时间等共享能力 → 加受影响模块、examples/CLI 烟测；改平台分支 → 跨目标 `check` 和对应原生烟测；改 runtime 接口 → 回到 runtime 行执行完整链路 | 只验证单个模块而不管共享实现的下游调用方；用旧运行时归档 |
 | `compiler` 前端/语义/所有权/契约 | L2：`scripts/dev_verify.sh` 默认闭环（重建 CLI、反向 `check compiler`、`test compiler`、流水线回归），再按类别跑规格 | 改词法/语法/类型/诊断 → `compile-pass`/`compile-fail` 定向；改清单/包解析 → `manifest-*`/`package-*`；改上下文/预览/发现/格式化/修复 → 对应 `context-query`/`patch-preview` 及脚本定向用例；改代码生成/布局/ABI → 加 `codegen-*`、runtime 重编与 FFI 烟测；改缓存/快照/增量 → `test_build_pipeline.py` 与 `test_compiler_incremental_ir.py`；改自举/发布路径 → 单代再到完整双不动点 | 用旧的 `out/debug/zeno` 验证新编译器；改编译器内建却只跑 `test compiler` 而不跑受影响 runtime/std |
 | `compiler` 引擎入口/选项/会话 | L2：`scripts/dev_verify.sh --no-self` 或重建 CLI + `zeno check compiler` + 编译器自测；涉及常驻服务或 `daemon stdio` 时跑 `scripts/test_daemon.py` | 会话协议或构建参数变化 → 加流水线回归、相关 spec/脚本；影响自举命令面 → 单代自举 | 改会话协议却不验证常驻/增量路径；改引擎入口后只测旧 CLI |
-| `packages/cli` 基准分析模块 (`cli.bench.*`) | L1：`zeno test packages/cli`（含 `benchAnalysis` 与 `benchProtocol` 黑盒测试） | 改报告 schema/摘要/序列化 → 全包测试 + 重建 CLI + `benchmark --save` / `compare` / `promote` 烟测 | 只测统计函数而跳过 CLI 端到端；改协议却不验证旧报告拒绝/摘要校验 |
-| `packages/cli` 解析/分发/UX | L2：重建 CLI、`zeno test packages/cli`，并烟测受影响命令（`--version`/`--help`、`check`、`build`、`test`、`benchmark compare/promote` 等） | 改命令契约/退出码/输出格式 → 更新 `CLI_CONTRACT.md` 并加对应命令回归；依赖的 `compiler`/`bench` 公共接口变化 → 重建并跑对应包测试；改 `editor-session`/`cache`/`stats` 等长驻命令 → 对应脚本回归 | 只更新了 CLI 参数却用旧二进制验证；把参数解析改动扩散成全量自举或全量 runtime 重建 |
+| `apps/cli` 基准分析模块 (`cli.bench.*`) | L1：`zeno test apps/cli`（含 `benchAnalysis` 与 `benchProtocol` 黑盒测试） | 改报告 schema/摘要/序列化 → 全包测试 + 重建 CLI + `benchmark --save` / `compare` / `promote` 烟测 | 只测统计函数而跳过 CLI 端到端；改协议却不验证旧报告拒绝/摘要校验 |
+| `apps/cli` 解析/分发/UX | L2：重建 CLI、`zeno test apps/cli`，并烟测受影响命令（`--version`/`--help`、`check`、`build`、`test`、`benchmark compare/promote` 等） | 改命令契约/退出码/输出格式 → 更新 `CLI_CONTRACT.md` 并加对应命令回归；依赖的 `compiler` 公共接口变化 → 重建并跑对应包测试；改 `daemon`/`cache`/`stats` 等长驻命令 → 对应脚本回归 | 只更新了 CLI 参数却用旧二进制验证；把参数解析改动扩散成全量自举或全量 runtime 重建 |
 | `examples/`、`tests/spec/` 单个用例 | L0/L1：只跑该文件或该分类；语法/期望诊断改动跑对应单用例 | 批量改分类或公共夹具 → 跑该分类全量；影响诊断协议 → 跑全平台/双代一致性 | 改一个 spec 文件就重跑全量自举 |
 | `scripts/`、CI 配置 | L0：`bash -n`/`--help`/Python 编译检查；运行受影响的单个门禁 | 改引导、包测试清单或回归驱动 → 跑相应单代门禁并在 CI 验证；改发布脚本 → SDK pack 与搬迁安装验证 | 把脚本改动当成产品代码全量跑规格；或只做语法检查不验证实际门禁入口 |
 
@@ -93,7 +93,7 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 1. **先判定改动闭包**：从改动文件映射到所属包，再沿依赖方向列出直接下游；`runtime` 改动的下游包含所有 hosted 编译产物，`core`/`alloc`/`std` 的公开接口改动会影响 `compiler`、`bench` 和 `cli` 的检查与构建。
 2. **先刷新前提产物**：
    - `runtime` 源码变化：先用当前可用 CLI 重编 `out/unit-runtime/libzeno-runtime.a`（发布路径还需 `.bc`），并把 `ZENO_RUNTIME_DIR` 指向它；此后的 `test`/`build`/运行才有效。
-   - `compiler` 或 `packages/cli` 源码变化：先重建独立 CLI（或直接让 `scripts/dev_verify.sh` 完成），不要用旧的 `out/debug/zeno` 测试新源码。
+   - `compiler/` 或 `apps/cli` 源码变化：先重建独立 CLI（或直接让 `scripts/dev_verify.sh` 完成），不要用旧的 `out/debug/zeno` 测试新源码。
    - `bench` 源码变化：重建 CLI 以验证 benchmark 编排与新库兼容。
 3. **先跑拥有者的包内测试**：按 `[tests.dependencies]` 编译测试包；过滤只用于同一包内模块，共享夹具/公开行为变化必须包含所有使用该夹具的用例。
 4. **再跑集成层级**：按上表的扩大条件决定是否运行编译器自测、对应规格分类、运行时/FFI 烟测、流水线或 CLI 端到端。
@@ -102,9 +102,9 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 ### 防止缺少验证的硬约束
 
 - **运行时归档必须对应源码**：`lib/zeno/runtime` 的任何行为修改都必须重编归档并让测试通过 `ZENO_RUNTIME_DIR` 使用新归档；旧归档通过测试不能证明新实现正确。
-- **CLI 必须对应源码**：`compiler`、`packages/cli` 以及它们依赖的 `std`/`alloc` 变化都会改变 CLI 或其运行结果；验证前必须重建 CLI，优先使用 `scripts/dev_verify.sh` 或自举驱动。
+- **CLI 必须对应源码**：`compiler/`、`apps/cli` 以及它们依赖的 `std`/`alloc` 变化都会改变 CLI 或其运行结果；验证前必须重建 CLI，优先使用 `scripts/dev_verify.sh` 或自举驱动。
 - **公共契约要向下游扩散**：公开 API、错误/所有权、效果/契约、布局、报告/JSON 协议、清单/Lock、缓存键、快照 ID、CLI 输出或退出码变化，必须同时验证直接调用方、`Zeno.api`/规格或流水线，以及文档。
-- **新包必须进入路由**：新增包（如 `packages/cli`）应明确归属到 `zeno test <pkg>`、CI 或平台条件门禁，不能默认被旧的“五套包测试”忽略。当前 `scripts/run_spec_tests.py` 的 `package-tests` 已覆盖 `compiler`/`runtime`/`core`/`alloc`/`std`/`cli`。
+- **新包必须进入路由**：新增包（如 `apps/cli`、`compiler/verify`）应明确归属到 `zeno test <pkg>`、CI 或平台条件门禁，不能默认被旧的包测试列表忽略。当前 `scripts/run_spec_tests.py` 的 `package-tests` 已覆盖 `compiler`/`runtime`/`core`/`alloc`/`std`/`verifyKernel`/`verify`/`cli`。
 - **平台分支要选目标**：`runtime`/`std`/`compiler` 按宿主三元组分支的代码，除宿主测试外至少做目标 `check`；涉及 ABI 或原生行为的改动要跑对应平台的原生烟测。
 - **性能不是功能证明**：基准库测试验证单位、边界、观察语义和失败状态；性能结论另走 `BENCHMARK_DESIGN.md` 的固定机器与比较门禁，不用一次纳秒数替代正确性。
 
@@ -118,16 +118,16 @@ seed -> engine1 -> runtime1 -> engine2 -> runtime2 -> 固定点校验
 ## 当前测试矩阵
 
 - **改动面自动路由**（[classify_changes.py](../../scripts/classify_changes.py)）：直接解析工作区各包的 `Zeno.toml` 自动推导反向依赖闭包（无需手写文件级白名单，未知路径安全回退全量），统一分为 `docs-only`、`tests-only`、`pkg-scoped` 与 `full` 四档，并经 [ci_run_platform.sh](../../scripts/ci_run_platform.sh) 统一驱动 POSIX CI。纯文档改动仅跑 L0 跳过三平台；纯测试/spec/`benchmark/` 改动直接复用已校验种子；**CI 不执行任何计时基准**（仅在受影响包变更时做 `zeno benchmark check <pkg>` 编译检查），本地开发者可通过 `zeno benchmark <pkg>` 或 `scripts/dev_verify.sh --changed --with-bench` 按需运行。
-- **日常快速自验证**（[dev_verify.sh](../../scripts/dev_verify.sh)）：支持 `--changed`（按当前工作区/分支改动面自动选测与检查受影响包的 `benchmark/` 编译，加 `--with-bench` 可在本地额外串行执行受影响的计时基准，配 `--dry-run` 可预览计划）；默认以 `-O0` 单趟构建独立 CLI（`packages/cli`，内含编译器内核）到 `out/debug/zeno`，反向 `check compiler` 并运行 `zeno test compiler`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。`--with-runtime` 按编译顺序先用种子重建当前源码的宿主归档，再构建链接新运行时的 CLI，并用新 CLI 重新生成运行时归档、执行烟雾测试和跨目标检查。
+- **日常快速自验证**（[dev_verify.sh](../../scripts/dev_verify.sh)）：支持 `--changed`（按当前工作区/分支改动面自动选测与检查受影响包的 `benchmark/` 编译，加 `--with-bench` 可在本地额外串行执行受影响的计时基准，配 `--dry-run` 可预览计划）；默认以 `-O0` 单趟构建独立 CLI（`apps/cli`，内含 `compiler/engine` 编译器核心库）到 `out/debug/zeno`，反向 `check compiler/engine` 并运行 `zeno test compiler/engine`（编译器全部内置 `example` 单元测试）；显式 `--release` 时改用 `-O3` + ThinLTO 构建优化产物。`--with-runtime` 按编译顺序先用种子重建当前源码的宿主归档，再构建链接新运行时的 CLI，并用新 CLI 重新生成运行时归档、执行烟雾测试和跨目标检查。
 - **运行时 ABI 烟雾与基准测试**（[tests/runtime/run_smoke.sh](../../tests/runtime/run_smoke.sh)）：校验 `libzeno-runtime.a` 完整导出预期的 `runtime.<mod>.<name>` 符号，并行运行功能烟雾测试（支持 `--smokes all|none|csv` 按改动面过滤）；本地按需可在安静窗口串行运行运行时基准（`task_fairness_bench`、`poll_pipe_bench`、`net_bench`，经 `--bench-only --benches <csv>` 选测，CI 默认不运行计时基准）。
 - **原生 C 互操作**（[tests/ffi/run_smoke.sh](../../tests/ffi/run_smoke.sh)）：用 C 调用 Zeno 导出，也从 Zeno 调回 C，验证指针传递的内联数组布局和窄整数调用约定；双不动点门禁执行此测试。
 - **规格与示例测试**（[scripts/run_spec_tests.py](../../scripts/run_spec_tests.py)）：驱动 `zeno` 运行 [tests/spec](../../tests/spec)、原生包测试（`compiler`/`runtime`/`core`/`alloc`/`std`/`cli`/`bench`，支持 `--packages` 按改动面收敛）与 [examples](../../examples)。规格及示例的数量由脚本按当前源码发现，以当次报告为准。
-- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler` 当前以内置白盒 `example` 为主，`packages/cli` 的白盒示例位于 `src/main.zn`、离线基准分析与协议黑盒测试位于 `packages/cli/tests/`；`lib/zeno/std/tests/test.zn` 是 `std.test` 框架自身的黑盒测试。
+- **包级测试**（`zeno test <pkg>`）：自动运行目标包 `src/` 中的白盒 `example` 与同级 `tests/**/*.zn` 黑盒集成测试；`core`/`alloc`/`std`/`runtime` 的测试位于各自 `tests/` 目录，`compiler/engine` 当前以内置白盒 `example` 为主，`apps/cli` 的白盒示例位于 `src/main.zn`、离线基准分析与协议黑盒测试位于 `apps/cli/tests/`；`lib/zeno/std/tests/test.zn` 是 `std.test` 框架自身的黑盒测试。
 - **跨平台 CI**（[工作流](../../.github/workflows/ci.yml)）：先运行轻量 `changes` 作业（L0 脚本语法/单测 + `classify_changes.py` 改动面分类；`master` 推送以滚动种子 `SEED_COMMIT` 为基准做 diff，确保并发取消不会漏验前置提交），再按受影响闭包在 Linux x86_64、macOS arm64 与 Windows GNU 上仅执行必要的构建、烟雾、子系统基准与规格分类；仅变更测试/示例/基准应用时直接复用已校验种子跳过重复编译。仅当工具链/标准库/运行时源码变化且三平台全部通过时，`master` 的 `publish` 作业才会更新滚动种子 Release `sdk-seed`（不逐提交新建 Release）；完整双不动点门禁由 `bootstrap-fixed-point` 作业每日定时或手动 `workflow_dispatch`（`full_bootstrap=true`）运行。若 macOS 作业因 GitHub 托管 runner 容量不足在未分配机器时被取消，[重试工作流](../../.github/workflows/ci-retry.yml) 会仅重跑该作业（最多 5 次尝试），真实测试失败不会触发自动重试。
 
 - **双不动点门禁**（[verify_bootstrap.sh](../../scripts/verify_bootstrap.sh)）：默认以 `-O0` 构建各代以加快本地验证；显式 `--release` 时改用 `-O3` + ThinLTO（链接运行时 `.bc`）构建并发布优化产物或种子。复验运行时与编译器的 LLVM IR 字节一致、零 C++ 动态库依赖、运行时 ABI、[C ABI 烟雾测试](../../tests/ffi/run_smoke.sh)、编译器自测与[真实构建及增量回归](../../scripts/test_build_pipeline.py)；随后用引擎和当前运行时构建独立 CLI，并以该 CLI 执行测试与规格。通过后发布独立 CLI 为 `out/bootstrap/zeno`，附带 `out/bootstrap/libzeno-runtime.a` 与 `out/bootstrap/libzeno-runtime.bc`。`--single-generation` 仅用种子编译当前源码一代并跳过双不动点复编，供 CI 快速验证使用。
 - **常驻服务与后端专项回归**：
-  - `scripts/build_llvm_worker.sh` + `scripts/test_daemon.py`：构建隔离的 `zeno-llvm-worker`（`packages/llvm-worker/`），一站式验收纯 Zeno 多路复用常驻主控 `zeno daemon serve`（零 `libLLVM` 驻留）、0ms 内核锁选主、多工作区并发与 L0 零队头阻塞、Single-Flight 去重、`SharedMemory` 零拷贝 `libLLVM-23` 批量编译与 `SIGKILL` 崩溃自愈、`ZMirWire` 直接降级、Debug 包级动态库拆分与极速链接器、并行单线程 fork 隔离 `JitWorkerPool` 与 `test-hit` 故障矩阵、Debug 多态泛型 IR 缩减与四模式等价、实时 `FRAME_STDERR` 流式回传与 `SIGINT` 取消、统一 `zeno lsp` 共享快照以及 `daemon stdio` 覆盖层会话。
+  - `scripts/build_llvm_worker.sh` + `scripts/test_daemon.py`：构建隔离的 `zeno-llvm-worker`（`apps/llvm-worker/`），一站式验收纯 Zeno 多路复用常驻主控 `zeno daemon serve`（零 `libLLVM` 驻留）、0ms 内核锁选主、多工作区并发与 L0 零队头阻塞、Single-Flight 去重、`SharedMemory` 零拷贝 `libLLVM-23` 批量编译与 `SIGKILL` 崩溃自愈、`ZMirWire` 直接降级、Debug 包级动态库拆分与极速链接器、并行单线程 fork 隔离 `JitWorkerPool` 与 `test-hit` 故障矩阵、Debug 多态泛型 IR 缩减与四模式等价、实时 `FRAME_STDERR` 流式回传与 `SIGINT` 取消、统一 `zeno lsp` 共享快照以及 `daemon stdio` 覆盖层会话。
 
 ## 单元测试框架
 

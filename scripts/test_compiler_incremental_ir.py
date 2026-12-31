@@ -23,26 +23,32 @@ def units(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
-    parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1] / "compiler")
+    parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1] / "apps/zeno-core")
     parser.add_argument("--stats-out", type=Path, help="also export per-build counts and wall times for native comparisons")
     parser.add_argument("--edits", type=int, default=3, help="number of distinct equal-length inputs (default 3)")
     args = parser.parse_args()
     if args.edits < 2 or args.edits > 1000:
         parser.error("--edits must be in 2..1000")
     exe = args.compiler.resolve(strict=True)
+    repo_root = Path(__file__).resolve().parents[1]
     samples = []
     with tempfile.TemporaryDirectory(prefix="zeno-self-ir-") as tmp:
         root = Path(tmp)
-        project = root / "compiler"
+        project = root / "apps/zeno-core"
         shutil.copytree(args.project, project, ignore=shutil.ignore_patterns("build", "out"))
-        verify_kernel_src = args.project.resolve().parent / "packages" / "verifyKernel"
+        shutil.copytree(
+            repo_root / "compiler/engine",
+            root / "compiler/engine",
+            ignore=shutil.ignore_patterns("build", "out"),
+        )
+        verify_kernel_src = repo_root / "compiler/verifyKernel"
         if verify_kernel_src.is_dir():
             shutil.copytree(
                 verify_kernel_src,
-                root / "packages" / "verifyKernel",
+                root / "compiler/verifyKernel",
                 ignore=shutil.ignore_patterns("build", "out"),
             )
-        f = project / "src/cli/parseArgs.zn"
+        f = root / "compiler/engine/src/cli/parseArgs.zn"
         source = f.read_text()
         marker = "unknown option '"
         if source.count(marker) != 1:

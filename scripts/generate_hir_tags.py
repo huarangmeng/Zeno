@@ -3,7 +3,7 @@ import argparse
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1] / "compiler/src"
+ROOT = Path(__file__).resolve().parents[1] / "compiler/engine/src"
 TYPES = ("ExprKind", "StmtKind", "AccessMode", "ViewKind", "CallKind", "BuiltinOp",
          "UnaryOp", "BinaryOp", "AssignOp", "PatternKind", "GenericArgKind", "ConstKind")
 

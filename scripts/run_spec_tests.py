@@ -13,8 +13,8 @@
   - tests/spec/package-fail/<case>/       zeno package-check
   - tests/spec/codegen-*/<case>/*.toml     zeno layout-check --format json
   - tests/spec/incremental-*/<case>/*.toml zeno incremental-check --format json
-  - compiler/runtime/lib/zeno/*/tests/    zeno test <pkg> --format json
-  - packages/{cli,bench}/                  zeno test <pkg> --format json
+  - compiler/{engine,verify,verifyKernel}/ + lib/zeno/*/  zeno test <pkg> --format json
+  - apps/cli/                             zeno test <pkg> --format json
   - examples/*.zn                         zeno test（hello.zn 额外 build + 运行核对）
 
 脚本只依赖 Python 3 标准库。默认从仓库根解析测试路径，也可用
@@ -74,14 +74,14 @@ SPEC_CATEGORIES: tuple[tuple[str, str, str], ...] = (
 
 # 包级测试：同时覆盖 src/ 白盒 example 与同级 tests/**/*.zn 黑盒测试。
 PACKAGE_TEST_PACKAGES: tuple[tuple[str, str], ...] = (
-    ("compiler", "compiler"),
+    ("compiler", "compiler/engine"),
     ("runtime", "lib/zeno/runtime"),
     ("core", "lib/zeno/core"),
     ("alloc", "lib/zeno/alloc"),
     ("std", "lib/zeno/std"),
-    ("verifyKernel", "packages/verifyKernel"),
-    ("verify", "packages/verify"),
-    ("cli", "packages/cli"),
+    ("verifyKernel", "compiler/verifyKernel"),
+    ("verify", "compiler/verify"),
+    ("cli", "apps/cli"),
 )
 
 

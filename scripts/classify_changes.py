@@ -48,10 +48,11 @@ PACKAGE_DIR_PREFIXES = (
     "lib/zeno/runtime",
     "lib/zeno/alloc",
     "lib/zeno/std",
-    "compiler",
-    "packages/verifyKernel",
-    "packages/verify",
-    "packages/cli",
+    "compiler/verifyKernel",
+    "compiler/engine",
+    "compiler/verify",
+    "apps/zeno-core",
+    "apps/cli",
 )
 
 DOCS_EXACT = {"README.md", "AGENTS.md", ".gitignore"}
@@ -82,7 +83,7 @@ def discover_workspace_packages(root: Path = ROOT) -> dict[str, WorkspacePackage
         data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
         pkg_name = str(data.get("package", {}).get("name", Path(rel_dir).name))
         deps = tuple(sorted(str(k) for k in data.get("dependencies", {}).keys()))
-        spec_name = "compiler" if rel_dir == "compiler" else Path(rel_dir).name
+        spec_name = "compiler" if rel_dir == "compiler/engine" else Path(rel_dir).name
         packages[pkg_name] = WorkspacePackage(
             name=pkg_name,
             rel_dir=rel_dir,
@@ -229,7 +230,7 @@ def classify_paths(
             continue
         has_non_doc = True
 
-        if path in DEV_ONLY_SCRIPTS or path.startswith("packages/llvm-worker/") or path in {
+        if path in DEV_ONLY_SCRIPTS or path.startswith("apps/llvm-worker/") or path in {
             "scripts/build_llvm_worker.sh",
             "scripts/test_daemon.py",
         }:
@@ -317,8 +318,8 @@ def classify_paths(
             spec_include_examples=False,
         )
 
-    # Full mode when compiler, core, or CI/bootstrap scripts changed.
-    if full_reason or "compiler" in prod_pkgs or "core" in prod_pkgs:
+    # Full mode when compiler, zenoCore, core, or CI/bootstrap scripts changed.
+    if full_reason or "compiler" in prod_pkgs or "zenoCore" in prod_pkgs or "core" in prod_pkgs:
         reason = full_reason or f"core/compiler package changed ({','.join(sorted(prod_pkgs))})"
         return VerificationPlan(
             mode="full",
@@ -373,7 +374,9 @@ def classify_paths(
 
     cats = set(spec_cats)
     pkg_targets = sorted(
-        packages[name].spec_pkg_name for name in all_test_pkgs if name in packages
+        packages[name].spec_pkg_name
+        for name in all_test_pkgs
+        if name in packages and name != "zenoCore"
     )
     if pkg_targets:
         cats.add("package-tests")

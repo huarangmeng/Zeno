@@ -85,7 +85,7 @@ class ClassifyChangesTest(unittest.TestCase):
         self.assertNotIn("runtime", plan.affected_packages)
 
     def test_compiler_change_triggers_full(self) -> None:
-        plan = classify_paths(["compiler/src/sema/check.zn"])
+        plan = classify_paths(["compiler/engine/src/sema/check.zn"])
         self.assertEqual(plan.mode, "full")
         self.assertTrue(plan.publish_seed)
         self.assertTrue(plan.run_pipeline)

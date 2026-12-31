@@ -6,8 +6,8 @@
 
 交付产物按形态统一收口：
 
-- **SDK（`layout = 3`）**：由 `toolchain.toml`、`CHECKSUMS.sha256`、`bin/zeno`、可选 `libexec/{zeno-daemon,lld}` + `lib/`、按目标拆分的 `targets/<triple>/{runtime,packages/*.zpkg,sysroot}` 与 `sources/stdlib/` 组成；语义接口、泛型模板和目标代码分层存储于单文件 `ZPKC` v1 容器，包身份与安装路径及补丁版编译器解耦。
-- **库包（`kind = "library"`）**：`zeno package` 在 `<pkgRoot>/build/out/<triple>/<profile>/` 产出单文件 `.zpkg`（支持 `--thin` CAS 去重），并自动携带本包未压缩的 `res/` 资源。
+- **SDK（`layout = 3`）**：由 `toolchain.toml`、`CHECKSUMS.sha256`、`bin/zeno`、可选 `libexec/{zeno-llvm-worker,lld}` + `lib/`、按目标拆分的 `targets/<triple>/{runtime,packages/*.zpkg,sysroot}` 与 `sources/stdlib/` 组成；语义接口、泛型模板和目标代码分层存储于单文件 `ZPKC` v1 容器，包身份与安装路径及补丁版编译器解耦。
+- **库包（`kind = "library"`）**：只有库包允许作为上游依赖被其他包引用（依赖 `kind = "application"` 会在包解析期直接拒绝）。`zeno package` 在 `<pkgRoot>/build/out/<triple>/<profile>/` 产出单文件 `.zpkg`（支持 `--thin` CAS 去重），并自动携带本包未压缩的 `res/` 资源。
 - **应用包（`kind = "application"`）**：在 `Zeno.toml` 所在目录执行 `zeno package`，将主模块、全部传递依赖及多模块 `res/` 合并打包为可搬迁静态可执行产物，固定输出至 `<appRoot>/build/out/<triple>/<profile>/<name>[.exe]`（默认 `release`；资源默认 `embed` 直嵌只读段，可选 `external` 在同目录生成 `<name>.zres` 运行时只读 `mmap`）。
 - **静态资源（`res/`）**：固定位于每个包根目录 `res/`，按原始字节存储（不做自动压缩），按 `<pkgName>/<path>` 命名空间隔离，运行时经 `std.res` 提供零拷贝只读访问。
 

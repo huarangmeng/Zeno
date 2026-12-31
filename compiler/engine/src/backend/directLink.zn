@@ -1,0 +1,460 @@
+//! Direct `lld` linker driver (`ld64.lld` / `ld.lld` / `lld-link`) — links native
+//! executables directly WITHOUT invoking external `clang`!
+//!
+//! Activated when:
+//! - Explicit `--linker=direct-lld` or `ZENO_LINK_DRIVER=lld`
+//! - Or automatically when `clang` is not available on the host and a system or
+//!   SDK-bundled `<sdk>/libexec/<lld>` driver is present.
+//!
+//! Supports:
+//! - macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`) via `ld64.lld` + `SDKROOT`
+//! - Linux (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`) via `ld.lld` +
+//!   target `<sdk>/targets/<triple>/sysroot/` or host CRT/libc paths
+//! - Freestanding ELF targets via `ld.lld -nostdlib -static` (zero host libc/clang!)
+//! - Windows GNU/MSVC via `ld.lld` / `lld-link` with target or host sysroot.
+
+use std.env
+use std.fs.{FileKind, createDirAll, exists, metadata, readDir}
+use std.path.PathBuf
+use std.process.Command
+use compiler.backend.linkConfig.{
+    appendExtraLinkFlags, isClangBinaryAvailable, isWindowsTriple, resolveDirectLldPath,
+    resolveThinLtoCacheDir, stableAbsoluteLinkPath,
+}
+use compiler.cli.options.CliOptions
+use compiler.driver.compileConfig.{CompileConfig, usesThinLto}
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.manifest.TargetProfile
+use compiler.targetSpec.TargetSpec
+use compiler.toolchain.{installedRoot, installedTarget}
+
+pub struct DirectLinkPlan {
+    pub active: Bool
+    pub linkerExe: String
+    pub linkArgs: Vec<String>
+}
+
+pub fun inactiveDirectLinkPlan() -> DirectLinkPlan {
+    return DirectLinkPlan {
+        active: false,
+        linkerExe: String.empty(),
+        linkArgs: Vec::<String>.withCapacity(0),
+    }
+}
+
+pub fun shouldUseDirectLldDriver(options: CliOptions, clangPath: Text, triple: Text) -> Bool {
+    if options.linker.view() == "direct-lld" {
+        return resolveDirectLldPath(options.linker.view(), options.programPath.view(), triple).len() > 0
+    }
+    match env.var("ZENO_LINK_DRIVER") {
+        Some(v) => {
+            if v.view().trim() == "lld" {
+                return resolveDirectLldPath(options.linker.view(), options.programPath.view(), triple).len() > 0
+            }
+            if v.view().trim() == "clang" {
+                return false
+            }
+        }
+        None => {}
+    }
+    match env.var("ZENO_NO_CLANG") {
+        Some(v) => {
+            if v.view() == "1" {
+                return resolveDirectLldPath(options.linker.view(), options.programPath.view(), triple).len() > 0
+            }
+        }
+        None => {}
+    }
+    if !isClangBinaryAvailable(clangPath) {
+        return resolveDirectLldPath(options.linker.view(), options.programPath.view(), triple).len() > 0
+    }
+    return false
+}
+
+fun detectDarwinSdkRoot() -> String {
+    match env.var("SDKROOT") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 && exists(trimmed) {
+                return String.from(trimmed)
+            }
+        }
+        None => {}
+    }
+    var cmd = Command.new("xcrun")
+    cmd.arg("--show-sdk-path")
+    match cmd.output() {
+        Ok(res) => {
+            if res.status.success() {
+                match String.fromUtf8(res.stdout) {
+                    Ok(s) => {
+                        let trimmed = s.view().trim()
+                        if trimmed.len() > 0 && exists(trimmed) {
+                            return String.from(trimmed)
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    let fallback: Text = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+    if exists(fallback) {
+        return String.from(fallback)
+    }
+    return String.empty()
+}
+
+fun detectDarwinPlatformVersion() -> String {
+    match env.var("MACOSX_DEPLOYMENT_TARGET") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 {
+                return String.from(trimmed)
+            }
+        }
+        None => {}
+    }
+    var cmd = Command.new("sw_vers")
+    cmd.arg("-productVersion")
+    match cmd.output() {
+        Ok(res) => {
+            if res.status.success() {
+                match String.fromUtf8(res.stdout) {
+                    Ok(s) => {
+                        let trimmed = s.view().trim()
+                        if trimmed.len() > 0 {
+                            return String.from(trimmed)
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from("14.0.0")
+}
+
+fun targetSysrootDirFor(programPath: Text, triple: Text) -> String {
+    match env.var("ZENO_SYSROOT") {
+        Some(v) => {
+            let trimmed = v.view().trim()
+            if trimmed.len() > 0 && exists(trimmed) {
+                return String.from(trimmed)
+            }
+        }
+        None => {}
+    }
+    let sdk = installedRoot(programPath)
+    if sdk.len() > 0 {
+        let tgt = installedTarget(sdk.view(), triple)
+        if tgt.len() > 0 {
+            let sr = pathJoin(tgt.view(), "sysroot")
+            if exists(sr.view()) {
+                return move sr
+            }
+        }
+    }
+    return String.empty()
+}
+
+fun findFirstExistingFile(dirs: Vec<String>, filename: Text) -> String {
+    for i in 0..dirs.len() {
+        let cand = pathJoin(dirs.at(i).view(), filename)
+        match metadata(cand.view()) {
+            Ok(info) => {
+                if info.kind == FileKind.File || info.kind == FileKind.Symlink {
+                    return move cand
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return String.empty()
+}
+
+fun findLinuxGccLibDir(triple: Text) -> String {
+    let archDir: Text = if triple.startsWith("aarch64") {
+        "/usr/lib/gcc/aarch64-linux-gnu"
+    } else {
+        "/usr/lib/gcc/x86_64-linux-gnu"
+    }
+    if !exists(archDir) {
+        return String.empty()
+    }
+    var best = String.empty()
+    match readDir(archDir) {
+        Ok(entries) => {
+            for i in 0..entries.len() {
+                if entries.at(i).kind == FileKind.Directory {
+                    let cand = pathJoin(archDir, entries.at(i).name.view())
+                    if exists(pathJoin(cand.view(), "crtbeginS.o").view()) ||
+                        exists(pathJoin(cand.view(), "crtbegin.o").view()) {
+                        best = move cand
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return move best
+}
+
+fun translateExtraArgForDirectLld(arg: Text, mut out: Vec<String>) {
+    if arg.startsWith("-Wl,") {
+        let rest = arg.dropFirst(4)
+        var start: USize = 0
+        var i: USize = 0
+        while i <= rest.len() {
+            if i == rest.len() || rest.byteAt(i) == b',' {
+                if i > start {
+                    out.push(String.from(rest.slice(start, i)))
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        return
+    }
+    if arg.startsWith("-L") || arg.startsWith("-l") || arg.startsWith("-rpath") ||
+        arg == "-static" || arg == "-nostdlib" || arg == "-pie" || arg == "-no-pie" {
+        out.push(String.from(arg))
+    }
+}
+
+fun jobsTextDirect(jobs: USize) -> String {
+    if jobs == 0 {
+        return String.from("all")
+    }
+    return String.fromFormat(jobs)
+}
+
+/// Builds a complete zero-`clang` direct `lld` invocation plan when direct `lld`
+/// linking is enabled (explicitly or via clang-absent auto-fallback).
+pub fun resolveDirectLldLinkPlan(
+    options: CliOptions,
+    clangPath: Text,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    actualOutput: Text,
+    compile: CompileConfig,
+    buildRoot: Text,
+) -> DirectLinkPlan {
+    if !shouldUseDirectLldDriver(options, clangPath, triple) {
+        return inactiveDirectLinkPlan()
+    }
+    let lldExe = resolveDirectLldPath(options.linker.view(), options.programPath.view(), triple)
+    if lldExe.len() == 0 {
+        return inactiveDirectLinkPlan()
+    }
+    let thinLto = usesThinLto(compile, triple)
+    let jobsVal = jobsTextDirect(options.jobs)
+    var args = Vec::<String>.withCapacity(32)
+
+    let target = TargetSpec.parse(triple)
+    if target.isDarwin() {
+        let sdkRoot = detectDarwinSdkRoot()
+        if sdkRoot.len() == 0 {
+            return inactiveDirectLinkPlan()
+        }
+        let macVer = detectDarwinPlatformVersion()
+        let arch: Text = if target.isX86_64() { "x86_64" } else { "arm64" }
+        args.push(String.from("-arch"))
+        args.push(String.from(arch))
+        args.push(String.from("-platform_version"))
+        args.push(String.from("macos"))
+        args.push(String.from(macVer.view()))
+        args.push(String.from(macVer.view()))
+        args.push(String.from("-syslibroot"))
+        args.push(String.from(sdkRoot.view()))
+        var libDirArg = String.from("-L")
+        libDirArg.push(pathJoin(sdkRoot.view(), "usr/lib").view())
+        args.push(move libDirArg)
+        if runtimePath.len() > 0 {
+            args.push(stableAbsoluteLinkPath(runtimePath))
+        }
+        args.push(String.from("-lSystem"))
+        if thinLto {
+            args.push(String.from("-reproducible"))
+            var tj = String.from("--thinlto-jobs=")
+            tj.push(jobsVal.view())
+            args.push(move tj)
+            if options.jobs > 0 {
+                var th = String.from("--threads=")
+                th.push(jobsVal.view())
+                args.push(move th)
+            }
+            if buildRoot.len() > 0 {
+                let cacheDir = resolveThinLtoCacheDir(buildRoot, options.cacheDir.view())
+                let _ = createDirAll(cacheDir.view())
+                args.push(String.from("-cache_path_lto"))
+                args.push(move cacheDir)
+                args.push(String.from(
+                    "--thinlto-cache-policy=cache_size_bytes=2g:prune_after=336h:prune_interval=1h",
+                ))
+            }
+        }
+        var extraRaw = Vec::<String>.withCapacity(options.extraLinkArgs.len())
+        appendExtraLinkFlags(mut extraRaw, options.extraLinkArgs)
+        for ei in 0..extraRaw.len() {
+            translateExtraArgForDirectLld(extraRaw.at(ei).view(), mut args)
+        }
+        args.push(String.from("-o"))
+        args.push(stableAbsoluteLinkPath(actualOutput))
+        return DirectLinkPlan {
+            active: true,
+            linkerExe: move lldExe,
+            linkArgs: move args,
+        }
+    }
+
+    if target.isLinux() {
+        let sysroot = targetSysrootDirFor(options.programPath.view(), triple)
+        let isAarch64 = target.isAArch64()
+        if profile != TargetProfile.Hosted && runtimePath.len() == 0 {
+            args.push(String.from("-nostdlib"))
+            args.push(String.from("-static"))
+            args.push(String.from("--build-id=none"))
+            if thinLto {
+                var tj = String.from("--thinlto-jobs=")
+                tj.push(jobsVal.view())
+                args.push(move tj)
+                if buildRoot.len() > 0 {
+                    let cacheDir = resolveThinLtoCacheDir(buildRoot, options.cacheDir.view())
+                    let _ = createDirAll(cacheDir.view())
+                    var cf = String.from("--thinlto-cache-dir=")
+                    cf.push(cacheDir.view())
+                    args.push(move cf)
+                }
+            }
+            var extraRaw = Vec::<String>.withCapacity(options.extraLinkArgs.len())
+            appendExtraLinkFlags(mut extraRaw, options.extraLinkArgs)
+            for ei in 0..extraRaw.len() {
+                translateExtraArgForDirectLld(extraRaw.at(ei).view(), mut args)
+            }
+            args.push(String.from("-o"))
+            args.push(stableAbsoluteLinkPath(actualOutput))
+            return DirectLinkPlan {
+                active: true,
+                linkerExe: move lldExe,
+                linkArgs: move args,
+            }
+        }
+
+        var libDirs = Vec::<String>.withCapacity(6)
+        if sysroot.len() > 0 {
+            args.push(String.from("--sysroot="))
+            let lastIdx = args.len() - 1
+            args.atMut(lastIdx).push(sysroot.view())
+            libDirs.push(pathJoin(sysroot.view(), "lib"))
+            libDirs.push(pathJoin(sysroot.view(), "usr/lib"))
+        } else {
+            if isAarch64 {
+                libDirs.push(String.from("/usr/lib/aarch64-linux-gnu"))
+                libDirs.push(String.from("/lib/aarch64-linux-gnu"))
+            } else {
+                libDirs.push(String.from("/usr/lib/x86_64-linux-gnu"))
+                libDirs.push(String.from("/lib/x86_64-linux-gnu"))
+            }
+            libDirs.push(String.from("/usr/lib64"))
+            libDirs.push(String.from("/usr/lib"))
+        }
+        let gccDir = if sysroot.len() == 0 { findLinuxGccLibDir(triple) } else { String.empty() }
+        if gccDir.len() > 0 {
+            libDirs.push(String.from(gccDir.view()))
+        }
+
+        let crt1 = findFirstExistingFile(libDirs, "crt1.o")
+        let crti = findFirstExistingFile(libDirs, "crti.o")
+        let crtn = findFirstExistingFile(libDirs, "crtn.o")
+        if crt1.len() == 0 || crti.len() == 0 || crtn.len() == 0 {
+            return inactiveDirectLinkPlan()
+        }
+        args.push(String.from("-dynamic-linker"))
+        args.push(String.from(if isAarch64 {
+            "/lib/ld-linux-aarch64.so.1"
+        } else {
+            "/lib64/ld-linux-x86-64.so.2"
+        }))
+        args.push(String.from("--eh-frame-hdr"))
+        args.push(String.from("--build-id=none"))
+        args.push(move crt1)
+        args.push(move crti)
+        let crtbegin = findFirstExistingFile(libDirs, "crtbegin.o")
+        if crtbegin.len() > 0 {
+            args.push(move crtbegin)
+        }
+        args.push(String.from("--zeno-link-objects"))
+        for li in 0..libDirs.len() {
+            if exists(libDirs.at(li).view()) {
+                var lFlag = String.from("-L")
+                lFlag.push(libDirs.at(li).view())
+                args.push(move lFlag)
+            }
+        }
+        if runtimePath.len() > 0 {
+            args.push(stableAbsoluteLinkPath(runtimePath))
+        }
+        args.push(String.from("-lc"))
+        args.push(String.from("-lm"))
+        args.push(String.from("-lpthread"))
+        args.push(String.from("-ldl"))
+        if gccDir.len() > 0 {
+            args.push(String.from("-lgcc"))
+            args.push(String.from("--as-needed"))
+            args.push(String.from("-lgcc_s"))
+            args.push(String.from("--no-as-needed"))
+        }
+        let crtend = findFirstExistingFile(libDirs, "crtend.o")
+        if crtend.len() > 0 {
+            args.push(move crtend)
+        }
+        args.push(move crtn)
+        if thinLto {
+            var tj = String.from("--thinlto-jobs=")
+            tj.push(jobsVal.view())
+            args.push(move tj)
+            if options.jobs > 0 {
+                var th = String.from("--threads=")
+                th.push(jobsVal.view())
+                args.push(move th)
+            }
+            if buildRoot.len() > 0 {
+                let cacheDir = resolveThinLtoCacheDir(buildRoot, options.cacheDir.view())
+                let _ = createDirAll(cacheDir.view())
+                var cf = String.from("--thinlto-cache-dir=")
+                cf.push(cacheDir.view())
+                args.push(move cf)
+                args.push(String.from(
+                    "--thinlto-cache-policy=cache_size_bytes=2g:prune_after=336h:prune_interval=1h",
+                ))
+            }
+        }
+        var extraRaw = Vec::<String>.withCapacity(options.extraLinkArgs.len())
+        appendExtraLinkFlags(mut extraRaw, options.extraLinkArgs)
+        for ei in 0..extraRaw.len() {
+            translateExtraArgForDirectLld(extraRaw.at(ei).view(), mut args)
+        }
+        args.push(String.from("-o"))
+        args.push(stableAbsoluteLinkPath(actualOutput))
+        return DirectLinkPlan {
+            active: true,
+            linkerExe: move lldExe,
+            linkArgs: move args,
+        }
+    }
+
+    return inactiveDirectLinkPlan()
+}
+
+example directLldFlagTranslation {
+    var out = Vec::<String>.withCapacity(4)
+    translateExtraArgForDirectLld("-Wl,-rpath,/opt/lib,--as-needed", mut out)
+    expect out.len() == 3
+    expect out.at(0).view() == "-rpath"
+    expect out.at(1).view() == "/opt/lib"
+    expect out.at(2).view() == "--as-needed"
+}

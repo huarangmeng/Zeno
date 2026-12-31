@@ -113,10 +113,10 @@ class LspClient:
 
 
 def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
-    print("[1/4] Testing monorepo root workspace (no root Zeno.toml) on compiler/src/cli/lspCmd.zn...")
-    lsp_file = (repo_root / "compiler/src/cli/lspCmd.zn").resolve()
-    lsp_text_file = (repo_root / "compiler/src/cli/lspText.zn").resolve()
-    proto_file = (repo_root / "compiler/src/daemon/protocol.zn").resolve()
+    print("[1/4] Testing monorepo root workspace (no root Zeno.toml) on compiler/engine/src/cli/lspCmd.zn...")
+    lsp_file = (repo_root / "compiler/engine/src/cli/lspCmd.zn").resolve()
+    lsp_text_file = (repo_root / "compiler/engine/src/cli/lspText.zn").resolve()
+    proto_file = (repo_root / "compiler/engine/src/daemon/protocol.zn").resolve()
     lsp_text = lsp_file.read_text(encoding="utf-8")
     lsp_text_mod_src = lsp_text_file.read_text(encoding="utf-8")
     proto_text = proto_file.read_text(encoding="utf-8")
@@ -252,7 +252,7 @@ def test_monorepo_navigation(compiler: Path, repo_root: Path) -> None:
 
         # 1h. Opening daemon.zn & protocol.zn (unmodified on disk) MUST reuse warm snapshot in < 50ms,
         # and verify `globalDaemonEndpointDir` exact line + references!
-        daemon_file = (repo_root / "compiler/src/daemon.zn").resolve()
+        daemon_file = (repo_root / "compiler/engine/src/daemon.zn").resolve()
         daemon_text = daemon_file.read_text(encoding="utf-8")
         expected_abs_line, _ = find_line_col(proto_text, "pub fun globalDaemonEndpointDir(")
         t_open2 = time.monotonic()

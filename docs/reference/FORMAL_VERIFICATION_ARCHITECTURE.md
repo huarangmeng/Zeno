@@ -14,25 +14,26 @@
 
 ```mermaid
 flowchart TD
-    Base["core + alloc"] --> Kernel["packages/verifyKernel"]
+    Base["core + alloc"] --> Kernel["compiler/verifyKernel"]
     Base --> Std["std"]
-    Std --> Compiler["compiler · 确定性基础规则与类型化 MIR"]
+    Std --> Compiler["compiler/engine (compiler) · 确定性基础规则与类型化 MIR"]
     Kernel --> Compiler
-    Kernel --> Verify["packages/verify · 深度推理与证据编排"]
+    Kernel --> Verify["compiler/verify · 深度推理与证据编排"]
     Compiler --> Verify
-    Compiler --> Worker["packages/llvm-worker"]
-    Compiler --> CLI["packages/cli (zeno / zeno daemon serve)"]
+    Compiler --> Worker["apps/llvm-worker"]
+    Compiler --> CoreApp["apps/zeno-core"]
+    Compiler --> CLI["apps/cli (zeno / zeno daemon serve)"]
     Verify --> CLI
     CLI -. "SHM / IPC" .-> Worker
 ```
 
 | 包 | 负责 | 必须隔离的职责 |
 | --- | --- | --- |
-| `compiler` | 类型、所有权与效果，确定性基础规则，导出单态化前有类型的 `PolyMir`，规格擦除，校验可选证据与具体 MIR 站点的对应关系 | 不加载重型理论、SMT、BMC 或 AI，不通过标准库方法名猜测契约。不得依赖 `packages/verify` |
-| `packages/verifyKernel` | 只依赖 `core`、`alloc`。解析受限证书，按外部给定的目标和前提逐步核验，返回可复核结论和使用的假设 | 不访问文件、网络、进程或全局缓存，不做启发式搜索，不含 `trust`。签名策略和包解析不混入逻辑规则 |
-| `packages/verify` | 义务生成、搜索、摘要、缓存、独立覆盖核对的编排、参考解释器、规格审计、交互工具 | 不写普通编译缓存，不自授优化资格。覆盖核对和证明搜索分开实现 |
-| `packages/llvm-worker` | 隔离执行子进程（仅此包经 `trust extern "C"` 链接 `libLLVM-23`）：由纯 Zeno 常驻主控 `zeno daemon serve` 按需懒拉起，经 `SharedMemory` 零拷贝环执行多线程 CGU 编译，或以单线程 fork 隔离模式执行 MCJIT 测试；崩溃时与主控及验证缓存完全隔离 | 不持有任何常驻前端/验证状态，不直接写全局缓存目录，不承载主控 IPC 控制面 |
-| `packages/cli` | 参数、统一纯 Zeno 多路复用常驻控制面（`zeno daemon serve`，Per-Workspace MVCC 不可变快照 + `MemoryGovernor` + 三类受监管隔离 Worker 池）、直连/常驻双路径输出和退出码 | 不链接 `libLLVM`，不在结果冻结后修改义务或重新判级，草稿（`OverlayIsolated`）与过期任务不得发布至正式 `VerifiedFacts` 缓存 |
+| `compiler/engine`（包名 `compiler`） | 类型、所有权与效果，确定性基础规则，导出单态化前有类型的 `PolyMir`，规格擦除，校验可选证据与具体 MIR 站点的对应关系 | 不加载重型理论、SMT、BMC 或 AI，不通过标准库方法名猜测契约。不得依赖 `compiler/verify` |
+| `compiler/verifyKernel` | 只依赖 `core`、`alloc`。解析受限证书，按外部给定的目标和前提逐步核验，返回可复核结论和使用的假设 | 不访问文件、网络、进程或全局缓存，不做启发式搜索，不含 `trust`。签名策略和包解析不混入逻辑规则 |
+| `compiler/verify` | 义务生成、搜索、摘要、缓存、独立覆盖核对的编排、参考解释器、规格审计、交互工具 | 不写普通编译缓存，不自授优化资格。覆盖核对和证明搜索分开实现 |
+| `apps/llvm-worker` | 隔离执行子进程（仅此包经 `trust extern "C"` 链接 `libLLVM-23`）：由纯 Zeno 常驻主控 `zeno daemon serve` 按需懒拉起，经 `SharedMemory` 零拷贝环执行多线程 CGU 编译，或以单线程 fork 隔离模式执行 MCJIT 测试；崩溃时与主控及验证缓存完全隔离 | 不持有任何常驻前端/验证状态，不直接写全局缓存目录，不承载主控 IPC 控制面 |
+| `apps/cli` | 参数、统一纯 Zeno 多路复用常驻控制面（`zeno daemon serve`，Per-Workspace MVCC 不可变快照 + `MemoryGovernor` + 三类受监管隔离 Worker 池）、直连/常驻双路径输出和退出码 | 不链接 `libLLVM`，不在结果冻结后修改义务或重新判级，草稿（`OverlayIsolated`）与过期任务不得发布至正式 `VerifiedFacts` 缓存 |
 
 **四组语言机制**分别是执行与规格值的阶段和所有权、局部证明作用域、借用归还与高阶契约、类型化多态 MIR 导出。每组规则都要给出定义域和拒绝条件。关键词数量不作为复杂度指标。基础推导和证据核对是编译器需要维护的工程职责。
 

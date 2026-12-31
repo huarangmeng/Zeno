@@ -25,9 +25,14 @@ if __name__ == "__main__":
     root, seed, compiler, runtime, view = map(Path, sys.argv[1:])
     (view / "bin").mkdir()
     shutil.copy2(seed, view / "bin" / seed.name)
-    copy_package(root / compiler, view / "compiler")
+    copy_package(root / "compiler/engine", view / "compiler/engine")
+    copy_package(root / "compiler/verify", view / "compiler/verify")
+    copy_package(root / "compiler/verifyKernel", view / "compiler/verifyKernel")
     for name in ("core", "alloc", "runtime", "std"):
         source = root / runtime if name == "runtime" else root / "lib/zeno" / name
         copy_package(source, view / "lib/zeno" / name)
-    for name in ("bench", "cli", "verify", "verifyKernel"):
-        copy_package(root / "packages" / name, view / "packages" / name)
+    for name in ("cli", "zeno-core"):
+        copy_package(root / "apps" / name, view / "apps" / name)
+    if str(compiler) not in ("compiler/engine", "apps/zeno-core") and (root / compiler / "Zeno.toml").is_file():
+        if not (view / compiler).exists():
+            copy_package(root / compiler, view / compiler)

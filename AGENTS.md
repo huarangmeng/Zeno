@@ -6,7 +6,8 @@ Zeno 是一门面向原生程序的系统语言，编译器与宿主运行时均
 
 | 目录 | 负责什么 | 详细指南 |
 | --- | --- | --- |
-| `compiler/` | 自举编译器：解析、语义分析、降级、代码生成、增量缓存与测试驱动 | [compiler/AGENTS.md](compiler/AGENTS.md) |
+| `compiler/` | 自举编译器库层：`engine/`（`compiler` 核心库）、`verify/`（深度验证库）与 `verifyKernel/`（最小证书内核） | [compiler/AGENTS.md](compiler/AGENTS.md) |
+| `apps/` | 独立可执行应用：`cli/`（统一 `zeno` CLI 与 `zeno daemon serve`）、`llvm-worker/`（隔离 `libLLVM-23` 后端）与 `zeno-core/`（最小引擎入口） | [compiler/AGENTS.md](compiler/AGENTS.md) |
 | `lib/zeno/` | 内建标准库与纯 Zeno 宿主运行时，按 `core` / `runtime` / `alloc` / `std` 分层 | [lib/zeno/AGENTS.md](lib/zeno/AGENTS.md) |
 | `tests/` | 语言与工具链规格测试、各包级测试及运行时 C ABI 边界验证 | [tests/AGENTS.md](tests/AGENTS.md) |
 | `scripts/` | 自举门禁、日常验证与验收驱动脚本 | [scripts/AGENTS.md](scripts/AGENTS.md) |

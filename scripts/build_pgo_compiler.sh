@@ -2,8 +2,8 @@
 # Phase 1.5: Two-stage self-hosted LLVM PGO compiler build.
 #
 # Stage 1: Builds an instrumented Release compiler (`ZENO_PGO_GENERATE`).
-# Stage 2: Runs real compiler workloads (`check compiler`, `test compiler`,
-#          `build packages/cli`) to collect `.profraw`, merges via
+# Stage 2: Runs real compiler workloads (`check compiler/engine`, `test compiler/engine`,
+#          `build apps/cli`) to collect `.profraw`, merges via
 #          `llvm-profdata`, and rebuilds the final PGO-optimized Release
 #          compiler (`ZENO_PGO_USE`).
 #
@@ -69,21 +69,21 @@ mkdir -p "$WORK_DIR/profraw" "$WORK_DIR/train-cache" "$(dirname "$OUT_BIN")"
 echo "==> [PGO 1/3] Building instrumented Release compiler"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_PGO_GENERATE="$WORK_DIR/profraw" \
-    "$SEED_BIN" build "$ROOT/packages/cli" --release --cache-dir "$WORK_DIR/gen-cache" -o "$WORK_DIR/zeno-instr"
+    "$SEED_BIN" build "$ROOT/apps/cli" --release --cache-dir "$WORK_DIR/gen-cache" -o "$WORK_DIR/zeno-instr"
 
 echo "==> [PGO 2/3] Collecting profile data on self-check, self-test, and self-build"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
-    "$WORK_DIR/zeno-instr" check "$ROOT/compiler" --cache-dir "$WORK_DIR/train-cache"
+    "$WORK_DIR/zeno-instr" check "$ROOT/compiler/engine" --cache-dir "$WORK_DIR/train-cache"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
-    "$WORK_DIR/zeno-instr" test "$ROOT/compiler" --cache-dir "$WORK_DIR/train-cache"
+    "$WORK_DIR/zeno-instr" test "$ROOT/compiler/engine" --cache-dir "$WORK_DIR/train-cache"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
-    "$WORK_DIR/zeno-instr" build "$ROOT/packages/cli" --cache-dir "$WORK_DIR/train-cache" -o "$WORK_DIR/zeno-train-out"
+    "$WORK_DIR/zeno-instr" build "$ROOT/apps/cli" --cache-dir "$WORK_DIR/train-cache" -o "$WORK_DIR/zeno-train-out"
 
 "$PROFDATA_BIN" merge -output="$WORK_DIR/zeno.profdata" "$WORK_DIR/profraw"/*.profraw
 
 echo "==> [PGO 3/3] Building final PGO-optimized Release compiler -> $OUT_BIN"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_PGO_USE="$WORK_DIR/zeno.profdata" \
-    "$SEED_BIN" build "$ROOT/packages/cli" --release --cache-dir "$WORK_DIR/use-cache" -o "$OUT_BIN"
+    "$SEED_BIN" build "$ROOT/apps/cli" --release --cache-dir "$WORK_DIR/use-cache" -o "$OUT_BIN"
 
 echo "PASS: PGO Release compiler built at $OUT_BIN"

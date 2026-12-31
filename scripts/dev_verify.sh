@@ -2,9 +2,9 @@
 # Zeno 日常快速自验证脚本（单趟构建 + 编译器自查/自测 + 定向测试，不触发完整自举重建）。
 #
 # 默认（不带 --test / --spec）执行 L2 编译器自验证闭环：
-#   1. 本地种子单趟构建独立 CLI（packages/cli，含编译器内核）-> out/debug/zeno
-#   2. 新 out/debug/zeno 反向 check compiler（自查自身源码）
-#   3. 新 out/debug/zeno test compiler（执行编译器全部内置单元测试）
+#   1. 本地种子单趟构建独立 CLI（apps/cli，含编译器内核）-> out/debug/zeno
+#   2. 新 out/debug/zeno 反向 check compiler/engine（自查自身源码）
+#   3. 新 out/debug/zeno test compiler/engine（执行编译器全部内置单元测试）
 #   4. test_build_pipeline.py 验证真实增量、缓存与公开摘要回归
 #
 # 分层约定见 docs/reference/TESTING.md：
@@ -18,10 +18,10 @@
 #
 # 示例：
 #   scripts/dev_verify.sh                                   # L2：单趟构建 + 反向 check + 编译器自测 + 流水线回归
-#   scripts/dev_verify.sh --check-only                      # L0：仅用种子快速 check compiler
+#   scripts/dev_verify.sh --check-only                      # L0：仅用种子快速 check compiler/engine
 #   scripts/dev_verify.sh --self-build                      # L2：额外让 out/debug/zeno 发射自身 LLVM IR 验 codegen
-#   scripts/dev_verify.sh --test packages/cli               # L1/L2：构建并定向运行 CLI 包测试
-#   scripts/dev_verify.sh --test packages/cli --filter bench      # 按过滤条件定向跑 CLI 基准分析测试
+#   scripts/dev_verify.sh --test apps/cli                   # L1/L2：构建并定向运行 CLI 包测试
+#   scripts/dev_verify.sh --test apps/cli --filter bench    # 按过滤条件定向跑 CLI 基准分析测试
 #   scripts/dev_verify.sh --spec --category compile-pass    # 构建并跑指定分类 spec
 #   scripts/dev_verify.sh --with-runtime                    # 先重建运行时归档，再构建 CLI 并用新 CLI 重验运行时
 
@@ -41,7 +41,8 @@ source "$SCRIPT_DIR/seed_store.sh"
 
 SEED_BIN="${ZENO_SEED:-}"
 SEED_RUNTIME_DIR="${ZENO_SEED_RUNTIME_DIR:-}"
-COMPILER_ARG="compiler"
+COMPILER_ARG="compiler/engine"
+COMPILER_APP_ARG="apps/zeno-core"
 RUNTIME_ARG="lib/zeno/runtime"
 OUT_BIN="out/debug/zeno"
 OUT_RT="out/debug/libzeno-runtime.a"
@@ -448,7 +449,7 @@ if [[ "$SKIP_CLI_BUILD" -eq 1 ]]; then
     ACTIVE_CLI_BIN="$SEED_BIN"
     echo "==> [L1] 未改动编译器/标准库源码，直接复用种子 CLI -> $ACTIVE_CLI_BIN"
 else
-    BUILD_TARGET="${SEED_PROD_CLI:-packages/cli}"
+    BUILD_TARGET="${SEED_PROD_CLI:-apps/cli}"
     BUILD_ARGS=("build" "$BUILD_TARGET" "-o" "$OUT_BIN")
     if [[ "$RELEASE_MODE" -eq 1 ]]; then
         BUILD_ARGS+=("--release")
@@ -539,7 +540,7 @@ fi
 
 if [[ "$SELF_BUILD" -eq 1 ]]; then
     SELF_LL="out/debug/self.ll"
-    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" build "$COMPILER_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
+    (cd "$ROOT" && ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" "$ACTIVE_CLI_BIN" build "$COMPILER_APP_ARG" --emit llvm-ir -o "$SELF_LL") >"$DEV_LOGS/self_build.log" 2>&1 &
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 新编译器自编译发射 LLVM IR -> $SELF_LL")
     DEV_LOGFILES+=("$DEV_LOGS/self_build.log")

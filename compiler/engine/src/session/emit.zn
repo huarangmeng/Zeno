@@ -1,0 +1,872 @@
+// Session emission stage: typed HIR -> verified MIR -> LLVM IR -> object/binary.
+use std.fs.removeFile
+use std.path.PathBuf
+use std.temp.TempDir
+use std.time.Instant
+use compiler.driver.buildState.{elapsed, printTimingNanos}
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.driver.packagePlan.PendingUpstreamObjects
+use compiler.backend.cHeader.generateCHeader
+use compiler.backend.debugDylib.{buildDebugDylibExecutableLinkArgs, prepareUpstreamDebugDylibs}
+use compiler.backend.directLink.resolveDirectLldLinkPlan
+use compiler.backend.emitPipeline.{
+    PackageIrManifestEntry, emitUnitsManifestOnly, finishStagedOverlappedLink, formatIrManifest,
+    runOverlappedUnitCodegen, runOverlappedUnitsAndLink,
+}
+use compiler.backend.link.{compileUnitJob, linkCompiledUnitObjects, runToolchain}
+use compiler.backend.linkConfig.{
+    appendCliExtraLinkArgs, buildLinkArgsWithThinLtoCache, buildUnitCompileFlagsForOptions,
+    executableOutputPath, makeToolchainDiagnostic, requireRuntimeArtifactForLink, resolveClangPath,
+    resolveRuntimeArtifact, resolveThinLtoCacheDir, shouldUseDebugDylib,
+}
+use compiler.packageArtifactTypes.UpstreamLinkSummary
+use compiler.bodyMir.{PendingBodyMirPublish, bodyMirCacheKey, saveBodyMirToCache, spawnParallelBodyMirPublish}
+use std.fs.writeText
+use compiler.cli.options.{
+    CliOptions, appendDiagnostics, ensureParentDirectory, isDebugMonoEnabled,
+    isDebugPolyGenericsEnabled, isReleaseProfile, optionsOutputSink,
+}
+use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic, makeError}
+use compiler.driver.unitPlan.CodegenUnitPlan
+use compiler.driver.compileConfig.{CompileConfig, LtoMode}
+use compiler.emitLlvm.{UnitLlvmSession, emitLlvmIr, prepareUnitLlvmSession}
+use compiler.hir.{ResolvedPackage, SemaResult}
+use compiler.lowerMir.{lowerHirSubsetToMirWithCache, lowerHirToMirWithCache}
+use compiler.manifest.{PanicStrategy, zeroSpan}
+use compiler.mir.{MirPrelowerCache, defaultLlvmEmitOptions, defaultMirLowerOptions}
+use compiler.scheduler.BuildScheduler
+use compiler.stableId.{fastDigestBytes, hash256ToHex}
+use compiler.telemetry.CompileTelemetry
+
+fun writeOutputText(path: Text, text: Text, mut diagnostics: Vec<Diagnostic>) -> Bool {
+    ensureParentDirectory(path)
+    match writeText(path, text) {
+        Ok(_) => return true
+        Err(_) => {
+            var message = String.from("cannot write output file '")
+            message.push(path)
+            message.push("'")
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return false
+        }
+    }
+}
+
+pub fun compileProduct(
+    options: CliOptions, package: ResolvedPackage, move sema: SemaResult,
+    move preloweredMir: MirPrelowerCache,
+    mut diagnostics: Vec<Diagnostic>, output: Text, test: Bool, forceHosted: Bool, receipt: Text,
+    mut telemetry: CompileTelemetry,
+) -> Bool {
+    let emitKind: Text = if test { "bin" } else { options.emitKind.view() }
+    if emitKind == "c-header" {
+        let headerText = generateCHeader(sema.module, package.rootPackage.view())
+        return writeOutputText(output, headerText.view(), mut diagnostics)
+    }
+    if !test && options.hasCHeader {
+        let headerText = generateCHeader(sema.module, package.rootPackage.view())
+        if !writeOutputText(options.cHeaderPath.view(), headerText.view(), mut diagnostics) {
+            return false
+        }
+    }
+    var mirOptions = defaultMirLowerOptions()
+    mirOptions.buildTestHarness = test
+    mirOptions.buildBenchmarkHarness = !test && forceHosted && sema.module.benchmarkFns.len() > 0
+    if test && options.hasTestFilter {
+        mirOptions.testFilter = String.from(options.testFilter.view())
+    }
+    if test {
+        mirOptions.testExact = options.testExact
+    }
+    var profile = package.rootManifest.target.profile
+    mirOptions.panicStrategy = package.rootManifest.panic.strategy
+    if test || forceHosted {
+        profile = .Hosted
+        mirOptions.panicStrategy = .Abort
+    }
+    let mirStart = Instant.now()
+    var lowered = lowerHirToMirWithCache(move sema.module, move mirOptions, move preloweredMir)
+    telemetry.mirLowerNs += mirStart.elapsed().nanos
+    elapsed(options, "mir", mirStart)
+    appendDiagnostics(mut diagnostics, lowered.diagnostics)
+    if hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    // FunctionArena phase release: HIR bodies/statements are no longer needed after MIR lowering.
+    lowered.hir.releaseFunctionBodies()
+    var emitOptions = defaultLlvmEmitOptions(package.rootManifest.target.triple.view())
+    for i in 0..package.files.len() {
+        let _ = emitOptions.sourceFiles.add(package.files.path(i))
+    }
+    emitOptions.profile = profile
+    emitOptions.abortOnPanic = test || forceHosted || package.rootManifest.panic.strategy == PanicStrategy.Abort
+    emitOptions.usePanicHandler = !test && !forceHosted
+    emitOptions.panicStack = package.rootManifest.panic.stack
+    emitOptions.oomStrategy = package.rootManifest.oom.strategy
+    emitOptions.emitDebugLocs = options.debugInfo
+    emitOptions.debugMono = isDebugMonoEnabled(options)
+    emitOptions.enablePolyGenerics = isDebugPolyGenericsEnabled(options)
+    emitOptions.tracePolyStats = options.explain || options.timings
+    emitOptions.outputSink = optionsOutputSink(options)
+    emitOptions.embedResources = !test && options.embeddedResObjPath.len() > 0
+    if test && options.externalZresPath.len() > 0 {
+        emitOptions.externalResPath = String.from(options.externalZresPath.view())
+    }
+    let llvmStart = Instant.now()
+    let emitted = emitLlvmIr(move lowered.hir, move lowered.module, move emitOptions)
+    telemetry.llvmEmitNs += llvmStart.elapsed().nanos
+    elapsed(options, "llvm", llvmStart)
+    appendDiagnostics(mut diagnostics, emitted.diagnostics)
+    if hasErrorDiagnostic(diagnostics) || emitted.ir.len() == 0 {
+        if !hasErrorDiagnostic(diagnostics) {
+            diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                "backend produced no LLVM IR",
+                "codegen",
+                "llvm",
+                zeroSpan(0),
+            ))
+        }
+        return false
+    }
+    let emitKind: Text = if test { "bin" } else { options.emitKind.view() }
+    if emitKind == "llvm-ir" {
+        return writeOutputText(output, emitted.ir.view(), mut diagnostics)
+    }
+    if emitKind == "ir-manifest" {
+        var rootHashes = Vec::<String>.withCapacity(1)
+        rootHashes.push(hash256ToHex(fastDigestBytes(emitted.ir.asBytes())))
+        let emptyPkgs = Vec::<PackageIrManifestEntry>.withCapacity(0)
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            package.rootManifest.target.triple.view(),
+            isReleaseProfile(options),
+            false,
+            emptyPkgs,
+            rootHashes,
+        )
+        if !writeOutputText(output, manifestText.view(), mut diagnostics) {
+            return false
+        }
+        if options.hasIrManifest && options.irManifestPath.view() != output {
+            if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+                return false
+            }
+        }
+        return true
+    }
+    var irPath = String.from(output)
+    irPath.push(".ll")
+    ensureParentDirectory(irPath.view())
+    match writeText(irPath.view(), emitted.ir.view()) {
+        Ok(_) => {}
+        Err(_) => {
+            var message = String.from("cannot write LLVM IR to '")
+            message.push(irPath.view())
+            message.push("'")
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return false
+        }
+    }
+    let clangPath = resolveClangPath(options)
+    let compile = if test {
+        CompileConfig { optimization: options.compile.optimization, lto: .Off }
+    } else {
+        options.compile
+    }
+    let triple = package.rootManifest.target.triple.view()
+    let objectOnly = emitKind == "obj"
+    let bitcodeOnly = emitKind == "bc"
+    let runtimePath = if objectOnly || bitcodeOnly {
+        String.empty()
+    } else {
+        resolveRuntimeArtifact(
+            profile,
+            options.programPath.view(),
+            compile,
+            triple,
+        )
+    }
+    if !objectOnly && !bitcodeOnly &&
+        !requireRuntimeArtifactForLink(profile, compile, triple, runtimePath.view(), mut diagnostics) {
+        let _ = removeFile(irPath.view())
+        return false
+    }
+    let toolStart = Instant.now()
+    let _ = receipt
+    let toolRes = runToolchain(
+        options,
+        clangPath.view(),
+        irPath.view(),
+        output,
+        objectOnly,
+        bitcodeOnly,
+        compile,
+        triple,
+        profile,
+        runtimePath.view(),
+        mut diagnostics,
+    )
+    elapsed(options, "toolchain", toolStart)
+    telemetry.objectsCompiled += toolRes.objectsCompiled
+    telemetry.objectsReused += toolRes.objectsReused
+    telemetry.compileObjectsNs += toolRes.compileNs
+    telemetry.linkTimeNs += toolRes.linkNs
+    telemetry.cacheBytesRead += toolRes.cacheBytesRead
+    telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
+    match removeFile(irPath.view()) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    if toolRes.ok && !test && options.hasIrManifest {
+        var rootHashes = Vec::<String>.withCapacity(1)
+        rootHashes.push(hash256ToHex(fastDigestBytes(emitted.ir.asBytes())))
+        let emptyPkgs = Vec::<PackageIrManifestEntry>.withCapacity(0)
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            triple,
+            isReleaseProfile(options),
+            false,
+            emptyPkgs,
+            rootHashes,
+        )
+        if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+            return false
+        }
+    }
+    return toolRes.ok
+}
+
+/// Emits a test harness LLVM IR module directly to `irPath` for JIT execution
+/// (`zeno test --jit`), skipping both `clang` compilation and system linker `ld`.
+pub fun emitTestHarnessIrFile(
+    options: CliOptions,
+    package: ResolvedPackage,
+    move sema: SemaResult,
+    move preloweredMir: MirPrelowerCache,
+    mut diagnostics: Vec<Diagnostic>,
+    irPath: Text,
+    mut telemetry: CompileTelemetry,
+) -> Bool {
+    var mirOptions = defaultMirLowerOptions()
+    mirOptions.buildTestHarness = true
+    if options.hasTestFilter {
+        mirOptions.testFilter = String.from(options.testFilter.view())
+    }
+    mirOptions.testExact = options.testExact
+    mirOptions.panicStrategy = .Abort
+    let mirStart = Instant.now()
+    var lowered = lowerHirToMirWithCache(move sema.module, move mirOptions, move preloweredMir)
+    telemetry.mirLowerNs += mirStart.elapsed().nanos
+    elapsed(options, "mir", mirStart)
+    appendDiagnostics(mut diagnostics, lowered.diagnostics)
+    if hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    lowered.hir.releaseFunctionBodies()
+    var emitOptions = defaultLlvmEmitOptions(package.rootManifest.target.triple.view())
+    for i in 0..package.files.len() {
+        let _ = emitOptions.sourceFiles.add(package.files.path(i))
+    }
+    emitOptions.profile = .Hosted
+    emitOptions.abortOnPanic = true
+    emitOptions.usePanicHandler = false
+    emitOptions.panicStack = package.rootManifest.panic.stack
+    emitOptions.oomStrategy = package.rootManifest.oom.strategy
+    emitOptions.emitDebugLocs = options.debugInfo
+    emitOptions.debugMono = isDebugMonoEnabled(options)
+    emitOptions.enablePolyGenerics = isDebugPolyGenericsEnabled(options)
+    emitOptions.tracePolyStats = options.explain || options.timings
+    emitOptions.outputSink = optionsOutputSink(options)
+    if options.externalZresPath.len() > 0 {
+        emitOptions.externalResPath = String.from(options.externalZresPath.view())
+    }
+    let llvmStart = Instant.now()
+    let emitted = emitLlvmIr(move lowered.hir, move lowered.module, move emitOptions)
+    telemetry.llvmEmitNs += llvmStart.elapsed().nanos
+    elapsed(options, "llvm", llvmStart)
+    appendDiagnostics(mut diagnostics, emitted.diagnostics)
+    if hasErrorDiagnostic(diagnostics) || emitted.ir.len() == 0 {
+        if !hasErrorDiagnostic(diagnostics) {
+            diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                "backend produced no LLVM IR for JIT test harness",
+                "codegen",
+                "llvm",
+                zeroSpan(0),
+            ))
+        }
+        return false
+    }
+    return writeOutputText(irPath, emitted.ir.view(), mut diagnostics)
+}
+
+/// Compiles and links a test harness binary reusing precompiled upstream `PackageArtifact`
+/// objects (or cached Debug `.dylib`/`.so` libraries), eliminating upstream source
+/// recompilation in `zeno test` and enabling `zeno test` on projects with `.zpkg` deps.
+pub fun compileTestProductWithUpstream(
+    options: CliOptions,
+    buildRoot: Text,
+    package: ResolvedPackage,
+    move sema: SemaResult,
+    move preloweredMir: MirPrelowerCache,
+    move upstreamLink: UpstreamLinkSummary,
+    mut diagnostics: Vec<Diagnostic>,
+    output: Text,
+    mut telemetry: CompileTelemetry,
+) -> Bool {
+    var mirOptions = defaultMirLowerOptions()
+    mirOptions.buildTestHarness = true
+    if options.hasTestFilter {
+        mirOptions.testFilter = String.from(options.testFilter.view())
+    }
+    mirOptions.testExact = options.testExact
+    mirOptions.panicStrategy = .Abort
+    let mirStart = Instant.now()
+    var lowered = lowerHirToMirWithCache(move sema.module, move mirOptions, move preloweredMir)
+    telemetry.mirLowerNs += mirStart.elapsed().nanos
+    elapsed(options, "mir", mirStart)
+    appendDiagnostics(mut diagnostics, lowered.diagnostics)
+    if hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    lowered.hir.releaseFunctionBodies()
+
+    let triple = package.rootManifest.target.triple.view()
+    var emitOptions = defaultLlvmEmitOptions(triple)
+    for i in 0..package.files.len() {
+        let _ = emitOptions.sourceFiles.add(package.files.path(i))
+    }
+    emitOptions.profile = .Hosted
+    emitOptions.abortOnPanic = true
+    emitOptions.usePanicHandler = false
+    emitOptions.panicStack = package.rootManifest.panic.stack
+    emitOptions.oomStrategy = package.rootManifest.oom.strategy
+    emitOptions.emitDebugLocs = options.debugInfo
+    emitOptions.separatePackageLink = true
+    emitOptions.debugDylib = shouldUseDebugDylib(options, .Hosted, triple)
+    emitOptions.debugMono = isDebugMonoEnabled(options)
+    emitOptions.releaseProfile = isReleaseProfile(options)
+    emitOptions.enablePolyGenerics = isDebugPolyGenericsEnabled(options)
+    emitOptions.tracePolyStats = options.explain || options.timings
+    emitOptions.outputSink = optionsOutputSink(options)
+    emitOptions.upstreamReferencesStdEnv = upstreamLink.referencesStdEnv
+    emitOptions.precompiledSymbols = move upstreamLink.definedSymbols
+    emitOptions.modulePackages = Vec::<String>.withCapacity(package.modules.len())
+    for mi in 0..package.modules.len() {
+        emitOptions.modulePackages.push(String.from(package.modules.at(mi).packageName.view()))
+    }
+    if options.externalZresPath.len() > 0 {
+        emitOptions.externalResPath = String.from(options.externalZresPath.view())
+    }
+    let llvmStart = Instant.now()
+    let emitted = emitLlvmIr(move lowered.hir, move lowered.module, move emitOptions)
+    telemetry.llvmEmitNs += llvmStart.elapsed().nanos
+    elapsed(options, "llvm", llvmStart)
+    appendDiagnostics(mut diagnostics, emitted.diagnostics)
+    if hasErrorDiagnostic(diagnostics) || emitted.ir.len() == 0 {
+        if !hasErrorDiagnostic(diagnostics) {
+            diagnostics.push(makeError(
+                .CodegenVerificationFailed,
+                "backend produced no LLVM IR for test harness",
+                "codegen",
+                "llvm",
+                zeroSpan(0),
+            ))
+        }
+        return false
+    }
+
+    let clangPath = resolveClangPath(options)
+    let runtimePath = resolveRuntimeArtifact(
+        .Hosted,
+        options.programPath.view(),
+        options.compile,
+        triple,
+    )
+    if !requireRuntimeArtifactForLink(.Hosted, options.compile, triple, runtimePath.view(), mut diagnostics) {
+        return false
+    }
+    let actualOutput = executableOutputPath(output, triple, false)
+    ensureParentDirectory(actualOutput.view())
+    let outPb = PathBuf.from(actualOutput.view())
+    var parentDir = String.from(".")
+    match outPb.parent() {
+        Some(p) => {
+            if p.asText().len() > 0 {
+                parentDir = String.from(p.asText())
+            }
+        }
+        None => {}
+    }
+    let temp = match TempDir.createIn(parentDir.view(), ".test-units") {
+        Ok(d) => move d
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create test harness staging directory"))
+            return false
+        }
+    }
+    let tempDir = String.from(temp.path())
+
+    let directPlan = resolveDirectLldLinkPlan(
+        options,
+        clangPath.view(),
+        triple,
+        .Hosted,
+        runtimePath.view(),
+        actualOutput.view(),
+        options.compile,
+        buildRoot,
+    )
+    var finalLinkBin = String.from(clangPath.view())
+    let thinLtoCache = resolveThinLtoCacheDir(buildRoot, options.cacheDir.view())
+    var finalLinkArgs = buildLinkArgsWithThinLtoCache(
+        triple,
+        .Hosted,
+        runtimePath.view(),
+        actualOutput.view(),
+        options.compile,
+        thinLtoCache.view(),
+        options.linker.view(),
+        options.jobs,
+    )
+    appendCliExtraLinkArgs(mut finalLinkArgs, options)
+    var extraDirs = move upstreamLink.objectStoreDirs
+    var extraKeys = move upstreamLink.objectKeys
+    var extraCacheRead: USize = 0
+    var dylibLinkNs: U64 = 0
+    if directPlan.active {
+        finalLinkBin = move directPlan.linkerExe
+        finalLinkArgs = move directPlan.linkArgs
+    } else if shouldUseDebugDylib(options, .Hosted, triple) &&
+        upstreamLink.packageGroups.len() > 0 && buildRoot.len() > 0 {
+        let prep = prepareUpstreamDebugDylibs(
+            options,
+            buildRoot,
+            clangPath.view(),
+            triple,
+            .Hosted,
+            runtimePath.view(),
+            upstreamLink.packageGroups,
+            mut diagnostics,
+        )
+        if !prep.ok {
+            return false
+        }
+        if prep.active {
+            extraCacheRead = prep.cacheRead
+            dylibLinkNs = prep.linkNs
+            finalLinkArgs = buildDebugDylibExecutableLinkArgs(
+                triple,
+                .Hosted,
+                actualOutput.view(),
+                options.compile,
+                buildRoot,
+                options.linker.view(),
+                prep,
+            )
+            appendCliExtraLinkArgs(mut finalLinkArgs, options)
+            extraDirs.clear()
+            extraKeys.clear()
+        }
+    }
+
+    let objOffset = extraKeys.len()
+    let irPath = pathJoin(tempDir.view(), "test_unit.ll")
+    if !writeOutputText(irPath.view(), emitted.ir.view(), mut diagnostics) {
+        return false
+    }
+    var testObjName = String.from("obj")
+    testObjName.pushFormat(objOffset)
+    testObjName.push(".o")
+    let testObjPath = pathJoin(tempDir.view(), testObjName.view())
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
+    let toolStart = Instant.now()
+    let compileStart = Instant.now()
+    let compiled = compileUnitJob(
+        clangPath.view(),
+        "",
+        "",
+        irPath.view(),
+        testObjPath.view(),
+        false,
+        move compileFlags,
+    )
+    let compileNs = compileStart.elapsed().nanos
+    let _ = removeFile(irPath.view())
+    if !compiled.ok {
+        diagnostics.push(makeToolchainDiagnostic(compiled.error.view()))
+        return false
+    }
+    var linkRes = linkCompiledUnitObjects(
+        options,
+        buildRoot,
+        "",
+        finalLinkBin.view(),
+        actualOutput.view(),
+        finalLinkArgs,
+        "",
+        Vec::<String>.withCapacity(0),
+        Vec::<String>.withCapacity(0),
+        extraDirs,
+        extraKeys,
+        tempDir.view(),
+        1,
+        0,
+        compileNs,
+        extraCacheRead,
+        0,
+        mut diagnostics,
+    )
+    linkRes.linkNs +%= dylibLinkNs
+    elapsed(options, "toolchain", toolStart)
+    telemetry.objectsCompiled += linkRes.objectsCompiled
+    telemetry.objectsReused += linkRes.objectsReused
+    telemetry.compileObjectsNs += linkRes.compileNs
+    telemetry.linkTimeNs += linkRes.linkNs
+    telemetry.cacheBytesRead += linkRes.cacheBytesRead
+    telemetry.cacheBytesWritten += linkRes.cacheBytesWritten
+    return linkRes.ok && !hasErrorDiagnostic(diagnostics)
+}
+
+pub fun compileMultiUnitProduct(
+    scheduler: BuildScheduler,
+    options: CliOptions,
+    package: ResolvedPackage,
+    move sema: SemaResult,
+    move preloweredMir: MirPrelowerCache,
+    move plan: CodegenUnitPlan,
+    mut pendingUpstream: PendingUpstreamObjects,
+    move cachedPkgManifests: Vec<PackageIrManifestEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut upstreamDiagnosticFiles: FileTable,
+    output: Text,
+    receipt: Text,
+    buildRoot: Text,
+    mut telemetry: CompileTelemetry,
+) -> Bool {
+    let profile = package.rootManifest.target.profile
+    let triple = package.rootManifest.target.triple.view()
+    var sessionOpt: Option<UnitLlvmSession> = None
+    let hasDirtyRootUnits = plan.dirtyUnitIds.len() > 0
+    telemetry.unitsReplanned += plan.dirtyUnitIds.len()
+    telemetry.unitMembersReplanned += plan.unitMembersReplanned
+    telemetry.unitHashesRecomputed += plan.unitHashesRecomputed
+    for pmi in 0..preloweredMir.functions.len() {
+        if preloweredMir.functions.at(pmi).isSome() {
+            telemetry.bodyMirRestored += 1
+        }
+    }
+    var bodyMirPublish = PendingBodyMirPublish.empty()
+    if hasDirtyRootUnits {
+        var mirOptions = defaultMirLowerOptions()
+        mirOptions.buildTestHarness = false
+        mirOptions.panicStrategy = package.rootManifest.panic.strategy
+        let mirStart = Instant.now()
+        var lowered = lowerHirSubsetToMirWithCache(
+            move sema.module,
+            move mirOptions,
+            plan.lowerMask,
+            move plan.reachableMask,
+            move preloweredMir,
+        )
+        telemetry.mirLowerNs += mirStart.elapsed().nanos
+        elapsed(options, "mir", mirStart)
+        appendDiagnostics(mut diagnostics, lowered.diagnostics)
+        if hasErrorDiagnostic(diagnostics) {
+            return false
+        }
+        // Encode position-independent BodyMir in parallel and persist blobs in background
+        // overlapped with LLVM IR emission, object compilation, and linking (joined before exit).
+        bodyMirPublish = spawnParallelBodyMirPublish(
+            plan.buildCacheDir.view(),
+            mut lowered.hir,
+            mut lowered.module,
+            plan.fnUnitFps,
+            triple,
+            package.rootManifest.panic.strategy,
+            package.rootManifest.oom.strategy,
+            profile,
+        )
+        // FunctionArena phase release: HIR bodies/statements are no longer needed after MIR lowering.
+        lowered.hir.releaseFunctionBodies()
+        var emitOptions = defaultLlvmEmitOptions(triple)
+        for i in 0..package.files.len() {
+            let _ = emitOptions.sourceFiles.add(package.files.path(i))
+        }
+        emitOptions.profile = profile
+        emitOptions.abortOnPanic = package.rootManifest.panic.strategy == PanicStrategy.Abort
+        emitOptions.usePanicHandler = true
+        emitOptions.panicStack = package.rootManifest.panic.stack
+        emitOptions.oomStrategy = package.rootManifest.oom.strategy
+        emitOptions.emitDebugLocs = options.debugInfo
+        emitOptions.unitCount = plan.unitCount
+        emitOptions.separatePackageLink = plan.separatePackageLink
+        emitOptions.debugDylib = shouldUseDebugDylib(options, profile, triple)
+        emitOptions.debugMono = isDebugMonoEnabled(options)
+        emitOptions.releaseProfile = isReleaseProfile(options)
+        emitOptions.enablePolyGenerics = isDebugPolyGenericsEnabled(options)
+        emitOptions.tracePolyStats = options.explain || options.timings
+        emitOptions.outputSink = optionsOutputSink(options)
+        emitOptions.upstreamReferencesStdEnv = plan.upstreamReferencesStdEnv
+        emitOptions.embedResources = options.embeddedResObjPath.len() > 0
+        emitOptions.precompiledSymbols = move plan.precompiledSymbols
+        emitOptions.modulePackages = Vec::<String>.withCapacity(package.modules.len())
+        for mi in 0..package.modules.len() {
+            emitOptions.modulePackages.push(String.from(package.modules.at(mi).packageName.view()))
+        }
+        emitOptions.moduleFnCounts = plan.moduleFnCounts.clone()
+        let prepStart = Instant.now()
+        let session = prepareUnitLlvmSession(
+            move lowered.hir,
+            move lowered.module,
+            move emitOptions,
+        )
+        telemetry.llvmEmitNs += prepStart.elapsed().nanos
+        if !session.valid {
+            let _ = bodyMirPublish.finish()
+            appendDiagnostics(mut diagnostics, session.emitter.diagnostics)
+            return false
+        }
+        sessionOpt = Some(move session)
+    }
+
+    var pkgManifests = move cachedPkgManifests
+    if options.emitKind.view() == "ir-manifest" {
+        var rootHashes = Vec::<String>.withCapacity(plan.unitCount)
+        match move sessionOpt {
+            Some(sess) => {
+                let manOut = emitUnitsManifestOnly(move sess, plan.unitCount)
+                telemetry.llvmEmitNs += manOut.llvmEmitNs
+                printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
+                appendDiagnostics(mut diagnostics, manOut.diagnostics)
+                if !manOut.ok || hasErrorDiagnostic(diagnostics) {
+                    let _ = bodyMirPublish.finish()
+                    if !pendingUpstream.isEmpty() {
+                        var upBytes: USize = 0
+                        let _ = pendingUpstream.waitAll(
+                            mut diagnostics,
+                            mut upstreamDiagnosticFiles,
+                            mut upBytes,
+                            mut pkgManifests,
+                        )
+                    }
+                    return false
+                }
+                rootHashes = move manOut.unitIrHashes
+            }
+            None => {
+                diagnostics.push(makeToolchainDiagnostic("missing LLVM session for ir-manifest"))
+                return false
+            }
+        }
+        if !pendingUpstream.isEmpty() {
+            let waitStart = Instant.now()
+            var upBytes: USize = 0
+            let upOk = pendingUpstream.waitAll(
+                mut diagnostics,
+                mut upstreamDiagnosticFiles,
+                mut upBytes,
+                mut pkgManifests,
+            )
+            telemetry.cacheBytesWritten += upBytes
+            telemetry.packageCompileNs += waitStart.elapsed().nanos
+            elapsed(options, "package-objects-wait", waitStart)
+            if !upOk {
+                let _ = bodyMirPublish.finish()
+                return false
+            }
+        }
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            triple,
+            isReleaseProfile(options),
+            plan.separatePackageLink,
+            pkgManifests,
+            rootHashes,
+        )
+        telemetry.cacheBytesWritten += bodyMirPublish.finish()
+        if !writeOutputText(output, manifestText.view(), mut diagnostics) {
+            return false
+        }
+        if options.hasIrManifest && options.irManifestPath.view() != output {
+            if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+                return false
+            }
+        }
+        return true
+    }
+
+    let clangPath = resolveClangPath(options)
+    let runtimePath = resolveRuntimeArtifact(
+        profile,
+        options.programPath.view(),
+        options.compile,
+        triple,
+    )
+    if !requireRuntimeArtifactForLink(profile, options.compile, triple, runtimePath.view(), mut diagnostics) {
+        let _ = bodyMirPublish.finish()
+        if !pendingUpstream.isEmpty() {
+            var upBytes: USize = 0
+            let _ = pendingUpstream.waitAll(
+                mut diagnostics,
+                mut upstreamDiagnosticFiles,
+                mut upBytes,
+                mut pkgManifests,
+            )
+        }
+        return false
+    }
+    let toolStart = Instant.now()
+    if hasDirtyRootUnits {
+        // Phase A: overlap root object compilation with in-flight
+        // upstream package `ObjectReady` jobs.
+        let staged = runOverlappedUnitCodegen(
+            scheduler,
+            options,
+            buildRoot,
+            clangPath.view(),
+            output,
+            triple,
+            profile,
+            runtimePath.view(),
+            move sessionOpt,
+            plan.dirtyUnitIds,
+            move plan.hits,
+            move plan.objectKeys,
+            move plan.upstreamObjectStoreDirs,
+            move plan.upstreamObjectKeys,
+            plan.upstreamPackageGroups,
+            move plan.verified,
+        )
+        // Barrier: ensure every upstream `.zobj` is written & error-free before linking.
+        if !pendingUpstream.isEmpty() {
+            let waitStart = Instant.now()
+            var upBytes: USize = 0
+            let upOk = pendingUpstream.waitAll(
+                mut diagnostics,
+                mut upstreamDiagnosticFiles,
+                mut upBytes,
+                mut pkgManifests,
+            )
+            telemetry.cacheBytesWritten += upBytes
+            telemetry.packageCompileNs += waitStart.elapsed().nanos
+            elapsed(options, "package-objects-wait", waitStart)
+            if !upOk {
+                let _ = bodyMirPublish.finish()
+                return false
+            }
+        }
+        // Phase B: canonical deterministic link.
+        let pipeRes = finishStagedOverlappedLink(
+            options,
+            buildRoot,
+            receipt,
+            clangPath.view(),
+            move staged,
+        )
+        telemetry.llvmEmitNs += pipeRes.llvmEmitNs
+        printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
+        elapsed(options, "toolchain", toolStart)
+        appendDiagnostics(mut diagnostics, pipeRes.diagnostics)
+        let toolRes = pipeRes.toolchain
+        telemetry.objectsCompiled += toolRes.objectsCompiled
+        telemetry.objectsReused += toolRes.objectsReused
+        telemetry.compileObjectsNs += toolRes.compileNs
+        telemetry.linkTimeNs += toolRes.linkNs
+        telemetry.cacheBytesRead += toolRes.cacheBytesRead
+        telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
+        telemetry.verifiedObjectReusedBytes += pipeRes.verifiedReusedBytes
+        telemetry.duplicateObjectReadBytes += pipeRes.duplicateReadBytes
+        telemetry.objectBytesReread += pipeRes.duplicateReadBytes
+        telemetry.cacheBytesWritten += bodyMirPublish.finish()
+        if !toolRes.ok || hasErrorDiagnostic(diagnostics) {
+            return false
+        }
+        if options.hasIrManifest {
+            let manifestText = formatIrManifest(
+                package.rootPackage.view(),
+                triple,
+                isReleaseProfile(options),
+                plan.separatePackageLink,
+                pkgManifests,
+                pipeRes.unitIrHashes,
+            )
+            if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Root units are all cache hits: wait for any in-flight upstream package
+    // `ObjectReady` jobs BEFORE checking link-skip or relinking.
+    if !pendingUpstream.isEmpty() {
+        let waitStart = Instant.now()
+        var upBytes: USize = 0
+        let upOk = pendingUpstream.waitAll(
+            mut diagnostics,
+            mut upstreamDiagnosticFiles,
+            mut upBytes,
+            mut pkgManifests,
+        )
+        telemetry.cacheBytesWritten += upBytes
+        telemetry.packageCompileNs += waitStart.elapsed().nanos
+        elapsed(options, "package-objects-wait", waitStart)
+        if !upOk {
+            return false
+        }
+    }
+    let pipeRes = runOverlappedUnitsAndLink(
+        scheduler,
+        options,
+        buildRoot,
+        receipt,
+        clangPath.view(),
+        output,
+        triple,
+        profile,
+        runtimePath.view(),
+        move sessionOpt,
+        plan.dirtyUnitIds,
+        move plan.hits,
+        move plan.objectKeys,
+        move plan.upstreamObjectStoreDirs,
+        move plan.upstreamObjectKeys,
+        plan.upstreamPackageGroups,
+        move plan.verified,
+    )
+    telemetry.llvmEmitNs += pipeRes.llvmEmitNs
+    if telemetry.llvmEmitNs > 0 {
+        printTimingNanos(options, "llvm", telemetry.llvmEmitNs)
+    }
+    elapsed(options, "toolchain", toolStart)
+    appendDiagnostics(mut diagnostics, pipeRes.diagnostics)
+    let toolRes = pipeRes.toolchain
+    telemetry.objectsCompiled += toolRes.objectsCompiled
+    telemetry.objectsReused += toolRes.objectsReused
+    telemetry.compileObjectsNs += toolRes.compileNs
+    telemetry.linkTimeNs += toolRes.linkNs
+    telemetry.cacheBytesRead += toolRes.cacheBytesRead
+    telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
+    telemetry.verifiedObjectReusedBytes += pipeRes.verifiedReusedBytes
+    telemetry.duplicateObjectReadBytes += pipeRes.duplicateReadBytes
+    telemetry.objectBytesReread += pipeRes.duplicateReadBytes
+    if !toolRes.ok || hasErrorDiagnostic(diagnostics) {
+        return false
+    }
+    if options.hasIrManifest {
+        let manifestText = formatIrManifest(
+            package.rootPackage.view(),
+            triple,
+            isReleaseProfile(options),
+            plan.separatePackageLink,
+            pkgManifests,
+            pipeRes.unitIrHashes,
+        )
+        if !writeOutputText(options.irManifestPath.view(), manifestText.view(), mut diagnostics) {
+            return false
+        }
+    }
+    return true
+}

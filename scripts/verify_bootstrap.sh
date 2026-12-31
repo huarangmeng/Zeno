@@ -53,7 +53,8 @@ PGO_MODE=0
 SINGLE_GEN=0
 COMPARE_SPEC=0
 VERIFY_BINARY=0
-COMPILER_ARG="compiler"
+COMPILER_ARG="apps/zeno-core"
+COMPILER_LIB_ARG="compiler/engine"
 RUNTIME_ARG="lib/zeno/runtime"
 OUT_ARG="out/bootstrap"
 SKIP_SPEC=0
@@ -758,7 +759,7 @@ build_standalone_cli() {
     mkdir -p "$cache" "$(dirname "$output")"
     (
         cd "$ROOT"
-        ZENO_DEBUG_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build packages/cli \
+        ZENO_DEBUG_STATIC=1 ZENO_RUNTIME_DIR="$runtime_dir" "$engine" build apps/cli \
             ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
             --jobs "$SPEC_JOBS" \
             --cache-dir "$cache" -o "$output"
@@ -776,7 +777,7 @@ if [[ "$RUNTIME_SMOKES" != "none" ]]; then
     PID_RT=$!
 fi
 
-echo "==> 构建独立 Zeno CLI (packages/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
+echo "==> 构建独立 Zeno CLI (apps/cli) -> $CLI2_BIN (jobs=$SPEC_JOBS)"
 if [[ "$PGO_MODE" -eq 1 ]]; then
     LLVM_PROFDATA_BIN="$(dirname "$CLANG_BIN")/llvm-profdata"
     if [[ ! -x "$LLVM_PROFDATA_BIN" ]]; then
@@ -794,7 +795,7 @@ if [[ "$PGO_MODE" -eq 1 ]]; then
     mkdir -p "$PGO_RAW_DIR"
     echo "==> [PGO 1/3] 构建带插桩的 Release CLI -> $PGO_GEN_BIN"
     if ! (cd "$ROOT" && ZENO_PGO_GENERATE="$PGO_RAW_DIR" ZENO_DEBUG_STATIC=1 \
-        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build packages/cli --release \
+        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build apps/cli --release \
         --jobs "$SPEC_JOBS" --cache-dir "$PGO_DIR/cache-gen" -o "$PGO_GEN_BIN"); then
         if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
         echo "FAIL: PGO 插桩 CLI 构建失败" >&2
@@ -802,13 +803,13 @@ if [[ "$PGO_MODE" -eq 1 ]]; then
     fi
     echo "==> [PGO 2/3] 用编译器自检与自编采集热路径 Profile"
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_DEBUG_BACKEND=clang \
-        "$PGO_GEN_BIN" build compiler --cache-dir "$PGO_DIR/cache-train-debug" -o "$PGO_DIR/train-out") >/dev/null
+        "$PGO_GEN_BIN" build "$COMPILER_ARG" --cache-dir "$PGO_DIR/cache-train-debug" -o "$PGO_DIR/train-out") >/dev/null
     (cd "$ROOT" && ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_DEBUG_BACKEND=clang \
-        "$PGO_GEN_BIN" test compiler --cache-dir "$PGO_DIR/cache-train-test") >/dev/null
+        "$PGO_GEN_BIN" test "$COMPILER_LIB_ARG" --cache-dir "$PGO_DIR/cache-train-test") >/dev/null
     "$LLVM_PROFDATA_BIN" merge -o "$PGO_PROF" "$PGO_RAW_DIR"/*.profraw
     echo "==> [PGO 3/3] 使用 Profile 构建 PGO+ThinLTO 优化 CLI -> $CLI2_BIN"
     if ! (cd "$ROOT" && ZENO_PGO_USE="$PGO_PROF" ZENO_DEBUG_STATIC=1 \
-        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build packages/cli --release \
+        ZENO_RUNTIME_DIR="$RT2_DIR" "$ZENO2_BIN" build apps/cli --release \
         --jobs "$SPEC_JOBS" --cache-dir "$CLI2_CACHE" -o "$CLI2_BIN"); then
         if [[ -n "$PID_RT" ]]; then wait "$PID_RT" || true; fi
         echo "FAIL: PGO 优化 CLI 构建失败" >&2
@@ -841,9 +842,9 @@ if [[ "$SKIP_COMPILER_TEST" -eq 0 ]]; then
         cd "$ROOT"
         if [[ "$SINGLE_GEN" -eq 1 && -n "${ZENO_CI_CACHE_DIR:-}" ]]; then
             mkdir -p "$ZENO_CI_CACHE_DIR/compiler-test"
-            ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$ZENO_CI_CACHE_DIR/compiler-test" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS"
+            ZENO_RUNTIME_DIR="$RT2_DIR" ZENO_CACHE_DIR="$ZENO_CI_CACHE_DIR/compiler-test" "$CLI2_BIN" test "$COMPILER_LIB_ARG" --jobs "$SPEC_JOBS"
         else
-            ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_ARG" --jobs "$SPEC_JOBS"
+            ZENO_RUNTIME_DIR="$RT2_DIR" "$CLI2_BIN" test "$COMPILER_LIB_ARG" --jobs "$SPEC_JOBS"
         fi
     ) >"$LOGS_DIR/compiler_test.log" 2>&1 &
     PID_CTEST=$!
@@ -957,7 +958,7 @@ wait_suite() {
 }
 wait_suite "$PID_RT" "纯 Zeno 运行时符号校验与烟雾测试 ($RUNTIME_SMOKES)" "$LOGS_DIR/runtime_smoke.log"
 wait_suite "$PID_FFI" "C FFI 烟雾测试" "$LOGS_DIR/ffi_smoke.log"
-wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_ARG)" "$LOGS_DIR/compiler_test.log"
+wait_suite "$PID_CTEST" "编译器自身单元测试 (zeno test $COMPILER_LIB_ARG)" "$LOGS_DIR/compiler_test.log"
 wait_suite "$PID_FV" "形式化验证、LLVM 检查消除与零 Trust / 零误反驳门禁" "$LOGS_DIR/formal_verification.log"
 wait_suite "$PID_CHECK_BENCH" "受影响包 benchmark/ 编译检查 ($CHECK_BENCHMARKS)" "$LOGS_DIR/check_benchmarks.log"
 wait_suite "$PID_PIPE" "真实增量、构建复用与公开摘要回归" "$LOGS_DIR/pipeline.log"
@@ -987,11 +988,11 @@ if [[ "$ZENO_BENCHES" != "none" && -n "$ZENO_BENCHES" ]]; then
 fi
 # The full bootstrap checks cross-generation determinism above. Also check the
 # different invariant that edits to this compiler reproduce a clean Debug build.
-if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
+if [[ "$SINGLE_GEN" -eq 0 && "$COMPILER_ARG" == "apps/zeno-core" ]]; then
     echo "==> 大工程增量与干净 Debug 构建 IR 清单对照"
     (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$RT2_DIR" \
         "$PYTHON_BIN" "$SCRIPT_DIR/test_compiler_incremental_ir.py" \
-        --compiler "$CLI2_BIN" --project "$ROOT/compiler")
+        --compiler "$CLI2_BIN" --project "$ROOT/apps/zeno-core")
 fi
 BOOT_T6="$SECONDS"
 
@@ -1049,7 +1050,7 @@ mkdir -p "$REPORT_DIR"
 
 SPEC_TARGETS=("zeno2:$CLI2_BIN")
 if [[ "$COMPARE_SPEC" -eq 1 ]]; then
-    echo "==> 构建跨代独立 CLI (packages/cli，由 zeno3 构建) -> $CLI3_BIN"
+    echo "==> 构建跨代独立 CLI (apps/cli，由 zeno3 构建) -> $CLI3_BIN"
     if ! build_standalone_cli "$ZENO3_BIN" "$RT2_DIR" "$CLI3_BIN" "$CLI3_CACHE"; then
         echo "FAIL: 跨代独立 Zeno CLI 构建失败" >&2
         exit 1
@@ -1064,7 +1065,7 @@ fi
 if [[ -n "$SPEC_PACKAGES_CSV" ]]; then
     SPEC_EXTRA_ARGS+=(--packages "$SPEC_PACKAGES_CSV")
 fi
-if [[ "$SKIP_COMPILER_TEST" -eq 0 && "$COMPARE_SPEC" -eq 0 && "$COMPILER_ARG" == "compiler" ]]; then
+if [[ "$SKIP_COMPILER_TEST" -eq 0 && "$COMPARE_SPEC" -eq 0 && "$COMPILER_LIB_ARG" == "compiler/engine" ]]; then
     SPEC_EXTRA_ARGS+=(--exclude-packages compiler)
 fi
 if [[ "$SPEC_NO_EXAMPLES" -eq 1 ]]; then

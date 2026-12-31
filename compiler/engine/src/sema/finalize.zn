@@ -1,0 +1,417 @@
+// ============================================================================
+// Semantic analysis: example finalization, diagnostics sorting, and packaging.
+// ============================================================================
+
+use core.traits.Ordering
+use std.time.Instant
+use compiler.diag.sortDiagnostics
+use compiler.hir.{
+    HirAbi, HirAccessMode, HirFnId, PublicApiSummary, ResolvedPackage, SemaOptions, SemaResult,
+    effectAllocates, effectMayPanic, effectOom, emptyPublicApiSummary, noHirDecl, noHirFn,
+}
+use compiler.manifest.{OomStrategy, PanicStrategy}
+use compiler.sema.annotations.hasAnnotationKind
+use compiler.sema.canonicalSummary.buildPublicApiSummary
+use compiler.sema.comparisonEffects.recordResolvedCallEffects
+use compiler.sema.contracts.{
+    applyVerifiedCheckEliminations, checkContracts, moduleUsesFormalSpecSyntax, packageUsesFormalSpecSyntax,
+}
+use compiler.scheduler.normalizedWorkerCount
+use compiler.verify.mirVcGen.verifyResolvedPackageForBuildParallel
+use compiler.verify.vcIr.VerificationReport
+use compiler.sema.dropEffects.recordDropEffects
+use compiler.sema.effects.propagateAndCheckEffects
+use compiler.sema.expr.{lowerPendingConsts, materializePendingBodyByFnId}
+use compiler.sema.hirReachability.runDemandMonomorphizationAndReachability
+use compiler.sema.query.fillQueryCaptureFinal
+use compiler.sema.state.{BodyReuse, SemaState}
+use compiler.sema.support.semaError
+use compiler.sema.types.{declOfNamedType, isNeverType}
+use compiler.stableId.fingerprintText
+
+fun encodeBodyFacts(state: SemaState) -> String {
+    var facts = String.empty()
+    let stableCount = state.bodyReuse.len()
+    for id in 0..stableCount {
+        if state.bodyReuse.at(id) == .Full { continue }
+        let meta = state.fnMetas.at(id)
+        // IDs appended while lowering bodies or specializing functions
+        // cannot be restored against the next declaration-only snapshot.
+        var stable = true
+        for c in 0..meta.calls.len() {
+            if (meta.calls.at(c) as USize) >= stableCount {
+                stable = false
+                break
+            }
+        }
+        if !stable { continue }
+        facts.pushFormat(id)
+        facts.push(",")
+        facts.pushFormat(meta.directEffects)
+        for c in 0..meta.calls.len() {
+            facts.push(",")
+            facts.pushFormat(meta.calls.at(c))
+        }
+        facts.push("\n")
+    }
+    return move facts
+}
+
+fun resolveFailureHandler(mut state: SemaState, package: ResolvedPackage, path: Text,
+    payload: Text, panicHandler: Bool) -> HirFnId {
+    var qualified = String.from(package.rootPackage.view())
+    qualified.push(".")
+    qualified.push(path)
+    for i in 0..state.hir.functions.len() {
+        let fnItem = state.hir.functions.at(i)
+        if fnItem.moduleId >= package.modules.len() ||
+            package.modules.at(fnItem.moduleId).packageName.view() != package.rootPackage.view() ||
+            (fnItem.qualifiedName.view() != path && fnItem.qualifiedName.view() != qualified.view()) ||
+            fnItem.isMethod || (fnItem.symbolId as USize) >= package.symbols.len() {
+            continue
+        }
+        let span = fnItem.span
+        var valid = false
+        if fnItem.hasBody && !fnItem.isAsync && !fnItem.isExtern && fnItem.abi == HirAbi.Zeno &&
+            fnItem.genericParams.len() == 0 && isNeverType(state, fnItem.returnType) &&
+            fnItem.params.len() == 1 && fnItem.params.at(0).access == HirAccessMode.Read {
+            let decl = declOfNamedType(state, fnItem.params.at(0).typeId)
+            valid = (decl as USize) < state.hir.decls.len() && state.hir.decl(decl).qualifiedName.view() == payload
+        }
+        if !valid {
+            semaError(mut state, .TypeMismatch,
+                "failure handler must be a non-generic Zeno function taking the configured payload by value and returning Never",
+                "type", span)
+            return noHirFn
+        }
+        let bits = fnItem.effects
+        let forbidden = if panicHandler { effectMayPanic } else { effectOom | effectAllocates }
+        if (bits & forbidden) != 0 {
+            semaError(mut state, .TypeMismatch, "failure handler can recursively trigger the same failure",
+                "effect", span)
+            return noHirFn
+        }
+        return U32.truncate(i as U64)
+    }
+    var message = String.from("failure handler not found in the root package: ")
+    message.push(path)
+    let span = state.hir.span
+    semaError(mut state, .UndefinedName, message.view(), "type", span)
+    return noHirFn
+}
+
+pub fun sortSemaDiagnostics(mut state: SemaState, package: ResolvedPackage) {
+    sortDiagnostics(mut state.diagnostics, package.files)
+}
+pub fun finalizeExamples(mut state: SemaState, options: SemaOptions) {
+    if !options.buildTestHarness {
+        state.examples.clear()
+        return
+    }
+    var i: USize = 1
+    while i < state.examples.len() {
+        var j = i
+        while j > 0 {
+            let left = state.examples.at(j - 1)
+            let right = state.examples.at(j)
+            var swapped = false
+            let pathCmp = left.modulePath.view().cmp(right.modulePath.view())
+            if pathCmp == Ordering.Greater {
+                swapped = true
+            } else if pathCmp == Ordering.Equal && left.name.view().cmp(right.name.view()) == Ordering.Greater {
+                swapped = true
+            }
+            if !swapped {
+                break
+            }
+            state.examples.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+}
+fun materializeQueuedGenericTemplates(mut state: SemaState, mut package: ResolvedPackage) {
+    // If a dirty caller enqueued a generic template whose body was cached/restored,
+    // materialize its HIR body on demand so monomorphization can clone it.
+    var i: USize = 0
+    while i < state.monoQueue.len() {
+        let baseFnId = state.monoQueue.at(i).fnId
+        let _ = materializePendingBodyByFnId(mut state, mut package, baseFnId)
+        i += 1
+    }
+}
+
+fun materializeRestoredEffectViolations(mut state: SemaState, mut package: ResolvedPackage) -> Bool {
+    // If a restored annotated function or interface impl method triggered an effect
+    // diagnostic, materialize just that function so callSpans/directEffectSpans match a cold check.
+    var rematerialized = false
+    let fnCount = state.fnMetas.len()
+    for fnId in 0..fnCount {
+        if fnId >= state.bodyReuse.len() || state.bodyReuse.at(fnId) != BodyReuse.Restored {
+            continue
+        }
+        let meta = state.fnMetas.at(fnId)
+        let constrained = hasAnnotationKind(meta.annotations, .NoAlloc) ||
+            hasAnnotationKind(meta.annotations, .NoPanic) ||
+            hasAnnotationKind(meta.annotations, .NoBlock) ||
+            hasAnnotationKind(meta.annotations, .Pure) ||
+            hasAnnotationKind(meta.annotations, .Total) ||
+            meta.interfaceDecl != noHirDecl
+        if constrained {
+            if materializePendingBodyByFnId(mut state, mut package, U32.truncate(fnId as U64)) {
+                rematerialized = true
+            }
+        }
+    }
+    return rematerialized
+}
+
+pub struct FinalizedStateSummary {
+    pub checkedCleanup: Bool
+    pub hasPublicApi: Bool
+    pub publicApi: PublicApiSummary
+}
+
+/// ParseArena + SourceArena early release helper:
+/// Ensures `meta.bodyHash` and `pc.exprHash` are populated before freeing
+/// AST arenas and raw source buffers for modules without Restored bodies
+/// (and, before `checkContracts`, without `requires`/`ensures` contracts).
+fun releaseSafeParseArenas(
+    mut state: SemaState,
+    mut package: ResolvedPackage,
+    releaseContractModules: Bool,
+) -> USize {
+    let modCount = package.modules.len()
+    if modCount == 0 {
+        return 0
+    }
+    var keepMask = Vec::<Bool>.withCapacity(modCount)
+    for _ in 0..modCount {
+        keepMask.push(false)
+    }
+    for pi in 0..state.pendingBodies.len() {
+        let p = state.pendingBodies.at(pi)
+        let fnIdx = p.fnId as USize
+        if p.moduleId < modCount && fnIdx < state.bodyReuse.len() &&
+            state.bodyReuse.at(fnIdx) == BodyReuse.Restored {
+            let _ = keepMask.replaceAt(p.moduleId, true)
+        }
+    }
+    if !releaseContractModules {
+        for mi in 0..modCount {
+            let m = package.modules.at(mi)
+            if m.parsed && !m.osExcluded && m.packageName.view() == package.rootPackage.view() {
+                let _ = keepMask.replaceAt(mi, true)
+            }
+        }
+        for fi in 0..state.fnMetas.len() {
+            let meta = state.fnMetas.at(fi)
+            if meta.hasBody && !meta.isExample && !meta.isDestroy && meta.moduleId < modCount &&
+                (hasAnnotationKind(meta.annotations, .Requires) ||
+                    hasAnnotationKind(meta.annotations, .Ensures) ||
+                    hasAnnotationKind(meta.annotations, .Writes) ||
+                    hasAnnotationKind(meta.annotations, .Decreases) ||
+                    hasAnnotationKind(meta.annotations, .Spec) ||
+                    hasAnnotationKind(meta.annotations, .Lemma) ||
+                    hasAnnotationKind(meta.annotations, .TrustAssume)) {
+                let _ = keepMask.replaceAt(meta.moduleId, true)
+            }
+        }
+        for mi in 0..modCount {
+            if !keepMask.at(mi) && moduleUsesFormalSpecSyntax(package.modules.at(mi), package.rootPackage.view()) {
+                let _ = keepMask.replaceAt(mi, true)
+            }
+        }
+    }
+    // Backfill any missing bodyHash / exprHash from AST + sourceText before freeing.
+    for fi in 0..state.fnMetas.len() {
+        let metaRef = state.fnMetas.at(fi)
+        if metaRef.hasBody && metaRef.bodyHash.len() == 0 && metaRef.moduleId < modCount &&
+            !keepMask.at(metaRef.moduleId) {
+            let modRef = package.modules.at(metaRef.moduleId)
+            if modRef.parsed && metaRef.astBlockId < modRef.arena.blocks.len() {
+                let sp = modRef.arena.block(metaRef.astBlockId).span
+                if sp.begin.byte < sp.end.byte && sp.end.byte <= modRef.sourceText.len() {
+                    let slice = modRef.sourceText.view().slice(sp.begin.byte, sp.end.byte)
+                    let digest = fingerprintText(slice)
+                    state.fnMetas.atMut(fi).bodyHash = String.from(digest.view().slice(0, 32))
+                }
+            }
+        }
+    }
+    for ci in 0..state.pendingConsts.len() {
+        let pcRef = state.pendingConsts.at(ci)
+        if pcRef.exprHash.len() == 0 && pcRef.moduleId < modCount && !keepMask.at(pcRef.moduleId) {
+            let modRef = package.modules.at(pcRef.moduleId)
+            if modRef.parsed && pcRef.exprNode < modRef.arena.exprs.len() {
+                let sp = modRef.arena.exprs.at(pcRef.exprNode).span
+                if sp.begin.byte < sp.end.byte && sp.end.byte <= modRef.sourceText.len() {
+                    let slice = modRef.sourceText.view().slice(sp.begin.byte, sp.end.byte)
+                    state.pendingConsts.atMut(ci).exprHash = String.from(slice)
+                }
+            }
+        }
+    }
+    return package.releaseParseArenaForModules(keepMask)
+}
+
+pub fun finalizeState(mut state: SemaState, mut package: ResolvedPackage, options: SemaOptions) -> FinalizedStateSummary {
+    if !state.constsLowered {
+        let constStart = Instant.now()
+        lowerPendingConsts(mut state, mut package)
+        state.timings.constNanos = constStart.elapsed().nanos
+    }
+    if options.releaseParseArenaEarly && !options.hasQueryTarget {
+        let _ = releaseSafeParseArenas(mut state, mut package, false)
+    }
+    if package.hasEntryFunction && (package.entryFunctionSymbol as USize) < state.symbolFns.len() {
+        let entryFnId = state.symbolFns.at(package.entryFunctionSymbol as USize)
+        if entryFnId != noHirFn {
+            state.hir.hasEntryFn = true
+            state.hir.entryFnId = entryFnId
+        }
+    }
+    let monoStart = Instant.now()
+    runDemandMonomorphizationAndReachability(mut state, mut package, options)
+    state.monoScratch.release()
+    state.timings.monoNanos = monoStart.elapsed().nanos
+    var instances: USize = 0
+    for i in 0..state.monoFnIds.len() {
+        if state.monoFnIds.at(i) != noHirFn {
+            instances += 1
+        }
+    }
+    state.timings.monomorphized = instances
+    var reused: USize = state.timings.reusedBodies
+    if reused == 0 && state.timings.checkedBodies == 0 && state.pendingBodies.len() > 0 {
+        for i in 0..state.bodyReuse.len() {
+            if state.bodyReuse.at(i) == BodyReuse.Restored {
+                reused += 1
+            }
+        }
+        state.timings.reusedBodies = reused
+        if state.pendingBodies.len() >= reused {
+            state.timings.checkedBodies = state.pendingBodies.len() - reused
+        }
+    }
+    let effectsStart = Instant.now()
+    recordResolvedCallEffects(mut state)
+    let checkedCleanup = state.diagnostics.len() == 0
+    let mirPanicStrategy = if options.buildTestHarness {
+        PanicStrategy.Abort
+    } else {
+        package.rootManifest.panic.strategy
+    }
+    let retainMir = !options.checkOnly
+    var vcReport: Option<VerificationReport> = None
+    let needFormalVc = packageUsesFormalSpecSyntax(package)
+    if !options.skipFormalVcErrors && ((!options.checkOnly && checkedCleanup) || needFormalVc) {
+        var modMask = Vec::<Bool>.withCapacity(0)
+        if options.checkOnly {
+            modMask.reserve(package.modules.len())
+            for mi in 0..package.modules.len() {
+                modMask.push(moduleUsesFormalSpecSyntax(package.modules.at(mi), package.rootPackage.view()))
+            }
+        }
+        let tripleCopy = String.from(package.rootManifest.target.triple.view())
+        let rep = verifyResolvedPackageForBuildParallel(
+            mut package,
+            mut state.hir,
+            tripleCopy.view(),
+            move modMask,
+            normalizedWorkerCount(0),
+        )
+        if checkedCleanup && !options.checkOnly {
+            applyVerifiedCheckEliminations(mut state, rep)
+        }
+        vcReport = Some(move rep)
+    }
+    if checkedCleanup {
+        recordDropEffects(mut state, mirPanicStrategy, retainMir)
+    }
+    let diagBeforeEffects = state.diagnostics.len()
+    propagateAndCheckEffects(mut state, package)
+    if reused > 0 && state.diagnostics.len() > diagBeforeEffects {
+        if materializeRestoredEffectViolations(mut state, mut package) {
+            state.diagnostics.truncate(diagBeforeEffects)
+            runDemandMonomorphizationAndReachability(mut state, mut package, options)
+            state.monoScratch.release()
+            recordResolvedCallEffects(mut state)
+            if state.diagnostics.len() == 0 {
+                match vcReport {
+                    Some(rep) => { applyVerifiedCheckEliminations(mut state, rep) }
+                    None => {}
+                }
+                recordDropEffects(mut state, mirPanicStrategy, retainMir)
+            }
+            propagateAndCheckEffects(mut state, package)
+        }
+    }
+    if package.rootManifest.panic.strategy == PanicStrategy.Handler {
+        let id = resolveFailureHandler(mut state, package, package.rootManifest.panic.handler.view(),
+            "core.panic.PanicInfo", true)
+        state.hir.panicHandler = id
+    }
+    if package.rootManifest.oom.strategy == OomStrategy.Handler {
+        let id = resolveFailureHandler(mut state, package, package.rootManifest.oom.handler.view(),
+            "core.alloc.Layout", false)
+        state.hir.oomHandler = id
+    }
+    state.timings.effectsNanos = effectsStart.elapsed().nanos
+    let contractStart = Instant.now()
+    checkContracts(mut state, package, options.skipFormalVcErrors, move vcReport)
+    for i in 0..package.modules.len() {
+        let m = package.modules.at(i)
+        if m.templateUnavailable {
+            var msg = String.from("missing or invalid installed template and no matching source: ")
+            msg.push(m.modulePath.view())
+            semaError(mut state, .CodegenVerificationFailed, msg.view(), "toolchain", m.fileSummary.fileSpan)
+        }
+    }
+    state.timings.contractNanos = contractStart.elapsed().nanos
+    if options.releaseParseArenaEarly && !options.hasQueryTarget {
+        let _ = releaseSafeParseArenas(mut state, mut package, true)
+    }
+    // Populate interned TypeKey table once all HIR types are finalized so
+    // unit-plan, query-build, packageBuild, and llvm avoid reformatting type strings.
+    state.hir.precacheTypeKeys()
+    let apiStart = Instant.now()
+    finalizeExamples(mut state, options)
+    var publicApi = emptyPublicApiSummary(package.rootPackage.view())
+    var hasPublicApi = false
+    if options.collectPublicApi {
+        publicApi = buildPublicApiSummary(mut state, package)
+        hasPublicApi = true
+    }
+    state.timings.apiNanos = apiStart.elapsed().nanos
+    sortSemaDiagnostics(mut state, package)
+    if state.hasQueryTarget && state.queryCapture.found {
+        fillQueryCaptureFinal(mut state)
+    }
+    return FinalizedStateSummary {
+        checkedCleanup: checkedCleanup,
+        hasPublicApi: hasPublicApi,
+        publicApi: move publicApi,
+    }
+}
+
+pub fun packageSemaResult(move state: SemaState, move summary: FinalizedStateSummary) -> SemaResult {
+    let bodyFacts = if state.diagnostics.len() == 0 { encodeBodyFacts(state) } else { String.empty() }
+    return SemaResult {
+        module: move state.hir,
+        bodyFacts: move bodyFacts,
+        checkedCleanup: summary.checkedCleanup,
+        hasPublicApi: summary.hasPublicApi,
+        publicApi: move summary.publicApi,
+        examples: move state.examples,
+        diagnostics: move state.diagnostics,
+        timings: state.timings,
+        queryCapture: move state.queryCapture,
+    }
+}
+
+pub fun completePackage(move prepared: SemaState, mut package: ResolvedPackage, options: SemaOptions) -> SemaResult {
+    var state = move prepared
+    let summary = finalizeState(mut state, mut package, options)
+    return packageSemaResult(move state, move summary)
+}

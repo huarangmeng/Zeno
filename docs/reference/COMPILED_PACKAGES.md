@@ -87,7 +87,7 @@ zeno package [path] [--target <triple>] [--debug] [--release] [-o <out>] \
 ```
 
 - `-o <out>`：目录路径按 `<out>/<target>/<profile>/<name>-<version>.zpkg` 分层输出；`.zpkg` 文件路径（如 `-o vendor/kit.zpkg`）输出共享 `.zpa`/`.zpt` 的多变体合并单文件 `.zpkg`。
-- `--force` / `--verify` / `--no-verify` / `--dry-run` 语义保持不变；消费工程在 `[dependencies]` 中写 `kit = { path = "vendor/kit.zpkg" }` 即可无缝支持 `check`、`search --deps`、`build [--debug|--release]`，且单字节篡改即被校验拒绝。
+- `--force` / `--verify` / `--no-verify` / `--dry-run` 语义保持不变；消费工程在 `[dependencies]` 中写 `kit = { path = "vendor/kit.zpkg" }` 即可无缝支持 `check`、`search --deps`、`test` 与 `build [--debug|--release] [-g] [--jobs 1]`（Release 大型库包亦自动携带 8/16/32 个确定性 ThinLTO `.zobj` CGU，依赖图拒绝依赖 `kind = "application"` 的包），且单字节篡改即被校验拒绝。
 
 ## 应用打包与多模块资源体系（`zeno package` + `std.res`）
 

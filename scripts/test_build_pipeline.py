@@ -94,14 +94,14 @@ def package_unit_dependencies(zeno, root):
     assert json.loads(stats.read_text())["cache_hit_kind"] == "build-hit", stats.read_text()
 
 
-def compiler_manifest_template(name, kind=None):
+def compiler_manifest_template(name, kind="application"):
     lines = [
-        ln for ln in (ROOT / "compiler/Zeno.toml").read_text().splitlines(keepends=True)
+        ln for ln in (ROOT / "compiler/engine/Zeno.toml").read_text().splitlines(keepends=True)
         if "path =" not in ln
     ]
     text = "".join(lines).replace('"compiler"', f'"{name}"')
     if kind is not None:
-        text = text.replace('"application"', f'"{kind}"')
+        text = text.replace('kind = "library"', f'kind = "{kind}"')
     return text
 
 

@@ -1,0 +1,1259 @@
+//! Bottom-up package-level separate compilation driver (`core` -> `runtime` -> `alloc`/`std` -> deps -> app).
+//!
+//! Each closed upstream package compiles once to a reusable binary `PackageArtifact`
+//! (`<pkg>/build/artifact/`) plus content-addressed relocatable object code
+//! (`<pkg>/build/objects/<h2>/<key>.zobj`), with automatic read-only fallback to
+//! `<root>/build/deps/<pkgName>/` (and isolated `<override>/build/deps/<pkgName>/`
+//! under `--cache-dir` / `ZENO_CACHE_DIR`). Pure CLI checks (`needObjects == false`)
+//! read `<pkg>/build/artifact/` when present and otherwise write semantic artifacts
+//! strictly into the global Query Store (`~/.zeno/cache/package-artifacts/<pkgName>/`).
+//!
+//! Transitive interface-stability cutoff:
+//!   A package's `checkKey` depends ONLY on its own sources and direct upstream
+//!   `interfaceFingerprint`s (never upstream private implementation hashes). When an upstream
+//!   package edits a private function without altering its public interface, layouts, inferred
+//!   effects, or generic templates, only that package recompiles its `.o`, downstream packages
+//!   remain cache hits, and the root application simply relinks!
+
+use alloc.shared.Shared
+use core.mem.replace
+use std.fs.readToString
+use std.sync.{Mutex, MutexGuard}
+use std.task.{Task, offload}
+use std.thread.Thread
+use std.time.Instant
+use compiler.driver.compileConfig.{compileCacheTag, usesThinLto}
+use compiler.backend.emitPipeline.PackageIrManifestEntry
+use compiler.backend.linkConfig.{
+    detectClangMajorVersion,
+    makeToolchainDiagnostic,
+    portableAbiCompatTag,
+    resolveClangPath,
+    shouldUseDebugDylib,
+}
+use compiler.cache.packageArtifact.{
+    clonePackageArtifact,
+    computePackageCheckKey,
+    computePackageObjKey,
+    computePortableVariantKey,
+    publishedPackageAbiVersion,
+    tryLoadPackageArtifactWithVariant,
+}
+use compiler.cache.zpkgContainer.{isZpkgFilePath, isZpkgStoreSpec, readStoreFileText}
+use compiler.cache.store.{
+    CacheLayout,
+    cachedToolContentDigest,
+    cachedToolContentDigestOr,
+    ensureDirWritable,
+    isCrossProjectPackage,
+    packageBuildFallbackDir,
+    packageBuildPrimaryDir,
+    queryPackageArtifactStore,
+    readObjectIrHash,
+    resolvePackageWriteStoreDir,
+    sharedPackageBuildDir,
+}
+use compiler.cli.options.{
+    CliOptions,
+    cloneCliOptions,
+    emitToolStderr,
+    isDebugMonoEnabled,
+    isReleaseProfile,
+    optionsLlvmWorkerPath,
+    optionsShouldUseLlvmWorker,
+}
+use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
+use compiler.driver.dependencyGraph.{gitCacheBaseDir, pathJoin}
+use compiler.hir.ResolveRequest
+use compiler.manifest.{
+    Manifest,
+    OomStrategy,
+    PanicStrategy,
+    TargetProfile,
+    parseManifestFile,
+    parseManifestText,
+}
+use compiler.packageArtifactTypes.{
+    PackageArtifact,
+    PackageDepFp,
+}
+use compiler.resolve.osFilter.targetOsFromTriple
+use compiler.session.sourceStage.SourceStage
+use compiler.resolve.types.{cloneManifest, discoverBuiltinRoot, pathIsDirectory, pathIsFile, pathsReferToSameDirectory}
+use compiler.scheduler.BuildScheduler
+use compiler.toolchain.{installedRoot, installedStdlibSourceRoot, installedTarget, preferInstalledPackages}
+use compiler.driver.packagePlan.{
+    PackageObjectJob,
+    PackageObjectOutcome,
+    PlannedUpstreamPackage,
+    SinglePackageCompileOutcome,
+    UpstreamBuildResult,
+    buildUpstreamPlan,
+    cloneDepFpList,
+    clonePlannedPackage,
+    computePackageLevels,
+    discoverPackageSourceFingerprint,
+    emptyUpstreamBuildResult,
+    findArtifactByName,
+    oomStrategyCodeOf,
+    panicStackCodeOf,
+    panicStrategyCodeOf,
+    profileCodeOf,
+    pushUniqueString,
+    requestHasCompiledZpkgDep,
+    shouldUsePackageArtifacts,
+}
+use compiler.driver.packageCompile.{compilePackageInterfaceStage, runPackageObjectJob}
+
+struct ParallelInterfaceBatchItem {
+    sources: Shared<Mutex<SourceStage>>
+    slotIndex: USize
+    planned: PlannedUpstreamPackage
+    directDepFps: Vec<PackageDepFp>
+    sourceImplHash: String
+    writeStoreDir: String
+    checkKey: String
+    portableCheckKey: String
+    objKey: String
+    portableObjKey: String
+    portableCompileTag: String
+    llvmMajor: String
+    pkgNeedObjects: Bool
+}
+
+struct ParallelBatchResults {
+    items: Vec<Option<SinglePackageCompileOutcome>>
+}
+
+struct PackageObjectJobSlot {
+    job: Option<PackageObjectJob>
+}
+
+fun runParallelInterfaceTask(
+    pos: USize,
+    sources: Shared<Mutex<SourceStage>>,
+    planned: PlannedUpstreamPackage,
+    directDepFps: Vec<PackageDepFp>,
+    sourceImplHash: Text,
+    writeStoreDir: Text,
+    checkKey: Text,
+    portableCheckKey: Text,
+    objKey: Text,
+    portableObjKey: Text,
+    portableCompileTag: Text,
+    llvmMajor: Text,
+    sharedUpstream: Shared<Vec<PackageArtifact>>,
+    options: CliOptions,
+    targetManifest: Manifest,
+    builtinRoot: Text,
+    compilerDigest: Text,
+    clangPath: Text,
+    clangDigest: Text,
+    needObjects: Bool,
+    sharedOut: Shared<Mutex<ParallelBatchResults>>,
+) -> USize {
+    var upVec = Vec::<PackageArtifact>.withCapacity(sharedUpstream.len())
+    for ui in 0..sharedUpstream.len() {
+        upVec.push(clonePackageArtifact(sharedUpstream.at(ui)))
+    }
+    var lock = sources.lock()
+    let stage = replace(mut lock.value, SourceStage.new(0))
+    MutexGuard.unlock(move lock)
+    let outcome = compilePackageInterfaceStage(
+        BuildScheduler.inline(),
+        move stage,
+        planned,
+        upVec,
+        cloneDepFpList(directDepFps),
+        sourceImplHash,
+        options,
+        targetManifest,
+        builtinRoot,
+        writeStoreDir,
+        compilerDigest,
+        clangPath,
+        clangDigest,
+        checkKey,
+        portableCheckKey,
+        objKey,
+        portableObjKey,
+        portableCompileTag,
+        llvmMajor,
+        needObjects,
+    )
+    var guard = sharedOut.lock()
+    let _ = guard.items.replaceAt(pos, Some(move outcome))
+    MutexGuard.unlock(move guard)
+    return pos
+}
+
+fun runSpawnedPackageObjectSlot(
+    slot: Mutex<PackageObjectJobSlot>,
+    scheduler: BuildScheduler,
+) -> PackageObjectOutcome {
+    var guard = slot.lock()
+    let taken = replace(mut guard.job, None)
+    MutexGuard.unlock(move guard)
+    match move taken {
+        Some(job) => return runPackageObjectJob(move job, scheduler)
+        None => {
+            return PackageObjectOutcome {
+                ok: true,
+                pkgName: String.empty(),
+                unitIrHashes: Vec::<String>.withCapacity(0),
+                diagnostics: Vec::<Diagnostic>.withCapacity(0),
+                diagnosticFiles: FileTable.new(),
+                bytesWritten: 0,
+            }
+        }
+    }
+}
+
+async fun runParallelInterfaceLevel(
+    move items: Vec<ParallelInterfaceBatchItem>,
+    move sharedUpstream: Shared<Vec<PackageArtifact>>,
+    move options: CliOptions,
+    move targetManifest: Manifest,
+    move builtinRoot: String,
+    move compilerDigest: String,
+    move clangPath: String,
+    move clangDigest: String,
+) -> Vec<Option<SinglePackageCompileOutcome>> {
+    let count = items.len()
+    var results = Vec::<Option<SinglePackageCompileOutcome>>.withCapacity(count)
+    for _ in 0..count {
+        results.push(None)
+    }
+    let sharedOut = Shared.new(Mutex.new(ParallelBatchResults { items: move results }))
+    var tasks = Vec::<Option<Task<USize>>>.withCapacity(count)
+    var idx: USize = 0
+    while idx < items.len() {
+        let item = items.at(idx)
+        let pos = idx
+        let pClone = clonePlannedPackage(item.planned)
+        let sources = item.sources.clone()
+        let depClone = cloneDepFpList(item.directDepFps)
+        let srcHash = String.from(item.sourceImplHash.view())
+        let storeDir = String.from(item.writeStoreDir.view())
+        let cKey = String.from(item.checkKey.view())
+        let pcKey = String.from(item.portableCheckKey.view())
+        let oKey = String.from(item.objKey.view())
+        let pKey = String.from(item.portableObjKey.view())
+        let pTag = String.from(item.portableCompileTag.view())
+        let lmCopy = String.from(item.llvmMajor.view())
+        let itemNeedObjects = item.pkgNeedObjects
+        let upCopy = sharedUpstream.clone()
+        let optCopy = cloneCliOptions(options)
+        let manCopy = cloneManifest(targetManifest)
+        let biCopy = String.from(builtinRoot.view())
+        let cdCopy = String.from(compilerDigest.view())
+        let clCopy = String.from(clangPath.view())
+        let cldCopy = String.from(clangDigest.view())
+        let outCopy = sharedOut.clone()
+        let t = offload(|| [
+            move pClone, move depClone, move srcHash, move storeDir, move cKey, move pcKey, move oKey,
+            move pKey, move pTag, move lmCopy,
+            move upCopy, move optCopy, move manCopy, move biCopy, move cdCopy, move clCopy,
+            move cldCopy, move outCopy, move sources,
+        ] {
+            runParallelInterfaceTask(
+                pos,
+                sources,
+                pClone,
+                depClone,
+                srcHash.view(),
+                storeDir.view(),
+                cKey.view(),
+                pcKey.view(),
+                oKey.view(),
+                pKey.view(),
+                pTag.view(),
+                lmCopy.view(),
+                upCopy,
+                optCopy,
+                manCopy,
+                biCopy.view(),
+                cdCopy.view(),
+                clCopy.view(),
+                cldCopy.view(),
+                itemNeedObjects,
+                outCopy,
+            )
+        })
+        tasks.push(Some(move t))
+        idx += 1
+    }
+    var ti: USize = 0
+    while ti < tasks.len() {
+        let taken = tasks.replaceAt(ti, None::<Task<USize>>)
+        match move taken {
+            Some(rawTask) => {
+                var task = move rawTask
+                let _ = await task
+            }
+            None => {}
+        }
+        ti += 1
+    }
+    var finalOut = Vec::<Option<SinglePackageCompileOutcome>>.withCapacity(count)
+    var guard = sharedOut.lock()
+    for oi in 0..guard.items.len() {
+        finalOut.push(guard.items.replaceAt(oi, None))
+    }
+    MutexGuard.unlock(move guard)
+    return move finalOut
+}
+
+// ============================================================================
+// Public Entrypoint: Level-Parallel InterfaceReady + Pipelined ObjectReady
+// ============================================================================
+
+pub fun prepareUpstreamPackageArtifacts(
+    scheduler: BuildScheduler,
+    command: Text,
+    options: CliOptions,
+    request: ResolveRequest,
+    rootManifest: Manifest,
+    needObjects: Bool,
+    layout: CacheLayout,
+) -> UpstreamBuildResult {
+    var stage = SourceStage.new(0)
+    return prepareUpstreamPackageArtifactsWithDigests(
+        scheduler,
+        command,
+        options,
+        request,
+        rootManifest,
+        needObjects,
+        layout,
+        "",
+        "",
+        mut stage,
+    )
+}
+
+pub fun prepareUpstreamPackageArtifactsWithDigests(
+    scheduler: BuildScheduler,
+    command: Text,
+    options: CliOptions,
+    request: ResolveRequest,
+    rootManifest: Manifest,
+    needObjects: Bool,
+    layout: CacheLayout,
+    precomputedCompilerDigest: Text,
+    precomputedClangDigest: Text,
+    mut stage: SourceStage,
+) -> UpstreamBuildResult {
+    var result = emptyUpstreamBuildResult()
+    if rootManifest.package.name.view() == "runtime" {
+        return move result
+    }
+    let hasCompiledZpkg = requestHasCompiledZpkgDep(request)
+    let fullMode = (shouldUsePackageArtifacts(command, options) ||
+        (hasCompiledZpkg && !options.hasOverlay && !options.hasEdits &&
+            (command == "build" || command == "test" || command == "check" || command == "api"))) &&
+        !(rootManifest.panic.strategy == PanicStrategy.Handler ||
+            rootManifest.oom.strategy == OomStrategy.Handler) &&
+        !(needObjects && layout.buildRoot.len() == 0) &&
+        (needObjects || layout.queryRoot.len() > 0 || layout.buildRoot.len() > 0)
+    if !fullMode && layout.queryRoot.len() == 0 && layout.buildRoot.len() == 0 {
+        return move result
+    }
+    let builtinRoot = discoverBuiltinRoot(request)
+    let sdk = installedRoot(options.programPath.view())
+    let targetDir = installedTarget(sdk.view(), rootManifest.target.triple.view())
+    var installedStdlib = false
+    if sdk.len() > 0 && builtinRoot.len() > 0 {
+        installedStdlib = pathsReferToSameDirectory(
+            builtinRoot.view(), installedStdlibSourceRoot(sdk.view()).view())
+    }
+    let useInstalled = targetDir.len() > 0 && preferInstalledPackages() &&
+        rootManifest.target.cpu.len() == 0 && rootManifest.target.features.len() == 0 &&
+        installedStdlib
+    if builtinRoot.len() == 0 || (!useInstalled && !pathIsDirectory(builtinRoot.view())) {
+        return move result
+    }
+    var plan = buildUpstreamPlan(request, rootManifest, builtinRoot.view(), if useInstalled { targetDir.view() } else { "" }, mut result.diagnostics)
+    if hasErrorDiagnostic(result.diagnostics) {
+        result.ok = false
+        return move result
+    }
+    if !fullMode {
+        var interfacePlan = Vec::<PlannedUpstreamPackage>.withCapacity(2)
+        for pi in 0..plan.len() {
+            let source = plan.at(pi)
+            let name = source.name.view()
+            if name == "core" || name == "runtime" {
+                var directDeps = Vec::<String>.withCapacity(source.directDepNames.len())
+                for di in 0..source.directDepNames.len() {
+                    directDeps.push(String.from(source.directDepNames.at(di).view()))
+                }
+                var transDeps = Vec::<String>.withCapacity(source.transitiveDepNames.len())
+                for ti in 0..source.transitiveDepNames.len() {
+                    transDeps.push(String.from(source.transitiveDepNames.at(ti).view()))
+                }
+                interfacePlan.push(PlannedUpstreamPackage {
+                    name: String.from(source.name.view()),
+                    rootDir: String.from(source.rootDir.view()),
+                    isBuiltin: source.isBuiltin,
+                    noObjects: source.noObjects,
+                    directDepNames: move directDeps,
+                    transitiveDepNames: move transDeps,
+                })
+            }
+        }
+        plan = move interfacePlan
+    }
+    if plan.len() == 0 {
+        return move result
+    }
+
+    let start = Instant.now()
+    result.active = fullMode
+    let needObjectsEffective = fullMode && needObjects
+    let triple = rootManifest.target.triple.view()
+    let targetOs = targetOsFromTriple(triple)
+    let toolCacheDir: Text = if needObjectsEffective {
+        layout.buildRoot.view()
+    } else if layout.queryRoot.len() > 0 {
+        layout.queryRoot.view()
+    } else {
+        layout.buildRoot.view()
+    }
+    let compilerDigest = cachedToolContentDigestOr(
+        toolCacheDir,
+        options.programPath.view(),
+        precomputedCompilerDigest,
+    )
+    let clangPath = resolveClangPath(options)
+    let clangDigest = if needObjectsEffective {
+        cachedToolContentDigestOr(toolCacheDir, clangPath.view(), precomputedClangDigest)
+    } else {
+        String.empty()
+    }
+    let llvmMajor = if needObjectsEffective && usesThinLto(options.compile, triple) {
+        detectClangMajorVersion(toolCacheDir, clangPath.view(), clangDigest.view())
+    } else {
+        String.empty()
+    }
+    let abiCompatTag = if needObjectsEffective {
+        portableAbiCompatTag(options.compile, triple, llvmMajor.view())
+    } else {
+        String.empty()
+    }
+    let gitCacheRoot = gitCacheBaseDir()
+
+    let levels = computePackageLevels(plan)
+    for li in 0..levels.len() {
+        let level = levels.at(li)
+        let levelLen = level.len()
+        if levelLen == 0 {
+            continue
+        }
+
+        // Probe cache hits for every package in this level first.
+        var slotIsHit = Vec::<Bool>.withCapacity(levelLen)
+        var slotHitArtifacts = Vec::<Option<PackageArtifact>>.withCapacity(levelLen)
+        var slotHitObjCount = Vec::<USize>.withCapacity(levelLen)
+        var slotHitBytes = Vec::<USize>.withCapacity(levelLen)
+        var missedItems = Vec::<ParallelInterfaceBatchItem>.withCapacity(levelLen)
+
+        for si in 0..levelLen {
+            let pi = level.at(si)
+            let planned = plan.at(pi)
+            let pkgNoObjects = planned.noObjects || !needObjectsEffective
+            let pkgNeedObjects = !pkgNoObjects
+            var installedStore = String.empty()
+            var installedId = String.empty()
+            let compiledDep = !planned.isBuiltin && isZpkgStoreSpec(planned.rootDir.view())
+            if compiledDep {
+                installedStore = String.from(planned.rootDir.view())
+            } else if useInstalled && planned.isBuiltin {
+                var filename = String.from(planned.name.view())
+                filename.push(".zpkg")
+                let cand = pathJoin(pathJoin(targetDir.view(), "packages").view(), filename.view())
+                if isZpkgFilePath(cand.view()) {
+                    installedStore = move cand
+                }
+            }
+            if installedStore.len() > 0 {
+                match readStoreFileText(installedStore.view(), "source.id") {
+                    Some(id) => {
+                        let trimmed = id.view().trim()
+                        if trimmed.len() == 32 { installedId = String.from(trimmed) }
+                    }
+                    None => {}
+                }
+            }
+            if compiledDep && installedId.len() == 0 {
+                result.ok = false
+                var msg = String.from("invalid compiled package identity: ")
+                msg.push(planned.name.view())
+                result.diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                return move result
+            }
+            let sourceImplHash = if installedId.len() > 0 {
+                move installedId
+            } else { match discoverPackageSourceFingerprint(
+                planned.name.view(),
+                planned.rootDir.view(),
+                stage,
+            ) {
+                Some(h) => move h
+                None => {
+                    result.active = false
+                    result.artifacts.clear()
+                    result.elapsedNs = start.elapsed().nanos
+                    return move result
+                }
+            }
+            }
+            var directDepFps = Vec::<PackageDepFp>.withCapacity(planned.directDepNames.len())
+            for di in 0..planned.directDepNames.len() {
+                let depName = planned.directDepNames.at(di).view()
+                match findArtifactByName(result.artifacts, depName) {
+                    Some(idx) => {
+                        directDepFps.push(PackageDepFp {
+                            packageName: String.from(depName),
+                            interfaceFingerprint: String.from(
+                                result.artifacts.at(idx).interfaceFingerprint.view(),
+                            ),
+                        })
+                    }
+                    None => {
+                        let depDir = pathJoin(builtinRoot.view(), depName)
+                        match discoverPackageSourceFingerprint(depName, depDir.view(), stage) {
+                            Some(depHash) => {
+                                directDepFps.push(PackageDepFp {
+                                    packageName: String.from(depName),
+                                    interfaceFingerprint: move depHash,
+                                })
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            let pkgProfile = if planned.isBuiltin &&
+                (planned.name.view() == "std" || planned.name.view() == "runtime") {
+                TargetProfile.Hosted
+            } else {
+                rootManifest.target.profile
+            }
+            var pkgPanicStrategy = rootManifest.panic.strategy
+            var pkgPanicStack = rootManifest.panic.stack
+            var pkgOomStrategy = rootManifest.oom.strategy
+            if planned.name.view() == "runtime" ||
+                (planned.isBuiltin &&
+                    (rootManifest.panic.strategy == PanicStrategy.Handler ||
+                        rootManifest.oom.strategy == OomStrategy.Handler)) {
+                let manifestStore: Text = if installedStore.len() > 0 {
+                    installedStore.view()
+                } else {
+                    planned.rootDir.view()
+                }
+                match readStoreFileText(manifestStore, "Zeno.toml") {
+                    Some(mText) => {
+                        let parsedRuntime = parseManifestText(0, mText.view())
+                        if parsedRuntime.hasManifest {
+                            pkgPanicStrategy = parsedRuntime.manifest.panic.strategy
+                            pkgPanicStack = parsedRuntime.manifest.panic.stack
+                            pkgOomStrategy = parsedRuntime.manifest.oom.strategy
+                        }
+                    }
+                    None => {
+                        let mPath = pathJoin(manifestStore, "Zeno.toml")
+                        if pathIsFile(mPath.view()) {
+                            let parsedRuntime = parseManifestFile(0, mPath.view())
+                            if parsedRuntime.hasManifest {
+                                pkgPanicStrategy = parsedRuntime.manifest.panic.strategy
+                                pkgPanicStack = parsedRuntime.manifest.panic.stack
+                                pkgOomStrategy = parsedRuntime.manifest.oom.strategy
+                            }
+                        }
+                    }
+                }
+            }
+            let checkKey = computePackageCheckKey(
+                planned.name.view(),
+                targetOs,
+                triple,
+                profileCodeOf(pkgProfile),
+                panicStrategyCodeOf(pkgPanicStrategy),
+                panicStackCodeOf(pkgPanicStack),
+                oomStrategyCodeOf(pkgOomStrategy),
+                compilerDigest.view(),
+                sourceImplHash.view(),
+                directDepFps,
+            )
+            let portableCheckKey = computePackageCheckKey(
+                planned.name.view(),
+                targetOs,
+                triple,
+                profileCodeOf(pkgProfile),
+                panicStrategyCodeOf(pkgPanicStrategy),
+                panicStackCodeOf(pkgPanicStack),
+                oomStrategyCodeOf(pkgOomStrategy),
+                publishedPackageAbiVersion,
+                sourceImplHash.view(),
+                directDepFps,
+            )
+            var portableCompileTag = String.empty()
+            var portableObjKey = String.empty()
+            var portableStaticFallbackObjKey = String.empty()
+            var portableNoDbgObjKey = String.empty()
+            var portableNoDbgStaticFallbackObjKey = String.empty()
+            var localStaticFallbackObjKey = String.empty()
+            let objKey = if clangDigest.len() > 0 && pkgNeedObjects {
+                portableCompileTag = compileCacheTag(options.compile, triple)
+                let wantDylib = shouldUseDebugDylib(options, pkgProfile, triple)
+                if wantDylib {
+                    portableCompileTag.push("-dylib")
+                }
+                if isDebugMonoEnabled(options) && !isReleaseProfile(options) {
+                    portableCompileTag.push("-debugmono")
+                }
+                if options.debugInfo {
+                    portableCompileTag.push("-dbg")
+                }
+                portableObjKey = computePortableVariantKey(
+                    portableCheckKey.view(),
+                    isReleaseProfile(options),
+                    portableCompileTag.view(),
+                    abiCompatTag.view(),
+                )
+                // Published debug `.zpkg` objects compiled with `-dylib` are standard PIC `.o`
+                // files with default visibility, so static debug builds (e.g. `zeno package --debug`
+                // / `ZENO_DEBUG_STATIC=1`) can statically link them directly into an executable.
+                if !isReleaseProfile(options) && !wantDylib {
+                    var fbTag = compileCacheTag(options.compile, triple)
+                    fbTag.push("-dylib")
+                    if isDebugMonoEnabled(options) {
+                        fbTag.push("-debugmono")
+                    }
+                    if options.debugInfo {
+                        fbTag.push("-dbg")
+                    }
+                    portableStaticFallbackObjKey = computePortableVariantKey(
+                        portableCheckKey.view(),
+                        false,
+                        fbTag.view(),
+                        abiCompatTag.view(),
+                    )
+                }
+                // Consumers compiling with `-g` against a `.zpkg` published without `-dbg`
+                // objects can cleanly link the matching non-`-dbg` variant (same ABI/semantics).
+                if options.debugInfo {
+                    var noDbgTag = compileCacheTag(options.compile, triple)
+                    if wantDylib {
+                        noDbgTag.push("-dylib")
+                    }
+                    if isDebugMonoEnabled(options) && !isReleaseProfile(options) {
+                        noDbgTag.push("-debugmono")
+                    }
+                    portableNoDbgObjKey = computePortableVariantKey(
+                        portableCheckKey.view(),
+                        isReleaseProfile(options),
+                        noDbgTag.view(),
+                        abiCompatTag.view(),
+                    )
+                    if !isReleaseProfile(options) && !wantDylib {
+                        var noDbgFbTag = compileCacheTag(options.compile, triple)
+                        noDbgFbTag.push("-dylib")
+                        if isDebugMonoEnabled(options) {
+                            noDbgFbTag.push("-debugmono")
+                        }
+                        portableNoDbgStaticFallbackObjKey = computePortableVariantKey(
+                            portableCheckKey.view(),
+                            false,
+                            noDbgFbTag.view(),
+                            abiCompatTag.view(),
+                        )
+                    }
+                }
+                var workerSuffix = String.empty()
+                if optionsShouldUseLlvmWorker(options, triple) {
+                    let wp = optionsLlvmWorkerPath(options)
+                    let wd = cachedToolContentDigest(layout.buildRoot.view(), wp.view())
+                    workerSuffix.push("-wk-")
+                    if wd.len() >= 16 {
+                        workerSuffix.push(wd.view().slice(0, 16))
+                    } else {
+                        workerSuffix.push("v1")
+                    }
+                }
+                var localCompileTag = String.from(portableCompileTag.view())
+                localCompileTag.push(workerSuffix.view())
+                // Local/shared Debug stores compiled with `-dylib` produce standard PIC `.o`
+                // objects too; reuse them for static Debug (`ZENO_DEBUG_STATIC=1` / `zeno package --debug`)
+                // instead of recompiling all upstream packages from source.
+                if !isReleaseProfile(options) && !wantDylib {
+                    var localFbTag = compileCacheTag(options.compile, triple)
+                    localFbTag.push("-dylib")
+                    if isDebugMonoEnabled(options) {
+                        localFbTag.push("-debugmono")
+                    }
+                    if options.debugInfo {
+                        localFbTag.push("-dbg")
+                    }
+                    localFbTag.push(workerSuffix.view())
+                    localStaticFallbackObjKey = computePackageObjKey(
+                        checkKey.view(),
+                        false,
+                        localFbTag.view(),
+                        clangDigest.view(),
+                    )
+                }
+                computePackageObjKey(
+                    checkKey.view(),
+                    isReleaseProfile(options),
+                    localCompileTag.view(),
+                    clangDigest.view(),
+                )
+            } else {
+                String.empty()
+            }
+
+            let isCross = isCrossProjectPackage(
+                planned.rootDir.view(),
+                planned.isBuiltin,
+                gitCacheRoot.view(),
+            )
+            var readStores = Vec::<String>.withCapacity(4)
+            if installedStore.len() > 0 {
+                if rootManifest.target.cpu.len() == 0 && rootManifest.target.features.len() == 0 {
+                    readStores.push(String.from(installedStore.view()))
+                }
+            }
+            if !layout.isolatedOverride {
+                if isCross {
+                    let sharedStore = sharedPackageBuildDir(layout, planned.name.view())
+                    if sharedStore.len() > 0 {
+                        pushUniqueString(mut readStores, sharedStore.view())
+                    }
+                } else if !compiledDep {
+                    let primary = packageBuildPrimaryDir(planned.rootDir.view())
+                    if primary.len() > 0 {
+                        pushUniqueString(mut readStores, primary.view())
+                    }
+                }
+            }
+            let fallback = packageBuildFallbackDir(layout, planned.name.view())
+            if fallback.len() > 0 {
+                pushUniqueString(mut readStores, fallback.view())
+            }
+            if !pkgNeedObjects && layout.queryRoot.len() > 0 {
+                let qStore = queryPackageArtifactStore(layout.queryRoot.view(), planned.name.view())
+                if qStore.len() > 0 {
+                    pushUniqueString(mut readStores, qStore.view())
+                }
+            }
+
+            var loadedHit = false
+            let forceFreshManifest = options.emitKind.view() == "ir-manifest" && pkgNeedObjects
+            if !forceFreshManifest {
+                for ri in 0..readStores.len() {
+                    let storeCandidate = readStores.at(ri).view()
+                    let isPublishedZpkg = isZpkgStoreSpec(storeCandidate)
+                    var loadedOpt = if isPublishedZpkg {
+                        var cand = tryLoadPackageArtifactWithVariant(
+                            storeCandidate,
+                            portableCheckKey.view(),
+                            "",
+                            portableObjKey.view(),
+                            planned.name.view(),
+                            llvmMajor.view(),
+                            pkgNeedObjects,
+                            true,
+                            true,
+                        )
+                        if cand.isNone() && portableStaticFallbackObjKey.len() > 0 {
+                            cand = tryLoadPackageArtifactWithVariant(
+                                storeCandidate,
+                                portableCheckKey.view(),
+                                "",
+                                portableStaticFallbackObjKey.view(),
+                                planned.name.view(),
+                                llvmMajor.view(),
+                                pkgNeedObjects,
+                                true,
+                                true,
+                            )
+                        }
+                        if cand.isNone() && portableNoDbgObjKey.len() > 0 {
+                            cand = tryLoadPackageArtifactWithVariant(
+                                storeCandidate,
+                                portableCheckKey.view(),
+                                "",
+                                portableNoDbgObjKey.view(),
+                                planned.name.view(),
+                                llvmMajor.view(),
+                                pkgNeedObjects,
+                                true,
+                                true,
+                            )
+                        }
+                        if cand.isNone() && portableNoDbgStaticFallbackObjKey.len() > 0 {
+                            cand = tryLoadPackageArtifactWithVariant(
+                                storeCandidate,
+                                portableCheckKey.view(),
+                                "",
+                                portableNoDbgStaticFallbackObjKey.view(),
+                                planned.name.view(),
+                                llvmMajor.view(),
+                                pkgNeedObjects,
+                                true,
+                                true,
+                            )
+                        }
+                        move cand
+                    } else {
+                        var cand = tryLoadPackageArtifactWithVariant(
+                            storeCandidate,
+                            checkKey.view(),
+                            objKey.view(),
+                            "",
+                            planned.name.view(),
+                            llvmMajor.view(),
+                            pkgNeedObjects,
+                            false,
+                            true,
+                        )
+                        if cand.isNone() && localStaticFallbackObjKey.len() > 0 {
+                            cand = tryLoadPackageArtifactWithVariant(
+                                storeCandidate,
+                                checkKey.view(),
+                                localStaticFallbackObjKey.view(),
+                                "",
+                                planned.name.view(),
+                                llvmMajor.view(),
+                                pkgNeedObjects,
+                                false,
+                                true,
+                            )
+                        }
+                        move cand
+                    }
+                    match move loadedOpt {
+                        Some(loaded) => {
+                            if compiledDep {
+                                let a = loaded.artifact
+                                if a.compilerDigest.view() != publishedPackageAbiVersion {
+                                    continue
+                                }
+                                let actual = computePackageCheckKey(a.packageName.view(), a.targetOs,
+                                    a.targetTriple.view(), a.profileCode, a.panicStrategyCode,
+                                    a.panicStackCode, a.oomStrategyCode, a.compilerDigest.view(),
+                                    a.implementationFingerprint.view(), a.dependencyFingerprints)
+                                if actual.view() != portableCheckKey.view() || (pkgNeedObjects &&
+                                    (a.releaseMode != isReleaseProfile(options) || !loaded.isPortable)) {
+                                    continue
+                                }
+                            }
+                            var irHashesOk = true
+                            var hitHashes = Vec::<String>.withCapacity(0)
+                            if options.hasIrManifest && pkgNeedObjects {
+                                let keys = loaded.artifact.objectManifest.objectKeys
+                                hitHashes = Vec::<String>.withCapacity(keys.len())
+                                for ki in 0..keys.len() {
+                                    let irh = readObjectIrHash(
+                                        loaded.artifact.objectStoreDir.view(),
+                                        keys.at(ki).view(),
+                                    )
+                                    if irh.len() != 64 {
+                                        irHashesOk = false
+                                        break
+                                    }
+                                    hitHashes.push(move irh)
+                                }
+                            }
+                            if !irHashesOk {
+                                continue
+                            }
+                            let objCount = if pkgNeedObjects {
+                                loaded.artifact.objectManifest.objectKeys.len()
+                            } else {
+                                0
+                            }
+                            if options.hasIrManifest && pkgNeedObjects && hitHashes.len() > 0 {
+                                result.cachedManifestEntries.push(PackageIrManifestEntry {
+                                    packageName: String.from(planned.name.view()),
+                                    unitIrHashes: move hitHashes,
+                                })
+                            }
+                            slotIsHit.push(true)
+                            var artifact = move loaded.artifact
+                            if artifact.fileSummaries.len() > 0 {
+                                // Diagnostic paths are logical; rebind source fallback to this installation.
+                                var prefix = String.from("lib/zeno/")
+                                prefix.push(planned.name.view())
+                                prefix.push("/")
+                                artifact.moduleFilePaths.clear()
+                                for fi in 0..artifact.fileSummaries.len() {
+                                    let display = artifact.fileSummaries.at(fi).displayPath.view()
+                                    let rel = if display.startsWith(prefix.view()) {
+                                        display.dropFirst(prefix.len())
+                                    } else { display }
+                                    artifact.moduleFilePaths.push(pathJoin(planned.rootDir.view(), rel))
+                                }
+                                artifact.packageRootDir = String.from(planned.rootDir.view())
+                            }
+                            slotHitArtifacts.push(Some(move artifact))
+                            slotHitObjCount.push(objCount)
+                            slotHitBytes.push(loaded.bytesRead)
+                            loadedHit = true
+                            break
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if !loadedHit {
+                if installedStore.len() > 0 {
+                    let sourceHash = discoverPackageSourceFingerprint(planned.name.view(), planned.rootDir.view(), stage)
+                    match sourceHash {
+                        Some(h) => {
+                            if h.view() != sourceImplHash.view() {
+                                result.ok = false
+                                result.diagnostics.push(makeToolchainDiagnostic(
+                                    "installed standard package and fallback sources have different identities"))
+                                return move result
+                            }
+                        }
+                        None => {
+                            var msg = String.from("no matching installed package or fallback sources: ")
+                            msg.push(planned.name.view())
+                            msg.push(" for ")
+                            msg.push(triple)
+                            result.ok = false
+                            result.diagnostics.push(makeToolchainDiagnostic(msg.view()))
+                            return move result
+                        }
+                    }
+                }
+                let writeStoreDir = if (compiledDep || (planned.isBuiltin && sdk.len() > 0)) && pkgNeedObjects {
+                    if !layout.isolatedOverride && layout.sharedPackagesRoot.len() > 0 &&
+                        ensureDirWritable(layout.sharedPackagesRoot.view()) {
+                        sharedPackageBuildDir(layout, planned.name.view())
+                    } else {
+                        packageBuildFallbackDir(layout, planned.name.view())
+                    }
+                } else { resolvePackageWriteStoreDir(
+                    layout,
+                    planned.name.view(),
+                    planned.rootDir.view(),
+                    planned.isBuiltin,
+                    gitCacheRoot.view(),
+                    pkgNeedObjects,
+                ) }
+                slotIsHit.push(false)
+                slotHitArtifacts.push(None)
+                slotHitObjCount.push(0)
+                slotHitBytes.push(0)
+                missedItems.push(ParallelInterfaceBatchItem {
+                    sources: Shared.new(Mutex.new(stage.partition(pathJoin(planned.rootDir.view(), "src").view()))),
+                    slotIndex: si,
+                    planned: clonePlannedPackage(planned),
+                    directDepFps: move directDepFps,
+                    sourceImplHash: move sourceImplHash,
+                    writeStoreDir: move writeStoreDir,
+                    checkKey: move checkKey,
+                    portableCheckKey: move portableCheckKey,
+                    objKey: move objKey,
+                    portableObjKey: move portableObjKey,
+                    portableCompileTag: move portableCompileTag,
+                    llvmMajor: String.from(llvmMajor.view()),
+                    pkgNeedObjects: pkgNeedObjects,
+                })
+            }
+        }
+
+        // Compile all missed packages in this level: in parallel on `BuildScheduler`
+        // when >= 2 independent siblings miss, otherwise directly inline.
+        var slotCompiled = Vec::<Option<SinglePackageCompileOutcome>>.withCapacity(levelLen)
+        for _ in 0..levelLen {
+            slotCompiled.push(None)
+        }
+        if missedItems.len() >= 2 && scheduler.hasPool {
+            var slotMapping = Vec::<USize>.withCapacity(missedItems.len())
+            for mi in 0..missedItems.len() {
+                slotMapping.push(missedItems.at(mi).slotIndex)
+            }
+            var snapArtifacts = Vec::<PackageArtifact>.withCapacity(result.artifacts.len())
+            for ai in 0..result.artifacts.len() {
+                snapArtifacts.push(clonePackageArtifact(result.artifacts.at(ai)))
+            }
+            let sharedUp = Shared.new(move snapArtifacts)
+            match scheduler.runAsync(runParallelInterfaceLevel(
+                move missedItems,
+                move sharedUp,
+                cloneCliOptions(options),
+                cloneManifest(rootManifest),
+                String.from(builtinRoot.view()),
+                String.from(compilerDigest.view()),
+                String.from(clangPath.view()),
+                String.from(clangDigest.view()),
+            )) {
+                Ok(rawBatchOut) => {
+                    var batchOut = move rawBatchOut
+                    var bi: USize = 0
+                    while bi < batchOut.len() && bi < slotMapping.len() {
+                        let outSlot = batchOut.replaceAt(bi, None)
+                        let _ = slotCompiled.replaceAt(slotMapping.at(bi), move outSlot)
+                        bi += 1
+                    }
+                }
+                Err(_) => {
+                    result.ok = false
+                    result.diagnostics.push(makeToolchainDiagnostic(
+                        "parallel package interface stage failed to run",
+                    ))
+                    result.elapsedNs = start.elapsed().nanos
+                    return move result
+                }
+            }
+        } else {
+            var mi: USize = 0
+            while mi < missedItems.len() {
+                let item = missedItems.at(mi)
+                var lock = item.sources.lock()
+                let sources = replace(mut lock.value, SourceStage.new(0))
+                MutexGuard.unlock(move lock)
+                let compiled = compilePackageInterfaceStage(
+                    scheduler.share(),
+                    move sources,
+                    item.planned,
+                    result.artifacts,
+                    cloneDepFpList(item.directDepFps),
+                    item.sourceImplHash.view(),
+                    options,
+                    rootManifest,
+                    builtinRoot.view(),
+                    item.writeStoreDir.view(),
+                    compilerDigest.view(),
+                    clangPath.view(),
+                    clangDigest.view(),
+                    item.checkKey.view(),
+                    item.portableCheckKey.view(),
+                    item.objKey.view(),
+                    item.portableObjKey.view(),
+                    item.portableCompileTag.view(),
+                    item.llvmMajor.view(),
+                    item.pkgNeedObjects,
+                )
+                let _ = slotCompiled.replaceAt(item.slotIndex, Some(move compiled))
+                mi += 1
+            }
+        }
+
+        // Commit level results in exact deterministic topological order and launch
+        // background `ObjectReady` jobs immediately without blocking downstream levels!
+        var si: USize = 0
+        while si < levelLen {
+            let pi = level.at(si)
+            let planned = plan.at(pi)
+            if slotIsHit.at(si) {
+                let objCount = slotHitObjCount.at(si)
+                result.packagesReused += 1
+                result.packageObjectsReused += objCount
+                result.bytesRead += slotHitBytes.at(si)
+                if options.explain {
+                    var msg = String.from("zeno package ")
+                    msg.push(planned.name.view())
+                    msg.push(" hit (objects=")
+                    msg.pushFormat(objCount)
+                    msg.push(")")
+                    emitToolStderr(options, msg.view())
+                }
+                match slotHitArtifacts.replaceAt(si, None) {
+                    Some(art) => result.artifacts.push(move art)
+                    None => {}
+                }
+            } else {
+                match slotCompiled.replaceAt(si, None) {
+                    Some(compiled) => {
+                        if !compiled.ok {
+                            result.ok = false
+                            result.diagnostics = move compiled.diagnostics
+                            result.diagnosticFiles = move compiled.diagnosticFiles
+                            result.elapsedNs = start.elapsed().nanos
+                            return move result
+                        }
+                        result.packagesCompiled += 1
+                        result.packageFilesParsed += compiled.filesParsed
+                        result.packageFunctionsChecked += compiled.functionsChecked
+                        result.packageFunctionsReused += compiled.functionsReused
+                        result.packageObjectsCompiled += compiled.objectsCompiled
+                        result.packageObjectsReused += compiled.objectsReused
+                        result.bytesRead += compiled.bytesRead
+                        result.bytesWritten += compiled.bytesWritten
+                        if options.explain {
+                            var msg = String.from("zeno package ")
+                            msg.push(planned.name.view())
+                            msg.push(" built (objects=")
+                            msg.pushFormat(compiled.objectsCompiled)
+                            if compiled.objectsReused > 0 {
+                                msg.push(" reused=")
+                                msg.pushFormat(compiled.objectsReused)
+                            }
+                            msg.push(")")
+                            emitToolStderr(options, msg.view())
+                        }
+                        let compiledPkgName = String.from(compiled.artifact.packageName.view())
+                        let compiledObjStore = String.from(compiled.artifact.objectStoreDir.view())
+                        let compiledObjKeys = compiled.artifact.objectManifest.objectKeys.clone()
+                        let compiledHasObjs = compiled.artifact.hasCompiledObjects
+                        result.artifacts.push(move compiled.artifact)
+                        match move compiled.objectJob {
+                            Some(job) => {
+                                if scheduler.hasPool {
+                                    let jobSlot = Mutex.new(PackageObjectJobSlot { job: Some(move job) })
+                                    let jobSched = scheduler.share()
+                                    match Thread.spawn(|| [move jobSlot, move jobSched] {
+                                        runSpawnedPackageObjectSlot(jobSlot, jobSched)
+                                    }) {
+                                        Ok(handle) => {
+                                            result.pendingObjects.push(move handle)
+                                        }
+                                        Err(_) => {
+                                            result.ok = false
+                                            result.diagnostics.push(makeToolchainDiagnostic(
+                                                "cannot spawn upstream package object compilation thread",
+                                            ))
+                                            result.elapsedNs = start.elapsed().nanos
+                                            return move result
+                                        }
+                                    }
+                                } else {
+                                    let outcome = runPackageObjectJob(move job, BuildScheduler.inline())
+                                    result.bytesWritten += outcome.bytesWritten
+                                    if !outcome.ok {
+                                        result.ok = false
+                                        result.diagnostics = move outcome.diagnostics
+                                        result.diagnosticFiles = move outcome.diagnosticFiles
+                                        result.elapsedNs = start.elapsed().nanos
+                                        return move result
+                                    }
+                                    if outcome.pkgName.len() > 0 && outcome.unitIrHashes.len() > 0 {
+                                        result.cachedManifestEntries.push(PackageIrManifestEntry {
+                                            packageName: move outcome.pkgName,
+                                            unitIrHashes: move outcome.unitIrHashes,
+                                        })
+                                    }
+                                }
+                            }
+                            None => {
+                                if options.hasIrManifest && compiledHasObjs && compiledObjKeys.len() > 0 {
+                                    var unitHashes = Vec::<String>.withCapacity(compiledObjKeys.len())
+                                    for ki in 0..compiledObjKeys.len() {
+                                        unitHashes.push(readObjectIrHash(
+                                            compiledObjStore.view(),
+                                            compiledObjKeys.at(ki).view(),
+                                        ))
+                                    }
+                                    result.cachedManifestEntries.push(PackageIrManifestEntry {
+                                        packageName: move compiledPkgName,
+                                        unitIrHashes: move unitHashes,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        result.ok = false
+                        result.diagnostics.push(makeToolchainDiagnostic(
+                            "missing package interface compilation outcome",
+                        ))
+                        result.elapsedNs = start.elapsed().nanos
+                        return move result
+                    }
+                }
+            }
+            si += 1
+        }
+    }
+    if !fullMode {
+        var runtimeOnly = Vec::<PackageArtifact>.withCapacity(1)
+        for ai in 0..result.artifacts.len() {
+            if result.artifacts.at(ai).packageName.view() == "runtime" {
+                runtimeOnly.push(clonePackageArtifact(result.artifacts.at(ai)))
+            }
+        }
+        result.artifacts = move runtimeOnly
+    }
+
+    result.elapsedNs = start.elapsed().nanos
+    return move result
+}
+
+example packageDagLevelsGroupIndependentSiblings {
+    var plan = Vec::<PlannedUpstreamPackage>.withCapacity(6)
+    plan.push(PlannedUpstreamPackage {
+        name: String.from("core"),
+        rootDir: String.empty(),
+        isBuiltin: true,
+        noObjects: false,
+        directDepNames: Vec::<String>.withCapacity(0),
+        transitiveDepNames: Vec::<String>.withCapacity(0),
+    })
+    var allocDeps = Vec::<String>.withCapacity(1)
+    allocDeps.push(String.from("core"))
+    plan.push(PlannedUpstreamPackage {
+        name: String.from("alloc"),
+        rootDir: String.empty(),
+        isBuiltin: true,
+        noObjects: false,
+        directDepNames: move allocDeps,
+        transitiveDepNames: Vec::<String>.withCapacity(0),
+    })
+    var stdDeps = Vec::<String>.withCapacity(2)
+    stdDeps.push(String.from("core"))
+    stdDeps.push(String.from("alloc"))
+    plan.push(PlannedUpstreamPackage {
+        name: String.from("std"),
+        rootDir: String.empty(),
+        isBuiltin: true,
+        noObjects: false,
+        directDepNames: move stdDeps,
+        transitiveDepNames: Vec::<String>.withCapacity(0),
+    })
+    var depADeps = Vec::<String>.withCapacity(1)
+    depADeps.push(String.from("std"))
+    plan.push(PlannedUpstreamPackage {
+        name: String.from("depA"),
+        rootDir: String.empty(),
+        isBuiltin: false,
+        noObjects: false,
+        directDepNames: move depADeps,
+        transitiveDepNames: Vec::<String>.withCapacity(0),
+    })
+    var depBDeps = Vec::<String>.withCapacity(1)
+    depBDeps.push(String.from("std"))
+    plan.push(PlannedUpstreamPackage {
+        name: String.from("depB"),
+        rootDir: String.empty(),
+        isBuiltin: false,
+        noObjects: false,
+        directDepNames: move depBDeps,
+        transitiveDepNames: Vec::<String>.withCapacity(0),
+    })
+    var depCDeps = Vec::<String>.withCapacity(2)
+    depCDeps.push(String.from("depA"))
+    depCDeps.push(String.from("depB"))
+    plan.push(PlannedUpstreamPackage {
+        name: String.from("depC"),
+        rootDir: String.empty(),
+        isBuiltin: false,
+        noObjects: false,
+        directDepNames: move depCDeps,
+        transitiveDepNames: Vec::<String>.withCapacity(0),
+    })
+    let levels = computePackageLevels(plan)
+    expect levels.len() == 5
+    expect levels.at(0).len() == 1 && levels.at(0).at(0) == 0
+    expect levels.at(1).len() == 1 && levels.at(1).at(0) == 1
+    expect levels.at(2).len() == 1 && levels.at(2).at(0) == 2
+    // depA (3) and depB (4) share level 3 so they compile in parallel.
+    expect levels.at(3).len() == 2 && levels.at(3).at(0) == 3 && levels.at(3).at(1) == 4
+    expect levels.at(4).len() == 1 && levels.at(4).at(0) == 5
+}

@@ -137,7 +137,7 @@ Debug 根包直接生成逻辑代码生成单元（CGU），不依赖 `llvm-spli
  ├── objects/                      # 256 路扇出根包单元对象块（ZOB2）
  ├── dylib/                        # 根包或隔离模式的 Debug 动态库
  ├── body-mir/                     # 根包 BodyMir 缓存
- ├── thinlto-cache/                # Release ThinLTO 链接期增量缓存
+ ├── thinlto-cache/                # 仅在显式 `--cache-dir` / `ZENO_CACHE_DIR` 隔离模式下使用（默认共享全局 `~/.zeno/cache/v1/thinlto-cache/`）
  ├── links/                        # 跨包多对象库链接计划（ZLN3）与链接输入跳过回执（ZLO1）
  ├── deps/                         # 仅本地路径依赖目录只读或 --cache-dir 隔离时使用的回退区
  ├── preview-tmp/                  # preview --run-affected 隔离临时工作区（运行后清理）
@@ -147,6 +147,7 @@ Debug 根包直接生成逻辑代码生成单元（CGU），不依赖 `llvm-spli
 ~/.zeno/cache/v1/
  ├── packages/{core,runtime,alloc,std,<git-dep>}/  # 跨工程共享编译缓存（不污染 lib/zeno/*/build/）
  ├── dylib/                        # 跨工程共享 Debug 运行时与标准库/SDK 动态库
+ ├── thinlto-cache/                # 跨工程共享 Release ThinLTO 链接期增量缓存（`cli` / `llvm-worker` / `zeno-core` 跨应用复用 LLVM 优化对象）
  ├── git/                          # 离线 Git 依赖内容寻址缓存
  ├── snapshots/                    # check 快照（c_*.zsnap，ZSN2）与 tools.zbin
  ├── package-artifacts/<pkg>/      # 纯 check/api 语义级 PackageArtifact（ZPKA v3 + ZPKT v1）
@@ -160,7 +161,7 @@ Debug 根包直接生成逻辑代码生成单元（CGU），不依赖 `llvm-spli
 
 - **包级独立编译、包内连续增量与多单元对象复用（`packageArtifactTypes.zn` + `cache/packageArtifact.zn` + `driver/packageBuild.zn`）**：
   - 按严格无环包拓扑序自底向上独立编译闭合上游包（`core` → `runtime` → `alloc`/`std` → 本地/三方依赖包 → 根应用）。每个包产出二进制 `PackageArtifact`（与人工审阅的 `Zeno.api` 独立维护）；其中 `runtime` 是预编译接口包，从 runtime 接口 HIR 固化公开声明与效果上界但不产 `.zobj`，`std` 通过常规 `use runtime.*` 调用，后端从 runtime 接口 HIR 生成 LLVM `declare`，安装版只从所选 SDK 的 `targets/<triple>/runtime/` 定位运行时；非安装版可通过 `ZENO_RUNTIME_DIR` 指定目录，Debug 严格链接 `libzeno-runtime.a`，全平台 Release ThinLTO 严格链接 `libzeno-runtime.bc` 以实现跨包内联（不做静默回退）。输入项目位于包含 `lib/zeno` 的源码工作区时优先使用该工作区的标准库源码并从源码编译标准包，不复用 SDK 的 `sources/stdlib` 或已安装包；自举 Stage 0 脱离 SDK 目录运行种子编译器，确保旧种子的标准库接口不会遮蔽当前源码。`PackageArtifact` 包含 8 个逻辑分节：`PublicInterface`、`TypeMetadata`（无 Arena 下标 `ModuleSummary`）、`LayoutMetadata`（目标固定尺寸/对齐/布局摘要）、`EffectSummary`（已验证函数推导效果与预编译实例）、`GenericTemplates`（按需泛型/常量模板索引）、`ImplIndex`（含析构与虚表符号）、`ObjectManifest`（全部单元 `.zobj` 键与定义符号清单）与 `DependencyFingerprint`（直接上游 `interfaceFingerprint`）。
-  - **包内连续多编辑增量与大包多单元 `.zobj` 拆分**：每个上游包在其自身缓存目录（`<pkg>/build/` 或回退/查询包目录）内持久化独立的 `file-index/`、`module-summaries/`、`query-index/`、`query-data/` 与 `dependency-index/`，每次修改都在上次分片的基础上按脏分片增量更新（`zeno check` 与 `zeno build` 均生效）。在 Debug 模式下（`jobs != 1`），具体非泛型函数数 `>= 128` 的上游包自动按规模划分为 `8 / 16 / 32 / 64 / 128` 个逻辑代码生成单元（与 `--jobs` 并发工作线程解耦，采用模块优先五层稳定分组；闭包去掉 `::closure#<n>` 段但保留 `<...>` 泛型后缀以保证与外层函数/单态实例落入同一单元），通过 `planCodegenUnits` + `materializeDirtyUnits` + `compilePackageUnitsToObjectCache` 仅对脏单元按需物化、生成 IR 并行编译 `.zobj`，其余干净单元零物化、零 `clang` 直接复用；单次编辑 1 个私有函数时仅重查 1 个函数并重编 1 个 `.zobj` 单元。
+  - **包内连续多编辑增量、最小库构建与全模式多单元 `.zobj` 拆分**：每个上游包在其自身缓存目录（`<pkg>/build/` 或回退/查询包目录）内持久化独立的 `file-index/`、`module-summaries/`、`query-index/`、`query-data/` 与 `dependency-index/`，每次修改都在上次分片的基础上按脏分片增量更新（`zeno check`、`zeno build` 与 `zeno test` 均直接复用预编译上游 `PackageArtifact` / `.zpkg`）。上游库构建采用最小可达集合（`codegenLive` 仅保留对外公开导出、`@Export`、析构函数、具体 trait impl、测试/基准 harness 钩子与泛型模板引用的具体辅助函数；死私有函数仍保留在 `semaLive` 完成完整效果/所有权检查，不膨胀 MIR/LLVM/对象）。无论 Debug 还是 Release（只要未指定 `--jobs 1`），较大上游包均按确定性、与 `--jobs` 无关的规模阈值自动拆分多 CGU（Debug `>= 128` 函数拆 `8/16/32/64/128` 单元；Release `>= 256` 函数拆 `8/16/32` ThinLTO 单元，消除单模块 LTO 串行尾延迟），并通过 `planCodegenUnits` + `materializeDirtyUnits` + `compilePackageUnitsToObjectCache` 仅对脏单元按需物化并并行编译 `.zobj`，其余干净单元直接复用。
   - 下游包消费上游普通跨包调用时直接注入接口、布局与闭包包效果不动点，跳过上游源码读取、词法/语法分析与函数体检查；泛型实例化、非常量字面值求值与跨包内联按需解析对应模板文件。独立包产物中的非泛型函数/static/vtable 以 `hidden` 发射，单态化泛型实例/泛型 shim/闭包与异步 `.ctor` 以 `weak_odr hidden` 发射，确保兄弟包各自实例化同一泛型时链接期无重复符号冲突。
   - 每个包的 `checkKey` 仅依赖自身源码与直接上游的 `interfaceFingerprint`（排除上游私有非泛型函数体与对象键）。当上游依赖包仅修改私有实现且对外接口/布局/效果/泛型模板稳定时，仅增量重编该包受影响单元 `.zobj`，下游依赖包直接命中 `PackageArtifact`，根应用 `functions_checked = 0` 且 `objects_compiled = 0`，直接重链生成新二进制。
 - **内建编译遥测（`telemetry.zn` / `zeno cache stats`）**：每次 `check`/`build`/`test` 自动采集完整分阶段耗时（`stages_ns`，含 `package_compile`）与增量计数器（含 `files_parsed`、`modules_resolved`、`declarations_rebuilt`、`functions_checked` 与 `functions_materialized` 分离统计、`instances_created`/`reused`、`queries_loaded`/`validated`、`cache_bytes_read`/`written`、`cache_shards_read`/`written`、`cache_chunks_reused`、`package_summaries_reused`、`packages_compiled`/`reused`、`package_files_parsed`、`package_functions_checked`/`reused`、`package_objects_compiled`/`reused`、`objects_compiled`/`reused`、`link_time`），并按域原子持久化到 `<buildRoot>/stats/build-last.{json,txt}` 与 `<queryRoot>/stats/query-last.{json,txt}`；可通过 `--timings`、`ZENO_STATS_JSON` 或 `zeno cache stats [path] [--scope all|build|query] [--json]` 直接读取。

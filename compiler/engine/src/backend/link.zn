@@ -1,0 +1,1271 @@
+//! Backend object compilation and final executable linking.
+//!
+//! Layered submodules:
+//! - `compiler.backend.linkConfig`: clang/runtime resolution, target/PGO/parallel-ThinLTO flags, unit cache probing
+//! - `compiler.backend.debugDylib`: Debug runtime & upstream package `.dylib`/`.so` splitting
+//! - `compiler.backend.linkPlan`: `ZLN3` link-plan persistence and `ZLO1` link-skip verification
+//! - `compiler.backend.link` (this module): single/multi-unit compilation, linking, and unit tests
+
+use std.fs.{createDirAll, readBytes}
+use std.path.PathBuf
+use std.process.Command
+use std.task.{Executor, Task, TaskError, offload}
+use std.temp.TempDir
+use std.time.Instant
+use compiler.backend.debugDylib.sanitizeDylibPkgName
+use compiler.backend.directLink.resolveDirectLldLinkPlan
+use compiler.backend.linkConfig.{
+    ToolchainResult,
+    appendCliExtraLinkArgs,
+    appendExtraLinkFlags,
+    appendPgoCompileFlags,
+    appendThinLtoLinkFlags,
+    buildLinkArgsWithLinkerJobs,
+    buildLinkArgsWithThinLtoCache,
+    buildUnitCompileFlags,
+    buildUnitCompileFlagsForOptions,
+    clangTargetTriple,
+    executableOutputPath,
+    failedToolchainResult,
+    isLldLinkerFlag,
+    isWindowsTriple,
+    makeToolchainDiagnostic,
+    processSummary,
+    resolveFastLinkerArg,
+    resolveLinkCommandBinary,
+    resolveThinLtoCacheDir,
+    shouldUseDebugDylib,
+    usesConsistentSelectionDagAtO0,
+}
+use compiler.backend.linkPlan.{
+    computeLinkInputFingerprint,
+    verifyLinkOutputReceiptMatches,
+    writeLinkOutputReceipt,
+    writeZln3LinkPlan,
+}
+use compiler.backend.workerPool.{
+    WorkerIrJob,
+    compileIrBatchViaPool,
+}
+use compiler.cache.store.{
+    canonicalPathOrRaw,
+    isValidHex64,
+    packageArtifactDir,
+    restoreObjectBlob,
+    writeObjectBlob,
+}
+use compiler.cli.options.{
+    CliOptions, emitToolStderr, ensureParentDirectory, optionsLlvmWorkerPath,
+    optionsShouldUseLlvmWorker, optionsWorkerPools,
+}
+use compiler.diag.Diagnostic
+use compiler.driver.compileConfig.{CompileConfig, debugCompileConfig, optimizationFlag, releaseCompileConfig, usesThinLto}
+use compiler.driver.dependencyGraph.pathJoin
+use compiler.manifest.TargetProfile
+use compiler.targetSpec.TargetSpec
+
+pub fun runToolchain(
+    options: CliOptions,
+    clangPath: Text,
+    irPath: Text,
+    outputPath: Text,
+    objectOnly: Bool,
+    bitcodeOnly: Bool,
+    compile: CompileConfig,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ToolchainResult {
+    let start = Instant.now()
+    let emitObjectOrBc = objectOnly || bitcodeOnly
+    let thinLto = usesThinLto(compile, triple)
+    let emitThinLto = bitcodeOnly || (!objectOnly && thinLto)
+    var command = Command.new(clangPath)
+    command.newProcessGroup()
+    command.arg("-x")
+    command.arg("ir")
+    command.arg(irPath)
+    command.arg("-x")
+    command.arg("none")
+    if emitObjectOrBc {
+        command.arg("-c")
+    }
+    let target = TargetSpec.parse(triple)
+    command.arg(optimizationFlag(compile.optimization).view())
+    if usesConsistentSelectionDagAtO0(compile) {
+        command.arg("-mllvm")
+        command.arg("-global-isel=0")
+    }
+    if emitThinLto {
+        command.arg("-flto=thin")
+    }
+    command.arg("-Wno-override-module")
+    var pgoFlags = Vec::<String>.withCapacity(2)
+    appendPgoCompileFlags(mut pgoFlags)
+    for pi in 0..pgoFlags.len() {
+        command.arg(pgoFlags.at(pi).view())
+    }
+    if triple.len() > 0 {
+        var targetArg = String.from("--target=")
+        targetArg.push(clangTargetTriple(triple).view())
+        command.arg(targetArg.view())
+    }
+    let actualOutput = executableOutputPath(outputPath, triple, emitObjectOrBc)
+    if emitObjectOrBc && optionsShouldUseLlvmWorker(options, triple) {
+        let workerPath = optionsLlvmWorkerPath(options)
+        if workerPath.len() > 0 {
+            var jobs = Vec::<WorkerIrJob>.withCapacity(1)
+            jobs.push(WorkerIrJob {
+                unitId: 0,
+                irPath: String.from(irPath),
+                outPath: String.from(actualOutput.view()),
+                cacheDir: String.empty(),
+                objectKey: String.empty(),
+                emitBitcode: bitcodeOnly,
+                removeIr: false,
+            })
+            let pic = target.requiresPic(shouldUseDebugDylib(options, .Hosted, triple))
+            let batch = compileIrBatchViaPool(
+                workerPath.view(),
+                optionsWorkerPools(options),
+                move jobs,
+                triple,
+                compile,
+                pic,
+                1,
+            )
+            if batch.ok {
+                if options.explain || options.timings {
+                    emitToolStderr(options, "zeno worker-backend objects=1 links=0")
+                }
+                return ToolchainResult {
+                    ok: true,
+                    objectsCompiled: 1,
+                    objectsReused: 0,
+                    compileNs: batch.wallNs,
+                    linkNs: 0,
+                    cacheBytesRead: 0,
+                    cacheBytesWritten: 0,
+                }
+            }
+        }
+    }
+    command.arg("-o")
+    command.arg(actualOutput.view())
+    if !emitObjectOrBc {
+        if options.embeddedResObjPath.len() > 0 {
+            command.arg(options.embeddedResObjPath.view())
+        }
+        if runtimePath.len() > 0 {
+            command.arg(runtimePath)
+        }
+        let linkerFlag = resolveFastLinkerArg(options.linker.view(), triple, thinLto)
+        if linkerFlag.len() > 0 {
+            command.arg(linkerFlag.view())
+        }
+        if thinLto {
+            var thinArgs = Vec::<String>.withCapacity(8)
+            appendThinLtoLinkFlags(mut thinArgs, triple, "", linkerFlag.view(), options.jobs)
+            for ti in 0..thinArgs.len() {
+                command.arg(thinArgs.at(ti).view())
+            }
+        }
+        if profile == TargetProfile.Hosted || runtimePath.len() > 0 {
+            if target.isWindows() {
+                if target.isMsvc() {
+                    command.arg("-Wl,/STACK:16777216")
+                } else {
+                    command.arg("-Wl,--stack,16777216")
+                }
+                command.arg("-lshell32")
+                command.arg("-lbcrypt")
+                command.arg("-lws2_32")
+            } else {
+                command.arg("-pthread")
+                if target.isLinux() {
+                    command.arg("-ldl")
+                }
+            }
+        }
+        if target.isLinux() {
+            command.arg("-lm")
+        }
+        var extraFlags = Vec::<String>.withCapacity(options.extraLinkArgs.len())
+        appendExtraLinkFlags(mut extraFlags, options.extraLinkArgs)
+        for ei in 0..extraFlags.len() {
+            command.arg(extraFlags.at(ei).view())
+        }
+    }
+    match command.output() {
+        Ok(result) => {
+            let elapsedNs = start.elapsed().nanos
+            if result.status.code == 0 && result.status.signal.isNone() {
+                if options.explain || options.timings {
+                    if emitObjectOrBc {
+                        emitToolStderr(options, "zeno toolchain objects=1 links=0")
+                    } else {
+                        emitToolStderr(options, "zeno toolchain objects=1 links=1")
+                    }
+                }
+                return ToolchainResult {
+                    ok: true,
+                    objectsCompiled: 1,
+                    objectsReused: 0,
+                    compileNs: if emitObjectOrBc { elapsedNs } else { 0 },
+                    linkNs: if emitObjectOrBc { 0 } else { elapsedNs },
+                    cacheBytesRead: 0,
+                    cacheBytesWritten: 0,
+                }
+            }
+            var message = String.from("clang invocation failed with exit code ")
+            message.pushFormat(result.status.code)
+            if result.stderr.len() > 0 {
+                message.push(" - ")
+                message.push(processSummary(result.stderr.view()).view())
+            }
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return failedToolchainResult()
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
+            return failedToolchainResult()
+        }
+    }
+    return failedToolchainResult()
+}
+
+
+pub struct UnitCompileOutcome {
+    pub ok: Bool
+    pub restored: Bool
+    pub error: String
+    pub cacheRead: USize
+    pub cacheWrite: USize
+    pub compileMicros: U64
+}
+
+pub fun compileUnitJob(
+    clangPath: Text,
+    cache: Text,
+    key: Text,
+    irPath: Text,
+    objPath: Text,
+    hit: Bool,
+    compileFlags: Vec<String>,
+) -> UnitCompileOutcome {
+    if hit {
+        let restoredBytes = restoreObjectBlob(cache, key, objPath)
+        if restoredBytes > 0 {
+            return UnitCompileOutcome {
+                ok: true,
+                restored: true,
+                error: String.empty(),
+                cacheRead: restoredBytes,
+                cacheWrite: 0,
+                compileMicros: 0,
+            }
+        }
+        return UnitCompileOutcome {
+            ok: false,
+            restored: false,
+            error: String.from("cannot restore cached object for unit"),
+            cacheRead: 0,
+            cacheWrite: 0,
+            compileMicros: 0,
+        }
+    }
+    if irPath.len() == 0 {
+        return UnitCompileOutcome {
+            ok: false,
+            restored: false,
+            error: String.from("missing LLVM IR for codegen unit"),
+            cacheRead: 0,
+            cacheWrite: 0,
+            compileMicros: 0,
+        }
+    }
+    let jobStart = Instant.now()
+    var command = Command.new(clangPath)
+    command.newProcessGroup()
+    command.arg("-x")
+    command.arg("ir")
+    command.arg(irPath)
+    for i in 0..compileFlags.len() {
+        command.arg(compileFlags.at(i).view())
+    }
+    command.arg("-c")
+    command.arg("-o")
+    command.arg(objPath)
+    match command.output() {
+        Ok(result) => {
+            let elapsedMicros = jobStart.elapsed().nanos / 1000
+            if result.status.code != 0 || result.status.signal.isSome() {
+                var message = String.from("clang invocation failed with exit code ")
+                message.pushFormat(result.status.code)
+                if result.stderr.len() > 0 {
+                    message.push(" - ")
+                    message.push(processSummary(result.stderr.view()).view())
+                }
+                return UnitCompileOutcome {
+                    ok: false,
+                    restored: false,
+                    error: move message,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                    compileMicros: elapsedMicros,
+                }
+            }
+            var cacheWrite: USize = 0
+            if cache.len() > 0 && isValidHex64(key) {
+                match readBytes(objPath) {
+                    Ok(data) => {
+                        cacheWrite = writeObjectBlob(cache, key, data.view())
+                    }
+                    Err(_) => {}
+                }
+            }
+            return UnitCompileOutcome {
+                ok: true,
+                restored: false,
+                error: String.empty(),
+                cacheRead: 0,
+                cacheWrite: cacheWrite,
+                compileMicros: elapsedMicros,
+            }
+        }
+        Err(_) => {
+            return UnitCompileOutcome {
+                ok: false,
+                restored: false,
+                error: String.from("clang invocation failed: could not start process"),
+                cacheRead: 0,
+                cacheWrite: 0,
+                compileMicros: 0,
+            }
+        }
+    }
+    return UnitCompileOutcome {
+        ok: false,
+        restored: false,
+        error: String.from("codegen unit compilation failed"),
+        cacheRead: 0,
+        cacheWrite: 0,
+        compileMicros: 0,
+    }
+}
+
+async fun compileUnitBatch(
+    move clangPath: String,
+    move cache: String,
+    move compileFlags: Vec<String>,
+    move tempDir: String,
+    move objectKeys: Vec<String>,
+    move unitIrPaths: Vec<String>,
+    move hits: Vec<Bool>,
+    objIndexOffset: USize,
+) -> Result<Vec<UnitCompileOutcome>, TaskError> {
+    let count = objectKeys.len()
+    var tasks = Vec::<Option<Task<UnitCompileOutcome>>>.withCapacity(count)
+    var index: USize = 0
+    while index < count {
+        let hit = hits.at(index)
+        let task = if hit {
+            let clangCopy = String.from(clangPath.view())
+            let cacheCopy = String.from(cache.view())
+            let keyCopy = String.from(objectKeys.at(index).view())
+            let irCopy = if index < unitIrPaths.len() {
+                String.from(unitIrPaths.at(index).view())
+            } else {
+                String.empty()
+            }
+            var objName = String.from("obj")
+            objName.pushFormat(objIndexOffset + index)
+            objName.push(".o")
+            let objCopy = pathJoin(tempDir.view(), objName.view())
+            let flagsCopy = compileFlags.clone()
+            offload(|| [move clangCopy, move cacheCopy, move keyCopy, move irCopy, move objCopy, move flagsCopy] {
+                compileUnitJob(
+                    clangCopy.view(),
+                    cacheCopy.view(),
+                    keyCopy.view(),
+                    irCopy.view(),
+                    objCopy.view(),
+                    true,
+                    flagsCopy.clone(),
+                )
+            })
+        } else {
+            let clangCopy = String.from(clangPath.view())
+            let cacheCopy = String.from(cache.view())
+            let keyCopy = String.from(objectKeys.at(index).view())
+            let irCopy = if index < unitIrPaths.len() {
+                String.from(unitIrPaths.at(index).view())
+            } else {
+                String.empty()
+            }
+            var objName = String.from("obj")
+            objName.pushFormat(objIndexOffset + index)
+            objName.push(".o")
+            let objCopy = pathJoin(tempDir.view(), objName.view())
+            let flagsCopy = compileFlags.clone()
+            offload(|| [move clangCopy, move cacheCopy, move keyCopy, move irCopy, move objCopy, move flagsCopy] {
+                compileUnitJob(
+                    clangCopy.view(),
+                    cacheCopy.view(),
+                    keyCopy.view(),
+                    irCopy.view(),
+                    objCopy.view(),
+                    false,
+                    flagsCopy.clone(),
+                )
+            })
+        }
+        tasks.push(Some(move task))
+        index += 1
+    }
+    var outcomes = Vec::<UnitCompileOutcome>.withCapacity(count)
+    var waitIndex: USize = 0
+    while waitIndex < tasks.len() {
+        let extracted = tasks.replaceAt(waitIndex, None::<Task<UnitCompileOutcome>>)
+        match move extracted {
+            Some(task) => {
+                var current = move task
+                match await current {
+                    Ok(outcome) => {
+                        outcomes.push(move outcome)
+                    }
+                    Err(_) => {
+                        outcomes.push(UnitCompileOutcome {
+                            ok: false,
+                            restored: false,
+                            error: String.from("codegen unit task failed"),
+                            cacheRead: 0,
+                            cacheWrite: 0,
+                            compileMicros: 0,
+                        })
+                    }
+                }
+            }
+            None => {}
+        }
+        waitIndex += 1
+    }
+    return Ok(move outcomes)
+}
+
+/// Inserts an embedded resource object path (`res.o`) into `linkArgs` right next
+/// to compiled unit objects (before `libzeno-runtime.a` and system libraries) so
+/// clang, direct `lld`, Debug dylib linking, `ZLO1`, and `ZLN3` all stay in sync.
+pub fun insertResObjIntoLinkArgs(mut linkArgs: Vec<String>, resObjPath: Text) {
+    if resObjPath.len() == 0 {
+        return
+    }
+    var rebuilt = Vec::<String>.withCapacity(linkArgs.len() + 1)
+    var inserted = false
+    for i in 0..linkArgs.len() {
+        let a = linkArgs.at(i).view()
+        rebuilt.push(String.from(a))
+        if !inserted && a == "--zeno-link-objects" {
+            rebuilt.push(String.from(resObjPath))
+            inserted = true
+        }
+    }
+    if !inserted {
+        var prefixed = Vec::<String>.withCapacity(linkArgs.len() + 1)
+        prefixed.push(String.from(resObjPath))
+        for i in 0..linkArgs.len() {
+            prefixed.push(String.from(linkArgs.at(i).view()))
+        }
+        linkArgs = move prefixed
+        return
+    }
+    linkArgs = move rebuilt
+}
+
+fun appendLinkCommandArgs(mut cmd: Command, totalObjs: USize, linkArgs: Vec<String>) {
+    var hasMarker = false
+    for i in 0..linkArgs.len() {
+        if linkArgs.at(i).view() == "--zeno-link-objects" {
+            hasMarker = true
+            break
+        }
+    }
+    if hasMarker {
+        for i in 0..linkArgs.len() {
+            let a = linkArgs.at(i).view()
+            if a == "--zeno-link-objects" {
+                for oi in 0..totalObjs {
+                    var objName = String.from("obj")
+                    objName.pushFormat(oi)
+                    objName.push(".o")
+                    cmd.arg(objName.view())
+                }
+            } else {
+                cmd.arg(a)
+            }
+        }
+        return
+    }
+    for oi in 0..totalObjs {
+        var objName = String.from("obj")
+        objName.pushFormat(oi)
+        objName.push(".o")
+        cmd.arg(objName.view())
+    }
+    for i in 0..linkArgs.len() {
+        cmd.arg(linkArgs.at(i).view())
+    }
+}
+
+pub fun runToolchainUnits(
+    options: CliOptions,
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    outputPath: Text,
+    triple: Text,
+    profile: TargetProfile,
+    runtimePath: Text,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+    unitIrPaths: Vec<String>,
+    extraUpstreamObjectStoreDirs: Vec<String>,
+    extraUpstreamObjectKeys: Vec<String>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ToolchainResult {
+    let count = objectKeys.len()
+    let upstreamCount = extraUpstreamObjectKeys.len()
+    if count == 0 || count + upstreamCount > 1024 || hits.len() < count ||
+        extraUpstreamObjectStoreDirs.len() < upstreamCount {
+        diagnostics.push(makeToolchainDiagnostic("invalid codegen unit plan"))
+        return failedToolchainResult()
+    }
+    let unitStart = Instant.now()
+    let actualOutput = executableOutputPath(outputPath, triple, false)
+    ensureParentDirectory(actualOutput.view())
+    var effectiveLinkBin = String.from(clangPath)
+    let thinLtoCache = resolveThinLtoCacheDir(cache, options.cacheDir.view())
+    var linkArgs = buildLinkArgsWithThinLtoCache(
+        triple,
+        profile,
+        runtimePath,
+        actualOutput.view(),
+        options.compile,
+        thinLtoCache.view(),
+        options.linker.view(),
+        options.jobs,
+    )
+    appendCliExtraLinkArgs(mut linkArgs, options)
+    insertResObjIntoLinkArgs(mut linkArgs, options.embeddedResObjPath.view())
+    let directPlan = resolveDirectLldLinkPlan(
+        options,
+        clangPath,
+        triple,
+        profile,
+        runtimePath,
+        actualOutput.view(),
+        options.compile,
+        cache,
+    )
+    if directPlan.active {
+        effectiveLinkBin = move directPlan.linkerExe
+        linkArgs = move directPlan.linkArgs
+    }
+
+    // Assemble canonical ordered link object list `(storeDir, key64)` once for link-skip
+    // verification and ZLN3 link plan persistence.
+    let canonRootBuild = if cache.len() > 0 { canonicalPathOrRaw(cache) } else { String.empty() }
+    var orderedStoreDirs = Vec::<String>.withCapacity(upstreamCount + count)
+    var orderedObjectKeys = Vec::<String>.withCapacity(upstreamCount + count)
+    for ui in 0..upstreamCount {
+        let upStore = extraUpstreamObjectStoreDirs.at(ui).view()
+        if upStore.len() > 0 {
+            orderedStoreDirs.push(String.from(upStore))
+        } else {
+            orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        }
+        orderedObjectKeys.push(String.from(extraUpstreamObjectKeys.at(ui).view()))
+    }
+    for ki in 0..count {
+        orderedStoreDirs.push(String.from(canonRootBuild.view()))
+        orderedObjectKeys.push(String.from(objectKeys.at(ki).view()))
+    }
+
+    var allHits = true
+    for hi in 0..count {
+        if !hits.at(hi) {
+            allHits = false
+            break
+        }
+    }
+    let linkInputHash = if cache.len() > 0 {
+        computeLinkInputFingerprint(
+            cache,
+            effectiveLinkBin.view(),
+            runtimePath,
+            linkArgs,
+            orderedStoreDirs,
+            orderedObjectKeys,
+        )
+    } else {
+        String.empty()
+    }
+    // 6.3 Fast-path: when every object hit cache and ordered link inputs + verified output
+    // binary are identical to the previous link, skip object restoration and clang link!
+    if allHits && cache.len() > 0 &&
+        verifyLinkOutputReceiptMatches(cache, actualOutput.view(), linkInputHash.view()) {
+        writeZln3LinkPlan(
+            cache,
+            receipt,
+            effectiveLinkBin.view(),
+            linkArgs,
+            orderedStoreDirs,
+            orderedObjectKeys,
+        )
+        if options.explain || options.timings {
+            var summary = String.from("zeno toolchain objects=0 links=0 reused=")
+            summary.pushFormat(count)
+            summary.push(" compile_ns=0 link_ns=0 cache_read=0 cache_write=0")
+            emitToolStderr(options, summary.view())
+        }
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 0,
+            objectsReused: count,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        }
+    }
+
+    let outputPathBuf = PathBuf.from(actualOutput.view())
+    var parentDir = String.from(".")
+    match outputPathBuf.parent() {
+        Some(parent) => {
+            if parent.asText().len() > 0 {
+                parentDir = String.from(parent.asText())
+            }
+        }
+        None => {}
+    }
+    let temp = match TempDir.createIn(parentDir.view(), ".units") {
+        Ok(value) => move value,
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create codegen unit staging directory"))
+            return failedToolchainResult()
+        }
+    }
+    let tempDir = String.from(temp.path())
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
+    var workers = options.jobs
+    if workers == 0 {
+        workers = 8
+    }
+    if workers > count {
+        workers = count
+    }
+    if workers == 0 {
+        workers = 1
+    }
+    let executor = match Executor.withWorkerCounts(1, workers) {
+        Ok(pool) => move pool,
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create codegen unit worker pool"))
+            return failedToolchainResult()
+        }
+    }
+    let batchKeys = objectKeys.clone()
+    let batchResult = executor.run(compileUnitBatch(
+        String.from(clangPath),
+        String.from(cache),
+        move compileFlags,
+        String.from(tempDir.view()),
+        move batchKeys,
+        unitIrPaths.clone(),
+        hits.clone(),
+        upstreamCount,
+    ))
+    let outcomes: Vec<UnitCompileOutcome> = match move batchResult {
+        Ok(inner) => {
+            match move inner {
+                Ok(values) => move values,
+                Err(_) => {
+                    diagnostics.push(makeToolchainDiagnostic("codegen unit batch execution failed"))
+                    return failedToolchainResult()
+                }
+            }
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("codegen unit batch execution failed"))
+            return failedToolchainResult()
+        }
+    }
+    let compileNs = unitStart.elapsed().nanos
+    var restored: USize = 0
+    var cacheRead: USize = 0
+    var cacheWrite: USize = 0
+    var failure = false
+    var firstError = String.empty()
+    var outcomeIndex: USize = 0
+    while outcomeIndex < outcomes.len() {
+        let outcome = outcomes.at(outcomeIndex)
+        if outcome.ok {
+            if outcome.restored {
+                restored += 1
+            }
+            cacheRead += outcome.cacheRead
+            cacheWrite += outcome.cacheWrite
+        } else if !failure {
+            failure = true
+            firstError = String.from(outcome.error.view())
+        }
+        outcomeIndex += 1
+    }
+    if failure {
+        diagnostics.push(makeToolchainDiagnostic(firstError.view()))
+        return failedToolchainResult()
+    }
+    // Restore verified precompiled upstream package objects into `tempDir` as `obj0.o..obj<U-1>.o`
+    // and link from `currentDir(tempDir)` with stable relative names `obj0.o..obj<U+N-1>.o`
+    // so ThinLTO linker cache keys never vary with random temp directory names.
+    for ui in 0..upstreamCount {
+        var pkgObjName = String.from("obj")
+        pkgObjName.pushFormat(ui)
+        pkgObjName.push(".o")
+        let pkgObjPath = pathJoin(tempDir.view(), pkgObjName.view())
+        let pkgStore = extraUpstreamObjectStoreDirs.at(ui).view()
+        let effectiveStore: Text = if pkgStore.len() > 0 { pkgStore } else { cache }
+        let restoredPkgBytes = restoreObjectBlob(
+            effectiveStore,
+            extraUpstreamObjectKeys.at(ui).view(),
+            pkgObjPath.view(),
+        )
+        if restoredPkgBytes == 0 {
+            diagnostics.push(makeToolchainDiagnostic("cannot restore precompiled upstream package object"))
+            return failedToolchainResult()
+        }
+        cacheRead += restoredPkgBytes
+    }
+    let linkBin = resolveLinkCommandBinary(effectiveLinkBin.view())
+    var linkCommand = Command.new(linkBin.view())
+    linkCommand.newProcessGroup()
+    linkCommand.currentDir(tempDir.view())
+    appendLinkCommandArgs(mut linkCommand, upstreamCount + count, linkArgs)
+    let linkStart = Instant.now()
+    match linkCommand.output() {
+        Ok(result) => {
+            let linkNs = linkStart.elapsed().nanos
+            if result.status.code == 0 && result.status.signal.isNone() {
+                writeZln3LinkPlan(
+                    cache,
+                    receipt,
+                    effectiveLinkBin.view(),
+                    linkArgs,
+                    orderedStoreDirs,
+                    orderedObjectKeys,
+                )
+                writeLinkOutputReceipt(cache, actualOutput.view(), linkInputHash.view())
+                if options.explain || options.timings {
+                    var summary = String.from("zeno toolchain objects=")
+                    summary.pushFormat(count - restored)
+                    summary.push(" links=1 reused=")
+                    summary.pushFormat(restored)
+                    summary.push(" compile_ns=")
+                    summary.pushFormat(compileNs)
+                    summary.push(" link_ns=")
+                    summary.pushFormat(linkNs)
+                    summary.push(" cache_read=")
+                    summary.pushFormat(cacheRead)
+                    summary.push(" cache_write=")
+                    summary.pushFormat(cacheWrite)
+                    emitToolStderr(options, summary.view())
+                }
+                return ToolchainResult {
+                    ok: true,
+                    objectsCompiled: count - restored,
+                    objectsReused: restored,
+                    compileNs: compileNs,
+                    linkNs: linkNs,
+                    cacheBytesRead: cacheRead,
+                    cacheBytesWritten: cacheWrite,
+                }
+            }
+            var message = String.from("clang invocation failed with exit code ")
+            message.pushFormat(result.status.code)
+            if result.stderr.len() > 0 {
+                message.push(" - ")
+                message.push(processSummary(result.stderr.view()).view())
+            }
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return failedToolchainResult()
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
+            return failedToolchainResult()
+        }
+    }
+    return failedToolchainResult()
+}
+
+/// Compiles only dirty codegen units (`!hits[u]`) of an upstream library package directly into
+/// `<pkgStoreDir>/objects/<h2>/<key64>.zobj`, skipping clean units completely (0 restores, 0 clang).
+/// Uses a parallel `Executor` worker pool when 2+ units are dirty, or runs inline for 1 dirty unit.
+/// Links pre-compiled/restored unit objects in `tempDir` (`unit0.o..unitN-1.o`)
+/// together with verified upstream package objects, writing `ZLN3` and `ZLO1`
+/// receipts on success. Shared by both batch `runToolchainUnits` and
+/// overlapped producer-consumer builds.
+pub fun linkCompiledUnitObjects(
+    options: CliOptions,
+    cache: Text,
+    receipt: Text,
+    clangPath: Text,
+    actualOutput: Text,
+    linkArgs: Vec<String>,
+    linkInputHash: Text,
+    orderedStoreDirs: Vec<String>,
+    orderedObjectKeys: Vec<String>,
+    extraUpstreamObjectStoreDirs: Vec<String>,
+    extraUpstreamObjectKeys: Vec<String>,
+    tempDir: Text,
+    count: USize,
+    restored: USize,
+    compileNs: U64,
+    baseCacheRead: USize,
+    cacheWrite: USize,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ToolchainResult {
+    var cacheRead = baseCacheRead
+    let upstreamCount = extraUpstreamObjectKeys.len()
+    for ui in 0..upstreamCount {
+        var pkgObjName = String.from("obj")
+        pkgObjName.pushFormat(ui)
+        pkgObjName.push(".o")
+        let pkgObjPath = pathJoin(tempDir, pkgObjName.view())
+        let pkgStore = extraUpstreamObjectStoreDirs.at(ui).view()
+        let effectiveStore: Text = if pkgStore.len() > 0 { pkgStore } else { cache }
+        let restoredPkgBytes = restoreObjectBlob(
+            effectiveStore,
+            extraUpstreamObjectKeys.at(ui).view(),
+            pkgObjPath.view(),
+        )
+        if restoredPkgBytes == 0 {
+            diagnostics.push(makeToolchainDiagnostic("cannot restore precompiled upstream package object"))
+            return failedToolchainResult()
+        }
+        cacheRead += restoredPkgBytes
+    }
+    let linkBin = resolveLinkCommandBinary(clangPath)
+    var linkCommand = Command.new(linkBin.view())
+    linkCommand.newProcessGroup()
+    linkCommand.currentDir(tempDir)
+    appendLinkCommandArgs(mut linkCommand, upstreamCount + count, linkArgs)
+    let linkStart = Instant.now()
+    match linkCommand.output() {
+        Ok(result) => {
+            let linkNs = linkStart.elapsed().nanos
+            if result.status.code == 0 && result.status.signal.isNone() {
+                writeZln3LinkPlan(
+                    cache,
+                    receipt,
+                    clangPath,
+                    linkArgs,
+                    orderedStoreDirs,
+                    orderedObjectKeys,
+                )
+                writeLinkOutputReceipt(cache, actualOutput, linkInputHash)
+                if options.explain || options.timings {
+                    var summary = String.from("zeno toolchain objects=")
+                    summary.pushFormat(count - restored)
+                    summary.push(" links=1 reused=")
+                    summary.pushFormat(restored)
+                    summary.push(" compile_ns=")
+                    summary.pushFormat(compileNs)
+                    summary.push(" link_ns=")
+                    summary.pushFormat(linkNs)
+                    summary.push(" cache_read=")
+                    summary.pushFormat(cacheRead)
+                    summary.push(" cache_write=")
+                    summary.pushFormat(cacheWrite)
+                    emitToolStderr(options, summary.view())
+                }
+                return ToolchainResult {
+                    ok: true,
+                    objectsCompiled: count - restored,
+                    objectsReused: restored,
+                    compileNs: compileNs,
+                    linkNs: linkNs,
+                    cacheBytesRead: cacheRead,
+                    cacheBytesWritten: cacheWrite,
+                }
+            }
+            var message = String.from("clang invocation failed with exit code ")
+            message.pushFormat(result.status.code)
+            if result.stderr.len() > 0 {
+                message.push(" - ")
+                message.push(processSummary(result.stderr.view()).view())
+            }
+            diagnostics.push(makeToolchainDiagnostic(message.view()))
+            return failedToolchainResult()
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
+            return failedToolchainResult()
+        }
+    }
+    return failedToolchainResult()
+}
+
+
+pub fun compilePackageUnitsToObjectCache(
+    options: CliOptions,
+    pkgStoreDir: Text,
+    pkgName: Text,
+    clangPath: Text,
+    triple: Text,
+    hits: Vec<Bool>,
+    objectKeys: Vec<String>,
+    unitIrPaths: Vec<String>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ToolchainResult {
+    let count = objectKeys.len()
+    if count == 0 || hits.len() < count {
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 0,
+            objectsReused: 0,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        }
+    }
+    var dirtyIndices = Vec::<USize>.withCapacity(count)
+    for i in 0..count {
+        if !hits.at(i) {
+            dirtyIndices.push(i)
+        }
+    }
+    let reusedCount = count - dirtyIndices.len()
+    if dirtyIndices.len() == 0 {
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 0,
+            objectsReused: reusedCount,
+            compileNs: 0,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: 0,
+        }
+    }
+
+    let unitStart = Instant.now()
+    let tmpBase = pathJoin(packageArtifactDir(pkgStoreDir).view(), "tmp")
+    let _ = createDirAll(tmpBase.view())
+    var prefix = String.from("pkgu_")
+    prefix.push(pkgName)
+    prefix.push("_")
+    let firstKey = objectKeys.at(dirtyIndices.at(0)).view()
+    if firstKey.len() >= 12 {
+        prefix.push(firstKey.slice(0, 12))
+    } else {
+        prefix.push("u")
+    }
+    let temp = match TempDir.createIn(tmpBase.view(), prefix.view()) {
+        Ok(value) => move value,
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create package unit staging directory"))
+            return failedToolchainResult()
+        }
+    }
+    let tempDir = String.from(temp.path())
+
+    let compileFlags = buildUnitCompileFlagsForOptions(options, options.compile, triple)
+
+    if dirtyIndices.len() == 1 {
+        let u = dirtyIndices.at(0)
+        var objName = String.from("unit")
+        objName.pushFormat(u)
+        objName.push(".o")
+        let objPath = pathJoin(tempDir.view(), objName.view())
+        let irPath: Text = if u < unitIrPaths.len() { unitIrPaths.at(u).view() } else { "" }
+        let outcome = compileUnitJob(
+            clangPath,
+            pkgStoreDir,
+            objectKeys.at(u).view(),
+            irPath,
+            objPath.view(),
+            false,
+            move compileFlags,
+        )
+        let compileNs = unitStart.elapsed().nanos
+        if !outcome.ok {
+            diagnostics.push(makeToolchainDiagnostic(outcome.error.view()))
+            return failedToolchainResult()
+        }
+        return ToolchainResult {
+            ok: true,
+            objectsCompiled: 1,
+            objectsReused: reusedCount,
+            compileNs: compileNs,
+            linkNs: 0,
+            cacheBytesRead: 0,
+            cacheBytesWritten: outcome.cacheWrite,
+        }
+    }
+
+    var dirtyKeys = Vec::<String>.withCapacity(dirtyIndices.len())
+    var dirtyIrs = Vec::<String>.withCapacity(dirtyIndices.len())
+    var dirtyHits = Vec::<Bool>.withCapacity(dirtyIndices.len())
+    for di in 0..dirtyIndices.len() {
+        let u = dirtyIndices.at(di)
+        dirtyKeys.push(String.from(objectKeys.at(u).view()))
+        dirtyIrs.push(if u < unitIrPaths.len() {
+            String.from(unitIrPaths.at(u).view())
+        } else {
+            String.empty()
+        })
+        dirtyHits.push(false)
+    }
+    var workers = options.jobs
+    if workers == 0 {
+        workers = 8
+    }
+    if workers > dirtyIndices.len() {
+        workers = dirtyIndices.len()
+    }
+    if workers == 0 {
+        workers = 1
+    }
+    let executor = match Executor.withWorkerCounts(1, workers) {
+        Ok(pool) => move pool,
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("cannot create package unit worker pool"))
+            return failedToolchainResult()
+        }
+    }
+    let batchResult = executor.run(compileUnitBatch(
+        String.from(clangPath),
+        String.from(pkgStoreDir),
+        move compileFlags,
+        String.from(tempDir.view()),
+        move dirtyKeys,
+        move dirtyIrs,
+        move dirtyHits,
+        0,
+    ))
+    let outcomes: Vec<UnitCompileOutcome> = match move batchResult {
+        Ok(inner) => {
+            match move inner {
+                Ok(values) => move values,
+                Err(_) => {
+                    diagnostics.push(makeToolchainDiagnostic("package unit batch execution failed"))
+                    return failedToolchainResult()
+                }
+            }
+        }
+        Err(_) => {
+            diagnostics.push(makeToolchainDiagnostic("package unit batch execution failed"))
+            return failedToolchainResult()
+        }
+    }
+    let compileNs = unitStart.elapsed().nanos
+    var cacheWrite: USize = 0
+    for oi in 0..outcomes.len() {
+        let o = outcomes.at(oi)
+        if !o.ok {
+            diagnostics.push(makeToolchainDiagnostic(o.error.view()))
+            return failedToolchainResult()
+        }
+        cacheWrite += o.cacheWrite
+    }
+    return ToolchainResult {
+        ok: true,
+        objectsCompiled: dirtyIndices.len(),
+        objectsReused: reusedCount,
+        compileNs: compileNs,
+        linkNs: 0,
+        cacheBytesRead: 0,
+        cacheBytesWritten: cacheWrite,
+    }
+}
+
+example thinLtoLinkFlagsIncludeCacheAndReproducible {
+    let tmpLtoDir = match TempDir.create("zeno-lto-flag") {
+        Ok(d) => move d
+        Err(_) => {
+            expect false
+            return
+        }
+    }
+
+    // macOS Apple ld fallback (--linker default)
+    let darwinDefaultArgs = buildLinkArgsWithLinkerJobs(
+        "aarch64-apple-darwin",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno",
+        releaseCompileConfig(),
+        tmpLtoDir.path(),
+        "default",
+        8,
+    )
+    var hasThin = false
+    var hasRepro = false
+    var hasDarwinCache = false
+    var hasUnexpectedLldJobs = false
+    for i in 0..darwinDefaultArgs.len() {
+        let a = darwinDefaultArgs.at(i).view()
+        if a == "-flto=thin" { hasThin = true }
+        if a == "-Wl,-reproducible" { hasRepro = true }
+        if a.startsWith("-Wl,-cache_path_lto,") { hasDarwinCache = true }
+        if a.startsWith("-Wl,--thinlto-jobs=") { hasUnexpectedLldJobs = true }
+    }
+    expect hasThin && hasRepro && hasDarwinCache && !hasUnexpectedLldJobs
+
+    // macOS ld64.lld parallel ThinLTO (--linker lld, --jobs 8)
+    let darwinLldArgs = buildLinkArgsWithLinkerJobs(
+        "aarch64-apple-darwin",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno",
+        releaseCompileConfig(),
+        tmpLtoDir.path(),
+        "lld",
+        8,
+    )
+    var dLldFlag = false
+    var dLldJobs = false
+    var dLldThreads = false
+    var dLldCache = false
+    var dLldPolicy = false
+    for i in 0..darwinLldArgs.len() {
+        let a = darwinLldArgs.at(i).view()
+        if isLldLinkerFlag(a) { dLldFlag = true }
+        if a == "-Wl,--thinlto-jobs=8" { dLldJobs = true }
+        if a == "-Wl,--threads=8" { dLldThreads = true }
+        if a.startsWith("-Wl,-cache_path_lto,") { dLldCache = true }
+        if a.contains("prune_after=336h") { dLldPolicy = true }
+    }
+    expect dLldFlag && dLldJobs && dLldThreads && dLldCache && dLldPolicy
+
+    // Linux ld.lld parallel ThinLTO (auto jobs -> --thinlto-jobs=all, omit --threads)
+    let linuxArgs = buildLinkArgsWithLinkerJobs(
+        "x86_64-unknown-linux-gnu",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno",
+        releaseCompileConfig(),
+        tmpLtoDir.path(),
+        "",
+        0,
+    )
+    var hasLld = false
+    var hasNoBuildId = false
+    var hasLinuxJobs = false
+    var hasLinuxThreadsAll = false
+    var hasPolicy336h = false
+    var hasInvalid14d = false
+    for i in 0..linuxArgs.len() {
+        let a = linuxArgs.at(i).view()
+        if a == "-fuse-ld=lld" { hasLld = true }
+        if a == "-Wl,--build-id=none" { hasNoBuildId = true }
+        if a == "-Wl,--thinlto-jobs=all" { hasLinuxJobs = true }
+        if a.startsWith("-Wl,--threads=") { hasLinuxThreadsAll = true }
+        if a.contains("prune_after=336h") { hasPolicy336h = true }
+        if a.contains("14d") { hasInvalid14d = true }
+    }
+    expect hasLld && hasNoBuildId && hasLinuxJobs && !hasLinuxThreadsAll && hasPolicy336h && !hasInvalid14d
+
+    // Windows GNU ld.lld parallel ThinLTO (--jobs 12)
+    let winArgs = buildLinkArgsWithLinkerJobs(
+        "x86_64-pc-windows-gnu",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno.exe",
+        releaseCompileConfig(),
+        tmpLtoDir.path(),
+        "",
+        12,
+    )
+    var winThin = false
+    var winLld = false
+    var winNoTs = false
+    var winJobs = false
+    var winThreads = false
+    var winCache = false
+    var winPolicy = false
+    for i in 0..winArgs.len() {
+        let a = winArgs.at(i).view()
+        if a == "-flto=thin" { winThin = true }
+        if a == "-fuse-ld=lld" { winLld = true }
+        if a == "-Wl,--no-insert-timestamp" { winNoTs = true }
+        if a == "-Wl,--thinlto-jobs=12" { winJobs = true }
+        if a == "-Wl,--threads=12" { winThreads = true }
+        if a.startsWith("-Wl,--thinlto-cache-dir=") { winCache = true }
+        if a.contains("prune_after=336h") { winPolicy = true }
+    }
+    expect winThin && winLld && winNoTs && winJobs && winThreads && winCache && winPolicy
+
+    // Windows MSVC lld-link parallel ThinLTO (--jobs 16)
+    let msvcArgs = buildLinkArgsWithLinkerJobs(
+        "x86_64-pc-windows-msvc",
+        TargetProfile.Hosted,
+        "libzeno-runtime.bc",
+        "out/zeno.exe",
+        releaseCompileConfig(),
+        tmpLtoDir.path(),
+        "",
+        16,
+    )
+    var msvcThin = false
+    var msvcLld = false
+    var msvcBrepro = false
+    var msvcJobs = false
+    var msvcThreads = false
+    var msvcCache = false
+    var msvcPolicy = false
+    for i in 0..msvcArgs.len() {
+        let a = msvcArgs.at(i).view()
+        if a == "-flto=thin" { msvcThin = true }
+        if a == "-fuse-ld=lld" { msvcLld = true }
+        if a == "-Wl,/Brepro" { msvcBrepro = true }
+        if a == "-Wl,/opt:lldltojobs=16" { msvcJobs = true }
+        if a == "-Wl,/threads:16" { msvcThreads = true }
+        if a.startsWith("-Wl,/lldltocache:") { msvcCache = true }
+        if a.startsWith("-Wl,/lldltocachepolicy:") { msvcPolicy = true }
+    }
+    expect msvcThin && msvcLld && msvcBrepro && msvcJobs && msvcThreads && msvcCache && msvcPolicy
+}
+
+example fastLinkerFlagResolution {
+    expect resolveFastLinkerArg("mold", "x86_64-unknown-linux-gnu", false).view() == "-fuse-ld=mold"
+    expect resolveFastLinkerArg("wild", "x86_64-unknown-linux-gnu", false).view() == "-fuse-ld=wild"
+    expect isLldLinkerFlag(resolveFastLinkerArg("lld", "aarch64-apple-darwin", false).view())
+    expect resolveFastLinkerArg("default", "aarch64-apple-darwin", false).view() == ""
+    expect resolveFastLinkerArg("default", "aarch64-apple-darwin", true).view() == ""
+    expect resolveFastLinkerArg("default", "x86_64-unknown-linux-gnu", true).view() == "-fuse-ld=lld"
+    expect resolveFastLinkerArg("default", "x86_64-pc-windows-gnu", true).view() == "-fuse-ld=lld"
+    expect resolveFastLinkerArg("", "x86_64-pc-windows-msvc", true).view() == "-fuse-ld=lld"
+    expect sanitizeDylibPkgName("my-pkg.v1").view() == "my_pkg_v1"
+
+    let macDbgFlags = buildUnitCompileFlags(debugCompileConfig(), "aarch64-apple-darwin")
+    var hasNoGisel = false
+    for i in 0..macDbgFlags.len() {
+        if macDbgFlags.at(i).view() == "-global-isel=0" { hasNoGisel = true }
+    }
+    expect hasNoGisel
+    let linuxDbgFlags = buildUnitCompileFlags(debugCompileConfig(), "aarch64-unknown-linux-gnu")
+    var linuxHasNoGisel = false
+    for i in 0..linuxDbgFlags.len() {
+        if linuxDbgFlags.at(i).view() == "-global-isel=0" { linuxHasNoGisel = true }
+    }
+    expect linuxHasNoGisel
+    let macRelFlags = buildUnitCompileFlags(releaseCompileConfig(), "aarch64-apple-darwin")
+    var relNoGisel = false
+    for i in 0..macRelFlags.len() {
+        if macRelFlags.at(i).view() == "-global-isel=0" { relNoGisel = true }
+    }
+    expect !relNoGisel
+}
