@@ -762,9 +762,22 @@ def verify(exe):
                 assert Path(shim_info["root"]).resolve() == Path(inst["install_dir"]).resolve(), shim_info
                 assert shim_info.get("project_pin", "").endswith("zeno-toolchain.toml"), shim_info
 
-            # Verify all 4 hosted modes (debug, debug -g, release, release -g) hit 100% SDK cache with 0 stdlib recompiles!
+            # Verify all 4 hosted modes (debug, debug -g, release, release -g) hit 100% SDK cache with 0 stdlib recompiles,
+            # including lazy-parsed stdlib modules (`alloc.json`) read directly from `.zpkg!/sources/src/...`!
             dbg_app = root / "dbg_app.zn"
-            dbg_app.write_text('use std.io\npub fun main() { io.println("dbg-ok") }\n')
+            dbg_app.write_text(
+                "use alloc.json.JsonTextWriter\n"
+                "use std.io\n"
+                "pub fun main() {\n"
+                "    var w = JsonTextWriter.compact(64)\n"
+                "    w.beginObject()\n"
+                '    w.field("k")\n'
+                '    w.string("dbg-ok")\n'
+                "    w.endObject()\n"
+                "    let out = (move w).finish()\n"
+                '    if out.view().contains("dbg-ok") { io.println("dbg-ok") }\n'
+                "}\n"
+            )
             for rel, gflag, tag in (
                 (False, False, "sdk-debug"),
                 (False, True, "sdk-debug-g"),
