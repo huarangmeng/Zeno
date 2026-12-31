@@ -63,6 +63,10 @@ pub struct MirLowerContext {
     pub scopeStarts: Vec<USize>
     pub loops: Vec<MirLoopFrame>
     pub tempCounter: USize
+    pub sharedReturnBlock: MirBlockId
+    pub dropLadderKeys: Vec<U64>
+    pub dropLadderBlocks: Vec<MirBlockId>
+    pub dropLadderCount: USize
 }
 
 pub fun assignOpToBinary(op: HirAssignOp) -> HirBinaryOp {
@@ -1005,6 +1009,126 @@ impl MirLowerContext {
         self.enterBlock(nextBlock)
     }
 
+    pub fun resetDropLadder(mut self) {
+        self.sharedReturnBlock = noMirBlock
+        if self.dropLadderCount > 0 {
+            for i in 0..self.dropLadderBlocks.len() {
+                if self.dropLadderBlocks.at(i) != noMirBlock {
+                    let _ = self.dropLadderBlocks.replaceAt(i, noMirBlock)
+                }
+            }
+            self.dropLadderCount = 0
+        }
+    }
+
+    fun dropLadderLookup(self, key: U64) -> MirBlockId {
+        let cap = self.dropLadderBlocks.len()
+        if cap == 0 || self.dropLadderCount == 0 {
+            return noMirBlock
+        }
+        let mask = cap - 1
+        var slot = (((key ^ (key >> 30)) *% 0xbf58476d1ce4e5b9) as USize) & mask
+        loop {
+            let blk = self.dropLadderBlocks.at(slot)
+            if blk == noMirBlock {
+                return noMirBlock
+            }
+            if self.dropLadderKeys.at(slot) == key {
+                return blk
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+
+    fun dropLadderInsert(mut self, key: U64, block: MirBlockId) {
+        var cap = self.dropLadderBlocks.len()
+        if cap == 0 || (self.dropLadderCount + 1) * 2 >= cap {
+            let newCap: USize = if cap == 0 { 64 } else { cap * 2 }
+            let newMask = newCap - 1
+            var newKeys = Vec::<U64>.withCapacity(newCap)
+            var newBlocks = Vec::<MirBlockId>.withCapacity(newCap)
+            for _ in 0..newCap {
+                newKeys.push(0)
+                newBlocks.push(noMirBlock)
+            }
+            for i in 0..cap {
+                let b = self.dropLadderBlocks.at(i)
+                if b != noMirBlock {
+                    let k = self.dropLadderKeys.at(i)
+                    var slot = (((k ^ (k >> 30)) *% 0xbf58476d1ce4e5b9) as USize) & newMask
+                    while newBlocks.at(slot) != noMirBlock {
+                        slot = (slot + 1) & newMask
+                    }
+                    let _ = newKeys.replaceAt(slot, k)
+                    let _ = newBlocks.replaceAt(slot, b)
+                }
+            }
+            self.dropLadderKeys = move newKeys
+            self.dropLadderBlocks = move newBlocks
+            cap = newCap
+        }
+        let mask = cap - 1
+        var slot = (((key ^ (key >> 30)) *% 0xbf58476d1ce4e5b9) as USize) & mask
+        while self.dropLadderBlocks.at(slot) != noMirBlock {
+            if self.dropLadderKeys.at(slot) == key {
+                let _ = self.dropLadderBlocks.replaceAt(slot, block)
+                return
+            }
+            slot = (slot + 1) & mask
+        }
+        let _ = self.dropLadderKeys.replaceAt(slot, key)
+        let _ = self.dropLadderBlocks.replaceAt(slot, block)
+        self.dropLadderCount += 1
+    }
+
+    fun getOrCreateSharedReturnBlock(mut self, span: Span) -> MirBlockId {
+        if self.sharedReturnBlock != noMirBlock {
+            return self.sharedReturnBlock
+        }
+        let savedBlock = self.currentBlock
+        let savedTerm = self.currentTerminated
+        let retEntry = self.currentFn.addBlock(span, false)
+        self.enterBlock(retEntry)
+        if self.destroyReceiver != noMirLocal {
+            let recvPlace = self.localPlace(span, self.destroyReceiver, .Move)
+            let _ = self.emitDestroyFieldDrops(span, recvPlace)
+        }
+        if self.currentTerminated {
+            self.enterBlock(self.currentFn.addBlock(span, false))
+        }
+        self.terminateReturn(span)
+        self.currentBlock = savedBlock
+        self.currentTerminated = savedTerm
+        self.sharedReturnBlock = retEntry
+        return retEntry
+    }
+
+    fun getOrCreateDropLadderStep(mut self, span: Span, local: MirLocalId, nextTarget: MirBlockId) -> MirBlockId {
+        let key = ((local as U64) << 32) | (nextTarget as U64)
+        let cached = self.dropLadderLookup(key)
+        if cached != noMirBlock {
+            return cached
+        }
+        let savedBlock = self.currentBlock
+        let savedTerm = self.currentTerminated
+        let stepEntry = self.currentFn.addBlock(span, false)
+        self.enterBlock(stepEntry)
+        let hasFieldDrops = (local as USize) < self.currentFn.locals.len() &&
+            self.currentFn.local(local).fieldDropEnd > self.currentFn.local(local).fieldDropStart
+        if hasFieldDrops {
+            let dropPlace = self.localPlace(span, local, .Move)
+            let _ = self.emitDestroyFieldDrops(span, dropPlace)
+            self.emitSetDropFlag(span, local, false)
+            self.terminateGoto(span, nextTarget)
+        } else {
+            self.terminateDropLocal(span, local, nextTarget)
+        }
+        self.currentBlock = savedBlock
+        self.currentTerminated = savedTerm
+        self.dropLadderInsert(key, stepEntry)
+        return stepEntry
+    }
+
     pub fun collectDropsFrom(self, mark: USize) -> Vec<MirLocalId> {
         var drops = Vec::<MirLocalId>.withCapacity(8)
         var index = self.liveLocals.len()
@@ -1022,12 +1146,23 @@ impl MirLowerContext {
         if self.currentTerminated {
             return
         }
-        var index: USize = 0
-        while index < drops.len() {
-            self.emitLocalDrop(span, drops.at(index))
-            index += 1
+        if drops.len() < 4 {
+            var index: USize = 0
+            while index < drops.len() {
+                self.emitLocalDrop(span, drops.at(index))
+                index += 1
+            }
+            self.terminateGoto(span, target)
+            return
         }
-        self.terminateGoto(span, target)
+        let fnSpan = self.currentFn.fnSpan()
+        var nextTarget = target
+        var index = drops.len()
+        while index > 0 {
+            index -= 1
+            nextTarget = self.getOrCreateDropLadderStep(fnSpan, drops.at(index), nextTarget)
+        }
+        self.terminateGoto(span, nextTarget)
     }
 
     pub fun emitDropsAndReturn(mut self, span: Span) {
@@ -1035,19 +1170,27 @@ impl MirLowerContext {
             return
         }
         let drops = self.collectDropsFrom(0)
-        var index: USize = 0
-        while index < drops.len() {
-            self.emitLocalDrop(span, drops.at(index))
-            index += 1
+        if drops.len() < 4 {
+            var index: USize = 0
+            while index < drops.len() {
+                self.emitLocalDrop(span, drops.at(index))
+                index += 1
+            }
+            if self.destroyReceiver != noMirLocal {
+                let recvPlace = self.localPlace(span, self.destroyReceiver, .Move)
+                let _ = self.emitDestroyFieldDrops(span, recvPlace)
+            }
+            self.terminateReturn(span)
+            return
         }
-        if self.destroyReceiver != noMirLocal {
-            let recvPlace = self.localPlace(span, self.destroyReceiver, .Move)
-            let _ = self.emitDestroyFieldDrops(span, recvPlace)
+        let fnSpan = self.currentFn.fnSpan()
+        var nextTarget = self.getOrCreateSharedReturnBlock(fnSpan)
+        var index = drops.len()
+        while index > 0 {
+            index -= 1
+            nextTarget = self.getOrCreateDropLadderStep(fnSpan, drops.at(index), nextTarget)
         }
-        if self.currentTerminated {
-            self.enterBlock(self.currentFn.addBlock(span, false))
-        }
-        self.terminateReturn(span)
+        self.terminateGoto(span, nextTarget)
     }
 
     pub fun pushScope(mut self) {
@@ -1073,9 +1216,11 @@ impl MirLowerContext {
             return
         }
         if drops.len() > 0 {
-            let cont = self.currentFn.addBlock(span, false)
-            self.emitDropsAndGoto(span, move drops, cont)
-            self.enterBlock(cont)
+            var index: USize = 0
+            while index < drops.len() {
+                self.emitLocalDrop(span, drops.at(index))
+                index += 1
+            }
         }
     }
 

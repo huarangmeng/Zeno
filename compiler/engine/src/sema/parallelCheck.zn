@@ -19,7 +19,7 @@ use compiler.sema.imageBindings.ImageBindings
 use alloc.shared.Shared
 use core.mem.replace
 use std.sync.{AtomicUsize, Mutex, MutexGuard}
-use std.task.{Task, offload}
+use std.thread.{Thread, ThreadHandle}
 use std.time.Instant
 use compiler.ast.{Annotation, AstArena, BlockId, DocComment, ItemId, SourceFile, UseDecl, noBlock}
 use compiler.diag.{Diagnostic, Span, makeError}
@@ -240,7 +240,7 @@ fun runParallelParseWorker(
     return done
 }
 
-async fun runParallelModuleParseBatch(
+fun runParallelModuleParseBatch(
     move slots: Vec<ParseModuleSlot>,
     move triple: String,
     workerCount: USize,
@@ -251,34 +251,32 @@ async fun runParallelModuleParseBatch(
         totalParsed: 0,
     }))
     let nextCursor = Shared.new(AtomicUsize.new(0))
-    let effWorkers: USize = if workerCount == 0 {
+    var effWorkers: USize = if workerCount == 0 {
         1
     } else if workerCount > total {
         total
     } else {
         workerCount
     }
-    var tasks = Vec::<Option<Task<USize>>>.withCapacity(effWorkers)
+    if effWorkers > 16 {
+        effWorkers = 16
+    }
+    var handles = Vec::<ThreadHandle<USize>>.withCapacity(effWorkers)
     for _ in 0..effWorkers {
         let curCopy = nextCursor.clone()
         let trCopy = String.from(triple.view())
         let stCopy = sharedState.clone()
-        let t = offload(|| [move curCopy, move trCopy, move stCopy] {
+        match Thread.spawn(|| [move curCopy, move trCopy, move stCopy] {
             runParallelParseWorker(curCopy, total, trCopy.view(), stCopy)
-        })
-        tasks.push(Some(move t))
-    }
-    var ti: USize = 0
-    while ti < tasks.len() {
-        let taken = tasks.replaceAt(ti, None::<Task<USize>>)
-        match move taken {
-            Some(rawTask) => {
-                var task = move rawTask
-                let _ = await task
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {
+                let _ = runParallelParseWorker(nextCursor.clone(), total, triple.view(), sharedState.clone())
             }
-            None => {}
         }
-        ti += 1
+    }
+    for h in (move handles).intoIter() {
+        let _ = h.join()
     }
     var guard = sharedState.lock()
     let outSlots = replace(mut guard.slots, Vec::<ParseModuleSlot>.withCapacity(0))
@@ -327,29 +325,23 @@ fun preParseNeededModules(
         slots.push(ParseModuleSlot { modId: mid, module: Some(move taken) })
     }
     let triple = String.from(package.rootManifest.target.triple.view())
-    match scheduler.runAsync(runParallelModuleParseBatch(move slots, move triple, scheduler.workers)) {
-        Ok((rawSlots, parsedCount)) => {
-            var doneSlots = move rawSlots
-            var si: USize = 0
-            while si < doneSlots.len() {
-                let mid = doneSlots.at(si).modId
-                var slotRef = doneSlots.atMut(si)
-                let putBack = replace(mut slotRef.module, None)
-                match move putBack {
-                    Some(m) => {
-                        let _ = package.modules.replaceAt(mid, move m)
-                    }
-                    None => {}
-                }
-                si += 1
+    let (rawSlots, parsedCount) = runParallelModuleParseBatch(move slots, move triple, scheduler.workers)
+    var doneSlots = move rawSlots
+    var si: USize = 0
+    while si < doneSlots.len() {
+        let mid = doneSlots.at(si).modId
+        var slotRef = doneSlots.atMut(si)
+        let putBack = replace(mut slotRef.module, None)
+        match move putBack {
+            Some(m) => {
+                let _ = package.modules.replaceAt(mid, move m)
             }
-            package.lazyFilesParsed += parsedCount
-            package.lazyParseNanos +%= wallStart.elapsed().nanos
+            None => {}
         }
-        Err(_) => {
-            // Unreachable under normal operation; modules already moved back if needed.
-        }
+        si += 1
     }
+    package.lazyFilesParsed += parsedCount
+    package.lazyParseNanos +%= wallStart.elapsed().nanos
 }
 
 fun cloneHirParams(params: Vec<HirParam>) -> Vec<HirParam> {
@@ -741,7 +733,7 @@ fun runParallelCheckWorker(
     return processed
 }
 
-async fun runParallelCheckBatch(
+fun runParallelCheckBatch(
     move ctx: ImmutableSemaContext,
     move workItems: Vec<WorkItem>,
     slotCount: USize,
@@ -755,35 +747,33 @@ async fun runParallelCheckBatch(
     }
     let outputSlots = Shared.new(Mutex.new(ParallelOutputSlots { outputs: move initSlots }))
 
-    let effWorkers: USize = if workerCount == 0 {
+    var effWorkers: USize = if workerCount == 0 {
         1
     } else if workerCount > slotCount {
         slotCount
     } else {
         workerCount
     }
-    var tasks = Vec::<Option<Task<USize>>>.withCapacity(effWorkers)
+    if effWorkers > 16 {
+        effWorkers = 16
+    }
+    var handles = Vec::<ThreadHandle<USize>>.withCapacity(effWorkers)
     for _ in 0..effWorkers {
         let ctxCopy = ctx.share()
         let itemsCopy = sharedItems.clone()
         let curCopy = nextCursor.clone()
         let outCopy = outputSlots.clone()
-        let t = offload(|| [move ctxCopy, move itemsCopy, move curCopy, move outCopy] {
+        match Thread.spawn(|| [move ctxCopy, move itemsCopy, move curCopy, move outCopy] {
             runParallelCheckWorker(ctxCopy, itemsCopy, curCopy, outCopy)
-        })
-        tasks.push(Some(move t))
-    }
-    var ti: USize = 0
-    while ti < tasks.len() {
-        let taken = tasks.replaceAt(ti, None::<Task<USize>>)
-        match move taken {
-            Some(rawTask) => {
-                var task = move rawTask
-                let _ = await task
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {
+                let _ = runParallelCheckWorker(ctx.share(), sharedItems.clone(), nextCursor.clone(), outputSlots.clone())
             }
-            None => {}
         }
-        ti += 1
+    }
+    for h in (move handles).intoIter() {
+        let _ = h.join()
     }
     var guard = outputSlots.lock()
     let finalOutputs = replace(mut guard.outputs, Vec::<Option<FunctionCheckOutput>>.withCapacity(0))
@@ -1503,13 +1493,14 @@ pub fun lowerPendingBodiesWithSchedulerThreshold(
         config: config.clone(),
     }
 
-    // 4. Execute parallel work-stealing body check on the shared `BuildScheduler`.
-    let batchResult = scheduler.runAsync(runParallelCheckBatch(
+    // 4. Execute parallel work-stealing body check on dedicated short-lived worker threads
+    // so critical-path frontend checks never starve behind background Clang subprocess pools.
+    var outputs = runParallelCheckBatch(
         move batchCtx,
         move workItems,
         uncheckedCount,
         scheduler.workers,
-    ))
+    )
 
     // 5. Zero-copy thaw: move master tables straight back via `Shared.tryUnwrap`.
     match Shared.tryUnwrap(move frozenPkg) {
@@ -1559,26 +1550,16 @@ pub fun lowerPendingBodiesWithSchedulerThreshold(
     }
 
     // 6. Merge worker deltas strictly in original declaration / DefId order!
-    match move batchResult {
-        Ok(rawOutputs) => {
-            var outputs = move rawOutputs
-            var oi: USize = 0
-            while oi < outputs.len() {
-                let slot = outputs.replaceAt(oi, None)
-                match move slot {
-                    Some(out) => {
-                        mergeOneFunctionOutput(mut state, move out, counts)
-                    }
-                    None => {}
-                }
-                oi += 1
+    var oi: USize = 0
+    while oi < outputs.len() {
+        let slot = outputs.replaceAt(oi, None)
+        match move slot {
+            Some(out) => {
+                mergeOneFunctionOutput(mut state, move out, counts)
             }
+            None => {}
         }
-        Err(_) => {
-            // Fallback to sequential checking if executor could not run.
-            lowerPendingBodies(mut state, mut package)
-            return
-        }
+        oi += 1
     }
 
     state.timings.checkedBodies = uncheckedCount

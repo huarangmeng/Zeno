@@ -5,7 +5,10 @@
 use core.mem.replace
 use core.traits.Ordering
 use compiler.diag.Span
-use compiler.hir.{HirAccessMode, HirFnId, emptyHirConstValue, noHirBody, noHirFn, noHirLocal, noHirType}
+use compiler.hir.{
+    HirAccessMode, HirAssignOp, HirBodyId, HirExprId, HirExprKind, HirFnId, emptyHirConstValue,
+    noHirBody, noHirExpr, noHirFn, noHirLocal, noHirType,
+}
 use compiler.index.{allocIndexU32, noMirPayload}
 use compiler.lowerMir.context.MirLowerContext
 use compiler.mir.{
@@ -14,11 +17,126 @@ use compiler.mir.{
 }
 
 impl MirLowerContext {
+    fun markFieldRootLocal(self, exprId: HirExprId, mut tracked: Vec<Bool>) {
+        var cur = exprId
+        var depth: USize = 0
+        while cur != noHirExpr && (cur as USize) < self.hir.exprs.len() && depth < 32 {
+            let ex = self.hir.expr(cur)
+            if ex.kind == HirExprKind.Local {
+                let lid = ex.localId as USize
+                if lid < tracked.len() {
+                    let _ = tracked.replaceAt(lid, true)
+                }
+                return
+            }
+            if ex.kind != HirExprKind.Field {
+                return
+            }
+            cur = ex.lhs
+            depth += 1
+        }
+    }
+
+    fun scanFieldTrackedExpr(self, exprId: HirExprId, mut tracked: Vec<Bool>, depth: USize) {
+        if exprId == noHirExpr || (exprId as USize) >= self.hir.exprs.len() {
+            return
+        }
+        if depth > 512 {
+            for i in 0..tracked.len() {
+                let _ = tracked.replaceAt(i, true)
+            }
+            return
+        }
+        let ex = self.hir.expr(exprId)
+        if ex.kind == HirExprKind.Field && ex.access == HirAccessMode.Move && !self.isCopyType(ex.typeId) {
+            self.markFieldRootLocal(ex.lhs, mut tracked)
+        } else if ex.kind == HirExprKind.Assign && ex.assignOp == HirAssignOp.Assign &&
+            ex.lhs != noHirExpr && (ex.lhs as USize) < self.hir.exprs.len() {
+            let lhsEx = self.hir.expr(ex.lhs)
+            if lhsEx.kind == HirExprKind.Field && self.needsDropType(lhsEx.typeId) {
+                self.markFieldRootLocal(lhsEx.lhs, mut tracked)
+            }
+        }
+        if ex.lhs != noHirExpr {
+            self.scanFieldTrackedExpr(ex.lhs, mut tracked, depth + 1)
+        }
+        if ex.rhs != noHirExpr {
+            self.scanFieldTrackedExpr(ex.rhs, mut tracked, depth + 1)
+        }
+        if ex.third != noHirExpr {
+            self.scanFieldTrackedExpr(ex.third, mut tracked, depth + 1)
+        }
+        if ex.bodyId != noHirBody {
+            self.scanFieldTrackedBody(ex.bodyId, mut tracked, depth + 1)
+        }
+        if ex.elseBodyId != noHirBody {
+            self.scanFieldTrackedBody(ex.elseBodyId, mut tracked, depth + 1)
+        }
+        let argCount = self.hir.exprArgCount(exprId)
+        for i in 0..argCount {
+            self.scanFieldTrackedExpr(self.hir.exprArgAt(exprId, i), mut tracked, depth + 1)
+        }
+        let armCount = self.hir.exprArmCount(exprId)
+        for i in 0..armCount {
+            let arm = self.hir.exprArmAt(exprId, i)
+            if arm.hasGuard && arm.guardExpr != noHirExpr {
+                self.scanFieldTrackedExpr(arm.guardExpr, mut tracked, depth + 1)
+            }
+            if arm.body != noHirBody {
+                self.scanFieldTrackedBody(arm.body, mut tracked, depth + 1)
+            }
+        }
+    }
+
+    fun scanFieldTrackedBody(self, bodyId: HirBodyId, mut tracked: Vec<Bool>, depth: USize) {
+        if bodyId == noHirBody || (bodyId as USize) >= self.hir.bodies.len() {
+            return
+        }
+        if depth > 512 {
+            for i in 0..tracked.len() {
+                let _ = tracked.replaceAt(i, true)
+            }
+            return
+        }
+        let bd = self.hir.body(bodyId)
+        let stmtCount = bd.stmtCount()
+        for i in 0..stmtCount {
+            let st = self.hir.bodyStmtAt(bodyId, i)
+            if st.expr != noHirExpr {
+                self.scanFieldTrackedExpr(st.expr, mut tracked, depth + 1)
+            }
+        }
+        if bd.hasTail && bd.tailExpr != noHirExpr {
+            self.scanFieldTrackedExpr(bd.tailExpr, mut tracked, depth + 1)
+        }
+    }
+
     pub fun predeclareLocals(mut self, hirFnId: HirFnId) {
         let count = self.hir.function(hirFnId).locals.len()
         let paramDeclCount = self.hir.function(hirFnId).params.len()
         let captureDeclCount = self.hir.function(hirFnId).closureCaptureCount
         let isDestroyFn = self.hir.function(hirFnId).isDestroy
+        let bodyId = self.hir.function(hirFnId).bodyId
+        var maxLocalId: USize = count
+        for li in 0..count {
+            let lid = self.hir.function(hirFnId).locals.at(li).id as USize
+            if lid + 1 > maxLocalId {
+                maxLocalId = lid + 1
+            }
+        }
+        for pi in 0..paramDeclCount {
+            let pl = self.hir.function(hirFnId).params.at(pi).localId
+            if pl != noHirLocal && (pl as USize) + 1 > maxLocalId {
+                maxLocalId = (pl as USize) + 1
+            }
+        }
+        var fieldTracked = Vec::<Bool>.withCapacity(maxLocalId)
+        for _ in 0..maxLocalId {
+            fieldTracked.push(false)
+        }
+        if bodyId != noHirBody && (bodyId as USize) < self.hir.bodies.len() {
+            self.scanFieldTrackedBody(bodyId, mut fieldTracked, 0)
+        }
         self.hirToMirLocal.clear()
         for _ in 0..count {
             self.hirToMirLocal.push(noMirLocal)
@@ -86,7 +204,9 @@ impl MirLowerContext {
                 !(isDestroyFn && localIsSelf) {
                 let initiallySet = kind == MirLocalKind.Parameter
                 let _ = self.addDropFlagFor(localSpan, mirLocalId, initiallySet)
-                self.prepareDestroyFields(localSpan, mirLocalId, localType, false, initiallySet)
+                if (localHirId as USize) < fieldTracked.len() && fieldTracked.at(localHirId as USize) {
+                    self.prepareDestroyFields(localSpan, mirLocalId, localType, false, initiallySet)
+                }
             }
             if isDestroyFn && localIsSelf {
                 self.destroyReceiver = mirLocalId
@@ -146,7 +266,9 @@ impl MirLowerContext {
                     if self.needsDropType(pType) && pOwnership == MirOwnershipKind.Owned &&
                         !(isDestroyFn && pIsSelf) {
                         let _ = self.addDropFlagFor(pSpan, newId, true)
-                        self.prepareDestroyFields(pSpan, newId, pType, false, true)
+                        if pLocalIdx < fieldTracked.len() && fieldTracked.at(pLocalIdx) {
+                            self.prepareDestroyFields(pSpan, newId, pType, false, true)
+                        }
                     }
                     if isDestroyFn && pIsSelf {
                         self.destroyReceiver = newId
@@ -208,6 +330,7 @@ impl MirLowerContext {
         self.scopeStarts.clear()
         self.loops.clear()
         self.tempCounter = 0
+        self.resetDropLadder()
 
         if isExtern || !hasBody {
             self.currentFn.isExtern = true
@@ -299,6 +422,7 @@ impl MirLowerContext {
         self.scopeStarts.clear()
         self.loops.clear()
         self.tempCounter = 0
+        self.resetDropLadder()
         self.returnLocal = retLocal
         self.returnType = retType
 
@@ -447,6 +571,7 @@ impl MirLowerContext {
         self.scopeStarts.clear()
         self.loops.clear()
         self.tempCounter = 0
+        self.resetDropLadder()
         self.returnLocal = retLocal
         self.returnType = retType
 

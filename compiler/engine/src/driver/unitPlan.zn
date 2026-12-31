@@ -17,7 +17,7 @@ use compiler.backend.codegenUnits.{
 use compiler.backend.linkConfig.probeUnitCacheKeysWithDigests
 use compiler.bodyMir.{bodyMirCacheKey, finishDecodeBodyMir, loadRawBodyMirFromCache}
 use compiler.cache.store.{VerifiedObject, readObjectIrHash}
-use compiler.cli.options.{CliOptions, isReleaseProfile}
+use compiler.cli.options.{CliOptions, isDebugMonoEnabled, isReleaseProfile}
 use compiler.diag.Diagnostic
 use compiler.packageArtifactTypes.{UpstreamLinkSummary, UpstreamPackageGroup}
 use compiler.driver.queryTypes.{
@@ -1223,31 +1223,119 @@ pub fun planCodegenUnitsWithDigests(
             }
         }
         while instCursor < reachableInstIds.len() {
-            let liveQ = liveMonoByInstId.get(reachableInstIds.at(instCursor).view())
-            let cachedIdx = if liveQ == noIdx {
-                session.findHotInstRow(reachableInstIds.at(instCursor).view())
-            } else { noIdx }
+            let instIdOwned = String.from(reachableInstIds.at(instCursor).view())
+            let instIdText = instIdOwned.view()
             instCursor += 1
+            let liveQ = liveMonoByInstId.get(instIdText)
             if liveQ != noIdx {
-                if session.ensureInstanceSummaryForMono(state, package, stableCount, liveQ) {
-                    match session.monoSummaries.at(liveQ) {
-                        Some(instSum) => {
-                            let row = instSum.hot
-                            for c in 0..row.calledDefIds.len() {
-                                let cid = session.defIdToFn.get(row.calledDefIds.at(c).view())
-                                if cid != noIdx {
-                                    enqueueNonGen(U32.truncate(cid as U64), stableCount, mut reachableNonGen, mut fnQueue)
-                                }
+                // Fast direct `fnMetas` edge walk: produces the exact same reachable closure
+                // as `HotInstanceRow.calledDefIds` + `nestedInstances` without paying
+                // `ensureInstanceSummaryForMono` hashes/layouts for precompiled upstream monos.
+                let monoFnId = if liveQ < state.monoFnIds.len() {
+                    state.monoFnIds.at(liveQ)
+                } else {
+                    noHirFn
+                }
+                if monoFnId != noHirFn && (monoFnId as USize) < state.fnMetas.len() {
+                    let monoMeta = state.fnMetas.at(monoFnId as USize)
+                    var subStack = Vec::<HirFnId>.empty()
+                    for c in 0..monoMeta.calls.len() {
+                        let cid = monoMeta.calls.at(c)
+                        let cIdx = cid as USize
+                        if cIdx >= state.fnMetas.len() {
+                            continue
+                        }
+                        if cIdx < stableCount {
+                            if state.fnMetas.at(cIdx).defId.len() > 0 {
+                                enqueueNonGen(cid, stableCount, mut reachableNonGen, mut fnQueue)
                             }
-                            for n in 0..row.nestedInstances.len() {
-                                enqueueInst(row.nestedInstances.at(n).view(), mut reachableInstSet, mut reachableInstIds)
+                        } else {
+                            let cInst = state.fnMetas.at(cIdx).instanceId.view()
+                            if cInst.len() > 0 {
+                                enqueueInst(cInst, mut reachableInstSet, mut reachableInstIds)
+                                let cq = liveMonoByInstId.get(cInst)
+                                if cq == noIdx || cq >= state.monoFnIds.len() || state.monoFnIds.at(cq) != cid {
+                                    subStack.push(cid)
+                                }
+                            } else {
+                                subStack.push(cid)
                             }
                         }
-                        None => {}
+                    }
+                    if subStack.len() > 0 {
+                        var subVisited = Vec::<HirFnId>.withCapacity(4)
+                        subVisited.push(monoFnId)
+                        var subCursor: USize = 0
+                        while subCursor < subStack.len() {
+                            let curId = subStack.at(subCursor)
+                            subCursor += 1
+                            var seen = false
+                            for vi in 0..subVisited.len() {
+                                if subVisited.at(vi) == curId {
+                                    seen = true
+                                    break
+                                }
+                            }
+                            if seen || (curId as USize) >= state.fnMetas.len() {
+                                continue
+                            }
+                            subVisited.push(curId)
+                            let curMeta = state.fnMetas.at(curId as USize)
+                            for c in 0..curMeta.calls.len() {
+                                let cid = curMeta.calls.at(c)
+                                let cIdx = cid as USize
+                                if cIdx >= state.fnMetas.len() {
+                                    continue
+                                }
+                                if cIdx < stableCount {
+                                    if state.fnMetas.at(cIdx).defId.len() > 0 {
+                                        enqueueNonGen(cid, stableCount, mut reachableNonGen, mut fnQueue)
+                                    }
+                                } else {
+                                    let cInst = state.fnMetas.at(cIdx).instanceId.view()
+                                    if cInst.len() > 0 {
+                                        enqueueInst(cInst, mut reachableInstSet, mut reachableInstIds)
+                                        let cq = liveMonoByInstId.get(cInst)
+                                        if cq == noIdx || cq >= state.monoFnIds.len() || state.monoFnIds.at(cq) != cid {
+                                            subStack.push(cid)
+                                        }
+                                    } else {
+                                        subStack.push(cid)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for ri in 0..monoMeta.depFuncRefs.len() {
+                        let refFnId = monoMeta.depFuncRefs.at(ri)
+                        let rIdx = refFnId as USize
+                        if rIdx < stableCount {
+                            if rIdx < state.fnMetas.len() && state.fnMetas.at(rIdx).defId.len() > 0 {
+                                enqueueNonGen(refFnId, stableCount, mut reachableNonGen, mut fnQueue)
+                            }
+                        } else if rIdx < state.fnMetas.len() {
+                            let rInst = state.fnMetas.at(rIdx).instanceId.view()
+                            if rInst.len() > 0 {
+                                enqueueInst(rInst, mut reachableInstSet, mut reachableInstIds)
+                            }
+                        }
+                    }
+                    for mi in 0..monoMeta.depMonoIndices.len() {
+                        let qIdx = monoMeta.depMonoIndices.at(mi)
+                        if qIdx < state.monoFnIds.len() {
+                            let mFnId = state.monoFnIds.at(qIdx)
+                            if mFnId != noHirFn && (mFnId as USize) < state.fnMetas.len() {
+                                let mInst = state.fnMetas.at(mFnId as USize).instanceId.view()
+                                if mInst.len() > 0 {
+                                    enqueueInst(mInst, mut reachableInstSet, mut reachableInstIds)
+                                }
+                            }
+                        }
                     }
                 }
                 continue
             }
+            let cachedIdx = session.findHotInstRow(instIdText)
             if cachedIdx != noIdx && cachedIdx < session.cachedInstValid.len() && session.cachedInstValid.at(cachedIdx) {
                 let row = session.hotInstAt(cachedIdx)
                 for c in 0..row.calledDefIds.len() {
@@ -1586,12 +1674,33 @@ pub fun planCodegenUnitsWithDigests(
         oomDesc.push("|")
         oomDesc.push(session.signatureFingerprintByFn(state, state.hir.oomHandler).view())
     }
+    var upstreamGshareDigest = String.empty()
+    if separatePackageLink && !isDebugMonoEnabled(options) {
+        var gshareSyms = Vec::<String>.withCapacity(64)
+        for si in 0..upstreamLink.definedSymbols.len() {
+            let s = upstreamLink.definedSymbols.at(si).view()
+            if s.startsWith("zeno.gshare.") {
+                gshareSyms.push(String.from(s))
+            }
+        }
+        if gshareSyms.len() > 0 {
+            sortStringsInPlace(mut gshareSyms)
+            var gd = Digest256.new()
+            gd.updateField("ZENO_UPSTREAM_GSHARE_V1")
+            gd.updateU64(gshareSyms.len() as U64)
+            for gi in 0..gshareSyms.len() {
+                gd.updateField(gshareSyms.at(gi).view())
+            }
+            upstreamGshareDigest = gd.finishHex32()
+        }
+    }
     var planKeyDig = Digest256.new()
     planKeyDig.updateField("ZENO_UNIT_PLAN_VIEW_V1")
     planKeyDig.updateField(cache)
     planKeyDig.updateField(session.envFingerprint.view())
     planKeyDig.updateField(packageEmitName)
     planKeyDig.updateBool(separatePackageLink)
+    planKeyDig.updateField(upstreamGshareDigest.view())
     planKeyDig.updateBool(isReleaseProfile(options))
     planKeyDig.updateBool(options.debugInfo)
     planKeyDig.updateU64(unitCount as U64)
@@ -1670,6 +1779,9 @@ pub fun planCodegenUnitsWithDigests(
         d.updateField("ZENO_UNIT_V3")
         if separatePackageLink {
             d.updateField("ZENO_SEP_PKG_V1")
+            if upstreamGshareDigest.len() > 0 {
+                d.updateField(upstreamGshareDigest.view())
+            }
         }
         if isPkgMode {
             d.updateField("ZENO_PKG_UNIT_V1")
@@ -2060,6 +2172,12 @@ pub fun materializeDirtyUnits(
         if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
+        if plan.separatePackageLink && fi < session.monoSharedSymbols.len() {
+            let gSym = session.monoSharedSymbols.at(fi).view()
+            if gSym.len() > 0 && plan.precompiledSymSet.get(gSym) != noIdx {
+                continue
+            }
+        }
         let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view(), plan.releaseProfile)
         if u < unitCount && isDirty.at(u) {
             let fpText = if fi < plan.fnUnitFps.len() {
@@ -2240,6 +2358,12 @@ pub fun materializeDirtyUnits(
         if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
         }
+        if plan.separatePackageLink && fi < session.monoSharedSymbols.len() {
+            let gSym = session.monoSharedSymbols.at(fi).view()
+            if gSym.len() > 0 && plan.precompiledSymSet.get(gSym) != noIdx {
+                continue
+            }
+        }
         let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view(), plan.releaseProfile)
         if u < unitCount && isDirty.at(u) && !bodyMirRestored.at(fi) {
             let fpText = if fi < plan.fnUnitFps.len() {
@@ -2347,6 +2471,12 @@ pub fun materializeDirtyUnits(
         }
         if plan.separatePackageLink && fnIsPrecompiledInUpstream(f, plan.precompiledSymSet) {
             continue
+        }
+        if plan.separatePackageLink && fi < session.monoSharedSymbols.len() {
+            let gSym = session.monoSharedSymbols.at(fi).view()
+            if gSym.len() > 0 && plan.precompiledSymSet.get(gSym) != noIdx {
+                continue
+            }
         }
         let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view(), plan.releaseProfile)
         if u < unitCount && isDirty.at(u) {

@@ -449,6 +449,190 @@ fun runParallelClangEmitterWorker(ctx: Shared<ParallelClangEmitContext>) -> U64 
     return localNs
 }
 
+struct ParallelFileEmitState {
+    nextIdx: USize
+    unitIrHashes: Vec<String>
+    jobsBySlot: Vec<Option<WorkerIrJob>>
+    diagnostics: Vec<Diagnostic>
+    failed: Bool
+}
+
+struct ParallelFileEmitContext {
+    tables: Shared<LlvmTables>
+    scheduledOrder: Vec<USize>
+    objectKeys: Vec<String>
+    tempDir: String
+    cacheDir: String
+    emitOutPaths: Bool
+    objOffset: USize
+    emitBitcode: Bool
+    state: Shared<Mutex<ParallelFileEmitState>>
+}
+
+fun runParallelFileEmitterWorker(ctx: Shared<ParallelFileEmitContext>) -> U64 {
+    var lane = newFrozenUnitLlvmSession(ctx.tables.clone())
+    var cguArena = CodegenUnitArena.new(16384)
+    var localNs: U64 = 0
+    loop {
+        var g = ctx.state.lock()
+        if g.failed || g.nextIdx >= ctx.scheduledOrder.len() {
+            MutexGuard.unlock(move g)
+            break
+        }
+        let si = g.nextIdx
+        g.nextIdx += 1
+        MutexGuard.unlock(move g)
+
+        let uid = ctx.scheduledOrder.at(si)
+        var irName = String.from("unit")
+        irName.pushFormat(uid)
+        irName.push(".ll")
+        let irPath = pathJoin(ctx.tempDir.view(), irName.view())
+        var outPath = String.empty()
+        if ctx.emitOutPaths {
+            var objName = String.from("obj")
+            objName.pushFormat(ctx.objOffset + uid)
+            objName.push(".o")
+            outPath = pathJoin(ctx.tempDir.view(), objName.view())
+        }
+        let eStart = Instant.now()
+        var irHash = String.empty()
+        let emittedOk = emitUnitIntoFileHashed(
+            mut lane,
+            uid,
+            irPath.view(),
+            mut cguArena.unitIrBuf,
+            mut irHash,
+        )
+        cguArena.resetForNextUnit()
+        localNs +%= eStart.elapsed().nanos
+        if !emittedOk {
+            let _ = removeFile(irPath.view())
+            var fg = ctx.state.lock()
+            fg.failed = true
+            MutexGuard.unlock(move fg)
+            break
+        }
+        if ctx.cacheDir.len() > 0 && uid < ctx.objectKeys.len() {
+            writeObjectIrHash(ctx.cacheDir.view(), ctx.objectKeys.at(uid).view(), irHash.view())
+        }
+        let job = WorkerIrJob {
+            unitId: uid,
+            irPath: move irPath,
+            outPath: move outPath,
+            cacheDir: String.from(ctx.cacheDir.view()),
+            objectKey: String.from(ctx.objectKeys.at(uid).view()),
+            emitBitcode: ctx.emitBitcode,
+            removeIr: true,
+        }
+        var ug = ctx.state.lock()
+        if uid < ug.unitIrHashes.len() {
+            let _ = ug.unitIrHashes.replaceAt(uid, move irHash)
+        }
+        if si < ug.jobsBySlot.len() {
+            let _ = ug.jobsBySlot.replaceAt(si, Some(move job))
+        }
+        MutexGuard.unlock(move ug)
+    }
+    cguArena.release()
+    lane.emitter.ssaScratch.release()
+    if lane.emitter.diagnostics.len() > 0 {
+        var dg = ctx.state.lock()
+        appendDiagnostics(mut dg.diagnostics, lane.emitter.diagnostics)
+        MutexGuard.unlock(move dg)
+    }
+    return localNs
+}
+
+fun emitUnitsToWorkerFilesParallel(
+    move rawSess: UnitLlvmSession,
+    scheduledOrder: Vec<USize>,
+    objectKeys: Vec<String>,
+    tempDir: Text,
+    cacheDir: Text,
+    emitOutPaths: Bool,
+    objOffset: USize,
+    emitBitcode: Bool,
+    workers: USize,
+    mut unitIrHashes: Vec<String>,
+    mut workerJobs: Vec<WorkerIrJob>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> (Bool, U64) {
+    let emitStart = Instant.now()
+    let totalUnits = unitIrHashes.len()
+    let sharedTables = freezeUnitLlvmSession(move rawSess, scheduledOrder)
+    var schedCopy = Vec::<USize>.withCapacity(scheduledOrder.len())
+    for si in 0..scheduledOrder.len() {
+        schedCopy.push(scheduledOrder.at(si))
+    }
+    var keysCopy = Vec::<String>.withCapacity(objectKeys.len())
+    for ki in 0..objectKeys.len() {
+        keysCopy.push(String.from(objectKeys.at(ki).view()))
+    }
+    var initHashes = Vec::<String>.withCapacity(totalUnits)
+    for _ in 0..totalUnits {
+        initHashes.push(String.empty())
+    }
+    var initJobs = Vec::<Option<WorkerIrJob>>.withCapacity(scheduledOrder.len())
+    for _ in 0..scheduledOrder.len() {
+        initJobs.push(None)
+    }
+    let pState = Shared.new(Mutex.new(ParallelFileEmitState {
+        nextIdx: 0,
+        unitIrHashes: move initHashes,
+        jobsBySlot: move initJobs,
+        diagnostics: Vec::<Diagnostic>.withCapacity(0),
+        failed: false,
+    }))
+    let pCtx = Shared.new(ParallelFileEmitContext {
+        tables: move sharedTables,
+        scheduledOrder: move schedCopy,
+        objectKeys: move keysCopy,
+        tempDir: String.from(tempDir),
+        cacheDir: String.from(cacheDir),
+        emitOutPaths: emitOutPaths,
+        objOffset: objOffset,
+        emitBitcode: emitBitcode,
+        state: pState.clone(),
+    })
+    var emitWorkers = workers
+    if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
+    if emitWorkers > 8 { emitWorkers = 8 }
+    if emitWorkers < 2 { emitWorkers = 2 }
+    var handles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
+    for _ in 0..emitWorkers {
+        let wCtx = pCtx.clone()
+        match Thread.spawn(|| [move wCtx] {
+            runParallelFileEmitterWorker(wCtx)
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {}
+        }
+    }
+    for h in (move handles).intoIter() {
+        let _ = h.join()
+    }
+    let emitWallNs = emitStart.elapsed().nanos
+    var sg = pState.lock()
+    let failed = sg.failed
+    appendDiagnostics(mut diagnostics, sg.diagnostics)
+    for uid in 0..totalUnits {
+        if uid < sg.unitIrHashes.len() && sg.unitIrHashes.at(uid).len() > 0 {
+            let hStr = String.from(sg.unitIrHashes.at(uid).view())
+            let _ = unitIrHashes.replaceAt(uid, move hStr)
+        }
+    }
+    let slots = replace(mut sg.jobsBySlot, Vec::<Option<WorkerIrJob>>.withCapacity(0))
+    MutexGuard.unlock(move sg)
+    for slot in (move slots).intoIter() {
+        match move slot {
+            Some(job) => workerJobs.push(move job)
+            None => {}
+        }
+    }
+    return (!failed && !hasErrorDiagnostic(diagnostics), emitWallNs)
+}
+
 async fun runProducerConsumerCodegen(
     move sessionOpt: Option<UnitLlvmSession>,
     move scheduledDirtyOrder: Vec<USize>,
@@ -479,7 +663,7 @@ async fun runProducerConsumerCodegen(
         measuredMicros: move initialMicros,
     }))
     let aborted = Shared.new(AtomicBool.new(false))
-    let queue = Channel::<PipelineUnitJob>.withLimits(queueCapacity, 32u64 * 1024u64 * 1024u64)
+    let queue = Channel::<PipelineUnitJob>.withLimits(queueCapacity, 64u64 * 1024u64 * 1024u64)
 
     // Launch `workerCount` blocking Clang/restore consumers on the shared Executor.
     let paired = false
@@ -546,7 +730,7 @@ async fun runProducerConsumerCodegen(
                 })
                 var emitWorkers = effWorkers
                 if emitWorkers > scheduledDirtyOrder.len() { emitWorkers = scheduledDirtyOrder.len() }
-                if emitWorkers > 6 { emitWorkers = 6 }
+                if emitWorkers > 8 { emitWorkers = 8 }
                 if emitWorkers < 2 { emitWorkers = 2 }
                 var emitHandles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
                 for _ in 0..emitWorkers {
@@ -1230,7 +1414,7 @@ pub fun runOverlappedUnitCodegen(
                                         })
                                         var emitWorkers = workers
                                         if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
-                                        if emitWorkers > 6 { emitWorkers = 6 }
+                                        if emitWorkers > 8 { emitWorkers = 8 }
                                         if emitWorkers < 2 { emitWorkers = 2 }
                                         for _ in 0..emitWorkers {
                                             let wCtx = pCtx.clone()
@@ -1248,6 +1432,25 @@ pub fun runOverlappedUnitCodegen(
                                 }
                             }
                             None => {}
+                        }
+                    } else if !useInprocMem && scheduledOrder.len() >= 2 && workers > 1 {
+                        let parRes = emitUnitsToWorkerFilesParallel(
+                            move rawSess,
+                            scheduledOrder,
+                            objectKeys,
+                            tempDir.view(),
+                            buildRoot,
+                            true,
+                            objOffset,
+                            emitBc,
+                            workers,
+                            mut unitIrHashes,
+                            mut workerJobs,
+                            mut diagnostics,
+                        )
+                        llvmEmitNs +%= parRes.1
+                        if !parRes.0 {
+                            return failedStagedUnits(move diagnostics, llvmEmitNs)
                         }
                     } else {
                         var sess = move rawSess
@@ -2250,7 +2453,7 @@ pub fun compilePackageUnitsOverlapped(
                                 })
                                 var emitWorkers = workers
                                 if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
-                                if emitWorkers > 4 { emitWorkers = 4 }
+                                if emitWorkers > 8 { emitWorkers = 8 }
                                 if emitWorkers < 2 { emitWorkers = 2 }
                                 var handles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
                                 for _ in 0..emitWorkers {
@@ -2316,6 +2519,25 @@ pub fun compilePackageUnitsOverlapped(
                         }
                     }
                     None => {}
+                }
+            } else if !useInprocMem && scheduledOrder.len() >= 2 && workers > 1 {
+                let parRes = emitUnitsToWorkerFilesParallel(
+                    move sess,
+                    scheduledOrder,
+                    objectKeys,
+                    tempDir.view(),
+                    pkgStoreDir,
+                    false,
+                    0,
+                    emitBc,
+                    workers,
+                    mut unitIrHashes,
+                    mut workerJobs,
+                    mut diagnostics,
+                )
+                llvmNs +%= parRes.1
+                if !parRes.0 {
+                    return failedOverlappedOutcome(move diagnostics, llvmNs)
                 }
             } else {
                 for si in 0..scheduledOrder.len() {
