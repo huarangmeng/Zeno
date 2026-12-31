@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -789,6 +791,186 @@ def test_generic_monomorphization_dedup(compiler: Path, repo_root: Path) -> None
     print("  PASS: zero monomorphized `$` leaks or duplicates in codeLens, documentSymbol, inlayHint, workspace/symbol, and callers")
 
 
+def test_zpkg_cross_package_disambiguation(compiler: Path) -> None:
+    print("[6/6] Testing cross-.zpkg LSP navigation, read-only materialization, same-filename disambiguation, and rename protection...")
+    with tempfile.TemporaryDirectory(prefix="zeno-lsp-zpkg-") as tmp:
+        root = Path(tmp).resolve()
+        prod = root / "producer"
+        app = root / "appSame"
+        (app / "src").mkdir(parents=True)
+        (app / "vendor").mkdir(parents=True)
+
+        env = os.environ.copy()
+        env["ZENO_DAEMON_NESTED"] = "1"
+
+        for pkg_name, fn_name, offset in (("libA", "calcA", 100), ("libB", "calcB", 200)):
+            pdir = prod / pkg_name
+            (pdir / "src").mkdir(parents=True)
+            (pdir / "Zeno.toml").write_text(
+                f'[package]\nname = "{pkg_name}"\nversion = "1.0.0"\nkind = "library"\n\n'
+                '[dependencies]\nstd = "builtin"\n',
+                encoding="utf-8",
+            )
+            (pdir / "src/util.zn").write_text(
+                f"//! Unique marker for {pkg_name}.\n\n"
+                "pub struct Token {\n"
+                "    pub code: I32\n"
+                "}\n\n"
+                f"pub fun {fn_name}(v: I32) -> I32 {{\n"
+                f"    return v +% {offset}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [str(compiler), "package", str(pdir), "-o", str(app / "vendor" / f"{pkg_name}.zpkg")],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        # Delete ALL producer sources so LSP MUST work strictly from `.zpkg` containers!
+        shutil.rmtree(prod)
+
+        (app / "Zeno.toml").write_text(
+            '[package]\nname = "appSame"\nversion = "0.1.0"\nkind = "application"\n\n'
+            '[dependencies]\nstd = "builtin"\n'
+            'libA = { path = "vendor/libA.zpkg" }\n'
+            'libB = { path = "vendor/libB.zpkg" }\n',
+            encoding="utf-8",
+        )
+        app_util_src = (
+            "//! Local appSame util.\n\n"
+            "pub fun calcLocal(v: I32) -> I32 {\n"
+            "    return v +% 999\n"
+            "}\n"
+        )
+        app_main_src = (
+            "use appSame.util.calcLocal\n"
+            "use libA.util.{Token, calcA}\n"
+            "use libB.util.calcB\n\n"
+            "pub fun main() {\n"
+            "    let a = calcA(1)\n"
+            "    let b = calcB(2)\n"
+            "    let c = calcLocal(3)\n"
+            "    let tok = Token { code: a +% b +% c }\n"
+            "    let _ = tok.code\n"
+            "}\n"
+        )
+        app_util_file = app / "src/util.zn"
+        app_main_file = app / "src/main.zn"
+        app_util_file.write_text(app_util_src, encoding="utf-8")
+        app_main_file.write_text(app_main_src, encoding="utf-8")
+
+        client = LspClient(compiler, app)
+        try:
+            client.request("initialize", {"rootUri": app.as_uri()})
+            client.notify("initialized", {})
+            main_uri = app_main_file.as_uri()
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": main_uri, "languageId": "zeno", "version": 1, "text": app_main_src}},
+            )
+            diags = client.wait_diagnostics(main_uri)
+            assert len(diags["diagnostics"]) == 0, f"unexpected diagnostics on appSame: {diags}"
+
+            # 6a. Go-to-definition on `calcA(1)` -> materialized read-only libA/src/util.zn (NOT appSame/src/util.zn!)
+            la, ca = find_line_col(app_main_src, "calcA(1)")
+            res_a, _ = client.request(
+                "textDocument/definition",
+                {"textDocument": {"uri": main_uri}, "position": {"line": la, "character": ca + 2}},
+            )
+            assert res_a["result"] is not None, res_a
+            path_a = uri_to_path(res_a["result"]["uri"]).resolve()
+            assert path_a.is_file() and path_a != app_util_file.resolve(), res_a
+            assert "zpkg-sources" in path_a.as_posix() and "libA-" in path_a.as_posix(), path_a
+            assert "Unique marker for libA" in path_a.read_text(encoding="utf-8"), path_a.read_text(encoding="utf-8")
+            assert res_a["result"]["range"]["start"]["line"] == 6, res_a
+            # Materialized .zpkg source file MUST be read-only (no write bits).
+            assert (stat.S_IMODE(path_a.stat().st_mode) & 0o222) == 0, oct(path_a.stat().st_mode)
+
+            # 6b. Go-to-definition on `calcB(2)` -> distinct materialized read-only libB/src/util.zn!
+            lb, cb = find_line_col(app_main_src, "calcB(2)")
+            res_b, _ = client.request(
+                "textDocument/definition",
+                {"textDocument": {"uri": main_uri}, "position": {"line": lb, "character": cb + 2}},
+            )
+            assert res_b["result"] is not None, res_b
+            path_b = uri_to_path(res_b["result"]["uri"]).resolve()
+            assert path_b.is_file() and path_b != app_util_file.resolve() and path_b != path_a, res_b
+            assert "zpkg-sources" in path_b.as_posix() and "libB-" in path_b.as_posix(), path_b
+            assert "Unique marker for libB" in path_b.read_text(encoding="utf-8"), path_b.read_text(encoding="utf-8")
+            assert res_b["result"]["range"]["start"]["line"] == 6, res_b
+
+            # 6c. Go-to-definition on `calcLocal(3)` -> local appSame/src/util.zn!
+            lc, cc = find_line_col(app_main_src, "calcLocal(3)")
+            res_c, _ = client.request(
+                "textDocument/definition",
+                {"textDocument": {"uri": main_uri}, "position": {"line": lc, "character": cc + 2}},
+            )
+            assert res_c["result"] is not None, res_c
+            assert uri_to_path(res_c["result"]["uri"]).resolve() == app_util_file.resolve(), res_c
+
+            # 6d. Hover & dot-completion on .zpkg struct/function
+            res_hov, _ = client.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": main_uri}, "position": {"line": la, "character": ca + 2}},
+            )
+            assert res_hov["result"] is not None and "calcA" in res_hov["result"]["contents"]["value"], res_hov
+
+            lt, ct = find_line_col(app_main_src, "tok.code")
+            res_comp, _ = client.request(
+                "textDocument/completion",
+                {"textDocument": {"uri": main_uri}, "position": {"line": lt, "character": ct + 4}},
+            )
+            comp_labels = {it["label"] for it in res_comp["result"]}
+            assert "code" in comp_labels, comp_labels
+
+            # 6e. Open materialized libA/src/util.zn in LSP -> cross-package references back to appSame/src/main.zn!
+            liba_uri = path_a.as_uri()
+            liba_text = path_a.read_text(encoding="utf-8")
+            client.notify(
+                "textDocument/didOpen",
+                {"textDocument": {"uri": liba_uri, "languageId": "zeno", "version": 1, "text": liba_text}},
+            )
+            liba_diags = client.wait_diagnostics(liba_uri)
+            assert len(liba_diags["diagnostics"]) == 0, liba_diags
+            res_refs, _ = client.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": liba_uri},
+                    "position": {"line": 6, "character": 9},
+                    "context": {"includeDeclaration": False},
+                },
+            )
+            assert any(
+                uri_to_path(r["uri"]).resolve() == app_main_file.resolve() and r["range"]["start"]["line"] == la
+                for r in res_refs["result"]
+            ), res_refs
+
+            # 6f. prepareRename MUST reject renaming symbols defined in read-only `.zpkg` libraries!
+            res_prep_call, _ = client.request(
+                "textDocument/prepareRename",
+                {"textDocument": {"uri": main_uri}, "position": {"line": la, "character": ca + 2}},
+            )
+            assert "error" in res_prep_call or res_prep_call.get("result") is None, (
+                f"must refuse rename of .zpkg symbol from call site: {res_prep_call}"
+            )
+            res_prep_decl, _ = client.request(
+                "textDocument/prepareRename",
+                {"textDocument": {"uri": liba_uri}, "position": {"line": 6, "character": 9}},
+            )
+            assert "error" in res_prep_decl or res_prep_decl.get("result") is None, (
+                f"must refuse rename inside materialized .zpkg source: {res_prep_decl}"
+            )
+
+            client.close()
+        finally:
+            if client.proc.poll() is None:
+                client.proc.kill()
+    print("  PASS: cross-.zpkg same-filename disambiguation (libA/libB/appSame util.zn), read-only materialization, hover, completion, refs, and rename guard verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -801,6 +983,7 @@ def main() -> int:
     test_single_file_from_repo_root(compiler, repo_root)
     test_advanced_ide_features(compiler)
     test_generic_monomorphization_dedup(compiler, repo_root)
+    test_zpkg_cross_package_disambiguation(compiler)
     print("test_lsp_navigation: ALL PASS!")
     return 0
 

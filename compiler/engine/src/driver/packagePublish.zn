@@ -22,16 +22,19 @@ use alloc.json.parseJson
 use core.traits.Ordering
 use std.env
 use std.fs.{
-    FileKind, createDirAll, exists, metadata, readBytes, readToString, removeDirAll, removeFile,
-    rename, writeAtomic,
+    FileKind, canonicalize, createDirAll, exists, metadata, readBytes, readToString, removeDirAll,
+    removeFile, rename, walkDir, writeAtomic,
 }
 use std.path.PathBuf
 use std.process.Command
 use std.temp.TempDir
-use compiler.backend.linkConfig.executableOutputPath
+use compiler.backend.linkConfig.{darwinDsymPath, executableOutputPath}
 use compiler.cache.packageArtifact.{
-    decodeArtifactIndex, decodeVariantManifest, readArtifactBlob,
+    UnifiedSemanticEntry, UnifiedVariantEntry, ZpkgUnifiedIndex, decodeArtifactIndex,
+    decodeVariantManifest, encodeZpkgUnifiedIndex, publishedPackageAbiVersion,
+    readArtifactBlob, readZpkgUnifiedIndex, zpkgObjectKindBitcode, zpkgObjectKindNative,
 }
+use compiler.packageArtifactTypes.clonePackageObjectManifest
 use compiler.cache.resPack.collectLibraryZpkgResourceEntries
 use compiler.cache.store.{
     canonicalPathOrRaw, globalZpkgCasDir, objectBlobPath,
@@ -252,13 +255,12 @@ pub fun resolvePackageTargetTriple(
     return defaultHostTriple()
 }
 
-/// Computes the exact list of `.zpkg` outputs for `req`:
-/// - Default (no `-o`) or directory `-o <dir>`: stratified
-///   `<outBase>/<target>/<profile>/<name>-<version>.zpkg` for each selected profile
-///   (default `outBase` = `<pkgRoot>/build/out`; both `debug` and `release` when
-///   neither `--debug` nor `--release` is specified).
-/// - Explicit `-o <dest.zpkg>`: single `.zpkg` bundle at `<dest.zpkg>` containing
-///   all selected profile variant(s).
+/// Computes the single complete `.zpkg` output plan for a library package:
+/// - Default (no `-o`) or directory `-o <dir>`:
+///     `<outBase>/<target>/<name>-<version>.zpkg` (default `outBase` = `<pkgRoot>/build/out`)
+/// - Explicit `-o <dest.zpkg>`: single complete `.zpkg` at `<dest.zpkg>`.
+/// Libraries always publish ONE complete format containing both `objects/native/`
+/// (FullDebug DWARF) and `objects/bitcode/` (Release ThinLTO + `!dbg`).
 pub fun planPackageOutputs(
     packageRoot: Text,
     packageName: Text,
@@ -269,59 +271,29 @@ pub fun planPackageOutputs(
     hasExplicitOutput: Bool,
     explicitOutput: Text,
 ) -> Vec<PackageOutputPlan> {
-    let wantDebug = includeDebug || !includeRelease
-    let wantRelease = includeRelease || !includeDebug
-    var plans = Vec::<PackageOutputPlan>.withCapacity(2)
-    if hasExplicitOutput && explicitOutput.endsWith(".zpkg") {
-        let dest = canonicalPathOrRaw(explicitOutput)
-        let label: Text = if wantDebug && wantRelease {
-            "debug+release"
-        } else if wantRelease {
-            "release"
-        } else {
-            "debug"
-        }
-        let ex = exists(dest.view())
-        plans.push(PackageOutputPlan {
-            profileLabel: String.from(label),
-            includeDebug: wantDebug,
-            includeRelease: wantRelease,
-            outputPath: move dest,
-            existsBefore: ex,
-        })
-        return move plans
-    }
-    let outBase = if hasExplicitOutput && explicitOutput.len() > 0 {
+    let _ = includeDebug
+    let _ = includeRelease
+    var plans = Vec::<PackageOutputPlan>.withCapacity(1)
+    let dest = if hasExplicitOutput && explicitOutput.endsWith(".zpkg") {
         canonicalPathOrRaw(explicitOutput)
     } else {
-        pathJoin(packageRoot, "build/out")
+        let outBase = if hasExplicitOutput && explicitOutput.len() > 0 {
+            canonicalPathOrRaw(explicitOutput)
+        } else {
+            pathJoin(packageRoot, "build/out")
+        }
+        let fileName = defaultPackageFileName(packageName, packageVersion)
+        let targetDir = pathJoin(outBase.view(), targetTriple)
+        pathJoin(targetDir.view(), fileName.view())
     }
-    let fileName = defaultPackageFileName(packageName, packageVersion)
-    let targetDir = pathJoin(outBase.view(), targetTriple)
-    if wantDebug {
-        let profDir = pathJoin(targetDir.view(), buildProfileName(.Debug))
-        let dest = pathJoin(profDir.view(), fileName.view())
-        let ex = exists(dest.view())
-        plans.push(PackageOutputPlan {
-            profileLabel: String.from(buildProfileName(.Debug)),
-            includeDebug: true,
-            includeRelease: false,
-            outputPath: move dest,
-            existsBefore: ex,
-        })
-    }
-    if wantRelease {
-        let profDir = pathJoin(targetDir.view(), buildProfileName(.Release))
-        let dest = pathJoin(profDir.view(), fileName.view())
-        let ex = exists(dest.view())
-        plans.push(PackageOutputPlan {
-            profileLabel: String.from(buildProfileName(.Release)),
-            includeDebug: false,
-            includeRelease: true,
-            outputPath: move dest,
-            existsBefore: ex,
-        })
-    }
+    let ex = exists(dest.view())
+    plans.push(PackageOutputPlan {
+        profileLabel: String.from("complete"),
+        includeDebug: true,
+        includeRelease: true,
+        outputPath: move dest,
+        existsBefore: ex,
+    })
     return move plans
 }
 
@@ -596,12 +568,157 @@ fun addUniqueZpkgEntry(
     })
 }
 
-fun readRawObjectBlobBytes(storeDir: Text, objKey: Text) -> Option<Buffer> {
+pub struct ZpkgIndexAccumulator {
+    pub sourceId: String
+    pub semantics: Vec<UnifiedSemanticEntry>
+    pub variants: Vec<UnifiedVariantEntry>
+}
+
+pub fun emptyZpkgIndexAccumulator() -> ZpkgIndexAccumulator {
+    return ZpkgIndexAccumulator {
+        sourceId: String.empty(),
+        semantics: Vec::<UnifiedSemanticEntry>.withCapacity(4),
+        variants: Vec::<UnifiedVariantEntry>.withCapacity(4),
+    }
+}
+
+fun pushUniqueSemanticEntry(mut acc: ZpkgIndexAccumulator, move entry: UnifiedSemanticEntry) {
+    for i in 0..acc.semantics.len() {
+        if acc.semantics.at(i).checkKey.view() == entry.checkKey.view() {
+            return
+        }
+    }
+    acc.semantics.push(move entry)
+}
+
+fun pushUniqueVariantEntry(mut acc: ZpkgIndexAccumulator, move entry: UnifiedVariantEntry) {
+    for i in 0..acc.variants.len() {
+        if acc.variants.at(i).variantKey.view() == entry.variantKey.view() {
+            return
+        }
+    }
+    acc.variants.push(move entry)
+}
+
+fun fileStemFromRel(rel: Text, suffix: Text) -> Text {
+    var base = rel
+    for i in 0..rel.len() {
+        if rel.byteAt(i) == b'/' || rel.byteAt(i) == b'\\' {
+            base = rel.dropFirst(i + 1)
+        }
+    }
+    if suffix.len() > 0 && base.endsWith(suffix) {
+        return base.slice(0, base.len() - suffix.len())
+    }
+    return base
+}
+
+fun normalizePosixPathPkg(raw: Text) -> String {
+    var out = String.withCapacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byteAt(i)
+        if b == b'\\' {
+            out.pushChar('/')
+        } else {
+            out.pushChar(Char.fromU32(b as U32).unwrapOr('/'))
+        }
+    }
+    return move out
+}
+
+/// Collects full library `src/**/*.zn` production sources into `sources/src/**/*.zn`
+/// inside the `.zpkg` (for LSP jump-to-definition, source reading, and cross-package debugging).
+pub fun collectLibraryZpkgSourceEntries(
+    pkgRoot: Text,
+    prefix: Text,
+    mut entries: Vec<ZpkgInputEntry>,
+    mut seenPaths: Vec<String>,
+) -> Bool {
+    if splitVirtualStoreSpec(pkgRoot).isVirtualArchive {
+        let existingSources = listStoreFilesUnder(pkgRoot, "sources")
+        for i in 0..existingSources.len() {
+            let rel = existingSources.at(i).view()
+            match readStoreFileBytes(pkgRoot, rel) {
+                Some(b) => {
+                    addUniqueZpkgEntry(
+                        mut entries,
+                        mut seenPaths,
+                        prefixEntryPath(prefix, rel).view(),
+                        move b,
+                    )
+                }
+                None => return false
+            }
+        }
+        return true
+    }
+    let srcDir = pathJoin(pkgRoot, "src")
+    if !exists(srcDir.view()) {
+        return true
+    }
+    let canonPkg = match canonicalize(pkgRoot) {
+        Ok(p) => normalizePosixPathPkg(p.asText())
+        Err(_) => normalizePosixPathPkg(pkgRoot)
+    }
+    var rels = Vec::<String>.withCapacity(16)
+    match walkDir(srcDir.view()) {
+        Ok(w) => {
+            var walk = move w
+            loop {
+                match walk.next() {
+                    Ok(Some(entry)) => {
+                        if entry.kind != FileKind.File {
+                            continue
+                        }
+                        let full = match canonicalize(entry.path.asText()) {
+                            Ok(p) => normalizePosixPathPkg(p.asText())
+                            Err(_) => normalizePosixPathPkg(entry.path.asText())
+                        }
+                        if !full.view().endsWith(".zn") {
+                            continue
+                        }
+                        if !full.view().startsWith(canonPkg.view()) || full.len() <= canonPkg.len() + 1 {
+                            continue
+                        }
+                        let rel = full.view().dropFirst(canonPkg.len() + 1)
+                        rels.push(String.from(rel))
+                    }
+                    Ok(None) => break
+                    Err(_) => return false
+                }
+            }
+        }
+        Err(_) => return false
+    }
+    sortStringsPkg(mut rels)
+    for i in 0..rels.len() {
+        let rel = rels.at(i).view()
+        let absPath = pathJoin(pkgRoot, rel)
+        let bytes = match readBytes(absPath.view()) {
+            Ok(b) => move b
+            Err(_) => return false
+        }
+        var zRel = String.from("sources/")
+        zRel.push(rel)
+        addUniqueZpkgEntry(
+            mut entries,
+            mut seenPaths,
+            prefixEntryPath(prefix, zRel.view()).view(),
+            move bytes,
+        )
+    }
+    return true
+}
+
+fun readRawObjectBlobBytesForKind(storeDir: Text, objKey: Text, objKind: U8) -> Option<Buffer> {
     if splitVirtualStoreSpec(storeDir).isVirtualArchive {
-        var flatRel = String.from("objects/")
-        flatRel.push(objKey)
-        flatRel.push(".zobj")
-        return readStoreFileBytes(storeDir, flatRel.view())
+        let sub: Text = if objKind == zpkgObjectKindBitcode { "bitcode" } else { "native" }
+        var rel = String.from("objects/")
+        rel.push(sub)
+        rel.pushChar('/')
+        rel.push(objKey)
+        rel.push(".zobj")
+        return readStoreFileBytes(storeDir, rel.view())
     }
     let sharded = objectBlobPath(storeDir, objKey)
     match readBytes(sharded.view()) {
@@ -611,98 +728,166 @@ fun readRawObjectBlobBytes(storeDir: Text, objKey: Text) -> Option<Buffer> {
 }
 
 /// Collects ONLY clean publishable entries from `storeDir` (a local cache dir
-/// or single-file `ZPKC` v1 `.zpkg`) into flat `ZPKC` v1 archive entries under `prefix`:
-/// - `source.id`
-/// - `artifact/idx/*.zpi` (ZPKI v3)
-/// - `artifact/var/*.zpv` (portable ZPKV v1 variants, optionally filtered by profile)
-/// - flat `artifact/sem/<semHash>.zpa` & `artifact/tmpl/<tmplHash>.zpt` (ZERO `blk/<h2>/`!)
-/// - flat `objects/<key64>.zobj` (ONLY referenced objects, ZERO `.irh`, ZERO `tmp/`)
+/// or single-file `ZPKC` v1 `.zpkg`) into the unified `.zpkg` layout under `prefix`:
+/// - merges semantic & variant metadata into `idxAcc` (emitted once as `artifact/index` `ZPKX` v1)
+/// - `artifact/semantic/<semHash>.zpa` & `artifact/templates/<tmplHash>.zpt`
+/// - `objects/native/<key64>.zobj` (Debug FullDebug) & `objects/bitcode/<key64>.zobj` (Release ThinLTO+!dbg)
 pub fun collectCleanPackageZpkgEntries(
     storeDir: Text,
     prefix: Text,
     filterProfile: Bool,
     expectRelease: Bool,
     expectObjects: Bool,
+    mut idxAcc: ZpkgIndexAccumulator,
     mut entries: Vec<ZpkgInputEntry>,
     mut seenPaths: Vec<String>,
 ) -> Bool {
-    let srcIdBytes = match readStoreFileBytes(storeDir, "source.id") {
-        Some(b) => move b
-        None => return false
-    }
-    addUniqueZpkgEntry(
-        mut entries,
-        mut seenPaths,
-        prefixEntryPath(prefix, "source.id").view(),
-        move srcIdBytes,
-    )
-
     var semHashes = Vec::<String>.withCapacity(4)
     var tmplHashes = Vec::<String>.withCapacity(4)
-    var objKeys = Vec::<String>.withCapacity(16)
+    var nativeObjKeys = Vec::<String>.withCapacity(16)
+    var bitcodeObjKeys = Vec::<String>.withCapacity(16)
     var matchedVariantCount: USize = 0
 
-    let idxFiles = listStoreFilesUnder(storeDir, "artifact/idx")
-    for i in 0..idxFiles.len() {
-        let rel = idxFiles.at(i).view()
-        if !rel.endsWith(".zpi") {
-            continue
+    if splitVirtualStoreSpec(storeDir).isVirtualArchive {
+        let unified = match readZpkgUnifiedIndex(storeDir) {
+            Some(u) => move u
+            None => return false
         }
-        match readStoreFileBytes(storeDir, rel) {
-            Some(raw) => {
-                let rawCopy = raw.clone()
-                match decodeArtifactIndex(move rawCopy) {
-                    Some(idx) => {
-                        pushUniquePkgStr(mut semHashes, idx.semHash.view())
-                        pushUniquePkgStr(mut tmplHashes, idx.tmplHash.view())
-                        addUniqueZpkgEntry(
-                            mut entries,
-                            mut seenPaths,
-                            prefixEntryPath(prefix, rel).view(),
-                            move raw,
-                        )
-                    }
-                    None => {}
+        if unified.sourceId.len() == 0 {
+            return false
+        }
+        if idxAcc.sourceId.len() == 0 {
+            idxAcc.sourceId = String.from(unified.sourceId.view())
+        }
+        for si in 0..unified.semantics.len() {
+            let s = unified.semantics.at(si)
+            pushUniquePkgStr(mut semHashes, s.semHash.view())
+            pushUniquePkgStr(mut tmplHashes, s.tmplHash.view())
+            pushUniqueSemanticEntry(mut idxAcc, UnifiedSemanticEntry {
+                checkKey: String.from(s.checkKey.view()),
+                semHash: String.from(s.semHash.view()),
+                tmplHash: String.from(s.tmplHash.view()),
+                interfaceFp: String.from(s.interfaceFp.view()),
+            })
+        }
+        for vi in 0..unified.variants.len() {
+            let v = unified.variants.at(vi)
+            if !v.isPortable {
+                continue
+            }
+            if filterProfile && v.releaseMode != expectRelease {
+                continue
+            }
+            matchedVariantCount += 1
+            pushUniquePkgStr(mut semHashes, v.semHash.view())
+            pushUniquePkgStr(mut tmplHashes, v.tmplHash.view())
+            for oi in 0..v.objectManifest.objectKeys.len() {
+                let k = v.objectManifest.objectKeys.at(oi).view()
+                if v.objectKind == zpkgObjectKindBitcode {
+                    pushUniquePkgStr(mut bitcodeObjKeys, k)
+                } else {
+                    pushUniquePkgStr(mut nativeObjKeys, k)
                 }
             }
-            None => {}
+            pushUniqueVariantEntry(mut idxAcc, UnifiedVariantEntry {
+                variantKey: String.from(v.variantKey.view()),
+                objectKind: v.objectKind,
+                packageName: String.from(v.packageName.view()),
+                semHash: String.from(v.semHash.view()),
+                tmplHash: String.from(v.tmplHash.view()),
+                interfaceFp: String.from(v.interfaceFp.view()),
+                releaseMode: v.releaseMode,
+                compileTag: String.from(v.compileTag.view()),
+                llvmMajor: String.from(v.llvmMajor.view()),
+                isPortable: v.isPortable,
+                objectManifest: clonePackageObjectManifest(v.objectManifest),
+            })
         }
-    }
-
-    let varFiles = listStoreFilesUnder(storeDir, "artifact/var")
-    for i in 0..varFiles.len() {
-        let rel = varFiles.at(i).view()
-        if !rel.endsWith(".zpv") {
-            continue
+    } else {
+        let srcIdText = match readStoreFileText(storeDir, "source.id") {
+            Some(t) => String.from(t.view().trim())
+            None => return false
         }
-        match readStoreFileBytes(storeDir, rel) {
-            Some(raw) => {
-                let rawCopy = raw.clone()
-                match decodeVariantManifest(move rawCopy) {
-                    Some(v) => {
-                        if !v.isPortable {
-                            continue
-                        }
-                        if filterProfile && v.releaseMode != expectRelease {
-                            continue
-                        }
-                        matchedVariantCount += 1
-                        pushUniquePkgStr(mut semHashes, v.semHash.view())
-                        pushUniquePkgStr(mut tmplHashes, v.tmplHash.view())
-                        for oi in 0..v.objectManifest.objectKeys.len() {
-                            pushUniquePkgStr(mut objKeys, v.objectManifest.objectKeys.at(oi).view())
-                        }
-                        addUniqueZpkgEntry(
-                            mut entries,
-                            mut seenPaths,
-                            prefixEntryPath(prefix, rel).view(),
-                            move raw,
-                        )
-                    }
-                    None => {}
-                }
+        if srcIdText.len() == 0 {
+            return false
+        }
+        if idxAcc.sourceId.len() == 0 {
+            idxAcc.sourceId = move srcIdText
+        }
+        let idxFiles = listStoreFilesUnder(storeDir, "artifact/idx")
+        for i in 0..idxFiles.len() {
+            let rel = idxFiles.at(i).view()
+            if !rel.endsWith(".zpi") {
+                continue
             }
-            None => {}
+            let ck = fileStemFromRel(rel, ".zpi")
+            match readStoreFileBytes(storeDir, rel) {
+                Some(raw) => {
+                    match decodeArtifactIndex(move raw) {
+                        Some(idx) => {
+                            pushUniquePkgStr(mut semHashes, idx.semHash.view())
+                            pushUniquePkgStr(mut tmplHashes, idx.tmplHash.view())
+                            pushUniqueSemanticEntry(mut idxAcc, UnifiedSemanticEntry {
+                                checkKey: String.from(ck),
+                                semHash: move idx.semHash,
+                                tmplHash: move idx.tmplHash,
+                                interfaceFp: move idx.interfaceFp,
+                            })
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        let varFiles = listStoreFilesUnder(storeDir, "artifact/var")
+        for i in 0..varFiles.len() {
+            let rel = varFiles.at(i).view()
+            if !rel.endsWith(".zpv") {
+                continue
+            }
+            let vk = fileStemFromRel(rel, ".zpv")
+            match readStoreFileBytes(storeDir, rel) {
+                Some(raw) => {
+                    match decodeVariantManifest(move raw) {
+                        Some(v) => {
+                            if !v.isPortable {
+                                continue
+                            }
+                            if filterProfile && v.releaseMode != expectRelease {
+                                continue
+                            }
+                            matchedVariantCount += 1
+                            let objKind = if v.releaseMode { zpkgObjectKindBitcode } else { zpkgObjectKindNative }
+                            pushUniquePkgStr(mut semHashes, v.semHash.view())
+                            pushUniquePkgStr(mut tmplHashes, v.tmplHash.view())
+                            for oi in 0..v.objectManifest.objectKeys.len() {
+                                let k = v.objectManifest.objectKeys.at(oi).view()
+                                if objKind == zpkgObjectKindBitcode {
+                                    pushUniquePkgStr(mut bitcodeObjKeys, k)
+                                } else {
+                                    pushUniquePkgStr(mut nativeObjKeys, k)
+                                }
+                            }
+                            pushUniqueVariantEntry(mut idxAcc, UnifiedVariantEntry {
+                                variantKey: String.from(vk),
+                                objectKind: objKind,
+                                packageName: move v.packageName,
+                                semHash: move v.semHash,
+                                tmplHash: move v.tmplHash,
+                                interfaceFp: move v.interfaceFp,
+                                releaseMode: v.releaseMode,
+                                compileTag: move v.compileTag,
+                                llvmMajor: move v.llvmMajor,
+                                isPortable: v.isPortable,
+                                objectManifest: move v.objectManifest,
+                            })
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
         }
     }
 
@@ -712,7 +897,7 @@ pub fun collectCleanPackageZpkgEntries(
 
     for i in 0..semHashes.len() {
         let h = semHashes.at(i).view()
-        var flatRel = String.from("artifact/sem/")
+        var flatRel = String.from("artifact/semantic/")
         flatRel.push(h)
         flatRel.push(".zpa")
         let fullRel = prefixEntryPath(prefix, flatRel.view())
@@ -726,7 +911,7 @@ pub fun collectCleanPackageZpkgEntries(
     }
     for i in 0..tmplHashes.len() {
         let h = tmplHashes.at(i).view()
-        var flatRel = String.from("artifact/tmpl/")
+        var flatRel = String.from("artifact/templates/")
         flatRel.push(h)
         flatRel.push(".zpt")
         let fullRel = prefixEntryPath(prefix, flatRel.view())
@@ -738,14 +923,28 @@ pub fun collectCleanPackageZpkgEntries(
             addUniqueZpkgEntry(mut entries, mut seenPaths, fullRel.view(), move blob)
         }
     }
-    for i in 0..objKeys.len() {
-        let k = objKeys.at(i).view()
-        var flatRel = String.from("objects/")
+    for i in 0..nativeObjKeys.len() {
+        let k = nativeObjKeys.at(i).view()
+        var flatRel = String.from("objects/native/")
         flatRel.push(k)
         flatRel.push(".zobj")
         let fullRel = prefixEntryPath(prefix, flatRel.view())
         if !containsTextPkg(seenPaths, fullRel.view()) {
-            let blob = match readRawObjectBlobBytes(storeDir, k) {
+            let blob = match readRawObjectBlobBytesForKind(storeDir, k, zpkgObjectKindNative) {
+                Some(b) => move b
+                None => return false
+            }
+            addUniqueZpkgEntry(mut entries, mut seenPaths, fullRel.view(), move blob)
+        }
+    }
+    for i in 0..bitcodeObjKeys.len() {
+        let k = bitcodeObjKeys.at(i).view()
+        var flatRel = String.from("objects/bitcode/")
+        flatRel.push(k)
+        flatRel.push(".zobj")
+        let fullRel = prefixEntryPath(prefix, flatRel.view())
+        if !containsTextPkg(seenPaths, fullRel.view()) {
+            let blob = match readRawObjectBlobBytesForKind(storeDir, k, zpkgObjectKindBitcode) {
                 Some(b) => move b
                 None => return false
             }
@@ -753,6 +952,40 @@ pub fun collectCleanPackageZpkgEntries(
         }
     }
     return true
+}
+
+/// Seals the deterministic `packageId` into `artifact/index` (`ZPKX` v1) and appends
+/// it to `entries` under `prefix`. Returns the sealed 64-hex `packageId`.
+pub fun sealZpkgUnifiedIndexEntry(
+    prefix: Text,
+    move acc: ZpkgIndexAccumulator,
+    mut entries: Vec<ZpkgInputEntry>,
+    mut seenPaths: Vec<String>,
+) -> String {
+    var baseIdx = ZpkgUnifiedIndex {
+        packageId: String.empty(),
+        sourceId: move acc.sourceId,
+        pkgAbi: String.from(publishedPackageAbiVersion),
+        semantics: move acc.semantics,
+        variants: move acc.variants,
+    }
+    let unsealedIndexBytes = encodeZpkgUnifiedIndex(baseIdx)
+    let indexDigestHex = hash256ToHex(fastDigestBytes(unsealedIndexBytes.view()))
+    let basePkgId = computePackageIdForEntries(entries, prefix)
+    var d = Digest256.new()
+    d.updateField("ZPKG_ID_V3")
+    d.updateField(basePkgId.view())
+    d.updateField(indexDigestHex.view())
+    let pkgId = d.finishHex()
+    baseIdx.packageId = String.from(pkgId.view())
+    let sealedBytes = encodeZpkgUnifiedIndex(baseIdx)
+    addUniqueZpkgEntry(
+        mut entries,
+        mut seenPaths,
+        prefixEntryPath(prefix, "artifact/index").view(),
+        move sealedBytes,
+    )
+    return move pkgId
 }
 
 fun splitPathSegments(path: Text) -> Vec<String> {
@@ -825,7 +1058,8 @@ pub fun computePackageIdForEntries(entries: Vec<ZpkgInputEntry>, prefix: Text) -
             }
             sub = full.dropFirst(prefixSlash.len())
         }
-        if sub.len() == 0 || sub == "package.id" || sub == "deps" || sub.startsWith("deps/") {
+        if sub.len() == 0 || sub == "package.id" || sub == "artifact/index" ||
+            sub == "deps" || sub.startsWith("deps/") {
             continue
         }
         let fileHash = hash256ToHex(fastDigestBytes(e.data.view()))
@@ -1033,6 +1267,10 @@ fun buildAndPublishSingleOutput(
 
     var allEntries = Vec::<ZpkgInputEntry>.withCapacity(64)
     var seenEntryPaths = Vec::<String>.withCapacity(64)
+    var perNodeAccs = Vec::<ZpkgIndexAccumulator>.withCapacity(nodes.len())
+    for _ in 0..nodes.len() {
+        perNodeAccs.push(emptyZpkgIndexAccumulator())
+    }
     var perNodeEntries = Vec::<Vec<ZpkgInputEntry>>.withCapacity(nodes.len())
     var perNodeSeen = Vec::<Vec<String>>.withCapacity(nodes.len())
     if req.thin {
@@ -1080,6 +1318,7 @@ fun buildAndPublishSingleOutput(
             } else {
                 pathJoin(depsCacheDir.view(), node.name.view())
             }
+            var nodeAcc = perNodeAccs.atMut(i)
             let collectedOk = if req.thin {
                 var nEntries = perNodeEntries.atMut(i)
                 var nSeen = perNodeSeen.atMut(i)
@@ -1089,6 +1328,7 @@ fun buildAndPublishSingleOutput(
                     true,
                     prof == BuildProfile.Release,
                     true,
+                    mut nodeAcc,
                     mut nEntries,
                     mut nSeen,
                 )
@@ -1099,6 +1339,7 @@ fun buildAndPublishSingleOutput(
                     true,
                     prof == BuildProfile.Release,
                     true,
+                    mut nodeAcc,
                     mut allEntries,
                     mut seenEntryPaths,
                 )
@@ -1158,16 +1399,19 @@ fun buildAndPublishSingleOutput(
             }
             var nEntries = perNodeEntries.atMut(i)
             var nSeen = perNodeSeen.atMut(i)
+            if !collectLibraryZpkgSourceEntries(node.path.view(), "", mut nEntries, mut nSeen) {
+                errOut = String.from("failed to collect sources/ for ")
+                errOut.push(node.name.view())
+                return None
+            }
             if !collectLibraryZpkgResourceEntries(node.path.view(), "", mut nEntries, mut nSeen) {
                 errOut = String.from("failed to collect res/ resources for ")
                 errOut.push(node.name.view())
                 return None
             }
             addUniqueZpkgEntry(mut nEntries, mut nSeen, "Zeno.toml", stringToBuffer(rewritten.view()))
-            let pkgId = computePackageIdForEntries(nEntries, "")
-            var pkgIdText = String.from(pkgId.view())
-            pkgIdText.pushChar('\n')
-            addUniqueZpkgEntry(mut nEntries, mut nSeen, "package.id", stringToBuffer(pkgIdText.view()))
+            let takenAcc = perNodeAccs.replaceAt(i, emptyZpkgIndexAccumulator())
+            let pkgId = sealZpkgUnifiedIndexEntry("", move takenAcc, mut nEntries, mut nSeen)
 
             var casFileName = String.from(pkgId.view())
             casFileName.push(".zpkg")
@@ -1194,8 +1438,8 @@ fun buildAndPublishSingleOutput(
             }
         }
     } else {
-        // Fat self-contained `.zpkg` mode: rewrite manifests cleanly and seal `package.id`
-        // for every package in the closure into ONE single-file ZPKC v1 `.zpkg`.
+        // Fat self-contained `.zpkg` mode: rewrite manifests cleanly, embed `sources/` and `res/`,
+        // and seal unified `artifact/index` (`ZPKX` v1) for every package in the closure.
         for i in 0..nodes.len() {
             let node = nodes.at(i)
             let prefix = nodePrefixes.at(i).view()
@@ -1225,6 +1469,11 @@ fun buildAndPublishSingleOutput(
                     return None
                 }
             }
+            if !collectLibraryZpkgSourceEntries(node.path.view(), prefix, mut allEntries, mut seenEntryPaths) {
+                errOut = String.from("failed to collect sources/ for ")
+                errOut.push(node.name.view())
+                return None
+            }
             if !collectLibraryZpkgResourceEntries(node.path.view(), prefix, mut allEntries, mut seenEntryPaths) {
                 errOut = String.from("failed to collect res/ resources for ")
                 errOut.push(node.name.view())
@@ -1236,18 +1485,11 @@ fun buildAndPublishSingleOutput(
                 prefixEntryPath(prefix, "Zeno.toml").view(),
                 stringToBuffer(rewritten.view()),
             )
-            let pkgId = computePackageIdForEntries(allEntries, prefix)
+            let takenAcc = perNodeAccs.replaceAt(i, emptyZpkgIndexAccumulator())
+            let pkgId = sealZpkgUnifiedIndexEntry(prefix, move takenAcc, mut allEntries, mut seenEntryPaths)
             if i == rootIdx {
                 rootPkgId = String.from(pkgId.view())
             }
-            var pkgIdText = String.from(pkgId.view())
-            pkgIdText.pushChar('\n')
-            addUniqueZpkgEntry(
-                mut allEntries,
-                mut seenEntryPaths,
-                prefixEntryPath(prefix, "package.id").view(),
-                stringToBuffer(pkgIdText.view()),
-            )
         }
 
         if writeZpkgContainer(stagePkg.view(), mut allEntries) == 0 {
@@ -1600,6 +1842,13 @@ fun buildAndPublishSingleAppOutput(
         errOut.push(dest)
         return None
     }
+    let stageDsym = darwinDsymPath(stageExe.view())
+    let destDsym = darwinDsymPath(dest)
+    if !plan.includeRelease && exists(stageDsym.view()) {
+        let _ = replaceFileOrDirAtomic(stageDsym.view(), destDsym.view(), true)
+    } else if exists(destDsym.view()) {
+        let _ = removeDirAll(destDsym.view())
+    }
     var finalResPath = String.empty()
     if hasExternalZres {
         if !replaceFileOrDirAtomic(stageZres.view(), destZres.view(), true) {
@@ -1769,6 +2018,12 @@ pub fun publishPackage(req: PackagePublishRequest) -> PackagePublishResult {
     if req.resMode.len() > 0 {
         return failedPublishResult(2, "--res-mode is only valid for application packages")
     }
+    if req.includeDebug || req.includeRelease {
+        return failedPublishResult(
+            2,
+            "--debug/--release is only valid for application packages; libraries always publish a single complete .zpkg",
+        )
+    }
 
     var active = Vec::<String>.withCapacity(8)
     var nodes = Vec::<PublishNode>.withCapacity(8)
@@ -1883,8 +2138,8 @@ example packagePublishNamingAndPlan {
     expect defaultPackageFileName("kit", "1.0.0").view() == "kit-1.0.0.zpkg"
     expect defaultPackageFileName("kit", "0.0.0").view() == "kit-0.0.0.zpkg"
 
-    // Default (neither --debug nor --release, no -o): stratified debug + release under build/out/<triple>/<profile>/
-    let both = planPackageOutputs(
+    // Default (no -o): single complete `.zpkg` under build/out/<triple>/<name>-<version>.zpkg
+    let unified = planPackageOutputs(
         "/ws/kit",
         "kit",
         "1.0.0",
@@ -1894,43 +2149,28 @@ example packagePublishNamingAndPlan {
         false,
         "",
     )
-    expect both.len() == 2
-    expect both.at(0).profileLabel.view() == "debug"
-    expect both.at(0).outputPath.view().endsWith("/build/out/aarch64-apple-darwin/debug/kit-1.0.0.zpkg")
-    expect both.at(1).profileLabel.view() == "release"
-    expect both.at(1).outputPath.view().endsWith("/build/out/aarch64-apple-darwin/release/kit-1.0.0.zpkg")
+    expect unified.len() == 1
+    expect unified.at(0).profileLabel.view() == "complete"
+    expect unified.at(0).includeDebug && unified.at(0).includeRelease
+    expect unified.at(0).outputPath.view().endsWith("/build/out/aarch64-apple-darwin/kit-1.0.0.zpkg")
 
-    // Single profile (--release)
-    let relOnly = planPackageOutputs(
-        "/ws/kit",
-        "kit",
-        "0.0.0",
-        "x86_64-unknown-linux-gnu",
-        false,
-        true,
-        false,
-        "",
-    )
-    expect relOnly.len() == 1
-    expect relOnly.at(0).profileLabel.view() == "release"
-    expect relOnly.at(0).outputPath.view().endsWith("/build/out/x86_64-unknown-linux-gnu/release/kit-0.0.0.zpkg")
-
-    // Explicit -o <dir> preserves <target>/<profile>/ stratification
+    // Explicit -o <dir>: emits under <dir>/<target>/<name>-<version>.zpkg
     let dirOut = planPackageOutputs(
         "/ws/kit",
         "kit",
         "2.0.0",
         "x86_64-pc-windows-gnu",
-        true,
+        false,
         false,
         true,
         "/tmp/dist",
     )
     expect dirOut.len() == 1
-    expect dirOut.at(0).profileLabel.view() == "debug"
-    expect dirOut.at(0).outputPath.view().endsWith("/x86_64-pc-windows-gnu/debug/kit-2.0.0.zpkg")
+    expect dirOut.at(0).profileLabel.view() == "complete"
+    expect dirOut.at(0).includeDebug && dirOut.at(0).includeRelease
+    expect dirOut.at(0).outputPath.view().endsWith("/x86_64-pc-windows-gnu/kit-2.0.0.zpkg")
 
-    // Explicit -o <dest.zpkg> emits single combined bundle
+    // Explicit -o <dest.zpkg>: emits single complete bundle directly at destination path
     let singleOut = planPackageOutputs(
         "/ws/kit",
         "kit",
@@ -1942,7 +2182,7 @@ example packagePublishNamingAndPlan {
         "/tmp/vendor/kit.zpkg",
     )
     expect singleOut.len() == 1
-    expect singleOut.at(0).profileLabel.view() == "debug+release"
+    expect singleOut.at(0).profileLabel.view() == "complete"
     expect singleOut.at(0).includeDebug && singleOut.at(0).includeRelease
     expect singleOut.at(0).outputPath.view().endsWith("/vendor/kit.zpkg")
 }

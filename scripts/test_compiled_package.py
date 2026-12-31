@@ -178,7 +178,27 @@ def _detect_host_lld() -> str:
     return ""
 
 
-def _assert_clean_zpkg_scope(entries: dict, prefix: str, expected_variants: int, compiler_sha: str):
+def _find_llvm_tool(name: str) -> str:
+    for cand in (
+        f"/opt/homebrew/opt/llvm@23/bin/{name}",
+        f"/opt/homebrew/opt/llvm/bin/{name}",
+        f"/usr/local/opt/llvm/bin/{name}",
+        shutil.which(name) or "",
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    return ""
+
+
+def _assert_clean_zpkg_scope(
+    entries: dict,
+    prefix: str,
+    compiler_sha: str,
+    require_native: bool = True,
+    require_bitcode: bool = True,
+    require_sources: bool = True,
+    verify_debug_metadata: bool = False,
+):
     pfx = (prefix + "/") if prefix else ""
     scoped = {}
     for rel, data in entries.items():
@@ -192,38 +212,98 @@ def _assert_clean_zpkg_scope(entries: dict, prefix: str, expected_variants: int,
             continue
         scoped[sub] = data
     assert "Zeno.toml" in scoped, (prefix, sorted(scoped))
-    assert "source.id" in scoped, (prefix, sorted(scoped))
-    assert "package.id" in scoped, (prefix, sorted(scoped))
-    zpas = [k for k in scoped if k.startswith("artifact/sem/") and k.endswith(".zpa")]
-    zpis = [k for k in scoped if k.startswith("artifact/idx/") and k.endswith(".zpi")]
-    zpvs = [k for k in scoped if k.startswith("artifact/var/") and k.endswith(".zpv")]
-    zobjs = [k for k in scoped if k.startswith("objects/") and k.endswith(".zobj")]
+    assert "artifact/index" in scoped, (prefix, sorted(scoped))
+    idx_blob = scoped["artifact/index"]
+    assert idx_blob[:4] == b"ZPKX" and struct.unpack_from("<H", idx_blob, 4)[0] == 1, (
+        prefix,
+        idx_blob[:16],
+    )
+    assert b"zeno-pkg-abi-1" in idx_blob, f"{prefix}: expected publishedPackageAbiVersion in ZPKX"
+    zpas = [k for k in scoped if k.startswith("artifact/semantic/") and k.endswith(".zpa")]
+    native_zobjs = [k for k in scoped if k.startswith("objects/native/") and k.endswith(".zobj")]
+    bc_zobjs = [k for k in scoped if k.startswith("objects/bitcode/") and k.endswith(".zobj")]
+    src_files = [k for k in scoped if k.startswith("sources/") and k.endswith(".zn")]
     assert len(zpas) == 1, (prefix, zpas)
-    assert len(zpis) >= 1, (prefix, zpis)
-    assert len(zpvs) == expected_variants, (prefix, zpvs)
-    assert len(zobjs) >= 1, (prefix, zobjs)
+    if require_native:
+        assert len(native_zobjs) >= 1, (prefix, native_zobjs)
+    if require_bitcode:
+        assert len(bc_zobjs) >= 1, (prefix, bc_zobjs)
+    if require_sources:
+        assert len(src_files) >= 1, (prefix, src_files)
     # Decoupled published package ABI: ZPKA blob carries stable ABI tag, never producer exe digest.
     zpa_blob = scoped[zpas[0]]
     assert b"zeno-pkg-abi-1" in zpa_blob, f"{prefix}: expected publishedPackageAbiVersion in ZPKA"
     assert compiler_sha.encode("ascii") not in zpa_blob, f"{prefix}: producer digest leaked into ZPKA"
+    # Clean unified layout: zero legacy/redundant directories or loose metadata files.
     for k in scoped:
+        assert k not in ("source.id", "package.id"), f"legacy loose id file leaked: {k}"
+        assert not k.startswith("artifact/sem/"), f"legacy artifact/sem path: {k}"
+        assert not k.startswith("artifact/idx/"), f"legacy artifact/idx path: {k}"
+        assert not k.startswith("artifact/var/"), f"legacy artifact/var path: {k}"
         assert not k.startswith("artifact/blk/"), f"unexpected sharded blk path: {k}"
         assert not k.startswith("artifact/tmp/"), f"unexpected tmp path: {k}"
+        assert not k.startswith("ide/"), f"redundant ide/ directory must not exist: {k}"
+        assert not k.startswith("debug/"), f"redundant debug/ directory must not exist: {k}"
         assert not k.endswith(".irh"), f"unexpected .irh path: {k}"
         assert not k.endswith(".zti"), f"unexpected .zti path: {k}"
-        assert not k.endswith(".zn"), f"unexpected source .zn path: {k}"
+        if k.endswith(".zn"):
+            assert k.startswith("sources/"), f"unexpected .zn outside sources/: {k}"
+        if k.startswith("objects/"):
+            assert k.startswith("objects/native/") or k.startswith("objects/bitcode/"), (
+                f"unclassified object path: {k}"
+            )
+    if verify_debug_metadata:
+        llvm_dis = _find_llvm_tool("llvm-dis")
+        llvm_dwarfdump = _find_llvm_tool("llvm-dwarfdump")
+        with tempfile.TemporaryDirectory() as dtmp:
+            dtp = Path(dtmp)
+            if llvm_dis and bc_zobjs:
+                for idx_i, bk in enumerate(sorted(bc_zobjs)):
+                    raw_zobj = scoped[bk]
+                    assert raw_zobj[:4] == b"ZOB2" and len(raw_zobj) > 44, (bk, raw_zobj[:8])
+                    bc_file = dtp / f"bc_{idx_i}.bc"
+                    bc_file.write_bytes(raw_zobj[44:])
+                    dis = subprocess.check_output([llvm_dis, str(bc_file), "-o", "-"], text=True)
+                    assert "!DICompileUnit(" not in dis and "!DILocation(" not in dis, (
+                        f"{prefix}: Release bitcode {bk} must stay pure without !dbg metadata"
+                    )
+            if llvm_dwarfdump and native_zobjs:
+                nat_with_dwarf = 0
+                for idx_i, nk in enumerate(sorted(native_zobjs)):
+                    raw_zobj = scoped[nk]
+                    assert raw_zobj[:4] == b"ZOB2" and len(raw_zobj) > 44, (nk, raw_zobj[:8])
+                    obj_file = dtp / f"nat_{idx_i}.o"
+                    obj_file.write_bytes(raw_zobj[44:])
+                    dump = subprocess.check_output(
+                        [llvm_dwarfdump, "--debug-info", str(obj_file)], text=True
+                    )
+                    if "DW_TAG_subprogram" in dump:
+                        nat_with_dwarf += 1
+                assert nat_with_dwarf >= 1, f"{prefix}: Native objects missing FullDebug DWARF info"
     return scoped
 
 
-def assert_clean_zpkg(pkg_file: Path, expected_variants: int, compiler_sha: str, expected_deps=()):
+def assert_clean_zpkg(
+    pkg_file: Path,
+    compiler_sha: str,
+    expected_deps=(),
+    verify_debug_metadata: bool = False,
+):
     entries, meta = read_zpkg_container(pkg_file, return_meta=True)
     assert meta["version"] == 1, f"expected ZPKC v1 container, got v{meta['version']}"
     assert meta["compressed_entries"] >= 1 and meta["total_stored"] < meta["total_raw"], (
         f"expected LZ4 compression savings in {pkg_file}: {meta}"
     )
-    root_scoped = _assert_clean_zpkg_scope(entries, "", expected_variants, compiler_sha)
+    root_scoped = _assert_clean_zpkg_scope(
+        entries, "", compiler_sha, verify_debug_metadata=verify_debug_metadata
+    )
     for dep in expected_deps:
-        _assert_clean_zpkg_scope(entries, f"deps/{dep}.zpkg", expected_variants, compiler_sha)
+        _assert_clean_zpkg_scope(
+            entries,
+            f"deps/{dep}.zpkg",
+            compiler_sha,
+            verify_debug_metadata=verify_debug_metadata,
+        )
     return root_scoped
 
 
@@ -265,11 +345,13 @@ def verify(exe):
             "return (move x, apply(base.0))\n}\n"
         )
 
-        # 1. Removed legacy flags MUST be rejected with usage error (exit code 2).
+        # 1. Removed legacy flags and library profile flags MUST be rejected with usage error (exit code 2).
         for bad_args in (
             [exe, "package", "--project", src / "kit", "-o", root / "legacy1.zpkg"],
             [exe, "package", src / "kit", "--dest", root / "legacy2.zpkg"],
             [exe, "package", src / "kit", "--verify"],
+            [exe, "package", src / "kit", "--debug"],
+            [exe, "package", src / "kit", "--release"],
             [exe, "clean", "--cache"],
             [exe, "diff", src / "kit", "--against", src / "kit"],
             [exe, "stats"],
@@ -279,38 +361,40 @@ def verify(exe):
             bad_cli = subprocess.run(bad_args, env=env, capture_output=True)
             assert bad_cli.returncode == 2, (bad_args, bad_cli.returncode, bad_cli.stderr)
 
-        # 2. --dry-run from package root (zero positional path!) plans stratified debug & release without writing.
+        # 2. --dry-run from library root plans ONE unified complete `.zpkg` without writing.
         kit_dir = src / "kit"
         dry = json.loads(
             subprocess.check_output([exe, "package", "--dry-run", "--json"], cwd=kit_dir, env=env)
         )
         assert dry["status"] == "dry_run" and dry["dry_run"] is True, dry
         assert dry["package"] == "kit" and dry["version"] == "1.0.0" and dry["target"] == triple, dry
-        assert [o["profile"] for o in dry["outputs"]] == ["debug", "release"], dry
+        assert [o["profile"] for o in dry["outputs"]] == ["complete"], dry
         assert not (kit_dir / "build/out").exists(), "dry-run must not create build/out"
 
-        # 3. Zero-arg `zeno package` emits single-file ZPKC v1 stratified debug & release under build/out/<triple>/<profile>/.
-        strat = json.loads(subprocess.check_output([exe, "package", "--json"], cwd=kit_dir, env=env))
-        assert strat["status"] == "ok" and strat["target"] == triple, strat
-        assert len(strat["outputs"]) == 2, strat
-        debug_pkg = kit_dir / "build/out" / triple / "debug/kit-1.0.0.zpkg"
-        release_pkg = kit_dir / "build/out" / triple / "release/kit-1.0.0.zpkg"
-        assert Path(strat["outputs"][0]["path"]).resolve() == debug_pkg.resolve(), strat
-        assert Path(strat["outputs"][1]["path"]).resolve() == release_pkg.resolve(), strat
-        assert all(o["verified"] and o["reused_packages"] >= 2 for o in strat["outputs"]), strat
-        for stratified_pkg in (debug_pkg, release_pkg):
-            root_scoped = assert_clean_zpkg(
-                stratified_pkg, expected_variants=1, compiler_sha=compiler_sha, expected_deps=("leaf",)
-            )
-            manifest_txt = root_scoped["Zeno.toml"].decode("utf-8")
-            assert "testOnly" not in manifest_txt and "benchmarkOnly" not in manifest_txt
+        # 3. Zero-arg `zeno package` emits ONE unified complete ZPKC v1 `.zpkg` under build/out/<triple>/.
+        unified = json.loads(subprocess.check_output([exe, "package", "--json"], cwd=kit_dir, env=env))
+        assert unified["status"] == "ok" and unified["target"] == triple, unified
+        assert len(unified["outputs"]) == 1, unified
+        unified_pkg = kit_dir / "build/out" / triple / "kit-1.0.0.zpkg"
+        assert Path(unified["outputs"][0]["path"]).resolve() == unified_pkg.resolve(), unified
+        assert unified["outputs"][0]["profile"] == "complete", unified
+        assert unified["outputs"][0]["verified"] and unified["outputs"][0]["reused_packages"] >= 2, unified
+        root_scoped = assert_clean_zpkg(
+            unified_pkg,
+            compiler_sha=compiler_sha,
+            expected_deps=("leaf",),
+            verify_debug_metadata=True,
+        )
+        manifest_txt = root_scoped["Zeno.toml"].decode("utf-8")
+        assert "testOnly" not in manifest_txt and "benchmarkOnly" not in manifest_txt
+        assert "sources/src/lib.zn" in root_scoped and "sources/src/project.zn" in root_scoped, sorted(root_scoped)
 
         # 4. Existing destination refused without --force; allowed with --force (and --no-verify works).
         refused = subprocess.run([exe, "package"], cwd=kit_dir, env=env, capture_output=True)
         assert refused.returncode == 1 and b"--force" in refused.stderr, refused.stderr
         forced = json.loads(
             subprocess.check_output(
-                [exe, "package", "--release", "--force", "--no-verify", "--json"],
+                [exe, "package", "--force", "--no-verify", "--json"],
                 cwd=kit_dir,
                 env=env,
             )
@@ -321,37 +405,37 @@ def verify(exe):
         # 5. Library WITHOUT `version` in Zeno.toml defaults cleanly to 0.0.0.
         nover = root / "noVerLib"
         write(nover, "noVerLib", "library", "", "pub fun seven() -> I32 { return 7 }\n", version=None)
-        nv_rel = json.loads(
-            subprocess.check_output([exe, "package", "--release", "--json"], cwd=nover, env=env)
+        nv_out = json.loads(
+            subprocess.check_output([exe, "package", "--json"], cwd=nover, env=env)
         )
-        assert nv_rel["version"] == "0.0.0", nv_rel
-        nv_rel_path = nover / "build/out" / triple / "release/noVerLib-0.0.0.zpkg"
-        assert Path(nv_rel["outputs"][0]["path"]).resolve() == nv_rel_path.resolve(), nv_rel
-        nv_scoped = assert_clean_zpkg(nv_rel_path, expected_variants=1, compiler_sha=compiler_sha)
+        assert nv_out["version"] == "0.0.0", nv_out
+        nv_pkg_path = nover / "build/out" / triple / "noVerLib-0.0.0.zpkg"
+        assert Path(nv_out["outputs"][0]["path"]).resolve() == nv_pkg_path.resolve(), nv_out
+        nv_scoped = assert_clean_zpkg(nv_pkg_path, compiler_sha=compiler_sha)
         assert 'version = "0.0.0"' in nv_scoped["Zeno.toml"].decode("utf-8")
 
         custom_out_dir = root / "dist"
-        nv_dbg = json.loads(
+        nv_dir_out = json.loads(
             subprocess.check_output(
-                [exe, "package", nover, "--debug", "--target", triple, "-o", custom_out_dir, "--json"],
+                [exe, "package", nover, "--target", triple, "-o", custom_out_dir, "--json"],
                 env=env,
             )
         )
-        nv_dbg_path = custom_out_dir / triple / "debug/noVerLib-0.0.0.zpkg"
-        assert Path(nv_dbg["outputs"][0]["path"]).resolve() == nv_dbg_path.resolve(), nv_dbg
-        assert_clean_zpkg(nv_dbg_path, expected_variants=1, compiler_sha=compiler_sha)
+        nv_dir_path = custom_out_dir / triple / "noVerLib-0.0.0.zpkg"
+        assert Path(nv_dir_out["outputs"][0]["path"]).resolve() == nv_dir_path.resolve(), nv_dir_out
+        assert_clean_zpkg(nv_dir_path, compiler_sha=compiler_sha)
 
-        # 6. Explicit `-o <dest.zpkg>` builds a single combined multi-variant ZPKC v1 file (debug + release).
+        # 6. Explicit `-o <dest.zpkg>` builds a single unified complete ZPKC v1 file (native Debug + Release bitcode).
         published = root / "staged" / "kit.zpkg"
         combined = json.loads(
             subprocess.check_output([exe, "package", kit_dir, "-o", published, "--json"], env=env)
         )
-        assert len(combined["outputs"]) == 1 and combined["outputs"][0]["profile"] == "debug+release", combined
+        assert len(combined["outputs"]) == 1 and combined["outputs"][0]["profile"] == "complete", combined
         assert_clean_zpkg(
-            published, expected_variants=2, compiler_sha=compiler_sha, expected_deps=("leaf",)
+            published, compiler_sha=compiler_sha, expected_deps=("leaf",)
         )
 
-        # Relocate stratified & combined single-file `.zpkg` packages and delete ALL producer sources!
+        # Relocate unified single-file `.zpkg` packages and delete ALL producer sources!
         app = root / "user"
         write(
             app,
@@ -370,11 +454,9 @@ def verify(exe):
         (app / "src/lib.zn").rename(app / "src/main.zn")
         vendor = app / "vendor"
         vendor.mkdir()
-        reloc_debug = vendor / "kit-debug.zpkg"
-        reloc_release = vendor / "kit-release.zpkg"
+        reloc_default = vendor / "kit-default.zpkg"
         package = vendor / "kit.zpkg"
-        debug_pkg.rename(reloc_debug)
-        release_pkg.rename(reloc_release)
+        unified_pkg.rename(reloc_default)
         manifest = app / "Zeno.toml"
         installed_manifest = manifest.read_text()
         manifest.write_text(installed_manifest.replace("vendor/kit.zpkg", "../producer/kit"))
@@ -384,19 +466,25 @@ def verify(exe):
         shutil.rmtree(src)
         published.rename(package)
 
-        # 7. Consume stratified single-profile `.zpkg` files in their matching profile.
-        for release, vpath in ((False, "vendor/kit-debug.zpkg"), (True, "vendor/kit-release.zpkg")):
-            manifest.write_text(installed_manifest.replace("vendor/kit.zpkg", vpath))
+        # 7. Consume unified `.zpkg` across both Debug and Release (and `-g` for both) with ZERO upstream recompiles!
+        manifest.write_text(installed_manifest.replace("vendor/kit.zpkg", "vendor/kit-default.zpkg"))
+        for release, dbg_flag, label in (
+            (False, False, "uni-debug"),
+            (False, True, "uni-debug-g"),
+            (True, False, "uni-release"),
+            (True, True, "uni-release-g"),
+        ):
             _, stats, binary = build(
-                exe, app, root / ("strat-release" if release else "strat-debug"), release, False
+                exe, app, root / label, release, False, debug_info=dbg_flag
             )
-            assert stats["packages_reused"] >= 2, stats
+            assert stats["packages_reused"] >= 2, (label, stats)
             if is_sdk:
                 assert (
                     stats["packages_reused"],
                     stats["packages_compiled"],
                     stats["package_objects_compiled"],
-                ) == (6, 0, 0), stats
+                    stats.get("package_files_parsed", 0),
+                ) == (6, 0, 0, 0), (label, stats)
             assert subprocess.check_output([binary], cwd=root).replace(b"\r\n", b"\n") == expected
 
         # 8. Consume combined vendor/kit.zpkg across search, check, test, debug, debug -g, --jobs 1, release, and tamper rejection.
@@ -498,20 +586,22 @@ def verify(exe):
             bad_dep_res.stderr,
         )
 
-        # 8e. Release multi-CGU `.zpkg` (>= 256 exported functions) splits into 8 Release `.zobj` CGUs!
+        # 8e. Release multi-CGU `.zpkg` (>= 256 exported functions) splits into 8 Release bitcode CGUs!
         big_lib = root / "bigMultiCguLib"
         big_fns = [f"pub fun fn_{idx}(x: I32) -> I32 {{ return x +% {idx} }}\n" for idx in range(270)]
         write(big_lib, "bigMultiCguLib", "library", "", "".join(big_fns))
         big_zpkg = root / "bigMultiCguLib.zpkg"
         subprocess.run(
-            [exe, "package", big_lib, "--release", "-o", big_zpkg],
+            [exe, "package", big_lib, "-o", big_zpkg],
             cwd=root,
             env=env,
             check=True,
         )
         big_entries = read_zpkg_container(big_zpkg)
-        big_zobjs = [k for k in big_entries if k.startswith("objects/") and k.endswith(".zobj")]
-        assert len(big_zobjs) == 8, f"expected 8 Release CGU .zobj files for 270-fn library, got {len(big_zobjs)}"
+        big_bc_zobjs = [k for k in big_entries if k.startswith("objects/bitcode/") and k.endswith(".zobj")]
+        big_nat_zobjs = [k for k in big_entries if k.startswith("objects/native/") and k.endswith(".zobj")]
+        assert len(big_bc_zobjs) == 8, f"expected 8 Release CGU bitcode .zobj files for 270-fn library, got {len(big_bc_zobjs)}"
+        assert len(big_nat_zobjs) >= 1, f"expected Debug native .zobj files in unified .zpkg, got {big_nat_zobjs}"
 
         # 9. Tampering with a single byte inside single-file ZPKC v1 `.zpkg` MUST be rejected!
         tampered_bytes = bytearray(package.read_bytes())
@@ -550,12 +640,12 @@ def verify(exe):
         left_zpkg = thin_vendor / "leftKit.zpkg"
         right_zpkg = thin_vendor / "rightKit.zpkg"
         subprocess.run(
-            [exe, "package", thin_src / "leftKit", "--debug", "--thin", "-o", left_zpkg],
+            [exe, "package", thin_src / "leftKit", "--thin", "-o", left_zpkg],
             env=thin_env,
             check=True,
         )
         subprocess.run(
-            [exe, "package", thin_src / "rightKit", "--debug", "--thin", "-o", right_zpkg],
+            [exe, "package", thin_src / "rightKit", "--thin", "-o", right_zpkg],
             env=thin_env,
             check=True,
         )
@@ -672,18 +762,25 @@ def verify(exe):
                 assert Path(shim_info["root"]).resolve() == Path(inst["install_dir"]).resolve(), shim_info
                 assert shim_info.get("project_pin", "").endswith("zeno-toolchain.toml"), shim_info
 
-            # Verify hosted `debug -g` SDK cache hit with 0 stdlib recompilation!
+            # Verify all 4 hosted modes (debug, debug -g, release, release -g) hit 100% SDK cache with 0 stdlib recompiles!
             dbg_app = root / "dbg_app.zn"
             dbg_app.write_text('use std.io\npub fun main() { io.println("dbg-ok") }\n')
-            _, dbg_stats, dbg_bin = build(
-                exe, dbg_app, root / "sdk-debug-g", False, False, debug_info=True
-            )
-            assert (
-                dbg_stats["packages_reused"],
-                dbg_stats["packages_compiled"],
-                dbg_stats["package_objects_compiled"],
-            ) == (4, 0, 0), dbg_stats
-            assert subprocess.check_output([dbg_bin], cwd=root).replace(b"\r\n", b"\n") == b"dbg-ok\n"
+            for rel, gflag, tag in (
+                (False, False, "sdk-debug"),
+                (False, True, "sdk-debug-g"),
+                (True, False, "sdk-release"),
+                (True, True, "sdk-release-g"),
+            ):
+                _, dbg_stats, dbg_bin = build(
+                    exe, dbg_app, root / tag, rel, False, debug_info=gflag
+                )
+                assert (
+                    dbg_stats["packages_reused"],
+                    dbg_stats["packages_compiled"],
+                    dbg_stats["package_objects_compiled"],
+                    dbg_stats.get("package_files_parsed", 0),
+                ) == (4, 0, 0, 0), (tag, dbg_stats)
+                assert subprocess.check_output([dbg_bin], cwd=root).replace(b"\r\n", b"\n") == b"dbg-ok\n"
 
             # Verify freestanding SDK cache hit with 0 core/alloc recompilation!
             free_app = root / "free_app"
@@ -878,23 +975,31 @@ def verify_app_packaging_and_resources(exe: Path, root: Path, triple: str, env: 
     assert Path(dry["outputs"][0]["path"]).resolve() == expected_rel_exe.resolve(), dry
     assert not (my_app / "build/out").exists(), "app dry-run must not create build/out"
 
-    # 6. Zero-arg `zeno package` (default: release + embed) -> single self-contained relocatable binary!
+    # 6. Zero-arg `zeno package` (default: release + embed) -> single self-contained lean relocatable binary!
     pkg_embed = json.loads(subprocess.check_output([exe, "package", "--json"], cwd=my_app, env=env))
     assert pkg_embed["status"] == "ok" and pkg_embed["kind"] == "application" and pkg_embed["res_mode"] == "embed", pkg_embed
     assert expected_rel_exe.is_file(), pkg_embed
     assert not (expected_rel_exe.parent / "myApp.zres").exists(), "embed mode must not emit sibling .zres"
+    assert not Path(str(expected_rel_exe) + ".dSYM").exists(), "Release package without -g must not emit .dSYM"
+    rel_exe_bytes = expected_rel_exe.read_bytes()
+    assert b"pub fun themeCss()" not in rel_exe_bytes, "packaged Release app must not embed library dev sources"
+    assert b"ZPKX" not in rel_exe_bytes, "packaged Release app must not embed semantic indices"
     iso_embed = root / "isolated-embed"
     iso_embed.mkdir()
     copied_embed = iso_embed / f"relocatedEmbed{exe_ext}"
     shutil.copy2(expected_rel_exe, copied_embed)
     assert subprocess.check_output([copied_embed], cwd=iso_embed).replace(b"\r\n", b"\n") == expected_out
 
-    # 7. `zeno package --debug` -> static relocatable Debug executable with embedded resources!
+    # 7. `zeno package --debug` -> static relocatable Debug executable with embedded resources (+ .dSYM on macOS)!
     pkg_dbg = json.loads(
         subprocess.check_output([exe, "package", "--debug", "--json"], cwd=my_app, env=env)
     )
     expected_dbg_exe = my_app / "build/out" / triple / "debug" / f"myApp{exe_ext}"
     assert expected_dbg_exe.is_file(), pkg_dbg
+    if platform.system() == "Darwin" and shutil.which("dsymutil"):
+        assert Path(str(expected_dbg_exe) + ".dSYM").is_dir(), (
+            f"macOS Debug packaged app must publish sibling .dSYM: {expected_dbg_exe}"
+        )
     iso_dbg = root / "isolated-debug"
     iso_dbg.mkdir()
     copied_dbg = iso_dbg / f"relocatedDebug{exe_ext}"

@@ -28,8 +28,8 @@ use compiler.cli.options.defaultCliOptions
 use compiler.daemon.protocol.jsonU64Field
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.driver.packagePublish.{
-    collectCleanPackageZpkgEntries, computePackageIdForEntries, replaceFileOrDirAtomic,
-    stringToBuffer,
+    ZpkgIndexAccumulator, collectCleanPackageZpkgEntries, collectLibraryZpkgSourceEntries,
+    emptyZpkgIndexAccumulator, replaceFileOrDirAtomic, sealZpkgUnifiedIndexEntry, stringToBuffer,
 }
 use compiler.manifest.{defaultHostTriple, supportedTargetTriple}
 use compiler.targetSpec.TargetSpec
@@ -1140,12 +1140,14 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         return failedSdkResult(1, "ar rcs libzeno-runtime.a failed")
     }
 
-    // Prepare per-package ZPKC v1 entry accumulators.
+    // Prepare per-package ZPKC v1 entry accumulators & unified ZPKX index accumulators.
     var pkgEntries = Vec::<Vec<ZpkgInputEntry>>.withCapacity(4)
     var pkgSeen = Vec::<Vec<String>>.withCapacity(4)
+    var pkgIdxAccs = Vec::<ZpkgIndexAccumulator>.withCapacity(4)
     for _ in 0..4 {
         pkgEntries.push(Vec::<ZpkgInputEntry>.withCapacity(32))
         pkgSeen.push(Vec::<String>.withCapacity(32))
+        pkgIdxAccs.push(emptyZpkgIndexAccumulator())
     }
 
     let warmZn = pathJoin(workDir.view(), "warm.zn")
@@ -1154,19 +1156,16 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         return failedSdkResult(1, "cannot write warm.zn")
     }
 
-    var builtVariants = Vec::<String>.withCapacity(6)
+    var builtVariants = Vec::<String>.withCapacity(4)
 
-    // Hosted variants: debug, release, and optional debug -g.
-    var hostedPasses = Vec::<String>.withCapacity(3)
+    // Hosted variants: unified `hosted:debug` (always FullDebug DWARF) & `hosted:release` (ThinLTO + !dbg).
+    // No separate `hosted:debug-g` duplicate pass!
+    var hostedPasses = Vec::<String>.withCapacity(2)
     hostedPasses.push(String.from("hosted:debug"))
     hostedPasses.push(String.from("hosted:release"))
-    if req.includeDebugInfo {
-        hostedPasses.push(String.from("hosted:debug-g"))
-    }
     for hi in 0..hostedPasses.len() {
         let label = hostedPasses.at(hi).view()
         let isRel = label == "hosted:release"
-        let isDbg = label == "hosted:debug-g"
         var subDirName = String.from("warm-")
         subDirName.pushFormat(hi)
         let runDir = pathJoin(workDir.view(), subDirName.view())
@@ -1179,7 +1178,7 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
             runDir.view(),
             triple.view(),
             isRel,
-            isDbg,
+            false,
             true,
             true,
             req.jobs,
@@ -1208,12 +1207,14 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
             let storeDir = pathJoin(pathJoin(runDir.view(), storeBase).view(), name)
             var entries = pkgEntries.atMut(pi)
             var seen = pkgSeen.atMut(pi)
+            var acc = pkgIdxAccs.atMut(pi)
             if !collectCleanPackageZpkgEntries(
                 storeDir.view(),
                 "",
                 false,
                 isRel,
                 name != "runtime",
+                mut acc,
                 mut entries,
                 mut seen,
             ) {
@@ -1283,12 +1284,14 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
                 let storeDir = pathJoin(pathJoin(runDir.view(), storeBase).view(), name)
                 var entries = pkgEntries.atMut(pi)
                 var seen = pkgSeen.atMut(pi)
+                var acc = pkgIdxAccs.atMut(pi)
                 if !collectCleanPackageZpkgEntries(
                     storeDir.view(),
                     "",
                     false,
                     isRel,
                     name != "runtime",
+                    mut acc,
                     mut entries,
                     mut seen,
                 ) {
@@ -1305,16 +1308,20 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
         }
     }
 
-    // Seal Zeno.toml + package.id and write each stdlib package as ONE single-file ZPKC v1 `.zpkg`.
+    // Seal Zeno.toml + sources/ + unified artifact/index (ZPKX v1) and write each stdlib package as ONE ZPKC v1 `.zpkg`.
     for pi in 0..pkgNames.len() {
         let name = pkgNames[pi]
-        let manifestPath = pathJoin(pathJoin(sourcesDir.view(), name).view(), "Zeno.toml")
+        let srcPkgDir = pathJoin(sourcesDir.view(), name)
+        let manifestPath = pathJoin(srcPkgDir.view(), "Zeno.toml")
         let manifestText = match readToString(manifestPath.view()) {
             Ok(t) => move t
             Err(_) => return failedSdkResult(1, "failed to read stdlib Zeno.toml")
         }
         var entries = pkgEntries.atMut(pi)
         var seen = pkgSeen.atMut(pi)
+        if !collectLibraryZpkgSourceEntries(srcPkgDir.view(), "", mut entries, mut seen) {
+            return failedSdkResult(1, "failed to collect stdlib sources/ into .zpkg")
+        }
         if !containsStrSdk(seen, "Zeno.toml") {
             seen.push(String.from("Zeno.toml"))
             entries.push(ZpkgInputEntry {
@@ -1322,16 +1329,8 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
                 data: stringToBuffer(manifestText.view()),
             })
         }
-        let pkgId = computePackageIdForEntries(entries, "")
-        var pkgIdText = String.from(pkgId.view())
-        pkgIdText.pushChar('\n')
-        if !containsStrSdk(seen, "package.id") {
-            seen.push(String.from("package.id"))
-            entries.push(ZpkgInputEntry {
-                relPath: String.from("package.id"),
-                data: stringToBuffer(pkgIdText.view()),
-            })
-        }
+        let takenAcc = pkgIdxAccs.replaceAt(pi, emptyZpkgIndexAccumulator())
+        let _ = sealZpkgUnifiedIndexEntry("", move takenAcc, mut entries, mut seen)
 
         var zpkgName = String.from(name)
         zpkgName.push(".zpkg")
@@ -1342,24 +1341,33 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
             return failedSdkResult(1, msg.view())
         }
 
-        // Verify ZPKC container integrity & cleanliness invariants.
+        // Verify ZPKC container integrity & unified layout invariants.
         if verifyZpkgContainer(zpkgPath.view()).isNone() {
             return failedSdkResult(1, "newly written ZPKC container failed integrity check")
         }
         match openZpkgIndex(zpkgPath.view()) {
             Some(idx) => {
                 var zpaCount: USize = 0
+                var hasUnifiedIdx = false
+                var hasSources = false
                 for ei in 0..idx.entries.len() {
                     let r = idx.entries.at(ei).relPath.view()
+                    if r == "artifact/index" { hasUnifiedIdx = true }
+                    if r.startsWith("sources/") { hasSources = true }
                     if r.endsWith(".zpa") { zpaCount += 1 }
-                    if r.endsWith(".irh") || r.endsWith(".zn") || r.startsWith("artifact/blk/") ||
-                        r.startsWith("artifact/tmp/") {
+                    if r.endsWith(".irh") || r.startsWith("artifact/blk/") ||
+                        r.startsWith("artifact/tmp/") || r.startsWith("artifact/idx/") ||
+                        r.startsWith("artifact/var/") || r == "source.id" || r == "package.id" ||
+                        r.startsWith("ide/") || r.startsWith("debug/") {
                         var msg = String.from("unclean entry found in ")
                         msg.push(zpkgName.view())
                         msg.push(": ")
                         msg.push(r)
                         return failedSdkResult(1, msg.view())
                     }
+                }
+                if !hasUnifiedIdx || !hasSources {
+                    return failedSdkResult(1, "stdlib .zpkg missing artifact/index or sources/")
                 }
                 if name == "std" && zpaCount != 1 {
                     return failedSdkResult(1, "std.zpkg must deduplicate to exactly 1 shared .zpa blob")
@@ -1480,11 +1488,12 @@ pub fun packToolchainSdk(req: SdkPackRequest) -> SdkPackResult {
             Err(_) => return failedSdkResult(1, "cannot run relocated zeno check")
         }
 
-        // 2b. Hosted debug, release, and optional debug -g builds (must reuse all 4 packages!)
-        for hi in 0..hostedPasses.len() {
-            let label = hostedPasses.at(hi).view()
-            let isRel = label == "hosted:release"
-            let isDbg = label == "hosted:debug-g"
+        // 2b. Hosted debug, debug -g, release, and release -g builds (all MUST reuse all 4 packages!)
+        let verifyPasses: Array<Text, 4> = ["hosted:debug", "hosted:debug-g", "hosted:release", "hosted:release-g"]
+        for hi in 0..verifyPasses.len() {
+            let label = verifyPasses[hi]
+            let isRel = label == "hosted:release" || label == "hosted:release-g"
+            let isDbg = label == "hosted:debug-g" || label == "hosted:release-g"
             var subName = String.from("verify-hosted-")
             subName.pushFormat(hi)
             let vDir = pathJoin(workDir.view(), subName.view())

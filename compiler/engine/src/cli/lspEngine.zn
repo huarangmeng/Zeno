@@ -16,11 +16,13 @@
 //!   declaration references)
 
 use core.traits.Ordering
-use std.fs.{exists, readToString}
+use std.env
+use std.fs.{chmod, createDirAll, exists, readToString, writeAtomic}
 use std.path.PathBuf
 use compiler.ast.{AstArena, BlockId, SourceFile, noBlock}
 use compiler.cache.packageArtifact.clonePackageArtifact
-use compiler.cache.store.canonicalPathOrRaw
+use compiler.cache.store.{canonicalPathOrRaw, ensureParentDir}
+use compiler.cache.zpkgContainer.{isZpkgStoreSpec, readStoreFileBytes, splitVirtualStoreSpec}
 use compiler.cli.lspText.{
     LspPos, LspRange, byteOffsetToLineCol, computeBodyOnlySignatureFingerprint,
     computeDiffByteRange, isIdentByte, lineCol1ToLspPos, lineColToByteOffset, zeroRange,
@@ -52,6 +54,7 @@ use compiler.sema.imageBindings.StringIndexTable
 use compiler.sema.querySearch.queryGenericNames
 use compiler.sema.signatures.{appendType, functionSignatureUsing, inferredEffects}
 use compiler.sema.state.{BodyReuse, PendingBody, SemaState}
+use compiler.stableId.shortFingerprintText
 use compiler.session.snapshot.loadProjectRequest
 use compiler.session.sourceStage.SourceStage
 
@@ -90,6 +93,7 @@ pub struct LspTarget {
 
 pub struct LspRootSnapshot {
     pub rootKey: String
+    pub queryCacheRoot: String
     pub isSingleFile: Bool
     pub includeTests: Bool
     pub valid: Bool
@@ -199,13 +203,131 @@ pub fun extractIdentAtByte(text: Text, byteOff: USize) -> (String, USize, USize)
     return (String.from(text.slice(start, end)), start, end)
 }
 
+fun resolveZpkgSourcesBaseDir(queryCacheRoot: Text) -> String {
+    if queryCacheRoot.len() > 0 {
+        return pathJoin(queryCacheRoot, "zpkg-sources")
+    }
+    match env.var("ZENO_CACHE_DIR") {
+        Some(v) => {
+            let t = v.view().trim()
+            if t.len() > 0 {
+                return pathJoin(t, "query/zpkg-sources")
+            }
+        }
+        None => {}
+    }
+    match env.var("HOME") {
+        Some(h) => {
+            if h.len() > 0 {
+                return pathJoin(h.view(), ".zeno/cache/v1/zpkg-sources")
+            }
+        }
+        None => {}
+    }
+    return String.from(".zeno-zpkg-sources")
+}
+
+fun extractZpkgSourceRelPath(virtualFilePath: Text, fallbackDisplay: Text) -> String {
+    let spec = splitVirtualStoreSpec(virtualFilePath)
+    if spec.isVirtualArchive && spec.innerPrefix.len() > 0 {
+        let inner = spec.innerPrefix.view()
+        if inner.startsWith("sources/") {
+            return String.from(inner.dropFirst(8))
+        }
+        match inner.find("/sources/") {
+            Some(pos) => return String.from(inner.dropFirst(pos + 9))
+            None => {}
+        }
+    }
+    if fallbackDisplay.len() > 0 {
+        return String.from(fallbackDisplay)
+    }
+    return String.from("src/lib.zn")
+}
+
+fun expectedZpkgMaterializedPath(
+    queryCacheRoot: Text,
+    packageName: Text,
+    sourceHash: Text,
+    virtualFilePath: Text,
+    displayPath: Text,
+) -> String {
+    let baseDir = resolveZpkgSourcesBaseDir(queryCacheRoot)
+    let relPath = extractZpkgSourceRelPath(virtualFilePath, displayPath)
+    var keySeed = String.withCapacity(virtualFilePath.len() + packageName.len() + sourceHash.len() + 4)
+    keySeed.push(packageName)
+    keySeed.pushChar('|')
+    keySeed.push(sourceHash)
+    keySeed.pushChar('|')
+    keySeed.push(splitVirtualStoreSpec(virtualFilePath).archivePath.view())
+    let id16 = shortFingerprintText(keySeed.view())
+    var pkgSlug = String.withCapacity(packageName.len() + id16.len() + 1)
+    pkgSlug.push(packageName)
+    pkgSlug.pushChar('-')
+    pkgSlug.push(id16.view())
+    return pathJoin(pathJoin(baseDir.view(), pkgSlug.view()).view(), relPath.view())
+}
+
+fun readZpkgVirtualSourceBytes(virtualFilePath: Text) -> Option<Buffer> {
+    let spec = splitVirtualStoreSpec(virtualFilePath)
+    if !spec.isVirtualArchive || spec.innerPrefix.len() == 0 {
+        return None
+    }
+    return readStoreFileBytes(spec.archivePath.view(), spec.innerPrefix.view())
+}
+
+/// Materializes an immutable read-only source file from a `.zpkg`'s `sources/` directory
+/// into `<queryRoot>/zpkg-sources/<pkgName>-<id16>/<relPath>` on demand so editors can
+/// open jump-to-definition targets with zero cross-package same-filename collisions.
+pub fun materializeZpkgSourceForModule(snap: LspRootSnapshot, modIdx: USize) -> String {
+    if modIdx >= snap.package.modules.len() {
+        return String.empty()
+    }
+    let m = snap.package.modules.at(modIdx)
+    if !m.installedPackage && !isZpkgStoreSpec(m.filePath.view()) {
+        return String.empty()
+    }
+    let destPath = expectedZpkgMaterializedPath(
+        snap.queryCacheRoot.view(),
+        m.packageName.view(),
+        m.sourceHash.view(),
+        m.filePath.view(),
+        m.displayPath.view(),
+    )
+    if exists(destPath.view()) {
+        return canonicalPathOrRaw(destPath.view())
+    }
+    let rawBytes = match readZpkgVirtualSourceBytes(m.filePath.view()) {
+        Some(b) => move b
+        None => return String.empty()
+    }
+    ensureParentDir(destPath.view())
+    if writeAtomic(destPath.view(), rawBytes.view()) is Ok(_) {
+        let _ = chmod(destPath.view(), 292)
+        return canonicalPathOrRaw(destPath.view())
+    }
+    return String.empty()
+}
+
 pub fun resolveSpanAbsPath(snap: LspRootSnapshot, workspace: Text, fileId: FileId) -> String {
     for i in 0..snap.package.modules.len() {
         let m = snap.package.modules.at(i)
-        if m.fileId == fileId && m.filePath.len() > 0 {
-            if exists(m.filePath.view()) {
+        if m.fileId == fileId {
+            if m.installedPackage || isZpkgStoreSpec(m.filePath.view()) {
+                let mat = materializeZpkgSourceForModule(snap, i)
+                if mat.len() > 0 {
+                    return move mat
+                }
+            }
+            if m.filePath.len() > 0 && exists(m.filePath.view()) {
                 return canonicalPathOrRaw(m.filePath.view())
             }
+            // Never fall back to `rootKey + relativePath` for a different package's module
+            // (prevents same-filename mis-jumps such as app/src/util.zn vs libA/src/util.zn).
+            if m.packageName.len() > 0 && m.packageName.view() != snap.package.rootPackage.view() {
+                return String.from(m.filePath.view())
+            }
+            break
         }
     }
     let raw = snap.files.path(fileId)
@@ -230,12 +352,26 @@ pub fun resolveSpanAbsPath(snap: LspRootSnapshot, workspace: Text, fileId: FileI
     return canonicalPathOrRaw(raw)
 }
 
-/// Returns source text for `fileId` from the in-memory module if available, else disk.
+/// Returns source text for `fileId` from the in-memory module, `.zpkg` archive, or disk.
 pub fun sourceTextForFileId(snap: LspRootSnapshot, workspace: Text, fileId: FileId) -> String {
     for i in 0..snap.package.modules.len() {
         let m = snap.package.modules.at(i)
-        if m.fileId == fileId && m.sourceText.len() > 0 {
-            return String.from(m.sourceText.view())
+        if m.fileId == fileId {
+            if m.sourceText.len() > 0 {
+                return String.from(m.sourceText.view())
+            }
+            if m.installedPackage || isZpkgStoreSpec(m.filePath.view()) {
+                match readZpkgVirtualSourceBytes(m.filePath.view()) {
+                    Some(buf) => {
+                        match String.fromUtf8(move buf) {
+                            Ok(s) => return move s
+                            Err(_) => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            break
         }
     }
     let abs = resolveSpanAbsPath(snap, workspace, fileId)
@@ -284,13 +420,30 @@ pub fun spanToLspRange(snap: LspRootSnapshot, workspace: Text, span: Span) -> Ls
     return zeroRange()
 }
 
-fun buildSnapshotIndexes(package: ResolvedPackage, state: SemaState) -> (StringIndexTable, StringIndexTable, StringIndexTable, StringIndexTable) {
-    var fileIdx = StringIndexTable.new(package.modules.len() * 2 + 8)
+fun buildSnapshotIndexes(
+    package: ResolvedPackage,
+    state: SemaState,
+    queryCacheRoot: Text,
+) -> (StringIndexTable, StringIndexTable, StringIndexTable, StringIndexTable) {
+    var fileIdx = StringIndexTable.new(package.modules.len() * 4 + 8)
     var modIdx = StringIndexTable.new(package.modules.len() * 2 + 8)
     for i in 0..package.modules.len() {
         let m = package.modules.at(i)
         if m.osExcluded { continue }
-        if m.filePath.len() > 0 {
+        if m.installedPackage || isZpkgStoreSpec(m.filePath.view()) {
+            let matPath = expectedZpkgMaterializedPath(
+                queryCacheRoot,
+                m.packageName.view(),
+                m.sourceHash.view(),
+                m.filePath.view(),
+                m.displayPath.view(),
+            )
+            let canonMat = canonicalPathOrRaw(matPath.view())
+            let _ = fileIdx.insert(canonMat.view(), i)
+            if matPath.view() != canonMat.view() {
+                let _ = fileIdx.insert(matPath.view(), i)
+            }
+        } else if m.filePath.len() > 0 {
             let canon = canonicalPathOrRaw(m.filePath.view())
             let _ = fileIdx.insert(canon.view(), i)
         }
@@ -367,6 +520,7 @@ fun emptyInvalidSnapshot(rootKey: Text, isSingleFile: Bool, includeTests: Bool, 
     let emptyState = newSemaState(emptyPkg, defaultSemaOptions())
     return LspRootSnapshot {
         rootKey: String.from(rootKey),
+        queryCacheRoot: String.empty(),
         isSingleFile: isSingleFile,
         includeTests: includeTests,
         valid: false,
@@ -441,9 +595,10 @@ fun buildRootSnapshot(mut engine: LspEngineState, rootKey: Text, isSingleFile: B
             let analysis = analyzePackage(scheduler.share(), opts, request, mut package, semaOptions, move req)
             let state = move analysis.state
             appendDiagnostics(mut diagnostics, state.diagnostics)
-            let (fileIdx, symIdx, modIdx, baseFnIdx) = buildSnapshotIndexes(package, state)
+            let (fileIdx, symIdx, modIdx, baseFnIdx) = buildSnapshotIndexes(package, state, layout.queryRoot.view())
             return LspRootSnapshot {
                 rootKey: String.from(rootKey),
+                queryCacheRoot: String.from(layout.queryRoot.view()),
                 isSingleFile: isSingleFile,
                 includeTests: includeTests,
                 valid: true,
@@ -703,6 +858,16 @@ pub fun tryFastUpdateOnDidChange(mut engine: LspEngineState, canonFile: Text, ne
 /// Ensures a warm snapshot exists for the package root owning `filePath` and returns its index.
 pub fun ensureSnapshotIndexForFile(mut engine: LspEngineState, filePath: Text) -> USize {
     let canonFile = canonicalPathOrRaw(filePath)
+    // If the user opened a read-only materialized `.zpkg` source file (`.../zpkg-sources/...`),
+    // reuse the warm consumer snapshot that indexed this exact module path.
+    if canonFile.view().contains("/zpkg-sources/") || canonFile.view().contains("\\zpkg-sources\\") {
+        for i in 0..engine.snapshots.len() {
+            let snap = engine.snapshots.at(i)
+            if snap.valid && findModuleIndexForFile(snap, canonFile.view()).isSome() {
+                return i
+            }
+        }
+    }
     let (rootKey, isSingle) = findProjectTargetForFile(canonFile.view())
     let needTests = !isSingle && isFileUnderTestsDir(rootKey.view(), canonFile.view())
     var keepTests = needTests
@@ -758,7 +923,9 @@ pub fun isFileUnchangedInWarmSnapshot(engine: LspEngineState, filePath: Text, te
     return false
 }
 
-/// O(1) module lookup via `snap.filePathIndex` with suffix fallback.
+/// Exact O(1) module lookup via `snap.filePathIndex` with package-scoped canonical match.
+/// Deliberately avoids ambiguous `endsWith(m.displayPath)` cross-package matching so
+/// same-named files (`app/src/util.zn` vs `libA/src/util.zn` vs `libB/src/util.zn`) never collide.
 pub fun findModuleIndexForFile(snap: LspRootSnapshot, canonFile: Text) -> Option<USize> {
     let hit = snap.filePathIndex.get(canonFile)
     if hit != noIndex && hit < snap.package.modules.len() {
@@ -767,15 +934,28 @@ pub fun findModuleIndexForFile(snap: LspRootSnapshot, canonFile: Text) -> Option
     for i in 0..snap.package.modules.len() {
         let m = snap.package.modules.at(i)
         if m.osExcluded { continue }
-        if canonicalPathOrRaw(m.filePath.view()).view() == canonFile {
+        if m.installedPackage || isZpkgStoreSpec(m.filePath.view()) {
+            let matPath = expectedZpkgMaterializedPath(
+                snap.queryCacheRoot.view(),
+                m.packageName.view(),
+                m.sourceHash.view(),
+                m.filePath.view(),
+                m.displayPath.view(),
+            )
+            if matPath.view() == canonFile || canonicalPathOrRaw(matPath.view()).view() == canonFile {
+                return Some(i)
+            }
+            continue
+        }
+        if m.filePath.len() > 0 && canonicalPathOrRaw(m.filePath.view()).view() == canonFile {
             return Some(i)
         }
-    }
-    for i in 0..snap.package.modules.len() {
-        let m = snap.package.modules.at(i)
-        if m.osExcluded { continue }
-        if m.displayPath.len() > 0 && canonFile.endsWith(m.displayPath.view()) {
-            return Some(i)
+        if m.packageName.view() == snap.package.rootPackage.view() &&
+            !snap.isSingleFile && snap.rootKey.len() > 0 && m.displayPath.len() > 0 {
+            let rootJoined = canonicalPathOrRaw(pathJoin(snap.rootKey.view(), m.displayPath.view()).view())
+            if rootJoined.view() == canonFile {
+                return Some(i)
+            }
         }
     }
     return None
@@ -1229,7 +1409,7 @@ pub fun resolveQualifiedPathToTarget(snap: LspRootSnapshot, workspace: Text, qua
             localId: noHirLocal,
             symbolId: noSymbol,
             moduleId: m.id,
-            defAbsPath: canonicalPathOrRaw(m.filePath.view()),
+            defAbsPath: resolveSpanAbsPath(snap, workspace, m.fileId),
             defRange: zeroRange(),
             label: String.from(m.modulePath.view()),
             signature: String.from(m.modulePath.view()),

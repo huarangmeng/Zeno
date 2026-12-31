@@ -440,9 +440,9 @@ def aligned_closure_environment(zeno, root):
     align = 128 if 'target triple = "aarch64-apple-darwin"' in ir else 64
     assert f"@runtime.alloc.allocate(i64 {2 * align}, i64 {align})" in ir, output
     guard = re.search(
-        rf"(%\w+) = call ptr @runtime\.alloc\.allocate\(i64 {2 * align}, i64 {align}\)\n"
-        r"  (%\w+) = icmp eq ptr \1, null\n"
-        r"  br i1 \2, label %closure\.oom\.(\d+), label %closure\.ready\.\3\n"
+        rf"(%\w+) = call ptr @runtime\.alloc\.allocate\(i64 {2 * align}, i64 {align}\)(?:, !dbg !\d+)?\n"
+        r"  (%\w+) = icmp eq ptr \1, null(?:, !dbg !\d+)?\n"
+        r"  br i1 \2, label %closure\.oom\.(\d+), label %closure\.ready\.\3(?:, !dbg !\d+)?\n"
         r"closure\.oom\.\3:\n(?P<failure>.*?)closure\.ready\.\3:",
         ir, re.S,
     )
@@ -798,7 +798,10 @@ def object_cache(zeno, root):
         (Path(store_dir) / "objects" / key[:2] / f"{key}.zobj").write_bytes(b"truncated")
         if str(Path(store_dir).resolve()) != root_store_str:
             for dylib_file in (Path(store_dir) / "dylib").glob("libzeno_pkg_*"):
-                dylib_file.unlink()
+                if dylib_file.is_dir():
+                    shutil.rmtree(dylib_file)
+                else:
+                    dylib_file.unlink()
         dest.unlink()
         repaired = run(args)
         if "objects=1 links=1 reused=3" in repaired.stderr:
@@ -2611,7 +2614,7 @@ def sdk_seed_uses_workspace_sources(zeno: Path, root: Path):
         fake = target / "packages" / (name + ".zpkg")
         entries = [
             ("Zeno.toml", (sdk_stdlib / name / "Zeno.toml").read_bytes()),
-            ("source.id", b"00000000000000000000000000000000\n"),
+            ("artifact/index", b"ZPKX\x01\x00placeholder"),
         ]
         body = bytearray()
         table = bytearray()

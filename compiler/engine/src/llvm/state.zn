@@ -6,8 +6,9 @@ use core.hash.Wyhash64
 use compiler.arena.SsaScratch
 use compiler.backend.layoutTable.LayoutTable
 use compiler.diag.{Diagnostic, Span}
-use compiler.hir.{HirDeclId, HirFnId, HirModule, HirPrimitiveKind, HirTypeId, noHirDecl, noHirFn, noHirType}
-use compiler.llvm.debugInfo.{DebugInfoState, shouldAttachDbgToLine}
+use compiler.hir.{HirBuiltinTypeRole, HirDeclId, HirDeclKind, HirFnId, HirModule, HirPrimitiveKind, HirTypeId, HirTypeKind, noHirDecl, noHirFn, noHirType}
+use compiler.index.noInternStr
+use compiler.llvm.debugInfo.{DebugInfoState, pushEscapedDiString, shouldAttachDbgToLine}
 use compiler.mir.{
     LlvmEmitOptions, MirBlockId, MirFnId, MirFunction, MirLocalId, MirModule, MirPlace,
     MirTerminatorKind, noMirBlock, noMirFn, noMirLocal,
@@ -811,12 +812,507 @@ impl LlvmEmitter {
 
     pub fun resetDebugInfo(mut self) {
         let enabled = self.readTables().options.emitDebugLocs
-        self.dbg.reset(enabled, self.readTables().options.sourceFiles)
+        let fullDbg = self.readTables().options.emitFullDebug
+        let isRel = self.readTables().options.releaseProfile
+        let pkgName = String.from(self.readTables().options.packageEmitName.view())
+        self.dbg.reset(
+            enabled,
+            fullDbg,
+            isRel,
+            pkgName.view(),
+            self.readTables().options.sourceFiles,
+        )
+    }
+
+    pub fun diTypeForHirType(mut self, typeId: HirTypeId, depth: USize) -> USize {
+        if !self.dbg.fullDebug || typeId == noHirType {
+            return 0
+        }
+        let resolved = self.resolveAliasType(typeId)
+        let hirTypesLen = self.readTables().hir.types.len()
+        if resolved == noHirType || (resolved as USize) >= hirTypesLen {
+            return self.dbg.ensureU64BasicMd()
+        }
+        let rIdx = resolved as USize
+        if self.dbg.typeMdIds.len() < hirTypesLen {
+            self.dbg.typeMdIds.reserve(hirTypesLen - self.dbg.typeMdIds.len())
+            self.dbg.typeInProgress.reserve(hirTypesLen - self.dbg.typeInProgress.len())
+            while self.dbg.typeMdIds.len() < hirTypesLen {
+                self.dbg.typeMdIds.push(0)
+                self.dbg.typeInProgress.push(false)
+            }
+        }
+        let cached = self.dbg.typeMdIds.at(rIdx)
+        if cached != 0 {
+            return cached
+        }
+        if self.dbg.typeInProgress.at(rIdx) || depth >= 24 {
+            let sz = self.typeSize(resolved)
+            if sz == 8 {
+                return self.dbg.ensureVoidPtrMd()
+            }
+            return self.dbg.ensureU64BasicMd()
+        }
+
+        let tyKind = self.readTables().hir.typeAt(resolved).kind
+        let tyPrim = self.readTables().hir.typeAt(resolved).primitive
+        let tyDeclId = self.readTables().hir.typeAt(resolved).declId
+        let tyArrLen = self.readTables().hir.typeAt(resolved).arrayLength
+        let tyElemCount = self.readTables().hir.typeAt(resolved).elements.len()
+        match tyKind {
+            .Primitive => {
+                let md = match tyPrim {
+                    .Bool => self.dbg.emitBasicType("Bool", 8, "DW_ATE_boolean")
+                    .I8 => self.dbg.emitBasicType("I8", 8, "DW_ATE_signed")
+                    .I16 => self.dbg.emitBasicType("I16", 16, "DW_ATE_signed")
+                    .I32 => self.dbg.emitBasicType("I32", 32, "DW_ATE_signed")
+                    .I64 => self.dbg.emitBasicType("I64", 64, "DW_ATE_signed")
+                    .ISize => self.dbg.emitBasicType("ISize", 64, "DW_ATE_signed")
+                    .I128 => self.dbg.emitBasicType("I128", 128, "DW_ATE_signed")
+                    .U8 => self.dbg.emitBasicType("U8", 8, "DW_ATE_unsigned")
+                    .U16 => self.dbg.emitBasicType("U16", 16, "DW_ATE_unsigned")
+                    .U32 => self.dbg.emitBasicType("U32", 32, "DW_ATE_unsigned")
+                    .U64 => self.dbg.emitBasicType("U64", 64, "DW_ATE_unsigned")
+                    .USize => self.dbg.emitBasicType("USize", 64, "DW_ATE_unsigned")
+                    .U128 => self.dbg.emitBasicType("U128", 128, "DW_ATE_unsigned")
+                    .F32 => self.dbg.emitBasicType("F32", 32, "DW_ATE_float")
+                    .F64 => self.dbg.emitBasicType("F64", 64, "DW_ATE_float")
+                    .Char => self.dbg.emitBasicType("Char", 32, "DW_ATE_UTF")
+                    .Text => self.dbg.ensureTextStructMd()
+                    .Unit | .Never => 0 as USize
+                }
+                if md != 0 {
+                    let _ = self.dbg.typeMdIds.replaceAt(rIdx, md)
+                }
+                return md
+            }
+            .Pointer => {
+                let firstElem = if tyElemCount > 0 {
+                    self.resolveAliasType(self.readTables().hir.typeAt(resolved).elements.at(0))
+                } else {
+                    noHirType
+                }
+                // Only inspect primitive pointees directly so pointer DWARF types are
+                // 100% cycle-free and visit-order independent (never depth-truncated).
+                let elemMd = if firstElem != noHirType &&
+                    (firstElem as USize) < hirTypesLen &&
+                    self.readTables().hir.typeAt(firstElem).kind == .Primitive {
+                    self.diTypeForHirType(firstElem, 0)
+                } else {
+                    0
+                }
+                let ptrMd = self.dbg.emitPointerType(elemMd)
+                let _ = self.dbg.typeMdIds.replaceAt(rIdx, ptrMd)
+                return ptrMd
+            }
+            .Function | .DynInterface => {
+                let md = self.dbg.ensureFatPtrStructMd()
+                let _ = self.dbg.typeMdIds.replaceAt(rIdx, md)
+                return md
+            }
+            .Slice | .MutSlice => {
+                let rawElemTy = self.containerElementType(resolved)
+                let elemTy = if rawElemTy != noHirType {
+                    self.resolveAliasType(rawElemTy)
+                } else {
+                    noHirType
+                }
+                let elemMd = if elemTy != noHirType &&
+                    (elemTy as USize) < hirTypesLen &&
+                    self.readTables().hir.typeAt(elemTy).kind == .Primitive {
+                    self.diTypeForHirType(elemTy, 0)
+                } else {
+                    0
+                }
+                let ptrMd = self.dbg.emitPointerType(elemMd)
+                let lenMd = self.dbg.ensureU64BasicMd()
+                let structId = self.dbg.allocMdId()
+                let elemsId = self.dbg.allocMdId()
+                let f0 = self.dbg.allocMdId()
+                let f1 = self.dbg.allocMdId()
+                var d0 = String.withCapacity(128)
+                d0.pushChar('!')
+                d0.pushFormat(f0)
+                d0.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"ptr\", scope: !")
+                d0.pushFormat(structId)
+                d0.push(", file: !3, baseType: !")
+                d0.pushFormat(ptrMd)
+                d0.push(", size: 64, align: 64, offset: 0)\n")
+                self.dbg.typeDefs.push(move d0)
+                var d1 = String.withCapacity(128)
+                d1.pushChar('!')
+                d1.pushFormat(f1)
+                d1.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"len\", scope: !")
+                d1.pushFormat(structId)
+                d1.push(", file: !3, baseType: !")
+                d1.pushFormat(lenMd)
+                d1.push(", size: 64, align: 64, offset: 64)\n")
+                self.dbg.typeDefs.push(move d1)
+                var de = String.withCapacity(48)
+                de.pushChar('!')
+                de.pushFormat(elemsId)
+                de.push(" = !{{!")
+                de.pushFormat(f0)
+                de.push(", !")
+                de.pushFormat(f1)
+                de.push("}}\n")
+                self.dbg.typeDefs.push(move de)
+                var ds = String.withCapacity(144)
+                ds.pushChar('!')
+                ds.pushFormat(structId)
+                ds.push(" = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"Slice\", file: !3, size: 128, align: 64, elements: !")
+                ds.pushFormat(elemsId)
+                ds.push(")\n")
+                self.dbg.typeDefs.push(move ds)
+                let _ = self.dbg.typeMdIds.replaceAt(rIdx, structId)
+                return structId
+            }
+            .Array => {
+                let elemTy = self.arrayElementType(resolved)
+                let _ = self.dbg.typeInProgress.replaceAt(rIdx, true)
+                let elemMd = if elemTy != noHirType {
+                    let m = self.diTypeForHirType(elemTy, depth + 1)
+                    if m != 0 { m } else { self.dbg.ensureU8BasicMd() }
+                } else {
+                    self.dbg.ensureU8BasicMd()
+                }
+                let _ = self.dbg.typeInProgress.replaceAt(rIdx, false)
+                let arrSzBits = self.typeSize(resolved) * 8
+                let subId = self.dbg.allocMdId()
+                let elemsId = self.dbg.allocMdId()
+                let arrId = self.dbg.allocMdId()
+                var dSub = String.withCapacity(48)
+                dSub.pushChar('!')
+                dSub.pushFormat(subId)
+                dSub.push(" = !DISubrange(count: ")
+                dSub.pushFormat(tyArrLen)
+                dSub.push(")\n")
+                self.dbg.typeDefs.push(move dSub)
+                var dEl = String.withCapacity(32)
+                dEl.pushChar('!')
+                dEl.pushFormat(elemsId)
+                dEl.push(" = !{{!")
+                dEl.pushFormat(subId)
+                dEl.push("}}\n")
+                self.dbg.typeDefs.push(move dEl)
+                var dArr = String.withCapacity(128)
+                dArr.pushChar('!')
+                dArr.pushFormat(arrId)
+                dArr.push(" = distinct !DICompositeType(tag: DW_TAG_array_type, baseType: !")
+                dArr.pushFormat(elemMd)
+                dArr.push(", size: ")
+                dArr.pushFormat(arrSzBits)
+                dArr.push(", elements: !")
+                dArr.pushFormat(elemsId)
+                dArr.push(")\n")
+                self.dbg.typeDefs.push(move dArr)
+                let _ = self.dbg.typeMdIds.replaceAt(rIdx, arrId)
+                return arrId
+            }
+            .Tuple => {
+                let szBytes = self.typeSize(resolved)
+                let alBytes = self.typeAlign(resolved)
+                if szBytes == 0 {
+                    return 0
+                }
+                let _ = self.dbg.typeInProgress.replaceAt(rIdx, true)
+                let structId = self.dbg.allocMdId()
+                let _ = self.dbg.typeMdIds.replaceAt(rIdx, structId)
+                var memberIds = Vec::<USize>.withCapacity(tyElemCount)
+                let hasOffsets = rIdx < self.readTables().layout.entries.len() &&
+                    self.readTables().layout.entries.at(rIdx).fieldOffsets.len() == tyElemCount
+                var runningOff: USize = 0
+                for ei in 0..tyElemCount {
+                    let eTy = self.readTables().hir.typeAt(resolved).elements.at(ei)
+                    let eSz = self.typeSize(eTy)
+                    let eAl = self.typeAlign(eTy)
+                    let offBytes = if hasOffsets {
+                        self.readTables().layout.entries.at(rIdx).fieldOffsets.at(ei)
+                    } else {
+                        let aligned = if eAl > 1 && (runningOff % eAl) != 0 {
+                            runningOff + (eAl - (runningOff % eAl))
+                        } else {
+                            runningOff
+                        }
+                        runningOff = aligned + eSz
+                        aligned
+                    }
+                    if eSz == 0 {
+                        continue
+                    }
+                    let eMdRaw = self.diTypeForHirType(eTy, depth + 1)
+                    let eMd = if eMdRaw != 0 { eMdRaw } else { self.dbg.ensureU8BasicMd() }
+                    let mId = self.dbg.allocMdId()
+                    var dm = String.withCapacity(128)
+                    dm.pushChar('!')
+                    dm.pushFormat(mId)
+                    dm.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"_")
+                    dm.pushFormat(ei)
+                    dm.push("\", scope: !")
+                    dm.pushFormat(structId)
+                    dm.push(", file: !3, baseType: !")
+                    dm.pushFormat(eMd)
+                    dm.push(", size: ")
+                    dm.pushFormat(eSz * 8)
+                    dm.push(", align: ")
+                    dm.pushFormat(eAl * 8)
+                    dm.push(", offset: ")
+                    dm.pushFormat(offBytes * 8)
+                    dm.push(")\n")
+                    self.dbg.typeDefs.push(move dm)
+                    memberIds.push(mId)
+                }
+                let _ = self.dbg.typeInProgress.replaceAt(rIdx, false)
+                let elemsId = self.dbg.allocMdId()
+                var de = String.withCapacity(24 + memberIds.len() * 8)
+                de.pushChar('!')
+                de.pushFormat(elemsId)
+                de.push(" = !{{")
+                for mi in 0..memberIds.len() {
+                    if mi > 0 { de.push(", ") }
+                    de.pushChar('!')
+                    de.pushFormat(memberIds.at(mi))
+                }
+                de.push("}}\n")
+                self.dbg.typeDefs.push(move de)
+                var ds = String.withCapacity(144)
+                ds.pushChar('!')
+                ds.pushFormat(structId)
+                ds.push(" = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"Tuple\", file: !3, size: ")
+                ds.pushFormat(szBytes * 8)
+                ds.push(", align: ")
+                ds.pushFormat(alBytes * 8)
+                ds.push(", elements: !")
+                ds.pushFormat(elemsId)
+                ds.push(")\n")
+                self.dbg.typeDefs.push(move ds)
+                return structId
+            }
+            .Named => {
+                if tyDeclId == noHirDecl || (tyDeclId as USize) >= self.readTables().hir.decls.len() {
+                    return self.dbg.ensureU64BasicMd()
+                }
+                let declRole = self.readTables().hir.decl(tyDeclId).builtinRole
+                if declRole == .Text {
+                    let md = self.dbg.ensureTextStructMd()
+                    let _ = self.dbg.typeMdIds.replaceAt(rIdx, md)
+                    return md
+                }
+                let szBytes = self.typeSize(resolved)
+                let alBytes = self.typeAlign(resolved)
+                if szBytes == 0 {
+                    return 0
+                }
+                let declKind = self.readTables().hir.decl(tyDeclId).kind
+                let declSpan = self.readTables().hir.decl(tyDeclId).span
+                let declFieldCount = self.readTables().hir.decl(tyDeclId).fields.len()
+                let declVariantCount = self.readTables().hir.decl(tyDeclId).variants.len()
+                let declName = String.from(self.readTables().hir.decl(tyDeclId).name.view())
+                let _ = self.dbg.typeInProgress.replaceAt(rIdx, true)
+                let structId = self.dbg.allocMdId()
+                let _ = self.dbg.typeMdIds.replaceAt(rIdx, structId)
+                let declFileMd = self.dbg.fileMdId(declSpan.file, self.readTables().options.sourceFiles)
+                let declLine: U32 = if declSpan.begin.line > 0 { U32.truncate(declSpan.begin.line as U64) } else { 1 }
+                var memberIds = Vec::<USize>.withCapacity(declFieldCount)
+                if declKind == HirDeclKind.Struct && declFieldCount > 0 {
+                    let hasOffsets = rIdx < self.readTables().layout.entries.len() &&
+                        self.readTables().layout.entries.at(rIdx).fieldOffsets.len() == declFieldCount
+                    var runningOff: USize = 0
+                    for fi in 0..declFieldCount {
+                        let fName = String.from(self.readTables().hir.decl(tyDeclId).fields.at(fi).name.view())
+                        let fTy = self.concreteFieldTypeAt(resolved, fi)
+                        let fSz = self.typeSize(fTy)
+                        let fAl = self.typeAlign(fTy)
+                        let offBytes = if hasOffsets {
+                            self.readTables().layout.entries.at(rIdx).fieldOffsets.at(fi)
+                        } else {
+                            let aligned = if fAl > 1 && (runningOff % fAl) != 0 {
+                                runningOff + (fAl - (runningOff % fAl))
+                            } else {
+                                runningOff
+                            }
+                            runningOff = aligned + fSz
+                            aligned
+                        }
+                        if fSz == 0 {
+                            continue
+                        }
+                        let fMdRaw = self.diTypeForHirType(fTy, depth + 1)
+                        let fMd = if fMdRaw != 0 { fMdRaw } else { self.dbg.ensureU8BasicMd() }
+                        let mId = self.dbg.allocMdId()
+                        var dm = String.withCapacity(144)
+                        dm.pushChar('!')
+                        dm.pushFormat(mId)
+                        dm.push(" = !DIDerivedType(tag: DW_TAG_member, name: ")
+                        pushEscapedDiString(mut dm, fName.view())
+                        dm.push(", scope: !")
+                        dm.pushFormat(structId)
+                        dm.push(", file: !")
+                        dm.pushFormat(declFileMd)
+                        dm.push(", line: ")
+                        dm.pushFormat(declLine)
+                        dm.push(", baseType: !")
+                        dm.pushFormat(fMd)
+                        dm.push(", size: ")
+                        dm.pushFormat(fSz * 8)
+                        dm.push(", align: ")
+                        dm.pushFormat(fAl * 8)
+                        dm.push(", offset: ")
+                        dm.pushFormat(offBytes * 8)
+                        dm.push(")\n")
+                        self.dbg.typeDefs.push(move dm)
+                        memberIds.push(mId)
+                    }
+                } else if declKind == HirDeclKind.Enum || declVariantCount > 0 {
+                    // Represent enum tag at offset 0 so LLDB can inspect discriminant & size cleanly.
+                    let tagTy = if szBytes >= 4 {
+                        self.dbg.emitBasicType("tag", 32, "DW_ATE_unsigned")
+                    } else {
+                        self.dbg.ensureU8BasicMd()
+                    }
+                    let tagBits: USize = if szBytes >= 4 { 32 } else { 8 }
+                    let mId = self.dbg.allocMdId()
+                    var dm = String.withCapacity(128)
+                    dm.pushChar('!')
+                    dm.pushFormat(mId)
+                    dm.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"__tag\", scope: !")
+                    dm.pushFormat(structId)
+                    dm.push(", file: !")
+                    dm.pushFormat(declFileMd)
+                    dm.push(", baseType: !")
+                    dm.pushFormat(tagTy)
+                    dm.push(", size: ")
+                    dm.pushFormat(tagBits)
+                    dm.push(", align: ")
+                    dm.pushFormat(tagBits)
+                    dm.push(", offset: 0)\n")
+                    self.dbg.typeDefs.push(move dm)
+                    memberIds.push(mId)
+                }
+                let _ = self.dbg.typeInProgress.replaceAt(rIdx, false)
+                let elemsId = self.dbg.allocMdId()
+                var de = String.withCapacity(24 + memberIds.len() * 8)
+                de.pushChar('!')
+                de.pushFormat(elemsId)
+                de.push(" = !{{")
+                for mi in 0..memberIds.len() {
+                    if mi > 0 { de.push(", ") }
+                    de.pushChar('!')
+                    de.pushFormat(memberIds.at(mi))
+                }
+                de.push("}}\n")
+                self.dbg.typeDefs.push(move de)
+                var ds = String.withCapacity(160)
+                ds.pushChar('!')
+                ds.pushFormat(structId)
+                ds.push(" = distinct !DICompositeType(tag: DW_TAG_structure_type, name: ")
+                pushEscapedDiString(mut ds, declName.view())
+                ds.push(", file: !")
+                ds.pushFormat(declFileMd)
+                ds.push(", line: ")
+                ds.pushFormat(declLine)
+                ds.push(", size: ")
+                ds.pushFormat(szBytes * 8)
+                ds.push(", align: ")
+                ds.pushFormat(alBytes * 8)
+                ds.push(", elements: !")
+                ds.pushFormat(elemsId)
+                ds.push(")\n")
+                self.dbg.typeDefs.push(move ds)
+                return structId
+            }
+            _ => {
+                return self.dbg.ensureU64BasicMd()
+            }
+        }
+        return 0
     }
 
     pub fun beginDebugFunction(mut self, fnName: Text, linkageName: Text, span: Span) -> USize {
         let enabled = self.readTables().options.emitDebugLocs
         return self.dbg.beginFunction(enabled, self.readTables().options.sourceFiles, fnName, linkageName, span)
+    }
+
+    pub fun beginDebugFunctionWithSignature(
+        mut self,
+        fnName: Text,
+        linkageName: Text,
+        span: Span,
+        retTypeId: HirTypeId,
+        paramTypeIds: Vec<HirTypeId>,
+    ) -> USize {
+        let enabled = self.readTables().options.emitDebugLocs
+        if !enabled {
+            return self.dbg.beginFunction(false, self.readTables().options.sourceFiles, fnName, linkageName, span)
+        }
+        var subTyMd: USize = 4
+        if self.dbg.fullDebug {
+            let retMd = if retTypeId != noHirType { self.diTypeForHirType(retTypeId, 0) } else { 0 }
+            var paramMds = Vec::<USize>.withCapacity(paramTypeIds.len())
+            for i in 0..paramTypeIds.len() {
+                let pm = self.diTypeForHirType(paramTypeIds.at(i), 0)
+                paramMds.push(if pm != 0 { pm } else { self.dbg.ensureU64BasicMd() })
+            }
+            subTyMd = self.dbg.emitSubroutineType(retMd, paramMds)
+        }
+        return self.dbg.beginFunctionWithType(
+            enabled,
+            self.readTables().options.sourceFiles,
+            fnName,
+            linkageName,
+            span,
+            subTyMd,
+        )
+    }
+
+    pub fun openDebugLexicalBlock(mut self, span: Span) -> USize {
+        return self.dbg.openLexicalBlock(self.readTables().options.sourceFiles, span)
+    }
+
+    pub fun emitDebugVarDeclare(
+        mut self,
+        slotToken: Text,
+        varName: Text,
+        argIndex1: USize,
+        scopeId: USize,
+        span: Span,
+        typeId: HirTypeId,
+        derefPtr: Bool,
+    ) {
+        if !self.dbg.fullDebug || scopeId == 0 || varName.len() == 0 {
+            return
+        }
+        let tyMd = self.diTypeForHirType(typeId, 0)
+        if tyMd == 0 {
+            return
+        }
+        let varMd = self.dbg.emitLocalVariable(
+            self.readTables().options.sourceFiles,
+            varName,
+            argIndex1,
+            scopeId,
+            span,
+            tyMd,
+        )
+        if varMd == 0 {
+            return
+        }
+        let locMd = self.dbg.locationForScope(scopeId, span)
+        if locMd == 0 {
+            return
+        }
+        var line = String.from("  #dbg_declare(ptr ")
+        line.push(slotToken)
+        line.push(", !")
+        line.pushFormat(varMd)
+        if derefPtr {
+            line.push(", !DIExpression(DW_OP_deref), !")
+        } else {
+            line.push(", !DIExpression(), !")
+        }
+        line.pushFormat(locMd)
+        line.push(")")
+        self.emitLine(line.view())
     }
 
     pub fun setDebugLocation(mut self, span: Span) {

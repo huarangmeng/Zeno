@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""End-to-end verification for Milestone 2 (DWARF -g & ZENO_BACKTRACE) and
+"""End-to-end verification for Milestone 2 (FullDebug DWARF, Release ThinLTO !dbg,
+macOS .dSYM + real LLDB cross-package .zpkg debugging, ZENO_BACKTRACE) and
 Milestone 3 (@Abi(BridgeC) real C caller + deterministic C header generation)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -38,6 +41,18 @@ def find_clang() -> str:
     raise RuntimeError("clang not found")
 
 
+def find_dwarfdump() -> str:
+    for cand in (
+        "/opt/homebrew/opt/llvm@23/bin/llvm-dwarfdump",
+        "/opt/homebrew/opt/llvm/bin/llvm-dwarfdump",
+        shutil.which("llvm-dwarfdump") or "",
+        shutil.which("dwarfdump") or "",
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    return ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -49,22 +64,34 @@ def main() -> int:
         d = Path(tmp)
 
         # ------------------------------------------------------------------
-        # 1. Milestone 2: Deterministic DWARF IR (-g) + native -g build
+        # 1. Milestone 2: Deterministic FullDebug & Release LineTablesOnly IR
         # ------------------------------------------------------------------
         ll1 = d / "hello1.ll"
         ll2 = d / "hello2.ll"
+        rel_ll = d / "hello_rel.ll"
         run([compiler, "build", "examples/hello.zn", "-g", "--emit", "llvm-ir", "-o", str(ll1)])
         run([compiler, "build", "examples/hello.zn", "-g", "--emit", "llvm-ir", "-o", str(ll2)])
+        run([compiler, "build", "examples/hello.zn", "--release", "--emit", "llvm-ir", "-o", str(rel_ll)])
         t1 = ll1.read_text(encoding="utf-8")
         t2 = ll2.read_text(encoding="utf-8")
+        trel = rel_ll.read_text(encoding="utf-8")
         assert t1 == t2, "DWARF LLVM IR must be byte-identical across runs"
         assert "!DICompileUnit(" in t1 and "!DISubprogram(" in t1 and "!DILocation(" in t1
+        assert "emissionKind: FullDebug" in t1, "Debug LLVM IR must emit FullDebug metadata"
+        assert "!DIBasicType(" in t1 and "!DILocalVariable(" in t1 and "#dbg_declare(" in t1, (
+            "Debug LLVM IR must include DWARF types, local variables, and #dbg_declare"
+        )
         assert 'directory: "."' in t1
         assert "/Users/" not in t1 and "/var/folders/" not in t1, "host path leaked into DWARF IR"
+        assert "!DICompileUnit(" not in trel and "!DILocation(" not in trel, (
+            "Default Release LLVM IR must stay pure without !dbg metadata"
+        )
 
         dbg_exe = d / "hello-dbg"
         run([compiler, "build", "examples/hello.zn", "-g", "-o", str(dbg_exe)])
         assert "Hello, Zeno!" in run([str(dbg_exe)]).stdout
+        if platform.system() == "Darwin" and shutil.which("dsymutil"):
+            assert Path(str(dbg_exe) + ".dSYM").is_dir(), "macOS Debug build must emit sibling .dSYM"
 
         # ------------------------------------------------------------------
         # 2. Milestone 2: ZENO_BACKTRACE=1 opt-in vs default stack=none
@@ -160,7 +187,140 @@ def main() -> int:
         # Also check that examples/bridgeExport.zn itself passes `zeno test` directly on Zeno side
         run([compiler, "test", str(bridge_src)])
 
-    print("test_bridge_and_debug: PASS (DWARF -g determinism, ZENO_BACKTRACE=1, BridgeC C caller + UTF-8 trap + C header)")
+        # ------------------------------------------------------------------
+        # 4. Cross-package .zpkg Debug (LLDB: breakpoints, step, bt, params & locals)
+        #    + 100% `-g` object cache reuse + Release `-g` ThinLTO line/inline recovery
+        # ------------------------------------------------------------------
+        math_src = d / "producer" / "mathKit"
+        (math_src / "src").mkdir(parents=True)
+        (math_src / "Zeno.toml").write_text(
+            '[package]\nname = "mathKit"\nversion = "1.0.0"\nkind = "library"\n\n'
+            '[dependencies]\nstd = "builtin"\n',
+            encoding="utf-8",
+        )
+        (math_src / "src/ops.zn").write_text(
+            "pub struct Vec2 {\n"
+            "    pub x: I32\n"
+            "    pub y: I32\n"
+            "}\n\n"
+            "pub fun computePoint(scale: I32, mut acc: I32, pt: Vec2) -> I32 {\n"
+            "    let doubled = scale *% 2\n"
+            "    let shifted = Vec2 { x: pt.x +% 1, y: pt.y +% 2 }\n"
+            "    acc +%= doubled +% shifted.x +% shifted.y\n"
+            "    return acc\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        dbg_app = d / "dbgApp"
+        (dbg_app / "src").mkdir(parents=True)
+        (dbg_app / "vendor").mkdir(parents=True)
+        math_zpkg = dbg_app / "vendor" / "mathKit.zpkg"
+        run([compiler, "package", str(math_src), "-o", str(math_zpkg)])
+        # Delete producer sources completely so downstream MUST debug purely from mathKit.zpkg!
+        shutil.rmtree(d / "producer")
+
+        (dbg_app / "Zeno.toml").write_text(
+            '[package]\nname = "dbgApp"\nversion = "0.1.0"\nkind = "application"\n\n'
+            '[dependencies]\nstd = "builtin"\nmathKit = { path = "vendor/mathKit.zpkg" }\n',
+            encoding="utf-8",
+        )
+        (dbg_app / "src/main.zn").write_text(
+            "use std.fs\n"
+            "use std.io\n"
+            "use mathKit.ops.{Vec2, computePoint}\n\n"
+            "pub fun main() {\n"
+            "    let origin = Vec2 { x: 10, y: 20 }\n"
+            "    var total: I32 = 5\n"
+            "    let ans = computePoint(7, mut total, origin)\n"
+            '    let probe = fs.exists("/nonexistent-zeno-lldb-probe")\n'
+            "    if ans == 52 && total == 52 && !probe {\n"
+            '        io.println("LLDB_ZPKG_OK")\n'
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # 4a. Debug build & `-g` build MUST share 100% of compiled objects!
+        shared_cache = d / "dbg-shared-cache"
+        dbg_bin_1 = d / "dbg_app_1"
+        dbg_bin_2 = d / "dbg_app_2"
+        st1_file = d / "st1.json"
+        st2_file = d / "st2.json"
+        run(
+            [compiler, "build", str(dbg_app), "--cache-dir", str(shared_cache), "-o", str(dbg_bin_1)],
+            env={"ZENO_STATS_JSON": str(st1_file)},
+        )
+        run(
+            [compiler, "build", str(dbg_app), "-g", "--cache-dir", str(shared_cache), "-o", str(dbg_bin_2)],
+            env={"ZENO_STATS_JSON": str(st2_file)},
+        )
+        st1 = json.loads(st1_file.read_text(encoding="utf-8"))
+        st2 = json.loads(st2_file.read_text(encoding="utf-8"))
+        assert st1["packages_reused"] >= 1, st1
+        assert st2["objects_compiled"] == 0 and st2["package_objects_compiled"] == 0, (
+            f"enabling -g on warm Debug cache must reuse 100% of objects, got {st2}"
+        )
+        assert "LLDB_ZPKG_OK" in run([str(dbg_bin_2)]).stdout
+
+        # 4b. Release build MUST reuse precompiled .zpkg pure bitcode through ThinLTO & emit NO .dSYM!
+        rel_cache = d / "rel-cache"
+        rel_bin = d / "rel_app"
+        rel_st_file = d / "rel_st.json"
+        run(
+            [compiler, "build", str(dbg_app), "--release", "--cache-dir", str(rel_cache), "-o", str(rel_bin)],
+            env={"ZENO_STATS_JSON": str(rel_st_file)},
+        )
+        rel_st = json.loads(rel_st_file.read_text(encoding="utf-8"))
+        assert rel_st["packages_reused"] >= 1, rel_st
+        assert "LLDB_ZPKG_OK" in run([str(rel_bin)]).stdout
+        assert not Path(str(rel_bin) + ".dSYM").exists(), "Default Release build must not emit .dSYM"
+
+        if platform.system() == "Darwin" and shutil.which("dsymutil") and shutil.which("lldb"):
+            assert Path(str(dbg_bin_2) + ".dSYM").is_dir(), "Debug app .dSYM missing"
+            # Verify Debug `.dylib` siblings also carry `.dSYM` bundles when dynamic debug linking is active!
+            dylibs = [
+                p
+                for p in shared_cache.rglob("libzeno_pkg_*.dylib")
+                if not any(part.endswith(".dSYM") for part in p.parts)
+            ]
+            for dylib in dylibs:
+                assert Path(str(dylib) + ".dSYM").is_dir(), f"missing sibling .dSYM for {dylib}"
+
+            # Real LLDB batch session: cross-package breakpoints (app + precompiled mathKit.zpkg + std),
+            # backtrace, single-stepping, AND parameter + local variable inspection!
+            lldb_proc = run(
+                [
+                    "lldb",
+                    "--batch",
+                    "-o", "breakpoint set --file ops.zn --line 9",
+                    "-o", "breakpoint set --file fs.zn --line 315",
+                    "-o", "run",
+                    "-o", "bt 4",
+                    "-o", "frame variable",
+                    "-o", "next",
+                    "-o", "frame variable acc",
+                    "-o", "continue",
+                    "-o", "bt 4",
+                    "-o", "continue",
+                    str(dbg_bin_2),
+                ]
+            )
+            lldb_out = lldb_proc.stdout
+            assert "ops.zn:9" in lldb_out, f"did not stop at mathKit.zpkg breakpoint:\n{lldb_out}"
+            assert "computePoint" in lldb_out and "zeno_dbgApp_main_main" in lldb_out, f"missing cross-package backtrace:\n{lldb_out}"
+            assert "scale = 7" in lldb_out, f"missing parameter `scale = 7`:\n{lldb_out}"
+            assert "doubled = 14" in lldb_out, f"missing local `doubled = 14`:\n{lldb_out}"
+            assert "x = 10" in lldb_out and "y = 20" in lldb_out, f"missing struct param `pt`:\n{lldb_out}"
+            assert "x = 11" in lldb_out and "y = 22" in lldb_out, f"missing struct local `shifted`:\n{lldb_out}"
+            assert "acc = 52" in lldb_out, f"mut param `acc` did not update to 52 after `next`:\n{lldb_out}"
+            assert "zeno_std_fs_exists" in lldb_out and "fs.zn:315" in lldb_out, f"did not hit std.fs.exists breakpoint:\n{lldb_out}"
+            assert "/nonexistent-zeno-lldb-probe" in lldb_out, f"missing Text parameter value in std.fs.exists:\n{lldb_out}"
+            assert "LLDB_ZPKG_OK" in lldb_out, f"program did not complete cleanly under LLDB:\n{lldb_out}"
+
+    print(
+        "test_bridge_and_debug: PASS (FullDebug & pure Release ThinLTO, LLDB cross-.zpkg+std breakpoints/step/bt/vars, "
+        "ZENO_BACKTRACE=1, BridgeC C caller + UTF-8 trap + C header)"
+    )
     return 0
 
 

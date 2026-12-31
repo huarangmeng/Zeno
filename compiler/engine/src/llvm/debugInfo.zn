@@ -1,7 +1,9 @@
-//! Deterministic DWARF LineTablesOnly metadata emission for LLVM IR (`-g` / `--debug-info`).
+//! Deterministic DWARF metadata emission for LLVM IR (`FullDebug` in Debug builds,
+//! `LineTablesOnly` with `isOptimized: true` in Release ThinLTO builds).
 //!
-//! Uses logical relative source paths and `directory: "."` so debug metadata is
-//! byte-for-byte deterministic across machines and working directories.
+//! Uses package-qualified logical relative source paths and `directory: "."` so
+//! debug metadata is byte-for-byte deterministic across machines and working
+//! directories while avoiding cross-package same-filename collisions.
 
 use compiler.diag.{FileId, FileTable, Span}
 
@@ -20,11 +22,27 @@ pub copy struct DebugLocEntry {
 
 pub struct DebugInfoState {
     pub nextMdId: USize
+    pub fullDebug: Bool
+    pub isOptimized: Bool
+    pub packageName: String
     pub primaryFile: String
     pub files: Vec<DebugFileEntry>
+    pub typeDefs: Vec<String>
     pub subprogramDefs: Vec<String>
+    pub localVarDefs: Vec<String>
     pub locs: Vec<DebugLocEntry>
+    pub typeMdIds: Vec<USize>
+    pub typeInProgress: Vec<Bool>
+    pub voidPtrMdId: USize
+    pub charPtrMdId: USize
+    pub charBasicMdId: USize
+    pub u64BasicMdId: USize
+    pub i64BasicMdId: USize
+    pub u8BasicMdId: USize
+    pub textStructMdId: USize
+    pub fatPtrStructMdId: USize
     pub currentSubprogramId: USize
+    pub currentScopeId: USize
     pub currentLocId: USize
     pub usedBranchWeights: Bool
 }
@@ -32,17 +50,33 @@ pub struct DebugInfoState {
 pub fun defaultDebugInfoState() -> DebugInfoState {
     return DebugInfoState {
         nextMdId: 8,
+        fullDebug: false,
+        isOptimized: false,
+        packageName: String.empty(),
         primaryFile: String.empty(),
         files: Vec::<DebugFileEntry>.withCapacity(4),
+        typeDefs: Vec::<String>.withCapacity(32),
         subprogramDefs: Vec::<String>.withCapacity(16),
+        localVarDefs: Vec::<String>.withCapacity(32),
         locs: Vec::<DebugLocEntry>.withCapacity(64),
+        typeMdIds: Vec::<USize>.withCapacity(0),
+        typeInProgress: Vec::<Bool>.withCapacity(0),
+        voidPtrMdId: 0,
+        charPtrMdId: 0,
+        charBasicMdId: 0,
+        u64BasicMdId: 0,
+        i64BasicMdId: 0,
+        u8BasicMdId: 0,
+        textStructMdId: 0,
+        fatPtrStructMdId: 0,
         currentSubprogramId: 0,
+        currentScopeId: 0,
         currentLocId: 0,
         usedBranchWeights: false,
     }
 }
 
-fun pushEscapedDiString(mut out: String, text: Text) {
+pub fun pushEscapedDiString(mut out: String, text: Text) {
     out.pushChar('"')
     for i in 0..text.len() {
         let b = text.byteAt(i)
@@ -80,7 +114,22 @@ fun findLastSubstr(haystack: Text, needle: Text) -> Option<USize> {
     return found
 }
 
-pub fun logicalDebugPath(rawPath: Text) -> String {
+fun stripZpkgVirtualPrefix(path: Text) -> Text {
+    var i: USize = 0
+    while i + 1 < path.len() {
+        if path.byteAt(i) == b'!' && path.byteAt(i + 1) == b'/' {
+            let after = path.dropFirst(i + 2)
+            if after.startsWith("sources/") {
+                return after.dropFirst(8)
+            }
+            return after
+        }
+        i += 1
+    }
+    return path
+}
+
+pub fun logicalDebugPathForPackage(rawPath: Text, packageName: Text) -> String {
     if rawPath.len() == 0 {
         return String.from("module.zn")
     }
@@ -93,39 +142,75 @@ pub fun logicalDebugPath(rawPath: Text) -> String {
             norm.push(rawPath.slice(i, i + 1))
         }
     }
-    let view = norm.view()
-    if !view.startsWith("/") {
-        if view.startsWith("./") {
-            return String.from(view.dropFirst(2))
+    let clean = stripZpkgVirtualPrefix(norm.view())
+    var rel = String.empty()
+    if !clean.startsWith("/") {
+        if clean.startsWith("./") {
+            rel = String.from(clean.dropFirst(2))
+        } else {
+            rel = String.from(clean)
         }
-        return String.from(view)
-    }
-    // Strip host absolute prefix down to a deterministic workspace-relative path.
-    let markers: Array<Text, 7> = ["/src/", "/tests/", "/examples/", "/lib/", "/compiler/", "/apps/", "/packages/"]
-    for m in 0..(7 as USize) {
-        let marker = markers[m]
-        match findLastSubstr(view, marker) {
-            Some(pos) => {
-                return String.from(view.dropFirst(pos + 1))
-            }
-            None => {}
-        }
-    }
-    var lastSlash: Option<USize> = None
-    for i in 0..view.len() {
-        if view.byteAt(i) == b'/' {
-            lastSlash = Some(i)
-        }
-    }
-    match lastSlash {
-        Some(pos) => {
-            if pos + 1 < view.len() {
-                return String.from(view.dropFirst(pos + 1))
+    } else {
+        // Strip host absolute prefix down to a deterministic workspace-relative path.
+        // Check `/lib/zeno/` and `/compiler/` / `/apps/` / `/examples/` BEFORE `/src/`
+        // so stdlib and monorepo packages preserve their package-distinguishing prefix.
+        let markers: Array<Text, 7> = ["/lib/zeno/", "/compiler/", "/apps/", "/examples/", "/tests/", "/packages/", "/src/"]
+        var matched = false
+        for m in 0..(7 as USize) {
+            let marker = markers[m]
+            match findLastSubstr(clean, marker) {
+                Some(pos) => {
+                    rel = String.from(clean.dropFirst(pos + 1))
+                    matched = true
+                    break
+                }
+                None => {}
             }
         }
-        None => {}
+        if !matched {
+            var lastSlash: Option<USize> = None
+            for i in 0..clean.len() {
+                if clean.byteAt(i) == b'/' {
+                    lastSlash = Some(i)
+                }
+            }
+            match lastSlash {
+                Some(pos) => {
+                    if pos + 1 < clean.len() {
+                        rel = String.from(clean.dropFirst(pos + 1))
+                    } else {
+                        rel = String.from("module.zn")
+                    }
+                }
+                None => {
+                    rel = String.from("module.zn")
+                }
+            }
+        }
     }
-    return String.from("module.zn")
+    // Qualify bare `src/...` paths for library packages so two libraries (e.g.
+    // `mathKit/src/util.zn` and `ioKit/src/util.zn`) never collide in LLDB/DWARF.
+    let rv = rel.view()
+    if packageName.len() > 0 && rv.startsWith("src/") {
+        if packageName == "core" || packageName == "runtime" ||
+            packageName == "alloc" || packageName == "std" {
+            var out = String.from("lib/zeno/")
+            out.push(packageName)
+            out.pushChar('/')
+            out.push(rv)
+            return move out
+        }
+        var out = String.withCapacity(packageName.len() + rv.len() + 1)
+        out.push(packageName)
+        out.pushChar('/')
+        out.push(rv)
+        return move out
+    }
+    return move rel
+}
+
+pub fun logicalDebugPath(rawPath: Text) -> String {
+    return logicalDebugPathForPackage(rawPath, "")
 }
 
 pub fun shouldAttachDbgToLine(line: Text) -> Bool {
@@ -136,6 +221,9 @@ pub fun shouldAttachDbgToLine(line: Text) -> Bool {
     let bytes = line.asBytes()
     // Must be an indented IR instruction (2 spaces), not a label or 4-space switch table entry.
     if bytes.at(0) != b' ' || bytes.at(1) != b' ' || bytes.at(2) == b' ' || bytes.at(2) == b';' {
+        return false
+    }
+    if bytes.at(2) == b'#' {
         return false
     }
     let last = bytes.at(len - 1)
@@ -149,19 +237,48 @@ pub fun shouldAttachDbgToLine(line: Text) -> Bool {
 }
 
 impl DebugInfoState {
-    pub fun reset(mut self, enabled: Bool, sourceFiles: FileTable) {
+    pub fun reset(
+        mut self,
+        enabled: Bool,
+        fullDebug: Bool,
+        isOptimized: Bool,
+        packageName: Text,
+        sourceFiles: FileTable,
+    ) {
         self.nextMdId = 8
+        self.fullDebug = enabled && fullDebug
+        self.isOptimized = isOptimized
+        self.packageName = String.from(packageName)
         self.files.clear()
+        self.typeDefs.clear()
         self.subprogramDefs.clear()
+        self.localVarDefs.clear()
         self.locs.clear()
+        self.typeMdIds.clear()
+        self.typeInProgress.clear()
+        self.voidPtrMdId = 0
+        self.charPtrMdId = 0
+        self.charBasicMdId = 0
+        self.u64BasicMdId = 0
+        self.i64BasicMdId = 0
+        self.u8BasicMdId = 0
+        self.textStructMdId = 0
+        self.fatPtrStructMdId = 0
         self.currentSubprogramId = 0
+        self.currentScopeId = 0
         self.currentLocId = 0
         self.usedBranchWeights = false
         if enabled && sourceFiles.len() > 0 {
-            self.primaryFile = logicalDebugPath(sourceFiles.path(0))
+            self.primaryFile = logicalDebugPathForPackage(sourceFiles.path(0), packageName)
         } else {
             self.primaryFile = String.from("module.zn")
         }
+    }
+
+    pub fun allocMdId(mut self) -> USize {
+        let id = self.nextMdId
+        self.nextMdId += 1
+        return id
     }
 
     pub fun fileMdId(mut self, fileId: FileId, sourceFiles: FileTable) -> USize {
@@ -171,7 +288,7 @@ impl DebugInfoState {
             }
         }
         let rawPath = sourceFiles.path(fileId)
-        let rel = logicalDebugPath(rawPath)
+        let rel = logicalDebugPathForPackage(rawPath, self.packageName.view())
         if self.primaryFile.len() == 0 {
             self.primaryFile = String.from(rel.view())
         }
@@ -183,8 +300,7 @@ impl DebugInfoState {
             })
             return 3
         }
-        let mdId = self.nextMdId
-        self.nextMdId += 1
+        let mdId = self.allocMdId()
         self.files.push(DebugFileEntry {
             fileId: fileId,
             mdId: mdId,
@@ -193,18 +309,259 @@ impl DebugInfoState {
         return mdId
     }
 
-    pub fun beginFunction(mut self, enabled: Bool, sourceFiles: FileTable, fnName: Text, linkageName: Text, span: Span) -> USize {
+    pub fun emitBasicType(mut self, name: Text, sizeBits: USize, encoding: Text) -> USize {
+        let id = self.allocMdId()
+        var def = String.withCapacity(96)
+        def.pushChar('!')
+        def.pushFormat(id)
+        def.push(" = !DIBasicType(name: ")
+        pushEscapedDiString(mut def, name)
+        def.push(", size: ")
+        def.pushFormat(sizeBits)
+        def.push(", encoding: ")
+        def.push(encoding)
+        def.push(")\n")
+        self.typeDefs.push(move def)
+        return id
+    }
+
+    pub fun ensureVoidPtrMd(mut self) -> USize {
+        if self.voidPtrMdId != 0 {
+            return self.voidPtrMdId
+        }
+        let id = self.allocMdId()
+        var def = String.withCapacity(80)
+        def.pushChar('!')
+        def.pushFormat(id)
+        def.push(" = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)\n")
+        self.typeDefs.push(move def)
+        self.voidPtrMdId = id
+        return id
+    }
+
+    pub fun ensureCharBasicMd(mut self) -> USize {
+        if self.charBasicMdId != 0 {
+            return self.charBasicMdId
+        }
+        let id = self.emitBasicType("char", 8, "DW_ATE_signed_char")
+        self.charBasicMdId = id
+        return id
+    }
+
+    pub fun ensureCharPtrMd(mut self) -> USize {
+        if self.charPtrMdId != 0 {
+            return self.charPtrMdId
+        }
+        let charMd = self.ensureCharBasicMd()
+        let id = self.allocMdId()
+        var def = String.withCapacity(96)
+        def.pushChar('!')
+        def.pushFormat(id)
+        def.push(" = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !")
+        def.pushFormat(charMd)
+        def.push(", size: 64)\n")
+        self.typeDefs.push(move def)
+        self.charPtrMdId = id
+        return id
+    }
+
+    pub fun ensureU64BasicMd(mut self) -> USize {
+        if self.u64BasicMdId != 0 {
+            return self.u64BasicMdId
+        }
+        let id = self.emitBasicType("USize", 64, "DW_ATE_unsigned")
+        self.u64BasicMdId = id
+        return id
+    }
+
+    pub fun ensureI64BasicMd(mut self) -> USize {
+        if self.i64BasicMdId != 0 {
+            return self.i64BasicMdId
+        }
+        let id = self.emitBasicType("I64", 64, "DW_ATE_signed")
+        self.i64BasicMdId = id
+        return id
+    }
+
+    pub fun ensureU8BasicMd(mut self) -> USize {
+        if self.u8BasicMdId != 0 {
+            return self.u8BasicMdId
+        }
+        let id = self.emitBasicType("U8", 8, "DW_ATE_unsigned")
+        self.u8BasicMdId = id
+        return id
+    }
+
+    pub fun emitPointerType(mut self, baseTypeMd: USize) -> USize {
+        if baseTypeMd == 0 {
+            return self.ensureVoidPtrMd()
+        }
+        let id = self.allocMdId()
+        var def = String.withCapacity(96)
+        def.pushChar('!')
+        def.pushFormat(id)
+        def.push(" = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !")
+        def.pushFormat(baseTypeMd)
+        def.push(", size: 64)\n")
+        self.typeDefs.push(move def)
+        return id
+    }
+
+    pub fun ensureTextStructMd(mut self) -> USize {
+        if self.textStructMdId != 0 {
+            return self.textStructMdId
+        }
+        let cPtr = self.ensureCharPtrMd()
+        let lenTy = self.ensureU64BasicMd()
+        let structId = self.allocMdId()
+        let elemsId = self.allocMdId()
+        let f0 = self.allocMdId()
+        let f1 = self.allocMdId()
+        var d0 = String.withCapacity(128)
+        d0.pushChar('!')
+        d0.pushFormat(f0)
+        d0.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"ptr\", scope: !")
+        d0.pushFormat(structId)
+        d0.push(", file: !3, baseType: !")
+        d0.pushFormat(cPtr)
+        d0.push(", size: 64, align: 64, offset: 0)\n")
+        self.typeDefs.push(move d0)
+        var d1 = String.withCapacity(128)
+        d1.pushChar('!')
+        d1.pushFormat(f1)
+        d1.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"len\", scope: !")
+        d1.pushFormat(structId)
+        d1.push(", file: !3, baseType: !")
+        d1.pushFormat(lenTy)
+        d1.push(", size: 64, align: 64, offset: 64)\n")
+        self.typeDefs.push(move d1)
+        var de = String.withCapacity(48)
+        de.pushChar('!')
+        de.pushFormat(elemsId)
+        de.push(" = !{{!")
+        de.pushFormat(f0)
+        de.push(", !")
+        de.pushFormat(f1)
+        de.push("}}\n")
+        self.typeDefs.push(move de)
+        var ds = String.withCapacity(144)
+        ds.pushChar('!')
+        ds.pushFormat(structId)
+        ds.push(" = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"Text\", file: !3, size: 128, align: 64, elements: !")
+        ds.pushFormat(elemsId)
+        ds.push(")\n")
+        self.typeDefs.push(move ds)
+        self.textStructMdId = structId
+        return structId
+    }
+
+    pub fun ensureFatPtrStructMd(mut self) -> USize {
+        if self.fatPtrStructMdId != 0 {
+            return self.fatPtrStructMdId
+        }
+        let vPtr = self.ensureVoidPtrMd()
+        let structId = self.allocMdId()
+        let elemsId = self.allocMdId()
+        let f0 = self.allocMdId()
+        let f1 = self.allocMdId()
+        var d0 = String.withCapacity(128)
+        d0.pushChar('!')
+        d0.pushFormat(f0)
+        d0.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"data\", scope: !")
+        d0.pushFormat(structId)
+        d0.push(", file: !3, baseType: !")
+        d0.pushFormat(vPtr)
+        d0.push(", size: 64, align: 64, offset: 0)\n")
+        self.typeDefs.push(move d0)
+        var d1 = String.withCapacity(128)
+        d1.pushChar('!')
+        d1.pushFormat(f1)
+        d1.push(" = !DIDerivedType(tag: DW_TAG_member, name: \"meta\", scope: !")
+        d1.pushFormat(structId)
+        d1.push(", file: !3, baseType: !")
+        d1.pushFormat(vPtr)
+        d1.push(", size: 64, align: 64, offset: 64)\n")
+        self.typeDefs.push(move d1)
+        var de = String.withCapacity(48)
+        de.pushChar('!')
+        de.pushFormat(elemsId)
+        de.push(" = !{{!")
+        de.pushFormat(f0)
+        de.push(", !")
+        de.pushFormat(f1)
+        de.push("}}\n")
+        self.typeDefs.push(move de)
+        var ds = String.withCapacity(144)
+        ds.pushChar('!')
+        ds.pushFormat(structId)
+        ds.push(" = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"FatPtr\", file: !3, size: 128, align: 64, elements: !")
+        ds.pushFormat(elemsId)
+        ds.push(")\n")
+        self.typeDefs.push(move ds)
+        self.fatPtrStructMdId = structId
+        return structId
+    }
+
+    pub fun emitSubroutineType(mut self, retTypeMd: USize, paramTypeMds: Vec<USize>) -> USize {
+        if !self.fullDebug {
+            return 4
+        }
+        let listId = self.allocMdId()
+        let subId = self.allocMdId()
+        var listDef = String.withCapacity(32 + paramTypeMds.len() * 8)
+        listDef.pushChar('!')
+        listDef.pushFormat(listId)
+        listDef.push(" = !{{")
+        if retTypeMd == 0 {
+            listDef.push("null")
+        } else {
+            listDef.pushChar('!')
+            listDef.pushFormat(retTypeMd)
+        }
+        for i in 0..paramTypeMds.len() {
+            listDef.push(", ")
+            let pm = paramTypeMds.at(i)
+            if pm == 0 {
+                listDef.push("null")
+            } else {
+                listDef.pushChar('!')
+                listDef.pushFormat(pm)
+            }
+        }
+        listDef.push("}}\n")
+        self.typeDefs.push(move listDef)
+
+        var subDef = String.withCapacity(48)
+        subDef.pushChar('!')
+        subDef.pushFormat(subId)
+        subDef.push(" = !DISubroutineType(types: !")
+        subDef.pushFormat(listId)
+        subDef.push(")\n")
+        self.typeDefs.push(move subDef)
+        return subId
+    }
+
+    pub fun beginFunctionWithType(
+        mut self,
+        enabled: Bool,
+        sourceFiles: FileTable,
+        fnName: Text,
+        linkageName: Text,
+        span: Span,
+        subroutineTypeMd: USize,
+    ) -> USize {
         if !enabled {
             self.currentSubprogramId = 0
+            self.currentScopeId = 0
             self.currentLocId = 0
             return 0
         }
         let fileMd = self.fileMdId(span.file, sourceFiles)
         let line: U32 = if span.begin.line > 0 { U32.truncate(span.begin.line as U64) } else { 1 }
-        let spId = self.nextMdId
-        self.nextMdId += 1
+        let spId = self.allocMdId()
+        let tyMd: USize = if subroutineTypeMd != 0 { subroutineTypeMd } else { 4 }
 
-        var def = String.withCapacity(160)
+        var def = String.withCapacity(192)
         def.pushChar('!')
         def.pushFormat(spId)
         def.push(" = distinct !DISubprogram(name: ")
@@ -217,19 +574,100 @@ impl DebugInfoState {
         def.pushFormat(fileMd)
         def.push(", line: ")
         def.pushFormat(line)
-        def.push(", type: !4, scopeLine: ")
+        def.push(", type: !")
+        def.pushFormat(tyMd)
+        def.push(", scopeLine: ")
         def.pushFormat(line)
-        def.push(", spFlags: DISPFlagDefinition, unit: !0)\n")
+        if self.isOptimized {
+            def.push(", spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)\n")
+        } else {
+            def.push(", spFlags: DISPFlagDefinition, unit: !0)\n")
+        }
         self.subprogramDefs.push(move def)
         self.currentSubprogramId = spId
+        self.currentScopeId = spId
         self.currentLocId = 0
         return spId
     }
 
-    pub fun setLocation(mut self, span: Span) {
-        let scopeId = self.currentSubprogramId
+    pub fun beginFunction(
+        mut self,
+        enabled: Bool,
+        sourceFiles: FileTable,
+        fnName: Text,
+        linkageName: Text,
+        span: Span,
+    ) -> USize {
+        return self.beginFunctionWithType(enabled, sourceFiles, fnName, linkageName, span, 4)
+    }
+
+    pub fun openLexicalBlock(mut self, sourceFiles: FileTable, span: Span) -> USize {
+        if !self.fullDebug || self.currentSubprogramId == 0 {
+            return self.currentSubprogramId
+        }
+        let parentScope = if self.currentScopeId != 0 { self.currentScopeId } else { self.currentSubprogramId }
+        let fileMd = self.fileMdId(span.file, sourceFiles)
+        let line: U32 = if span.begin.line > 0 { U32.truncate(span.begin.line as U64) } else { 1 }
+        let col: U32 = U32.truncate(span.begin.column as U64)
+        let blkId = self.allocMdId()
+        var def = String.withCapacity(112)
+        def.pushChar('!')
+        def.pushFormat(blkId)
+        def.push(" = distinct !DILexicalBlock(scope: !")
+        def.pushFormat(parentScope)
+        def.push(", file: !")
+        def.pushFormat(fileMd)
+        def.push(", line: ")
+        def.pushFormat(line)
+        def.push(", column: ")
+        def.pushFormat(col)
+        def.push(")\n")
+        self.localVarDefs.push(move def)
+        self.currentScopeId = blkId
+        return blkId
+    }
+
+    pub fun emitLocalVariable(
+        mut self,
+        sourceFiles: FileTable,
+        name: Text,
+        argIndex1: USize,
+        scopeId: USize,
+        span: Span,
+        typeMd: USize,
+    ) -> USize {
+        if !self.fullDebug || scopeId == 0 || name.len() == 0 {
+            return 0
+        }
+        let fileMd = self.fileMdId(span.file, sourceFiles)
+        let line: U32 = if span.begin.line > 0 { U32.truncate(span.begin.line as U64) } else { 1 }
+        let varId = self.allocMdId()
+        let effType: USize = if typeMd != 0 { typeMd } else { self.ensureU64BasicMd() }
+        var def = String.withCapacity(128)
+        def.pushChar('!')
+        def.pushFormat(varId)
+        def.push(" = !DILocalVariable(name: ")
+        pushEscapedDiString(mut def, name)
+        if argIndex1 > 0 {
+            def.push(", arg: ")
+            def.pushFormat(argIndex1)
+        }
+        def.push(", scope: !")
+        def.pushFormat(scopeId)
+        def.push(", file: !")
+        def.pushFormat(fileMd)
+        def.push(", line: ")
+        def.pushFormat(line)
+        def.push(", type: !")
+        def.pushFormat(effType)
+        def.push(")\n")
+        self.localVarDefs.push(move def)
+        return varId
+    }
+
+    pub fun locationForScope(mut self, scopeId: USize, span: Span) -> USize {
         if scopeId == 0 {
-            return
+            return 0
         }
         let line: U32 = if span.begin.line > 0 { U32.truncate(span.begin.line as U64) } else { 1 }
         let col: U32 = U32.truncate(span.begin.column as U64)
@@ -237,10 +675,8 @@ impl DebugInfoState {
         if count > 0 {
             let last = self.locs.at(count - 1)
             if last.scopeId == scopeId && last.line == line && last.col == col {
-                self.currentLocId = last.mdId
-                return
+                return last.mdId
             }
-            // Scan backwards within current function's locs for deterministic dedup.
             var idx = count
             while idx > 0 {
                 idx -= 1
@@ -249,24 +685,35 @@ impl DebugInfoState {
                     break
                 }
                 if entry.line == line && entry.col == col {
-                    self.currentLocId = entry.mdId
-                    return
+                    return entry.mdId
                 }
             }
         }
-        let mdId = self.nextMdId
-        self.nextMdId += 1
+        let mdId = self.allocMdId()
         self.locs.push(DebugLocEntry {
             line: line,
             col: col,
             scopeId: scopeId,
             mdId: mdId,
         })
-        self.currentLocId = mdId
+        return mdId
+    }
+
+    pub fun setLocation(mut self, span: Span) {
+        let scopeId = if self.currentScopeId != 0 {
+            self.currentScopeId
+        } else {
+            self.currentSubprogramId
+        }
+        if scopeId == 0 {
+            return
+        }
+        self.currentLocId = self.locationForScope(scopeId, span)
     }
 
     pub fun endFunction(mut self) {
         self.currentSubprogramId = 0
+        self.currentScopeId = 0
         self.currentLocId = 0
     }
 
@@ -285,7 +732,11 @@ impl DebugInfoState {
         }
         out.push("\n!llvm.dbg.cu = !{{!0}}\n")
         out.push("!llvm.module.flags = !{{!1, !2}}\n")
-        out.push("!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"zeno 0.3.0\", isOptimized: false, runtimeVersion: 0, emissionKind: LineTablesOnly)\n")
+        out.push("!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"zeno 0.3.0\", isOptimized: ")
+        out.push(if self.isOptimized { "true" } else { "false" })
+        out.push(", runtimeVersion: 0, emissionKind: ")
+        out.push(if self.fullDebug { "FullDebug" } else { "LineTablesOnly" })
+        out.push(")\n")
         out.push("!1 = !{{i32 2, !\"Dwarf Version\", i32 4}}\n")
         out.push("!2 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n")
         out.push("!3 = !DIFile(filename: ")
@@ -303,8 +754,14 @@ impl DebugInfoState {
                 out.push(", directory: \".\")\n")
             }
         }
+        for i in 0..self.typeDefs.len() {
+            out.push(self.typeDefs.at(i).view())
+        }
         for i in 0..self.subprogramDefs.len() {
             out.push(self.subprogramDefs.at(i).view())
+        }
+        for i in 0..self.localVarDefs.len() {
+            out.push(self.localVarDefs.at(i).view())
         }
         for i in 0..self.locs.len() {
             let loc = self.locs.at(i)

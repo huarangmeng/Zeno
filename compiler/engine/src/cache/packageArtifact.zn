@@ -25,7 +25,8 @@ use compiler.cache.codec.{
 use compiler.cache.remoteCache.{remoteCacheGet, remoteCachePut}
 use compiler.cache.store.{
     packageArtifactDir, putImmutableChunk, readImmutableChunkBytes, shardedBlobPath,
-    verifyObjectBlob, verifyObjectBlobWithReader, writeBytesAtomicSafe,
+    verifyObjectBlob, verifyObjectBlobWithReader, verifyObjectBlobWithReaderInSubdir,
+    writeBytesAtomicSafe,
 }
 use compiler.cache.zpkgContainer.{
     ZpkgArchiveReader, openZpkgReader, readStoreFileBytes, splitVirtualStoreSpec,
@@ -48,10 +49,15 @@ const pkgArtifactMagic: Text = "ZPKA"
 const pkgTemplateMagic: Text = "ZPKT"
 const pkgIndexMagic: Text = "ZPKI"
 const pkgVariantMagic: Text = "ZPKV"
+const pkgUnifiedIndexMagic: Text = "ZPKX"
 const pkgArtifactVersion: U16 = 3
 const pkgTemplateVersion: U16 = 1
 const pkgIndexVersion: U16 = 3
 const pkgVariantVersion: U16 = 1
+const pkgUnifiedIndexVersion: U16 = 1
+
+pub const zpkgObjectKindNative: U8 = 0
+pub const zpkgObjectKindBitcode: U8 = 1
 
 /// Stable binary ABI tag for published SDK and third-party `.zpkg` packages.
 /// Decoupled from exact compiler executable content digests so patch releases
@@ -80,6 +86,37 @@ pub struct ArtifactIndexRefs {
     pub semHash: String
     pub tmplHash: String
     pub interfaceFp: String
+}
+
+pub struct UnifiedSemanticEntry {
+    pub checkKey: String
+    pub semHash: String
+    pub tmplHash: String
+    pub interfaceFp: String
+}
+
+pub struct UnifiedVariantEntry {
+    pub variantKey: String
+    pub objectKind: U8
+    pub packageName: String
+    pub semHash: String
+    pub tmplHash: String
+    pub interfaceFp: String
+    pub releaseMode: Bool
+    pub compileTag: String
+    pub llvmMajor: String
+    pub isPortable: Bool
+    pub objectManifest: PackageObjectManifest
+}
+
+/// Unified single-file `.zpkg` index (`artifact/index`, magic `ZPKX` v1):
+/// merges `package.id`, `source.id`, `artifact/idx/*.zpi`, and `artifact/var/*.zpv`.
+pub struct ZpkgUnifiedIndex {
+    pub packageId: String
+    pub sourceId: String
+    pub pkgAbi: String
+    pub semantics: Vec<UnifiedSemanticEntry>
+    pub variants: Vec<UnifiedVariantEntry>
 }
 
 pub struct VariantManifestRefs {
@@ -1087,8 +1124,173 @@ pub fun decodeVariantManifest(move data: Buffer) -> Option<VariantManifestRefs> 
     })
 }
 
+pub fun encodeZpkgUnifiedIndex(idx: ZpkgUnifiedIndex) -> Buffer {
+    var spb = StrPoolBuilder.new(idx.variants.len() * 16 + 32)
+    var bw = BinWriter.new(idx.semantics.len() * 128 + idx.variants.len() * 256 + 128)
+    bw.writeDigestText(idx.packageId.view())
+    bw.writeDigestText(idx.sourceId.view())
+    bw.writeUvar(spb.intern(idx.pkgAbi.view()) as U64)
+    bw.writeUsize(idx.semantics.len())
+    for i in 0..idx.semantics.len() {
+        let s = idx.semantics.at(i)
+        bw.writeDigestText(s.checkKey.view())
+        bw.writeDigestText(s.semHash.view())
+        bw.writeDigestText(s.tmplHash.view())
+        bw.writeDigestText(s.interfaceFp.view())
+    }
+    bw.writeUsize(idx.variants.len())
+    for i in 0..idx.variants.len() {
+        let v = idx.variants.at(i)
+        bw.writeDigestText(v.variantKey.view())
+        bw.writeU8(v.objectKind)
+        bw.writeUvar(spb.intern(v.packageName.view()) as U64)
+        bw.writeDigestText(v.semHash.view())
+        bw.writeDigestText(v.tmplHash.view())
+        bw.writeDigestText(v.interfaceFp.view())
+        bw.writeBool(v.releaseMode)
+        bw.writeUvar(spb.intern(v.compileTag.view()) as U64)
+        bw.writeUvar(spb.intern(v.llvmMajor.view()) as U64)
+        bw.writeBool(v.isPortable)
+        let om = v.objectManifest
+        bw.writeUsize(om.objectKeys.len())
+        for oi in 0..om.objectKeys.len() {
+            bw.writeDigestText(om.objectKeys.at(oi).view())
+        }
+        writeStrVecPa(mut bw, mut spb, om.definedSymbols)
+        writeStrVecPa(mut bw, mut spb, om.definedDefIds)
+        writeStrVecPa(mut bw, mut spb, om.definedInstIds)
+        writeStrVecPa(mut bw, mut spb, om.definedVtableSymbols)
+        writeStrVecPa(mut bw, mut spb, om.definedStaticSymbols)
+        bw.writeBool(om.referencesStdEnv)
+    }
+    var out = BinWriter.new(bw.len() + spb.slab.len() + 64)
+    spb.writeTo(mut out)
+    out.writeBytesRaw(bw.buf.view())
+    return (move out).finishChunk(
+        pkgUnifiedIndexMagic,
+        pkgUnifiedIndexVersion,
+        0,
+        U32.truncate((idx.semantics.len() + idx.variants.len()) as U64),
+    )
+}
+
+pub fun decodeZpkgUnifiedIndex(move data: Buffer) -> Option<ZpkgUnifiedIndex> {
+    let frame = match openAuthenticatedChunk(move data, pkgUnifiedIndexMagic, pkgUnifiedIndexVersion) {
+        Some(f) => move f
+        None => return None
+    }
+    var r = move frame.reader
+    let sp = match StrPool.readFrom(mut r) { Some(v) => move v, None => return None }
+    let pkgId = r.readDigestText()
+    let srcId = r.readDigestText()
+    let pkgAbi = sp.stringAt(U32.truncate(r.readUvar()))
+    let semCount = r.readUsize()
+    if !r.ok() || semCount > 256 {
+        return None
+    }
+    var semantics = Vec::<UnifiedSemanticEntry>.withCapacity(semCount)
+    for _ in 0..semCount {
+        let ck = r.readDigestText()
+        let sh = r.readDigestText()
+        let th = r.readDigestText()
+        let ifp = r.readDigestText()
+        if !r.ok() || ck.len() < 8 || sh.len() < 8 {
+            return None
+        }
+        semantics.push(UnifiedSemanticEntry {
+            checkKey: move ck,
+            semHash: move sh,
+            tmplHash: move th,
+            interfaceFp: move ifp,
+        })
+    }
+    let varCount = r.readUsize()
+    if !r.ok() || varCount > 256 {
+        return None
+    }
+    var variants = Vec::<UnifiedVariantEntry>.withCapacity(varCount)
+    for _ in 0..varCount {
+        let vk = r.readDigestText()
+        let objKind = r.readU8()
+        let pkgName = sp.stringAt(U32.truncate(r.readUvar()))
+        let sh = r.readDigestText()
+        let th = r.readDigestText()
+        let ifp = r.readDigestText()
+        let relMode = r.readBool()
+        let cTag = sp.stringAt(U32.truncate(r.readUvar()))
+        let lMajor = sp.stringAt(U32.truncate(r.readUvar()))
+        let isPort = r.readBool()
+        let okCount = r.readUsize()
+        if !r.ok() || vk.len() < 8 || sh.len() < 8 || okCount > 1024 {
+            return None
+        }
+        var objKeys = Vec::<String>.withCapacity(okCount)
+        for _ in 0..okCount {
+            let k = r.readDigestText()
+            if !r.ok() { return None }
+            objKeys.push(move k)
+        }
+        let defSyms = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let defDids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let defIids = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let defVts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let defSts = match readStrVecPa(mut r, sp) { Some(v) => move v, None => return None }
+        let refEnv = r.readBool()
+        if !r.ok() {
+            return None
+        }
+        variants.push(UnifiedVariantEntry {
+            variantKey: move vk,
+            objectKind: objKind,
+            packageName: move pkgName,
+            semHash: move sh,
+            tmplHash: move th,
+            interfaceFp: move ifp,
+            releaseMode: relMode,
+            compileTag: move cTag,
+            llvmMajor: move lMajor,
+            isPortable: isPort,
+            objectManifest: PackageObjectManifest {
+                objectKeys: move objKeys,
+                definedSymbols: move defSyms,
+                definedDefIds: move defDids,
+                definedInstIds: move defIids,
+                definedVtableSymbols: move defVts,
+                definedStaticSymbols: move defSts,
+                referencesStdEnv: refEnv,
+            },
+        })
+    }
+    if !r.ok() || r.remaining() != 0 {
+        return None
+    }
+    return Some(ZpkgUnifiedIndex {
+        packageId: move pkgId,
+        sourceId: move srcId,
+        pkgAbi: move pkgAbi,
+        semantics: move semantics,
+        variants: move variants,
+    })
+}
+
+/// Reads the unified `ZPKX` v1 index (`artifact/index`) from a `.zpkg` store spec.
+pub fun readZpkgUnifiedIndex(pkgStoreDir: Text) -> Option<ZpkgUnifiedIndex> {
+    match readStoreFileBytes(pkgStoreDir, "artifact/index") {
+        Some(raw) => return decodeZpkgUnifiedIndex(move raw)
+        None => return None
+    }
+}
+
+/// Reads `sourceId` from a `.zpkg` (`artifact/index` `ZPKX` v1).
+pub fun readZpkgSourceId(pkgStoreDir: Text) -> String {
+    match readZpkgUnifiedIndex(pkgStoreDir) {
+        Some(idx) => return move idx.sourceId
+        None => return String.empty()
+    }
+}
+
 /// Reads a semantic (`.zpa`) or template (`.zpt`) blob from either:
-/// - a single-file `ZPKC` v1 archive (flat `artifact/sem/` or `artifact/tmpl/`), or
+/// - a single-file `ZPKC` v1 archive (`artifact/semantic/` or `artifact/templates/`), or
 /// - a mutable local cache directory (`artifact/blk/<h2>/` + `ZENO_REMOTE_CACHE` fallback).
 pub fun readArtifactBlob(
     pkgStoreDir: Text,
@@ -1099,8 +1301,15 @@ pub fun readArtifactBlob(
     if pkgStoreDir.len() == 0 || hexHash.len() < 4 {
         return None
     }
+    let archiveDir: Text = if flatSubdir == "sem" {
+        "semantic"
+    } else if flatSubdir == "tmpl" {
+        "templates"
+    } else {
+        flatSubdir
+    }
     var flatRel = String.from("artifact/")
-    flatRel.push(flatSubdir)
+    flatRel.push(archiveDir)
     flatRel.pushChar('/')
     flatRel.push(hexHash)
     flatRel.pushChar('.')
@@ -1115,7 +1324,13 @@ pub fun readArtifactBlob(
         None => {}
     }
     // Remote build cache fallback (`ZENO_REMOTE_CACHE`) with local hydration.
-    match remoteCacheGet(flatRel.view()) {
+    var remoteRel = String.from("artifact/")
+    remoteRel.push(flatSubdir)
+    remoteRel.pushChar('/')
+    remoteRel.push(hexHash)
+    remoteRel.pushChar('.')
+    remoteRel.push(ext)
+    match remoteCacheGet(remoteRel.view()) {
         Some(b) => {
             let localPath = shardedBlobPath(baseDir.view(), "blk", hexHash, ext)
             let _ = writeBytesAtomicSafe(localPath.view(), b.view())
@@ -1137,8 +1352,15 @@ fun readArtifactBlobWithReader(
     if !reader.isVirtualArchive {
         return readArtifactBlob(reader.storeDir.view(), flatSubdir, hexHash, ext)
     }
+    let archiveDir: Text = if flatSubdir == "sem" {
+        "semantic"
+    } else if flatSubdir == "tmpl" {
+        "templates"
+    } else {
+        flatSubdir
+    }
     var flatRel = String.from("artifact/")
-    flatRel.push(flatSubdir)
+    flatRel.push(archiveDir)
     flatRel.pushChar('/')
     flatRel.push(hexHash)
     flatRel.pushChar('.')
@@ -1192,6 +1414,41 @@ fun loadSemanticByCheckKey(
     var reader = match openZpkgReader(pkgStoreDir) {
         Some(r) => move r
         None => return None
+    }
+    if reader.isVirtualArchive {
+        let rawUnified = match reader.readFileBytes("artifact/index") {
+            Some(b) => move b
+            None => return None
+        }
+        var totalRead = rawUnified.len()
+        let unified = match decodeZpkgUnifiedIndex(move rawUnified) {
+            Some(u) => move u
+            None => return None
+        }
+        for i in 0..unified.semantics.len() {
+            let s = unified.semantics.at(i)
+            if s.checkKey.view() == checkKey {
+                var art = match loadSemanticBlobsWithReader(
+                    mut reader,
+                    s.semHash.view(),
+                    s.tmplHash.view(),
+                    expectedPkg,
+                    s.interfaceFp.view(),
+                    loadTemplates,
+                    mut totalRead,
+                ) {
+                    Some(a) => move a
+                    None => return None
+                }
+                art.objectStoreDir = String.from(pkgStoreDir)
+                return Some(LoadedPackageArtifact {
+                    artifact: move art,
+                    bytesRead: totalRead,
+                    isPortable: true,
+                })
+            }
+        }
+        return None
     }
     var idxRel = String.from("artifact/idx/")
     idxRel.push(checkKey)
@@ -1249,6 +1506,63 @@ fun loadVariantByKey(
     var reader = match openZpkgReader(pkgStoreDir) {
         Some(r) => move r
         None => return None
+    }
+    if reader.isVirtualArchive {
+        let rawUnified = match reader.readFileBytes("artifact/index") {
+            Some(b) => move b
+            None => return None
+        }
+        var totalRead = rawUnified.len()
+        let unified = match decodeZpkgUnifiedIndex(move rawUnified) {
+            Some(u) => move u
+            None => return None
+        }
+        for vi in 0..unified.variants.len() {
+            let v = unified.variants.at(vi)
+            if v.variantKey.view() != variantKey {
+                continue
+            }
+            if expectedPkg.len() > 0 && v.packageName.view() != expectedPkg {
+                return None
+            }
+            if v.isPortable && v.llvmMajor.len() > 0 && expectedLlvmMajor.len() > 0 &&
+                v.llvmMajor.view() != expectedLlvmMajor {
+                return None
+            }
+            let objSubdir: Text = if v.objectKind == zpkgObjectKindBitcode { "bitcode" } else { "native" }
+            for i in 0..v.objectManifest.objectKeys.len() {
+                if !verifyObjectBlobWithReaderInSubdir(
+                    mut reader,
+                    objSubdir,
+                    v.objectManifest.objectKeys.at(i).view(),
+                ) {
+                    return None
+                }
+            }
+            var art = match loadSemanticBlobsWithReader(
+                mut reader,
+                v.semHash.view(),
+                v.tmplHash.view(),
+                expectedPkg,
+                v.interfaceFp.view(),
+                true,
+                mut totalRead,
+            ) {
+                Some(a) => move a
+                None => return None
+            }
+            art.releaseMode = v.releaseMode
+            art.clangDigest = String.empty()
+            art.hasCompiledObjects = true
+            art.objectStoreDir = String.from(pkgStoreDir)
+            art.objectManifest = clonePackageObjectManifest(v.objectManifest)
+            return Some(LoadedPackageArtifact {
+                artifact: move art,
+                bytesRead: totalRead,
+                isPortable: v.isPortable,
+            })
+        }
+        return None
     }
     var varRel = String.from("artifact/var/")
     varRel.push(variantKey)

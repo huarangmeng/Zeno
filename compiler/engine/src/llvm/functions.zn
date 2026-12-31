@@ -14,6 +14,7 @@ use compiler.llvm.state.{
     EmittedFunctionState, LlvmEmitter, emptyEmittedFunctionState, llvmGlobalRef, noParamIndex,
     ssaNone, ssaParam,
 }
+use compiler.manifest.zeroSpan
 use compiler.mir.{
     MirBlockId, MirFnId, MirFunction, MirLocalId, MirLocalKind, MirOperandKind, MirTerminatorKind,
     noMirBlock, noMirFn, noMirLocal,
@@ -1164,7 +1165,29 @@ impl LlvmEmitter {
         } else {
             String.from(mirFn.name.view())
         }
-        let dbgSpId = self.beginDebugFunction(dbgDisplayName.view(), symbol.view(), span)
+        let isSharedGeneric = symbol.view().startsWith("zeno.gshare.") ||
+            symbol.view().startsWith("zeno.poly.")
+        let fnFullDebug = self.dbg.fullDebug && !isAsync && !isSharedGeneric
+        var dbgParamTypes = Vec::<HirTypeId>.withCapacity(0)
+        if fnFullDebug {
+            for pi in 0..mirFn.locals.len() {
+                let pl = mirFn.locals.at(pi)
+                if pl.kind == MirLocalKind.Parameter {
+                    dbgParamTypes.push(pl.typeId())
+                }
+            }
+        }
+        let dbgSpId = if fnFullDebug {
+            self.beginDebugFunctionWithSignature(
+                dbgDisplayName.view(),
+                symbol.view(),
+                span,
+                returnType,
+                dbgParamTypes,
+            )
+        } else {
+            self.beginDebugFunction(dbgDisplayName.view(), symbol.view(), span)
+        }
         if dbgSpId != 0 {
             header.push(" !dbg !")
             header.pushFormat(dbgSpId)
@@ -1179,24 +1202,45 @@ impl LlvmEmitter {
             self.functionOut.push("  ret void\n}}\n\n")
             return
         }
-        self.setupFunctionSsa(mirFnId, returnLocal, returnsSret, isAsync, directC)
+        self.setupFunctionSsa(mirFnId, returnLocal, returnsSret, isAsync, directC, fnFullDebug)
         var entryLabel = String.from("bb")
         entryLabel.pushFormat(entryId)
         self.emitLabel(entryLabel.view())
 
+        let emitFullDbgVars = fnFullDebug && dbgSpId != 0
+        var dbgAllocatedSlot = Vec::<Bool>.withCapacity(if emitFullDbgVars { mirFn.locals.len() } else { 0 })
+        if emitFullDbgVars {
+            for _ in 0..mirFn.locals.len() {
+                dbgAllocatedSlot.push(false)
+            }
+        }
+
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
+            let dbgNamedParam = emitFullDbgVars && local.kind == MirLocalKind.Parameter &&
+                mirFn.resolveText(local.nameId).len() > 0 &&
+                !mirFn.resolveText(local.nameId).startsWith("__")
             if local.kind == MirLocalKind.Parameter && self.localPointerParam(local.id) {
+                if dbgNamedParam {
+                    var dbgSlot = String.from("  %dbg.arg.")
+                    dbgSlot.pushFormat(local.id)
+                    dbgSlot.push(" = alloca ptr, align 8")
+                    self.emitLine(dbgSlot.view())
+                    let _ = dbgAllocatedSlot.replaceAt(i, true)
+                }
                 continue
             }
             if returnsSret && local.id == returnLocal {
                 continue
             }
-            if i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
+            if !dbgNamedParam && i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
                 continue
             }
             if self.localSsaKind(local.id) != ssaNone {
                 continue
+            }
+            if emitFullDbgVars {
+                let _ = dbgAllocatedSlot.replaceAt(i, true)
             }
             if local.borrowPosition {
                 var line = String.from("  %local.")
@@ -1250,8 +1294,18 @@ impl LlvmEmitter {
         for i in 0..mirFn.locals.len() {
             let local = mirFn.locals.at(i)
             if local.kind == MirLocalKind.Parameter {
-                if !self.localPointerParam(local.id) && !isAsyncCopyLocal.at(i) {
-                    if i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
+                if self.localPointerParam(local.id) {
+                    if emitFullDbgVars && i < dbgAllocatedSlot.len() && dbgAllocatedSlot.at(i) {
+                        var stLine = String.from("  store ptr %arg")
+                        stLine.pushFormat(argIndex)
+                        stLine.push(", ptr %dbg.arg.")
+                        stLine.pushFormat(local.id)
+                        stLine.push(", align 8")
+                        self.emitLine(stLine.view())
+                    }
+                } else if !isAsyncCopyLocal.at(i) {
+                    let keepParamForDbg = emitFullDbgVars && i < dbgAllocatedSlot.len() && dbgAllocatedSlot.at(i)
+                    if !keepParamForDbg && i < self.state.unusedLocals.len() && self.state.unusedLocals.at(i) {
                         // Unused direct parameter: no stack slot needed.
                     } else if self.localSsaKind(local.id) == ssaParam {
                         var argTok = String.from("%arg")
@@ -1269,6 +1323,59 @@ impl LlvmEmitter {
                     }
                 }
                 argIndex += 1
+            }
+        }
+        if emitFullDbgVars {
+            var dbgArgIdx: USize = 0
+            for i in 0..mirFn.locals.len() {
+                let local = mirFn.locals.at(i)
+                if local.kind != MirLocalKind.Parameter {
+                    continue
+                }
+                dbgArgIdx += 1
+                if i >= dbgAllocatedSlot.len() || !dbgAllocatedSlot.at(i) {
+                    continue
+                }
+                let pName = String.from(mirFn.resolveText(local.nameId))
+                if pName.len() == 0 || pName.view().startsWith("__") {
+                    continue
+                }
+                let pSpan = mirFn.spanOf(local.spanId)
+                let effSpan = if pSpan.begin.line > 0 { pSpan } else { span }
+                if self.localPointerParam(local.id) {
+                    var slotTok = String.from("%dbg.arg.")
+                    slotTok.pushFormat(local.id)
+                    self.emitDebugVarDeclare(
+                        slotTok.view(), pName.view(), dbgArgIdx, dbgSpId, effSpan, local.typeId(), true,
+                    )
+                } else {
+                    var slotTok = String.from("%local.")
+                    slotTok.pushFormat(local.id)
+                    self.emitDebugVarDeclare(
+                        slotTok.view(), pName.view(), dbgArgIdx, dbgSpId, effSpan, local.typeId(), local.borrowPosition,
+                    )
+                }
+            }
+            let bodyLexScope = self.openDebugLexicalBlock(span)
+            for i in 0..mirFn.locals.len() {
+                let local = mirFn.locals.at(i)
+                if local.kind != MirLocalKind.User {
+                    continue
+                }
+                if i >= dbgAllocatedSlot.len() || !dbgAllocatedSlot.at(i) {
+                    continue
+                }
+                let lName = String.from(mirFn.resolveText(local.nameId))
+                if lName.len() == 0 || lName.view().startsWith("__") {
+                    continue
+                }
+                let lSpan = mirFn.spanOf(local.spanId)
+                let effSpan = if lSpan.begin.line > 0 { lSpan } else { span }
+                var slotTok = String.from("%local.")
+                slotTok.pushFormat(local.id)
+                self.emitDebugVarDeclare(
+                    slotTok.view(), lName.view(), 0, bodyLexScope, effSpan, local.typeId(), local.borrowPosition,
+                )
             }
         }
         if mirFn.hirFn != noHirFn && (mirFn.hirFn as USize) < self.readTables().hir.functions.len() {
@@ -1472,12 +1579,14 @@ impl LlvmEmitter {
         var symbol = String.empty()
         var returnType = noHirType
         var returnsPtr = false
+        var entrySpan = zeroSpan(0)
         if self.readTables().mir.hasEntryFn && self.readTables().mir.entryFn != noMirFn &&
             (self.readTables().mir.entryFn as USize) < self.readTables().mir.functions.len() {
             let entryId = self.readTables().mir.entryFn
             let entryHir = self.readTables().mir.function(entryId).hirFn
             if entryHir != noHirFn {
                 self.noteUnitFnReference(entryHir)
+                entrySpan = self.readTables().hir.function(entryHir).span
             }
             symbol = self.functionSymbolOfMir(entryId)
             let returnLocal = self.findReturnLocal(self.readTables().mir.function(entryId))
@@ -1488,6 +1597,7 @@ impl LlvmEmitter {
         } else if self.readTables().hir.hasEntryFn && (self.readTables().hir.entryFnId as USize) < self.readTables().hir.functions.len() {
             let entryHir = self.readTables().hir.entryFnId
             self.noteUnitFnReference(entryHir)
+            entrySpan = self.readTables().hir.function(entryHir).span
             symbol = self.functionSymbolOfHir(entryHir)
             returnType = self.readTables().hir.function(entryHir).returnType
             returnsPtr = self.hirReturnsPointer(entryHir)
@@ -1500,57 +1610,76 @@ impl LlvmEmitter {
         if returnsPtr || entryReturnMode == .Sret {
             retText = String.from("void")
         }
-        self.functionOut.push("define i32 @main(i32 %argc, ptr %argv) {{\n")
-        self.functionOut.push("entry:\n")
+        let mainSpId = self.beginDebugFunction("main", "main", entrySpan)
+        if mainSpId != 0 {
+            var mh = String.from("define i32 @main(i32 %argc, ptr %argv) !dbg !")
+            mh.pushFormat(mainSpId)
+            mh.push(" {{\n")
+            self.functionOut.push(mh.view())
+            self.setDebugLocation(entrySpan)
+        } else {
+            self.functionOut.push("define i32 @main(i32 %argc, ptr %argv) {{\n")
+        }
+        self.emitLabel("entry")
         self.noteUnitEntryArgsReference()
-        self.functionOut.push("  store i32 %argc, ptr @.zeno.entry.argc, align 4\n")
-        self.functionOut.push("  store ptr %argv, ptr @.zeno.entry.argv, align 8\n")
+        self.emitLine("  store i32 %argc, ptr @.zeno.entry.argc, align 4")
+        self.emitLine("  store ptr %argv, ptr @.zeno.entry.argv, align 8")
         if self.mirReferencesStdEnv() {
-            self.functionOut.push("  call void @runtime.env.init(i32 %argc, ptr %argv)\n")
+            self.emitLine("  call void @runtime.env.init(i32 %argc, ptr %argv)")
         }
         if self.readTables().options.embedResources {
-            self.functionOut.push("  call void @runtime.res.initEmbedded(ptr @zeno_app_res_start, ptr @zeno_app_res_end)\n")
+            self.emitLine("  call void @runtime.res.initEmbedded(ptr @zeno_app_res_start, ptr @zeno_app_res_end)")
         } else if self.readTables().options.externalResPath.len() > 0 {
-            self.functionOut.push("  call void @runtime.res.initExternal(ptr @.zeno.res.ext, i64 ")
-            self.functionOut.pushFormat(self.readTables().options.externalResPath.len())
-            self.functionOut.push(")\n")
+            var resCall = String.from("  call void @runtime.res.initExternal(ptr @.zeno.res.ext, i64 ")
+            resCall.pushFormat(self.readTables().options.externalResPath.len())
+            resCall.push(")")
+            self.emitLine(resCall.view())
         }
         if entryReturnMode == .Sret {
-            self.functionOut.push("  %zeno.sret = alloca ")
-            self.functionOut.push(self.typeString(returnType).view())
-            self.functionOut.push(", align ")
-            self.functionOut.pushFormat(self.typeAlign(returnType))
-            self.functionOut.push("\n  call void ")
-            self.functionOut.push(ref.view())
-            self.functionOut.push("(ptr ")
-            self.functionOut.push(self.sretAttributeText(returnType).view())
-            self.functionOut.push(" %zeno.sret)\n  ret i32 0\n")
+            var allocLine = String.from("  %zeno.sret = alloca ")
+            allocLine.push(self.typeString(returnType).view())
+            allocLine.push(", align ")
+            allocLine.pushFormat(self.typeAlign(returnType))
+            self.emitLine(allocLine.view())
+            var callLine = String.from("  call void ")
+            callLine.push(ref.view())
+            callLine.push("(ptr ")
+            callLine.push(self.sretAttributeText(returnType).view())
+            callLine.push(" %zeno.sret)")
+            self.emitLine(callLine.view())
+            self.emitLine("  ret i32 0")
         } else if retText.view() == "void" {
-            self.functionOut.push("  call void ")
-            self.functionOut.push(ref.view())
-            self.functionOut.push("()\n")
-            self.functionOut.push("  ret i32 0\n")
+            var callLine = String.from("  call void ")
+            callLine.push(ref.view())
+            callLine.push("()")
+            self.emitLine(callLine.view())
+            self.emitLine("  ret i32 0")
         } else {
-            self.functionOut.push("  %zeno.result = call ")
-            self.functionOut.push(retText.view())
-            self.functionOut.push(" ")
-            self.functionOut.push(ref.view())
-            self.functionOut.push("()\n")
+            var callLine = String.from("  %zeno.result = call ")
+            callLine.push(retText.view())
+            callLine.push(" ")
+            callLine.push(ref.view())
+            callLine.push("()")
+            self.emitLine(callLine.view())
             if retText.view() == "i32" {
-                self.functionOut.push("  ret i32 %zeno.result\n")
+                self.emitLine("  ret i32 %zeno.result")
             } else if retText.view() == "i1" {
-                self.functionOut.push("  %zeno.exit = zext i1 %zeno.result to i32\n  ret i32 %zeno.exit\n")
+                self.emitLine("  %zeno.exit = zext i1 %zeno.result to i32")
+                self.emitLine("  ret i32 %zeno.exit")
             } else if retText.view() == "i8" || retText.view() == "i16" {
-                self.functionOut.push("  %zeno.exit = zext ")
-                self.functionOut.push(retText.view())
-                self.functionOut.push(" %zeno.result to i32\n")
-                self.functionOut.push("  ret i32 %zeno.exit\n")
+                var extLine = String.from("  %zeno.exit = zext ")
+                extLine.push(retText.view())
+                extLine.push(" %zeno.result to i32")
+                self.emitLine(extLine.view())
+                self.emitLine("  ret i32 %zeno.exit")
             } else if retText.view() == "i64" {
-                self.functionOut.push("  %zeno.exit = trunc i64 %zeno.result to i32\n  ret i32 %zeno.exit\n")
+                self.emitLine("  %zeno.exit = trunc i64 %zeno.result to i32")
+                self.emitLine("  ret i32 %zeno.exit")
             } else {
-                self.functionOut.push("  ret i32 0\n")
+                self.emitLine("  ret i32 0")
             }
         }
+        self.endDebugFunction()
         self.functionOut.push("}}\n\n")
     }
 }

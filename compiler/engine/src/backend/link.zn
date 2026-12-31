@@ -6,7 +6,7 @@
 //! - `compiler.backend.linkPlan`: `ZLN3` link-plan persistence and `ZLO1` link-skip verification
 //! - `compiler.backend.link` (this module): single/multi-unit compilation, linking, and unit tests
 
-use std.fs.{createDirAll, readBytes}
+use std.fs.{createDirAll, exists, readBytes}
 use std.path.PathBuf
 use std.process.Command
 use std.task.{Executor, Task, TaskError, offload}
@@ -25,8 +25,10 @@ use compiler.backend.linkConfig.{
     buildUnitCompileFlags,
     buildUnitCompileFlagsForOptions,
     clangTargetTriple,
+    darwinDsymPath,
     executableOutputPath,
     failedToolchainResult,
+    generateDarwinDsym,
     isLldLinkerFlag,
     isWindowsTriple,
     makeToolchainDiagnostic,
@@ -34,6 +36,8 @@ use compiler.backend.linkConfig.{
     resolveFastLinkerArg,
     resolveLinkCommandBinary,
     resolveThinLtoCacheDir,
+    shouldGenerateDarwinDsym,
+    shouldGenerateDarwinDsymForLinkArgs,
     shouldUseDebugDylib,
     usesConsistentSelectionDagAtO0,
 }
@@ -112,6 +116,116 @@ pub fun runToolchain(
         command.arg(targetArg.view())
     }
     let actualOutput = executableOutputPath(outputPath, triple, emitObjectOrBc)
+    // On macOS, single-unit executable builds must keep the intermediate `.o` alive
+    // until `dsymutil` extracts `<output>.dSYM`, otherwise clang deletes its ephemeral
+    // temp object before returning and strips all DWARF debug info.
+    if !emitObjectOrBc && shouldGenerateDarwinDsym(options, triple) {
+        let outPb = PathBuf.from(actualOutput.view())
+        var pDir = String.from(".")
+        match outPb.parent() {
+            Some(p) => {
+                if p.asText().len() > 0 { pDir = String.from(p.asText()) }
+            }
+            None => {}
+        }
+        ensureParentDirectory(actualOutput.view())
+        let tmpSingle = match TempDir.createIn(pDir.view(), ".single-dbg") {
+            Ok(td) => move td
+            Err(_) => {
+                diagnostics.push(makeToolchainDiagnostic("cannot create single-unit debug staging dir"))
+                return failedToolchainResult()
+            }
+        }
+        let tmpObj = pathJoin(tmpSingle.path(), "unit0.o")
+        let compileFlags = buildUnitCompileFlagsForOptions(options, compile, triple)
+        let cOut = compileUnitJob(
+            clangPath,
+            "",
+            "",
+            irPath,
+            tmpObj.view(),
+            false,
+            move compileFlags,
+        )
+        if !cOut.ok {
+            diagnostics.push(makeToolchainDiagnostic(cOut.error.view()))
+            return failedToolchainResult()
+        }
+        let compileNs = start.elapsed().nanos
+        let linkStart = Instant.now()
+        var linkCmd = Command.new(clangPath)
+        linkCmd.newProcessGroup()
+        linkCmd.arg(tmpObj.view())
+        linkCmd.arg(optimizationFlag(compile.optimization).view())
+        if emitThinLto {
+            linkCmd.arg("-flto=thin")
+        }
+        linkCmd.arg("-Wno-override-module")
+        if triple.len() > 0 {
+            var targetArg = String.from("--target=")
+            targetArg.push(clangTargetTriple(triple).view())
+            linkCmd.arg(targetArg.view())
+        }
+        linkCmd.arg("-o")
+        linkCmd.arg(actualOutput.view())
+        if options.embeddedResObjPath.len() > 0 {
+            linkCmd.arg(options.embeddedResObjPath.view())
+        }
+        if runtimePath.len() > 0 {
+            linkCmd.arg(runtimePath)
+        }
+        let linkerFlag = resolveFastLinkerArg(options.linker.view(), triple, thinLto)
+        if linkerFlag.len() > 0 {
+            linkCmd.arg(linkerFlag.view())
+        }
+        if thinLto {
+            var thinArgs = Vec::<String>.withCapacity(8)
+            appendThinLtoLinkFlags(mut thinArgs, triple, "", linkerFlag.view(), options.jobs)
+            for ti in 0..thinArgs.len() {
+                linkCmd.arg(thinArgs.at(ti).view())
+            }
+        }
+        if profile == TargetProfile.Hosted || runtimePath.len() > 0 {
+            linkCmd.arg("-pthread")
+        }
+        var extraFlags = Vec::<String>.withCapacity(options.extraLinkArgs.len())
+        appendExtraLinkFlags(mut extraFlags, options.extraLinkArgs)
+        for ei in 0..extraFlags.len() {
+            linkCmd.arg(extraFlags.at(ei).view())
+        }
+        match linkCmd.output() {
+            Ok(result) => {
+                let linkNs = linkStart.elapsed().nanos
+                if result.status.code == 0 && result.status.signal.isNone() {
+                    let _ = generateDarwinDsym(actualOutput.view())
+                    if options.explain || options.timings {
+                        emitToolStderr(options, "zeno toolchain objects=1 links=1")
+                    }
+                    return ToolchainResult {
+                        ok: true,
+                        objectsCompiled: 1,
+                        objectsReused: 0,
+                        compileNs: compileNs,
+                        linkNs: linkNs,
+                        cacheBytesRead: 0,
+                        cacheBytesWritten: 0,
+                    }
+                }
+                var message = String.from("clang invocation failed with exit code ")
+                message.pushFormat(result.status.code)
+                if result.stderr.len() > 0 {
+                    message.push(" - ")
+                    message.push(processSummary(result.stderr.view()).view())
+                }
+                diagnostics.push(makeToolchainDiagnostic(message.view()))
+                return failedToolchainResult()
+            }
+            Err(_) => {
+                diagnostics.push(makeToolchainDiagnostic("clang invocation failed: could not start process"))
+                return failedToolchainResult()
+            }
+        }
+    }
     if emitObjectOrBc && optionsShouldUseLlvmWorker(options, triple) {
         let workerPath = optionsLlvmWorkerPath(options)
         if workerPath.len() > 0 {
@@ -612,8 +726,10 @@ pub fun runToolchainUnits(
         String.empty()
     }
     // 6.3 Fast-path: when every object hit cache and ordered link inputs + verified output
-    // binary are identical to the previous link, skip object restoration and clang link!
-    if allHits && cache.len() > 0 &&
+    // binary (plus expected macOS .dSYM) are identical to the previous link, skip object restoration and link!
+    let wantDsym = shouldGenerateDarwinDsym(options, triple)
+    let dsymReady = !wantDsym || exists(darwinDsymPath(actualOutput.view()).view())
+    if allHits && dsymReady && cache.len() > 0 &&
         verifyLinkOutputReceiptMatches(cache, actualOutput.view(), linkInputHash.view()) {
         writeZln3LinkPlan(
             cache,
@@ -758,6 +874,9 @@ pub fun runToolchainUnits(
         Ok(result) => {
             let linkNs = linkStart.elapsed().nanos
             if result.status.code == 0 && result.status.signal.isNone() {
+                if wantDsym {
+                    let _ = generateDarwinDsym(actualOutput.view())
+                }
                 writeZln3LinkPlan(
                     cache,
                     receipt,
@@ -866,6 +985,9 @@ pub fun linkCompiledUnitObjects(
         Ok(result) => {
             let linkNs = linkStart.elapsed().nanos
             if result.status.code == 0 && result.status.signal.isNone() {
+                if shouldGenerateDarwinDsymForLinkArgs(options, linkArgs) {
+                    let _ = generateDarwinDsym(actualOutput)
+                }
                 writeZln3LinkPlan(
                     cache,
                     receipt,

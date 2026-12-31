@@ -12,28 +12,24 @@ Library 编译器（唯一完整发布格式）
     ├── 包声明与依赖拓扑（Zeno.toml / deps）
     ├── 类型、语义、效果、布局、泛型模板（artifact/{index, semantic, templates}）
     ├── 完整源码（sources/）
-    ├── 原生机器码 + 完整 DWARF 调试元数据（objects/native/）
-    └── Release ThinLTO LLVM Bitcode + !dbg 调试元数据（objects/bitcode/）
+    ├── 原生 Debug 机器码 + 完整 DWARF 调试元数据（objects/native/）
+    └── 纯净 Release ThinLTO LLVM Bitcode（objects/bitcode/，不含 !dbg）
             │
             ▼
        library.zpkg（ZPKC v1 单文件随机访问 LZ4 容器）
             │
             ▼
-Application 编译器（消费与交付）
+Application 编译器（按编译模式自动消费与交付）
     │
-    ├── 零源码解析、零重编复用上游 .zpkg（Check / LSP / Debug / Release / Test）
-    ├── Release 跨包 ThinLTO（objects/bitcode/ + libzeno-runtime.bc）
-    ├── 链接最终原生机器码
-    └── 按构建/交付策略生成与分离调试符号
-            │
-            ├── Application（精简主二进制，不内嵌开发源码/语义索引/独立调试符号）
-            └── Application.dSYM（macOS，在临时对象清理前由 dsymutil 生成；独立 .dylib 同理）
+    ├── Debug 模式：零重编复用 objects/native/，输出可调试应用 + Application.dSYM（macOS，临时对象清理前生成）
+    └── Release 模式：零重编复用 objects/bitcode/ + libzeno-runtime.bc，走跨包 -O3 ThinLTO，输出精简无调试符号应用
 ```
 
 核心原则：
-- **单一发布格式**：`kind = "library"` 只有一种完整 `.zpkg` 格式，天然覆盖 `check`、`lsp`、`test`、`build --debug`（含完整调试）与 `build --release`（含跨包 ThinLTO 与行号/内联符号化），不再把 `debug` 与 `debug-g` 拆成两套重复对象，也不再允许第三方库在 `-g` 下静默回退到无调试对象。
-- **不单设 `ide/` 与 `debug/` 目录**：IDE/LSP 直接复用编译器产出的 `artifact/semantic` + `artifact/templates` 与 `sources/`；调试元数据直接内嵌于 `objects/native/` 目标文件与 `objects/bitcode/` LLVM Bitcode 中。
-- **应用交付精简**：`zeno package` 打包 `kind = "application"` 时，仅打包最终原生可执行文件（及可选外置 `<name>.zres` 运行资源），绝不自动携带开发期源码、语义索引，也不把独立调试符号塞进发布版主二进制。
+- **单一发布格式**：`kind = "library"` 只有一种完整 `.zpkg` 格式，天然覆盖 `check`、`lsp`、`test`、`build --debug`（含完整跨包调试）与 `build --release`（纯跨包 ThinLTO 优化），不再把 `debug` 与 `debug-g` 拆成两套重复对象，也不再允许第三方库在 Debug 下回退到无调试对象。
+- **调试随 Application 编译模式决定**：Application Debug 编译自带完整调试能力（支持断点、单步、调用栈与变量查看）；Application Release 编译追求极致性能与最小体积，不携带调试符号。
+- **不单设 `ide/` 与 `debug/` 目录**：IDE/LSP 直接复用编译器产出的 `artifact/semantic` + `artifact/templates` 与 `sources/`；Debug 调试元数据直接内嵌于 `objects/native/` 目标文件中。
+- **应用交付精简**：`zeno package` 打包 `kind = "application"` 时，仅打包最终原生可执行文件（及可选外置 `<name>.zres` 运行资源），绝不自动携带开发期源码与语义索引；Release 应用不附带调试符号与 `.dSYM`。
 
 ---
 
@@ -55,7 +51,7 @@ library.zpkg
 │   └── templates/<tmplHash>.zpt       # 泛型与常量求值模板（ZPKT v1，零拷贝切片，空则省略）
 ├── objects/
 │   ├── native/<key64>.zobj            # 原生 Debug 对象（ZOB2），统一包含完整 DWARF 调试元数据
-│   └── bitcode/<key64>.zobj           # Release ThinLTO LLVM Bitcode（ZOB2），统一包含 !dbg 行号与内联元数据
+│   └── bitcode/<key64>.zobj           # Release ThinLTO LLVM Bitcode（ZOB2），纯净无 !dbg，专注跨包 -O3 优化
 ├── sources/<relPath>                  # 完整库源码（src/**/*.zn），供源码阅读、LSP 精确跳转与跨包调试
 ├── deps/<depName>.zpkg/...            # 胖包传递依赖闭包（--thin 瘦包模式写入 CAS 并改写为 cas:<pkgId>.zpkg）
 └── res/<relPath>                      # 可选：原始未压缩运行资源（供消费方 App 零重压合并）
@@ -66,7 +62,7 @@ library.zpkg
 - **`artifact/semantic/`**：单 profile 第三方库固定只有唯一 1 份 `.zpa`（Check / LSP / Debug / Release 全共享）；多 profile SDK 包（如同时含 `hosted` 与 `freestanding` 的 `core.zpkg`、`alloc.zpkg`）按各自 `semHash` 共存并共享索引。
 - **`objects/native/` 与 `objects/bitcode/`**：
   - `objects/native/` 存放 `-O0` PIC 原生目标文件，统一携带完整 DWARF（`FullDebug`），彻底消除原先 `debug` 与 `debug-g` 两套重复对象，并同时服务 Debug 动态库拆分（`libzeno_pkg_*.dylib/.so`）与静态 Debug 链接（`zeno package --debug`）。
-  - `objects/bitcode/` 存放 `-O3 -flto=thin`（含多 CGU 8/16/32/64 拆分）LLVM Bitcode，统一携带 `!dbg` 行号与内联链元数据。
+  - `objects/bitcode/` 存放 `-O3 -flto=thin`（含多 CGU 8/16/32/64 拆分）纯净 LLVM Bitcode（**不含 `!dbg` 调试元数据**），体积更小、ThinLTO 更快更稳。
 - **`sources/`**：打包该库 `src/**/*.zn` 完整生产源码（不含 `tests/`、`benchmark/`、`build/`），经 `ZPKC` v1 LZ4 压缩后体积开销极小，供 IDE 跳转与调试器跨包源码定位。
 - **胖包与瘦包（`--thin`）**：默认将传递依赖内嵌在 `deps/<depName>.zpkg/...`（虚拟路径 `<archive>.zpkg!/deps/<depName>.zpkg` 透明解析）；`--thin` 将依赖写入全局内容寻址仓库 `~/.zeno/cache/v1/zpkg/<pkgId>.zpkg`（可由 `ZENO_ZPKG_CAS_DIR` 覆盖），主 `.zpkg` 零 `deps/` 嵌入并在 `Zeno.toml` 写入 `{ path = "cas:<pkgId>.zpkg" }`，天然消除菱形依赖重复。
 
@@ -89,22 +85,22 @@ library.zpkg
 2. **完整保留跨包 ThinLTO**：
    - Release 构建从上游 `.zpkg` 直接提取 `objects/bitcode/<key64>.zobj` 与 `libzeno-runtime.bc`，连同根包 ThinLTO Bitcode 一并交由 `lld` 执行跨包 `-O3` ThinLTO（含 `-import-instr-limit=30` 与全局共享 `~/.zeno/cache/v1/thinlto-cache`）。
    - 大型库包（`>= 256` 函数）在发布 `.zpkg` 时即按确定性均衡阈值拆分为 8/16/32/64 个 Bitcode CGU，避免单模块 LTO 串行尾延迟，保证消费端缓存复用与从源码冷编译的结果及优化能力一致。
-3. **统一无回退调试对象命中**：由于 `objects/native/` 始终携带完整 DWARF、`objects/bitcode/` 始终携带 `!dbg`，下游开启或关闭 `-g` 时命中同一套上游 `.zpkg` 对象，不再产生“缺 `-dbg` 变体而重编上游”或“静默回退到无调试对象”的问题。
+3. **统一无回退对象命中**：由于 `objects/native/` 始终携带完整 DWARF、`objects/bitcode/` 始终为纯净 Release Bitcode，Application 依 Debug / Release 模式直接命中对应上游对象，不再产生“缺 `-dbg` 变体而重编上游”或“静默回退到无调试对象”的问题。
 
 ---
 
-## 4. 全链路调试信息架构（Debug Info 与符号收集）
+## 4. 全链路调试信息架构（Debug 完整可调，Release 零负担）
 
-为一次性解决调试信息不完整（仅 `LineTablesOnly`）、链接后临时对象提前清理导致符号丢失、第三方库缺失调试能力、以及 Release 位码丢失 `!dbg` 四个根因，编译器与链接驱动执行以下统一契约：
+能否单步断点与查看变量完全由 Application 编译模式决定：**Debug 模式完整可调试，Release 模式专注极致性能与最小体积**。
 
-### 4.1 确定性 DWARF 发射分层（`compiler/engine/src/llvm/debugInfo.zn`）
+### 4.1 确定性 DWARF 发射策略（`compiler/engine/src/llvm/debugInfo.zn`）
 
 | 构建模式 | LLVM `DICompileUnit` | 元数据内容 | 运行时开销 | 调试能力 |
 | --- | --- | --- | --- | --- |
-| **Debug**（库与根应用统一开启） | `emissionKind: FullDebug`, `isOptimized: false` | 完整 Zeno 类型树（`DIBasicType` 整数/浮点/Bool/Char/Unit、`DIDerivedType` 指针与借用、`DICompositeType` Struct 字段名与字节偏移 / Enum / Tuple / Array / Slice / Text）、`DISubroutineType`、形参 `DILocalVariable(arg: 1..N)`、用户局部变量 `DILocalVariable`、词法块 `DILexicalBlock`、精确 `#dbg_declare` / `#dbg_value` 绑定与 `!DILocation` | 零运行时指令开销（`.debug_*` 不映射进运行内存） | 跨包断点、单步、调用栈、**参数与局部变量完整查看** |
-| **Release**（库 Bitcode 与根应用统一开启） | `emissionKind: LineTablesOnly`, `isOptimized: true` | `DICompileUnit`、`DIFile`、`DISubprogram`、`DILocation`（贯穿 `thinlto-pre-link<O3>` 与 ThinLTO 后端内联） | 零运行时指令开销，不干扰 `-O3`/ThinLTO 优化 | 崩溃符号化、源码行号、**跨包内联调用链恢复**（允许优化导致的变量不可用） |
+| **Debug**（库与根应用统一开启） | `emissionKind: FullDebug`, `isOptimized: false` | 完整 Zeno 类型树（`DIBasicType` 整数/浮点/Bool/Char/Unit、`DIDerivedType` 指针与借用、`DICompositeType` Struct 字段名与字节偏移 / Enum / Tuple / Array / Slice / Text）、`DISubroutineType`、形参 `DILocalVariable(arg: 1..N)`、用户局部变量 `DILocalVariable`、词法块 `DILexicalBlock`、精确 `#dbg_declare` 绑定与 `!DILocation` | 零运行时指令开销（`.debug_*` 不映射进运行内存） | 跨包断点、单步、调用栈、**参数与局部变量完整查看** |
+| **Release**（库 Bitcode 与默认根应用） | 默认不发射（零 `!dbg`） | 无调试元数据（仅在显式传 `zeno build --release -g` 时为本次编译的根应用单元附加轻量 `LineTablesOnly`） | 零运行时开销、零 Bitcode 膨胀、零 ThinLTO 额外开销 | Release 追求极致优化与最小体积，默认不支持源码断点单步 |
 
-- **Debug `-O0` 变量可见性保证**：在 `FullDebug` 模式下，具名函数参数（`MirLocalKind.Parameter`）与具名用户局部变量（`MirLocalKind.User`）保留确定性栈槽并绑定 `#dbg_declare`（含间接指针参数与借用参数，跳过编译器匿名临时变量以避免膨胀），保证 LLDB 在 `-O0` 下对任意参数和局部变量执行 `frame variable` / `p <var>` 均稳定可读；编译器临时变量继续走直接 SSA，保持低 IR 体积。
+- **Debug `-O0` 变量可见性保证**：在 `FullDebug` 模式下，非共享泛型函数的具名参数（`MirLocalKind.Parameter`）与具名用户局部变量（`MirLocalKind.User`）保留确定性栈槽并绑定 `#dbg_declare`（含间接指针参数与借用参数，跳过编译器匿名临时变量），保证 LLDB 在 `-O0` 下对参数和局部变量执行 `frame variable` / `p <var>` 稳定可读；共享泛型体（`zeno.gshare.*` / `zeno.poly.*`）仅保留行表以保证跨增量构建的逐字节确定性；编译器临时变量继续走直接 SSA。
 - **确定性包限定 `DIFile` 路径**：`DIFile` 固定使用 `directory: "."`（绝不泄露 `/Users/...` 或临时构建目录，保持双不动点与跨机逐字节确定性），`filename` 采用包限定逻辑路径（标准库 `lib/zeno/<pkg>/src/...`，第三方库 `<pkgName>/src/...`，根应用/单文件 `src/...` 或 `examples/...`），避免不同包同名文件在调试器中冲突。
 
 ### 4.2 链接后调试符号收集与临时对象生命周期
@@ -136,7 +132,7 @@ LSP（[lspEngine.zn](../../compiler/engine/src/cli/lspEngine.zn) + [lspFeatures.
 
 ## 6. 零外部 `clang` 流水线、智能 `lld` 与远程缓存
 
-1. **隔离 Worker Release ThinLTO Bitcode**：`zeno-llvm-worker`（`libLLVM-23`）在 `ZENO_INPROC_RELEASE=1` 或 `ZENO_NO_CLANG=1` 下可直接经 `SharedMemory` 零拷贝运行 `thinlto-pre-link<O3>` 并产出携带 `!dbg` 的 Bitcode，无需调用外部 `clang`。
+1. **隔离 Worker Release ThinLTO Bitcode**：`zeno-llvm-worker`（`libLLVM-23`）在 `ZENO_INPROC_RELEASE=1` 或 `ZENO_NO_CLANG=1` 下可直接经 `SharedMemory` 零拷贝运行 `thinlto-pre-link<O3>` 并产出纯净 Bitcode，无需调用外部 `clang`。
 2. **直接 `lld` 链接驱动**（`compiler/engine/src/backend/directLink.zn`）：在 `--linker=direct-lld`、`ZENO_LINK_DRIVER=lld`、`ZENO_NO_CLANG=1` 或宿主缺少 `clang` 时，直接调用 `ld64.lld`（macOS `SDKROOT`）或 `ld.lld`（Linux 宿主 CRT / `<sdk>/targets/<triple>/sysroot/` / freestanding `-nostdlib -static`），全程零 `clang` 依赖。
 3. **智能 `lld` 发现优先级**（`compiler/engine/src/backend/linkConfig.zn`）：显式 `--linker`/`ZENO_LINKER` → `ZENO_LLD` → 环境变量/`PATH`（若 SDK 声明 `llvm_major` 则校验主版本匹配）→ SDK 内嵌 `<sdk>/libexec/<lld>` → 平台默认回退。
 4. **远程内容寻址构建缓存（`ZENO_REMOTE_CACHE`）**：支持 `file://` 与 `https://`（可选 `ZENO_REMOTE_CACHE_TOKEN` 与 `ZENO_REMOTE_CACHE_READONLY=1`），所有拉取块均经本地加密校验后水合落盘。
@@ -158,7 +154,7 @@ zeno package [path] [--target <triple>] [-o <out>] \
 
 默认输出路径位于本模块 `<pkgRoot>/build/out/<target-triple>/<name>-<version>.zpkg`（未配置 `version` 时默认 `"0.0.0"`）：
 - `-o <dest.zpkg>` 直接输出到指定单文件路径；`-o <dir>` 输出到 `<dir>/<target-triple>/<name>-<version>.zpkg`。
-- 消费工程只需在 `[dependencies]` 中写 `kit = { path = "vendor/kit-1.0.0.zpkg" }`，即可零源码解析、零重编支持 `check`、`lsp`、`query search --deps`、`test`、`build --debug`（含完整跨包 LLDB 调试）与 `build --release`（含跨包 ThinLTO 与行号/内联符号化）。
+- 消费工程只需在 `[dependencies]` 中写 `kit = { path = "vendor/kit-1.0.0.zpkg" }`，即可零源码解析、零重编支持 `check`、`lsp`、`query search --deps`、`test`、`build --debug`（含完整跨包 LLDB 调试）与 `build --release`（纯跨包 ThinLTO）。
 - 依赖图严格拒绝依赖 `kind = "application"` 的包（`E1002`）。
 
 ---
@@ -199,8 +195,8 @@ zeno-sdk-<triple>/
 ├── targets/<triple>/
 │   ├── target.toml                         # triple, pkg_abi, profiles, variants, packages, content sha256
 │   ├── sysroot/                            # [可选] 跨目标 C/CRT sysroot
-│   ├── runtime/libzeno-runtime.{a,bc}      # 携带 !dbg 元数据的运行时静态库与 ThinLTO Bitcode
-│   └── packages/{core,runtime,alloc,std}.zpkg  # 统一 ZPKC v1 容器（含 native FullDebug、bitcode ThinLTO+!dbg 与 sources/）
+│   ├── runtime/libzeno-runtime.{a,bc}      # 宿主运行时静态库与纯净 ThinLTO Bitcode
+│   └── packages/{core,runtime,alloc,std}.zpkg  # 统一 ZPKC v1 容器（含 native FullDebug、纯净 bitcode ThinLTO 与 sources/）
 └── sources/stdlib/{core,runtime,alloc,std}/    # 顶层标准库源码镜像（兼容直接浏览与缺包回退重建）
 ```
 
@@ -232,6 +228,6 @@ zeno toolchain pack --compiler out/bootstrap/zeno --stdlib lib/zeno -o out/host-
 | **性能与 ThinLTO** | 完整保留跨包 Release `-O3` ThinLTO，冷/热缓存与增量构建结果一致，编译与链接无退化 | `scripts/test_compiler_incremental_ir.py`、`scripts/test_build_pipeline.py` |
 | **IDE / LSP** | 跨 `.zpkg` 跳转定义、查找引用、补全、悬停可用，多包同名文件（如 `src/util.zn`）零误跳 | `scripts/test_lsp_navigation.py` |
 | **Debug 调试** | 跨包（Application ↔ 第三方 `.zpkg` ↔ `std`）断点、单步、调用栈、**参数与局部变量查看**全部可用（含静态与 Debug `.dylib` 模式） | `scripts/test_bridge_and_debug.py`（含真实 LLDB 验证） |
-| **Release 调试** | Release 位码与产物保留 `!dbg`，支持崩溃符号化、源码行号与跨包内联调用链恢复 | `scripts/test_bridge_and_debug.py`、`scripts/test_compiled_package.py` |
+| **Release 精简** | `.zpkg` 的 `objects/bitcode/` 与默认 Release 应用零 `!dbg`、零 `.dSYM`，体积精简且 ThinLTO 最优 | `scripts/test_bridge_and_debug.py`、`scripts/test_compiled_package.py` |
 | **应用体积** | `zeno package` Release 应用产物精简自包含，不含开发期源码、语义索引，不内嵌独立 `.dSYM` | `scripts/test_compiled_package.py` |
 | **用户体验** | Library 仅有一种完整 `.zpkg` 发布格式，无须选择调试或 profile 变体；SDK 消除 `debug-g` 重复产物 | `scripts/test_compiled_package.py`、`scripts/toolchain_sdk.py` |
