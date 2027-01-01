@@ -1,16 +1,21 @@
-//! M4 Reference MIR Interpreter (`compiler/verify/src/refInterp.zn`).
+//! Reference MIR Interpreter & Differential Soundness Oracle (`compiler/verify/src/refInterp.zn`).
 //!
-//! Independently executes lowered `MirFunction` CFGs under exact ZMM & checked integer
-//! semantics (explicit signed/unsigned overflow traps, division-by-zero traps, drop-flag
-//! lifecycle tracking, deterministic control-flow, and step-fuel bound) to provide a
-//! ground-truth differential oracle against static verification verdicts.
+//! Independently executes lowered `MirFunction` / `MirModule` CFGs under exact checked
+//! semantics (signed/unsigned overflow traps, shift-count traps, division-by-zero traps,
+//! array/slice bounds traps, struct/tuple aggregates & field projections, intra-module calls,
+//! drop-flag lifecycle tracking, and bounded step fuel) to provide a ground-truth differential
+//! oracle against static verification verdicts.
 
 use compiler.hir.{
-    HirBinaryOp, HirConstKind, HirModule, HirPrimitiveKind, HirTypeKind, HirUnaryOp, noHirType,
+    HirBinaryOp, HirConstKind, HirModule, HirPrimitiveKind, HirTypeKind, HirUnaryOp,
+    makePrimitiveHirType, noHirFn, noHirType,
 }
+use compiler.manifest.zeroSpan
 use compiler.mir.{
-    MirBlockId, MirFunction, MirLocalId, MirOperand, MirOperandKind, MirRvalueKind, MirStmtKind,
-    MirTerminatorKind, noMirBlock, noMirLocal,
+    MirAggregateKind, MirAggregatePayload, MirBlockId, MirFunction, MirLocalId, MirLocalKind,
+    MirModule, MirOperand, MirOperandKind, MirOwnershipKind, MirPlace, MirProjectionKind,
+    MirRvalueKind, MirStmt, MirStmtKind, MirTerminatorKind, copyOperand, fieldProjection,
+    gotoTerminatorId, localPlaceId, noMirBlock, noMirLocal, returnTerminatorId,
 }
 
 @Derive(Eq, Debug)
@@ -18,6 +23,7 @@ pub copy enum InterpTrap {
     None
     IntegerOverflow
     DivisionByZero
+    BoundsOutOfRange
     UnreachableExecuted
     ExplicitPanic
     OomTrap
@@ -26,12 +32,32 @@ pub copy enum InterpTrap {
     UnsupportedOp
 }
 
-pub copy struct InterpValue {
+pub struct InterpValue {
     pub initialized: Bool
     pub intVal: I64
     pub uintVal: U64
     pub boolVal: Bool
     pub isUnsigned: Bool
+    pub isArray: Bool
+    pub fields: Vec<InterpValue>
+}
+
+impl InterpValue {
+    pub fun cloneVal(self) -> InterpValue {
+        var fCopy = Vec::<InterpValue>.withCapacity(self.fields.len())
+        for i in 0..self.fields.len() {
+            fCopy.push(self.fields.at(i).cloneVal())
+        }
+        return InterpValue {
+            initialized: self.initialized,
+            intVal: self.intVal,
+            uintVal: self.uintVal,
+            boolVal: self.boolVal,
+            isUnsigned: self.isUnsigned,
+            isArray: self.isArray,
+            fields: move fCopy,
+        }
+    }
 }
 
 pub fun uninitInterpValue() -> InterpValue {
@@ -41,6 +67,8 @@ pub fun uninitInterpValue() -> InterpValue {
         uintVal: 0u64,
         boolVal: false,
         isUnsigned: false,
+        isArray: false,
+        fields: Vec::<InterpValue>.withCapacity(0),
     }
 }
 
@@ -51,6 +79,8 @@ pub fun i64InterpValue(v: I64) -> InterpValue {
         uintVal: v as U64,
         boolVal: v != 0,
         isUnsigned: false,
+        isArray: false,
+        fields: Vec::<InterpValue>.withCapacity(0),
     }
 }
 
@@ -61,6 +91,8 @@ pub fun u64InterpValue(v: U64) -> InterpValue {
         uintVal: v,
         boolVal: v != 0u64,
         isUnsigned: true,
+        isArray: false,
+        fields: Vec::<InterpValue>.withCapacity(0),
     }
 }
 
@@ -71,10 +103,24 @@ pub fun boolInterpValue(b: Bool) -> InterpValue {
         uintVal: if b { 1u64 } else { 0u64 },
         boolVal: b,
         isUnsigned: false,
+        isArray: false,
+        fields: Vec::<InterpValue>.withCapacity(0),
     }
 }
 
-pub copy struct InterpOutcome {
+pub fun aggregateInterpValue(move elems: Vec<InterpValue>, isArray: Bool) -> InterpValue {
+    return InterpValue {
+        initialized: true,
+        intVal: elems.len() as I64,
+        uintVal: elems.len() as U64,
+        boolVal: elems.len() > 0,
+        isUnsigned: true,
+        isArray: isArray,
+        fields: move elems,
+    }
+}
+
+pub struct InterpOutcome {
     pub trap: InterpTrap
     pub returnVal: InterpValue
     pub stepsExecuted: USize
@@ -89,19 +135,108 @@ fun typeIsUnsignedInt(hir: HirModule, tyId: U32) -> Bool {
         ty.primitive == HirPrimitiveKind.USize
 }
 
+fun evalPlaceRead(
+    fnMir: MirFunction,
+    place: MirPlace,
+    locals: Vec<InterpValue>,
+) -> (InterpTrap, InterpValue) {
+    let lid = place.local as USize
+    if lid >= locals.len() { return (.UninitializedLocalRead, uninitInterpValue()) }
+    var cur = locals.at(lid).cloneVal()
+    if !cur.initialized { return (.UninitializedLocalRead, uninitInterpValue()) }
+    let pCount = place.projLen as USize
+    for pi in 0..pCount {
+        let proj = fnMir.projectionAt(place, pi)
+        match proj.kind {
+            .Field => {
+                let fi = proj.fieldIndex as USize
+                if fi >= cur.fields.len() { return (.BoundsOutOfRange, uninitInterpValue()) }
+                cur = cur.fields.at(fi).cloneVal()
+            }
+            .ConstantIndex => {
+                let ci = proj.constOffset as USize
+                if ci >= cur.fields.len() { return (.BoundsOutOfRange, uninitInterpValue()) }
+                cur = cur.fields.at(ci).cloneVal()
+            }
+            .Index => {
+                let idxLid = proj.indexLocal as USize
+                if idxLid >= locals.len() || !locals.at(idxLid).initialized {
+                    return (.UninitializedLocalRead, uninitInterpValue())
+                }
+                let idxVal = locals.at(idxLid)
+                if !idxVal.isUnsigned && idxVal.intVal < 0 {
+                    return (.BoundsOutOfRange, uninitInterpValue())
+                }
+                let idxU = idxVal.uintVal as USize
+                if idxU >= cur.fields.len() {
+                    return (.BoundsOutOfRange, uninitInterpValue())
+                }
+                cur = cur.fields.at(idxU).cloneVal()
+            }
+            .Deref | .ContainerValue | .Downcast => {}
+        }
+    }
+    return (.None, move cur)
+}
+
+fun evalPlaceWrite(
+    fnMir: MirFunction,
+    place: MirPlace,
+    move val: InterpValue,
+    mut locals: Vec<InterpValue>,
+) -> InterpTrap {
+    let lid = place.local as USize
+    if lid >= locals.len() { return .UninitializedLocalRead }
+    let pCount = place.projLen as USize
+    if pCount == 0 {
+        let _ = locals.replaceAt(lid, move val)
+        return .None
+    }
+    if pCount == 1 {
+        var root = locals.at(lid).cloneVal()
+        if !root.initialized { return .UninitializedLocalRead }
+        let proj = fnMir.projectionAt(place, 0)
+        match proj.kind {
+            .Field => {
+                let fi = proj.fieldIndex as USize
+                if fi >= root.fields.len() { return .BoundsOutOfRange }
+                let _ = root.fields.replaceAt(fi, move val)
+                let _ = locals.replaceAt(lid, move root)
+                return .None
+            }
+            .ConstantIndex => {
+                let ci = proj.constOffset as USize
+                if ci >= root.fields.len() { return .BoundsOutOfRange }
+                let _ = root.fields.replaceAt(ci, move val)
+                let _ = locals.replaceAt(lid, move root)
+                return .None
+            }
+            .Index => {
+                let idxLid = proj.indexLocal as USize
+                if idxLid >= locals.len() || !locals.at(idxLid).initialized {
+                    return .UninitializedLocalRead
+                }
+                let idxVal = locals.at(idxLid)
+                if !idxVal.isUnsigned && idxVal.intVal < 0 { return .BoundsOutOfRange }
+                let idxU = idxVal.uintVal as USize
+                if idxU >= root.fields.len() { return .BoundsOutOfRange }
+                let _ = root.fields.replaceAt(idxU, move val)
+                let _ = locals.replaceAt(lid, move root)
+                return .None
+            }
+            _ => return .UnsupportedOp
+        }
+    }
+    return .UnsupportedOp
+}
+
 fun evalOperand(
     fnMir: MirFunction,
     op: MirOperand,
     locals: Vec<InterpValue>,
 ) -> (InterpTrap, InterpValue) {
     match op.kind {
-        .Copy | .Move => {
-            let lid = op.place.local as USize
-            if lid >= locals.len() { return (.UninitializedLocalRead, uninitInterpValue()) }
-            let val = locals.at(lid)
-            if !val.initialized { return (.UninitializedLocalRead, uninitInterpValue()) }
-            return (.None, val)
-        }
+        .Copy | .Move => return evalPlaceRead(fnMir, op.place, locals)
         .Constant => {
             let cid = op.constId() as USize
             if cid >= fnMir.constPool.len() { return (.UnsupportedOp, uninitInterpValue()) }
@@ -118,7 +253,7 @@ fun evalOperand(
     }
 }
 
-fun evalCheckedBinary(
+pub fun evalCheckedBinary(
     op: HirBinaryOp,
     lhs: InterpValue,
     rhs: InterpValue,
@@ -194,6 +329,20 @@ fun evalCheckedBinary(
             }
             return (.None, i64InterpValue(lhs.intVal % rhs.intVal))
         }
+        .ShiftLeft => {
+            if (!rhs.isUnsigned && rhs.intVal < 0) || rhs.uintVal >= 64u64 {
+                return (.IntegerOverflow, uninitInterpValue())
+            }
+            if isU { return (.None, u64InterpValue(lhs.uintVal << rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal << (rhs.uintVal as I64)))
+        }
+        .ShiftRight => {
+            if (!rhs.isUnsigned && rhs.intVal < 0) || rhs.uintVal >= 64u64 {
+                return (.IntegerOverflow, uninitInterpValue())
+            }
+            if isU { return (.None, u64InterpValue(lhs.uintVal >> rhs.uintVal)) }
+            return (.None, i64InterpValue(lhs.intVal >> (rhs.uintVal as I64)))
+        }
         .AddWrapping => {
             if isU { return (.None, u64InterpValue(lhs.uintVal +% rhs.uintVal)) }
             return (.None, i64InterpValue(lhs.intVal +% rhs.intVal))
@@ -248,7 +397,7 @@ fun evalCheckedBinary(
     }
 }
 
-/// Executes a single lowered `MirFunction` with concrete scalar arguments under exact checked
+/// Executes a single lowered `MirFunction` with concrete arguments under exact checked
 /// MIR semantics up to `maxSteps` basic-block/statement transitions.
 pub fun interpretMirFunction(
     hir: HirModule,
@@ -256,6 +405,36 @@ pub fun interpretMirFunction(
     args: Vec<InterpValue>,
     maxSteps: USize,
 ) -> InterpOutcome {
+    let emptyMod = MirModule.new("single", zeroSpan(0))
+    return interpretMirFunctionInModule(hir, emptyMod, fnMir, args, maxSteps, 0)
+}
+
+/// Executes a lowered `MirFunction` inside `mirMod`, supporting intra-module `.Call` recursion
+/// up to call depth 32 under exact checked arithmetic, shift, and bounds semantics.
+pub fun interpretMirModuleFunction(
+    hir: HirModule,
+    mirMod: MirModule,
+    fnIdx: USize,
+    args: Vec<InterpValue>,
+    maxSteps: USize,
+) -> InterpOutcome {
+    if fnIdx >= mirMod.functions.len() {
+        return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: 0 }
+    }
+    return interpretMirFunctionInModule(hir, mirMod, mirMod.functions.at(fnIdx), args, maxSteps, 0)
+}
+
+fun interpretMirFunctionInModule(
+    hir: HirModule,
+    mirMod: MirModule,
+    fnMir: MirFunction,
+    args: Vec<InterpValue>,
+    maxSteps: USize,
+    callDepth: USize,
+) -> InterpOutcome {
+    if callDepth > 32 {
+        return InterpOutcome { trap: .StepBudgetExceeded, returnVal: uninitInterpValue(), stepsExecuted: 0 }
+    }
     var locals = Vec::<InterpValue>.withCapacity(fnMir.locals.len())
     for _ in 0..fnMir.locals.len() {
         locals.push(uninitInterpValue())
@@ -263,7 +442,7 @@ pub fun interpretMirFunction(
     var argIdx: USize = 0
     for li in 0..fnMir.locals.len() {
         if fnMir.locals.at(li).kind == .Parameter && argIdx < args.len() {
-            let _ = locals.replaceAt(li, args.at(argIdx))
+            let _ = locals.replaceAt(li, args.at(argIdx).cloneVal())
             argIdx += 1
         }
     }
@@ -284,6 +463,7 @@ pub fun interpretMirFunction(
                         return InterpOutcome { trap: .UninitializedLocalRead, returnVal: uninitInterpValue(), stepsExecuted: steps }
                     }
                     let dstUnsigned = typeIsUnsignedInt(hir, fnMir.locals.at(dst).typeId())
+                    var rhsVal = uninitInterpValue()
                     match st.rvalueKind {
                         .Use => {
                             let opIdx = st.payloadId as USize
@@ -294,7 +474,7 @@ pub fun interpretMirFunction(
                             if t != .None {
                                 return InterpOutcome { trap: t, returnVal: uninitInterpValue(), stepsExecuted: steps }
                             }
-                            let _ = locals.replaceAt(dst, v)
+                            rhsVal = move v
                         }
                         .Unary => {
                             let opIdx = st.payloadId as USize
@@ -310,17 +490,11 @@ pub fun interpretMirFunction(
                                     if v.intVal == (-9223372036854775807 - 1) {
                                         return InterpOutcome { trap: .IntegerOverflow, returnVal: uninitInterpValue(), stepsExecuted: steps }
                                     }
-                                    let _ = locals.replaceAt(dst, i64InterpValue(0 - v.intVal))
+                                    rhsVal = i64InterpValue(0 - v.intVal)
                                 }
-                                .LogicalNot => {
-                                    let _ = locals.replaceAt(dst, boolInterpValue(!v.boolVal))
-                                }
+                                .LogicalNot => { rhsVal = boolInterpValue(!v.boolVal) }
                                 .BitwiseNot => {
-                                    if dstUnsigned || v.isUnsigned {
-                                        let _ = locals.replaceAt(dst, u64InterpValue(~v.uintVal))
-                                    } else {
-                                        let _ = locals.replaceAt(dst, i64InterpValue(~v.intVal))
-                                    }
+                                    rhsVal = if dstUnsigned || v.isUnsigned { u64InterpValue(~v.uintVal) } else { i64InterpValue(~v.intVal) }
                                 }
                                 _ => return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
                             }
@@ -343,7 +517,7 @@ pub fun interpretMirFunction(
                             if tb != .None {
                                 return InterpOutcome { trap: tb, returnVal: uninitInterpValue(), stepsExecuted: steps }
                             }
-                            let _ = locals.replaceAt(dst, vb)
+                            rhsVal = move vb
                         }
                         .Cast => {
                             let opIdx = st.payloadId as USize
@@ -355,13 +529,45 @@ pub fun interpretMirFunction(
                                 return InterpOutcome { trap: t, returnVal: uninitInterpValue(), stepsExecuted: steps }
                             }
                             let targetU = typeIsUnsignedInt(hir, st.targetType())
-                            if targetU {
-                                let _ = locals.replaceAt(dst, u64InterpValue(v.uintVal))
-                            } else {
-                                let _ = locals.replaceAt(dst, i64InterpValue(v.intVal))
+                            rhsVal = if targetU { u64InterpValue(v.uintVal) } else { i64InterpValue(v.intVal) }
+                        }
+                        .Aggregate => {
+                            let apIdx = st.payloadId as USize
+                            if apIdx >= fnMir.aggregatePayloads.len() {
+                                return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
                             }
+                            let ap = fnMir.aggregatePayloads.at(apIdx)
+                            let f0 = ap.fieldStart as USize
+                            let f1 = f0 + (ap.fieldLen as USize)
+                            var elems = Vec::<InterpValue>.withCapacity(ap.fieldLen as USize)
+                            for fi in f0..f1 {
+                                if fi >= fnMir.operands.len() {
+                                    return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                                }
+                                let (ft, fv) = evalOperand(fnMir, fnMir.operands.at(fi), locals)
+                                if ft != .None {
+                                    return InterpOutcome { trap: ft, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                                }
+                                elems.push(move fv)
+                            }
+                            rhsVal = aggregateInterpValue(move elems, ap.kind == .Array)
+                        }
+                        .Len => {
+                            let plIdx = st.payloadId as USize
+                            if plIdx >= fnMir.placePayloads.len() {
+                                return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            let (lt, lv) = evalPlaceRead(fnMir, fnMir.placePayloads.at(plIdx), locals)
+                            if lt != .None {
+                                return InterpOutcome { trap: lt, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                            }
+                            rhsVal = u64InterpValue(lv.fields.len() as U64)
                         }
                         _ => return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                    }
+                    let wt = evalPlaceWrite(fnMir, st.destination, move rhsVal, mut locals)
+                    if wt != .None {
+                        return InterpOutcome { trap: wt, returnVal: uninitInterpValue(), stepsExecuted: steps }
                     }
                 }
                 .StorageDead | .Deinit => {
@@ -382,8 +588,61 @@ pub fun interpretMirFunction(
         match term.kind {
             .Goto => { curBlock = term.next }
             .Return => {
-                let retVal = if locals.len() > 0 { locals.at(0) } else { uninitInterpValue() }
-                return InterpOutcome { trap: .None, returnVal: retVal, stepsExecuted: steps }
+                let retVal = if locals.len() > 0 { locals.at(0).cloneVal() } else { uninitInterpValue() }
+                return InterpOutcome { trap: .None, returnVal: move retVal, stepsExecuted: steps }
+            }
+            .Call => {
+                let cpIdx = term.payloadId as USize
+                if cpIdx >= fnMir.callPayloads.len() {
+                    return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                let cp = fnMir.callPayloads.at(cpIdx)
+                if (cp.callee as USize) >= fnMir.operands.len() {
+                    return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                let calleeOp = fnMir.operands.at(cp.callee as USize)
+                if calleeOp.kind != .Function {
+                    return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                let targetHirFn = calleeOp.fnId()
+                var targetMirIdx: USize = mirMod.functions.len()
+                for fi in 0..mirMod.functions.len() {
+                    if mirMod.functions.at(fi).hirFn == targetHirFn && !mirMod.functions.at(fi).isExtern {
+                        targetMirIdx = fi
+                        break
+                    }
+                }
+                if targetMirIdx >= mirMod.functions.len() {
+                    return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                let a0 = cp.argStart as USize
+                let a1 = a0 + (cp.argLen as USize)
+                var callArgs = Vec::<InterpValue>.withCapacity(cp.argLen as USize)
+                for ai in a0..a1 {
+                    if ai >= fnMir.operands.len() {
+                        return InterpOutcome { trap: .UnsupportedOp, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                    }
+                    let (at, av) = evalOperand(fnMir, fnMir.operands.at(ai), locals)
+                    if at != .None {
+                        return InterpOutcome { trap: at, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                    }
+                    callArgs.push(move av)
+                }
+                let remBudget = if maxSteps > steps { maxSteps - steps } else { 0 }
+                let sub = interpretMirFunctionInModule(
+                    hir, mirMod, mirMod.functions.at(targetMirIdx), callArgs, remBudget, callDepth + 1,
+                )
+                steps += sub.stepsExecuted
+                if sub.trap != .None {
+                    return InterpOutcome { trap: sub.trap, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                }
+                if cp.hasDestination {
+                    let wt = evalPlaceWrite(fnMir, cp.destination, move sub.returnVal, mut locals)
+                    if wt != .None {
+                        return InterpOutcome { trap: wt, returnVal: uninitInterpValue(), stepsExecuted: steps }
+                    }
+                }
+                curBlock = term.next
             }
             .SwitchInt => {
                 let swIdx = term.payloadId as USize
@@ -417,22 +676,105 @@ pub fun interpretMirFunction(
     return InterpOutcome { trap: .UnreachableExecuted, returnVal: uninitInterpValue(), stepsExecuted: steps }
 }
 
+/// Differential soundness audit result: flags any `provedByVerifier == true` function
+/// that nonetheless trapped on a valid input (`soundnessViolations > 0`).
+pub copy struct DifferentialAuditResult {
+    pub casesRun: USize
+    pub trapsObserved: USize
+    pub soundnessViolations: USize
+}
+
+pub fun runRefInterpDifferentialAudit(
+    hir: HirModule,
+    mirMod: MirModule,
+    fnIdx: USize,
+    provedSafeByVerifier: Bool,
+    testInputs: Vec<Vec<InterpValue>>,
+    maxSteps: USize,
+) -> DifferentialAuditResult {
+    var traps: USize = 0
+    var violations: USize = 0
+    for i in 0..testInputs.len() {
+        let out = interpretMirModuleFunction(hir, mirMod, fnIdx, testInputs.at(i), maxSteps)
+        if out.trap != .None && out.trap != .UnsupportedOp && out.trap != .StepBudgetExceeded {
+            traps += 1
+            if provedSafeByVerifier {
+                violations += 1
+            }
+        }
+    }
+    return DifferentialAuditResult {
+        casesRun: testInputs.len(),
+        trapsObserved: traps,
+        soundnessViolations: violations,
+    }
+}
+
 example m4RefInterpCheckedArithmeticAndTraps {
-    // Checked unsigned add overflow traps; safe add succeeds!
+    // 1. Checked arithmetic, shift-count, and wrapping ops.
     let (t1, v1) = evalCheckedBinary(.Add, u64InterpValue(10u64), u64InterpValue(20u64), true)
     expect t1 == .None && v1.uintVal == 30u64
     let (t2, _) = evalCheckedBinary(.Add, u64InterpValue(18446744073709551615u64), u64InterpValue(1u64), true)
     expect t2 == .IntegerOverflow
-    // Checked unsigned sub underflow traps!
     let (t3, _) = evalCheckedBinary(.Subtract, u64InterpValue(3u64), u64InterpValue(5u64), true)
     expect t3 == .IntegerOverflow
-    // Division by zero traps!
     let (t4, _) = evalCheckedBinary(.Divide, i64InterpValue(10), i64InterpValue(0), false)
     expect t4 == .DivisionByZero
-    // Signed I64.MIN / -1 overflow traps!
     let (t5, _) = evalCheckedBinary(.Divide, i64InterpValue(-9223372036854775807 - 1), i64InterpValue(-1), false)
     expect t5 == .IntegerOverflow
-    // Wrapping arithmetic NEVER traps!
     let (t6, v6) = evalCheckedBinary(.AddWrapping, u64InterpValue(18446744073709551615u64), u64InterpValue(1u64), true)
     expect t6 == .None && v6.uintVal == 0u64
+    let (t7, v7) = evalCheckedBinary(.ShiftRight, u64InterpValue(255u64), u64InterpValue(4u64), true)
+    expect t7 == .None && v7.uintVal == 15u64
+    let (t8, _) = evalCheckedBinary(.ShiftLeft, u64InterpValue(1u64), u64InterpValue(64u64), true)
+    expect t8 == .IntegerOverflow
+
+    // 2. End-to-end MIR aggregate + field projection + bounds trap + differential audit!
+    let sp = zeroSpan(0)
+    var hir = HirModule.new("diffTest", "diffTest.lib", sp)
+    let u64Ty = hir.addType(makePrimitiveHirType(0, sp, .U64, true, .None))
+    var mirMod = MirModule.new("diffTest", sp)
+    var fnPair = MirFunction.new(noHirFn, sp, "readSecondField", "readSecondField")
+    let sid = fnPair.internSpan(sp)
+    let retLoc = fnPair.addNamedLocal(sp, "_0", u64Ty, .Return, .Copy, true)
+    let pLoc = fnPair.addNamedLocal(sp, "pair", u64Ty, .Parameter, .Copy, false)
+    let b0 = fnPair.addBlock(sp, false)
+    fnPair.entryBlock = b0
+    let basePlace = localPlaceId(sid, pLoc, .Read)
+    let field1Place = fnPair.appendProjection(basePlace, fieldProjection(1, u64Ty))
+    let opId = fnPair.addOperand(copyOperand(field1Place))
+    fnPair.blocks.atMut(b0 as USize).statements.push(MirStmt {
+        kind: .Assign,
+        rvalueKind: .Use,
+        subOp: 0,
+        spanId: sid,
+        destination: localPlaceId(sid, retLoc, .Write),
+        payloadId: opId,
+        aux: 0,
+    })
+    fnPair.blocks.atMut(b0 as USize).terminator = returnTerminatorId(sid)
+    let fnIdx = mirMod.addFunction(move fnPair) as USize
+
+    // Valid 2-field struct input succeeds with exact field value 99!
+    var goodFields = Vec::<InterpValue>.withCapacity(2)
+    goodFields.push(u64InterpValue(11u64))
+    goodFields.push(u64InterpValue(99u64))
+    var goodArgs = Vec::<InterpValue>.withCapacity(1)
+    goodArgs.push(aggregateInterpValue(move goodFields, false))
+    let goodOut = interpretMirModuleFunction(hir, mirMod, fnIdx, goodArgs, 100)
+    expect goodOut.trap == .None && goodOut.returnVal.uintVal == 99u64
+
+    // Differential audit on valid inputs -> 0 traps, 0 soundness violations!
+    var validSuite = Vec::<Vec<InterpValue>>.withCapacity(1)
+    validSuite.push(move goodArgs)
+    let okAudit = runRefInterpDifferentialAudit(hir, mirMod, fnIdx, true, validSuite, 100)
+    expect okAudit.casesRun == 1 && okAudit.trapsObserved == 0 && okAudit.soundnessViolations == 0
+
+    // Adversarial out-of-bounds field access on 1-field aggregate traps `BoundsOutOfRange`!
+    var badFields = Vec::<InterpValue>.withCapacity(1)
+    badFields.push(u64InterpValue(7u64))
+    var badArgs = Vec::<InterpValue>.withCapacity(1)
+    badArgs.push(aggregateInterpValue(move badFields, false))
+    let badOut = interpretMirModuleFunction(hir, mirMod, fnIdx, badArgs, 100)
+    expect badOut.trap == .BoundsOutOfRange
 }
