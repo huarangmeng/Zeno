@@ -1,17 +1,22 @@
-//! CLI command `zeno verify`: formal verification runner, SMT backend, Trust Ledger & Ledger lockfile.
+//! CLI command `zeno verify`: formal verification runner, warm daemon callback, SMT backend,
+//! Trust Ledger & Ledger lockfile.
 
 use std.env
 use std.io.{eprintln, println}
 use compiler.cli.options.{
-    CliOptions, DiagnosticFormat, appendDiagnostics, parseUsizeDigitsOption, reportDiagnostics,
-    usageError,
+    CliOptions, DiagnosticFormat, appendDiagnostics, emitLineCaptured, parseUsizeDigitsOption,
+    reportDiagnosticsCaptured, usageError,
 }
+use compiler.daemon.server.{DaemonVerifyRequest, DaemonVerifyResult}
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use compiler.driver.buildState.resolveCacheLayoutForOptions
-use compiler.hir.defaultSemaOptions
-use compiler.resolve.resolvePackage
+use compiler.hir.{SourceOverlay, defaultSemaOptions}
+use compiler.resolve.{resolveEditorRequestWithCaches, resolvePackage}
+use compiler.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache, ensurePackageModuleParsed}
+use compiler.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
 use compiler.sema.checkAndLowerPackage
 use compiler.session.snapshot.{isSingleSourceFile, loadProjectRequest, projectRootDir}
+use compiler.session.sourceStage.SourceStage
 use compiler.verify.formatTrustLedgerText
 use compiler.verify.vcIr.{
     ProofStatus, formatVerificationReportJson, obligationKindText, proofStatusText,
@@ -19,34 +24,136 @@ use compiler.verify.vcIr.{
 use verify.orchestrator.{VerifyOptions, defaultVerifyOptions, runPackageVerification}
 use verify.smt.parseSmtSolverChoice
 
+fun emitStderrCaptured(capture: Bool, mut outStderr: String, text: Text) {
+    if capture {
+        outStderr.push(text)
+        outStderr.pushChar('\n')
+    } else {
+        eprintln(text)
+    }
+}
+
 pub fun runVerifyCommand(options: CliOptions) -> I32 {
+    var fc = emptyFileSummaryCache()
+    var mc = emptyModuleSummaryCache()
+    var outStdout = String.empty()
+    var outStderr = String.empty()
+    return runVerifyCaptured(
+        options,
+        Vec::<SourceOverlay>.withCapacity(0),
+        false,
+        false,
+        mut fc,
+        mut mc,
+        mut outStdout,
+        mut outStderr,
+    )
+}
+
+/// Warm daemon entry point: reuses the daemon's immutable MVCC `FileSummaryCache`,
+/// `ModuleSummaryCache`, and `ResidentQueryPool` without re-parsing unchanged upstream files.
+pub fun runVerifyDaemonCallback(req: DaemonVerifyRequest) -> DaemonVerifyResult {
+    var fc = req.fileCache.cloneCache()
+    var mc = req.modCache.cloneCache()
+    var ovCopy = Vec::<SourceOverlay>.withCapacity(req.overlays.len())
+    for i in 0..req.overlays.len() {
+        let ov = req.overlays.at(i)
+        ovCopy.push(SourceOverlay {
+            path: String.from(ov.path.view()),
+            text: String.from(ov.text.view()),
+        })
+    }
+    var outStdout = String.empty()
+    var outStderr = String.empty()
+    let code = runVerifyCaptured(
+        req.options,
+        move ovCopy,
+        true,
+        req.captureOutput,
+        mut fc,
+        mut mc,
+        mut outStdout,
+        mut outStderr,
+    )
+    return DaemonVerifyResult {
+        exitCode: code,
+        fileCache: move fc,
+        modCache: move mc,
+        stdoutText: move outStdout,
+        stderrText: move outStderr,
+    }
+}
+
+pub fun runVerifyCaptured(
+    options: CliOptions,
+    move overlays: Vec<SourceOverlay>,
+    resident: Bool,
+    captureOutput: Bool,
+    mut fileCache: FileSummaryCache,
+    mut modCache: ModuleSummaryCache,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
     if !options.hasInput {
-        return usageError(
-            "expected verify <path> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit-trust] [--emit-ledger <file>] [--check-ledger <file>] [--filter <pat>] [--jobs N] [--cache-dir <dir>] [--manifest <path>] [--json]",
-        )
+        let msg = "expected verify <path> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit-trust] [--emit-ledger <file>] [--check-ledger <file>] [--filter <pat>] [--jobs N] [--cache-dir <dir>] [--manifest <path>] [--json]"
+        if captureOutput {
+            emitStderrCaptured(true, mut outStderr, msg)
+            return 2
+        }
+        return usageError(msg)
     }
     var diagnostics = Vec::<Diagnostic>.withCapacity(4)
     var files = FileTable.new()
     let requestOpt = loadProjectRequest(options, "verify", mut diagnostics, mut files)
     let request = match move requestOpt {
         Some(r) => move r
-        None => return reportDiagnostics(mut diagnostics, files, options.format)
+        None => return reportDiagnosticsCaptured(mut diagnostics, files, options.format, captureOutput, mut outStdout, mut outStderr)
     }
     var req = move request
+    let hasOverlays = overlays.len() > 0 || req.overlays.len() > 0
+    for oi in 0..overlays.len() {
+        let ov = overlays.at(oi)
+        req.overlays.push(SourceOverlay {
+            path: String.from(ov.path.view()),
+            text: String.from(ov.text.view()),
+        })
+    }
     let layout = resolveCacheLayoutForOptions(options)
-    // Verification requires full un-pruned polymorphic HIR (never reuse stripped build summary caches).
-    req.cacheDir = String.empty()
-    req.enableSummaryCache = false
-    req.readOnlySummaryCache = true
+    // Verification requires full un-pruned polymorphic HIR for root package modules
+    // (`semaOpts.cacheDir` stays empty so stripped disk `.zqh` HIR is never loaded),
+    // while resident daemon mode reuses in-memory `FileSummaryCache`/`ModuleSummaryCache`
+    // for unchanged upstream stdlib modules.
+    if resident && !hasOverlays {
+        req.cacheDir = String.from(layout.queryRoot.view())
+        req.enableSummaryCache = true
+        req.readOnlySummaryCache = false
+    } else {
+        req.cacheDir = String.empty()
+        req.enableSummaryCache = false
+        req.readOnlySummaryCache = true
+    }
 
-    var resolved = resolvePackage(req)
+    var resolved = if resident {
+        resolveEditorRequestWithCaches(req, SourceStage.new(0), true, mut fileCache, mut modCache)
+    } else {
+        resolvePackage(req)
+    }
     var allDiags = move diagnostics
     appendDiagnostics(mut allDiags, resolved.diagnostics)
     if !resolved.hasPackage || hasErrorDiagnostic(allDiags) {
         if resolved.package.files.len() > 0 {
-            return reportDiagnostics(mut allDiags, resolved.package.files, options.format)
+            return reportDiagnosticsCaptured(mut allDiags, resolved.package.files, options.format, captureOutput, mut outStdout, mut outStderr)
         }
-        return reportDiagnostics(mut allDiags, files, options.format)
+        return reportDiagnosticsCaptured(mut allDiags, files, options.format, captureOutput, mut outStdout, mut outStderr)
+    }
+    // Ensure all root package modules have full ASTs loaded even when resolved from warm daemon caches.
+    if resident {
+        let rootPkg = String.from(resolved.package.rootPackage.view())
+        for mi in 0..resolved.package.modules.len() {
+            if resolved.package.modules.at(mi).packageName.view() == rootPkg.view() {
+                let _ = ensurePackageModuleParsed(mut resolved.package, mi)
+            }
+        }
     }
 
     var semaOpts = defaultSemaOptions()
@@ -56,7 +163,7 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
     let semaRes = checkAndLowerPackage(mut resolved.package, semaOpts)
     appendDiagnostics(mut allDiags, semaRes.diagnostics)
     if hasErrorDiagnostic(allDiags) {
-        return reportDiagnostics(mut allDiags, resolved.package.files, options.format)
+        return reportDiagnosticsCaptured(mut allDiags, resolved.package.files, options.format, captureOutput, mut outStdout, mut outStderr)
     }
 
     let triple = resolved.package.rootManifest.target.triple.view()
@@ -70,7 +177,10 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
     vOpts.checkLedgerPath = String.from(options.verifyCheckLedger.view())
     vOpts.tier = options.verifyTier
     vOpts.tierSpecified = options.verifyTierSpecified
-    vOpts.cacheDir = String.from(layout.queryRoot.view())
+    // Overlay requests stay strictly isolated and never write to disk cache.
+    if !hasOverlays {
+        vOpts.cacheDir = String.from(layout.queryRoot.view())
+    }
     if options.jobs > 0 {
         vOpts.jobs = options.jobs
     }
@@ -91,14 +201,21 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
     if options.verifySolver.len() > 0 {
         match parseSmtSolverChoice(options.verifySolver.view()) {
             Some(ch) => { vOpts.solverChoice = ch }
-            None => return usageError("expected --solver auto|z3|cvc5|none")
+            None => {
+                let errMsg = "expected --solver auto|z3|cvc5|none"
+                if captureOutput {
+                    emitStderrCaptured(true, mut outStderr, errMsg)
+                    return 2
+                }
+                return usageError(errMsg)
+            }
         }
     }
 
     let auditTrustFlag = vOpts.auditTrust
     let outcome = runPackageVerification(mut resolved.package, move semaRes.module, move vOpts)
     if options.format == DiagnosticFormat.Json {
-        println(formatVerificationReportJson(outcome.report, resolved.package.files).view())
+        emitLineCaptured(captureOutput, mut outStdout, formatVerificationReportJson(outcome.report, resolved.package.files).view())
     } else {
         var header = String.from("zeno verify: ")
         header.push(outcome.report.packageName.view())
@@ -111,7 +228,7 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
             header.pushFormat(outcome.report.verifyTier)
         }
         header.push(")")
-        println(header.view())
+        emitLineCaptured(captureOutput, mut outStdout, header.view())
 
         var summary = String.from("  obligations: ")
         summary.pushFormat(outcome.report.obligations.len())
@@ -136,7 +253,7 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
             summary.pushFormat(outcome.report.bmcRefutedCount)
             summary.push(" bmc-refuted")
         }
-        println(summary.view())
+        emitLineCaptured(captureOutput, mut outStdout, summary.view())
         if outcome.report.cachedFnCount > 0 || outcome.report.smtCachedCount > 0 {
             var cacheLine = String.from("  cache: ")
             cacheLine.pushFormat(outcome.report.cachedFnCount)
@@ -150,7 +267,7 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
                 cacheLine.pushFormat(outcome.report.smtCachedCount + outcome.report.smtSolvedCount)
                 cacheLine.push(" smt cached")
             }
-            println(cacheLine.view())
+            emitLineCaptured(captureOutput, mut outStdout, cacheLine.view())
         }
 
         for i in 0..outcome.report.obligations.len() {
@@ -171,41 +288,41 @@ pub fun runVerifyCommand(options: CliOptions) -> I32 {
                     line.push(ob.rule.view())
                     line.pushChar(']')
                 }
-                println(line.view())
+                emitLineCaptured(captureOutput, mut outStdout, line.view())
                 if ob.hint.len() > 0 {
                     var hintLine = String.from("    hint: ")
                     hintLine.push(ob.hint.view())
-                    println(hintLine.view())
+                    emitLineCaptured(captureOutput, mut outStdout, hintLine.view())
                 }
                 if ob.suggestedClause.len() > 0 {
                     var sugLine = String.from("    suggest: ")
                     sugLine.push(ob.suggestedClause.view())
-                    println(sugLine.view())
+                    emitLineCaptured(captureOutput, mut outStdout, sugLine.view())
                 }
                 if ob.counterexample.len() > 0 {
                     var ceLine = String.from("    counterexample: ")
                     ceLine.push(ob.counterexample.view())
-                    println(ceLine.view())
+                    emitLineCaptured(captureOutput, mut outStdout, ceLine.view())
                 }
                 if ob.counterexampleExample.len() > 0 {
                     var exLine = String.from("    replay: ")
                     exLine.push(ob.counterexampleExample.view())
-                    println(exLine.view())
+                    emitLineCaptured(captureOutput, mut outStdout, exLine.view())
                 }
             }
         }
         if auditTrustFlag {
-            println(formatTrustLedgerText(outcome.report).view())
+            emitLineCaptured(captureOutput, mut outStdout, formatTrustLedgerText(outcome.report).view())
         }
         if outcome.ledgerChecked {
             if outcome.ledgerOk {
-                println("  ledger check: ok")
+                emitLineCaptured(captureOutput, mut outStdout, "  ledger check: ok")
             } else {
-                eprintln("  ledger check: FAILED")
+                emitStderrCaptured(captureOutput, mut outStderr, "  ledger check: FAILED")
                 for mi in 0..outcome.ledgerMismatches.len() {
                     var m = String.from("    - ")
                     m.push(outcome.ledgerMismatches.at(mi).view())
-                    eprintln(m.view())
+                    emitStderrCaptured(captureOutput, mut outStderr, m.view())
                 }
             }
         }

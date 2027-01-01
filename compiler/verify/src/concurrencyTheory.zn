@@ -13,6 +13,16 @@
 //! 5. Fairness-explicit liveness verdict: separates Safety, DeadlockFreedom, and ConditionalLiveness
 //!    (blocks claiming unconditional completion when fairness is omitted or wakeup is lost!).
 
+use compiler.diag.Span
+use compiler.hir.{HirDeclKind, HirModule, HirTypeKind, noHirDecl, noHirFn, noHirType}
+use compiler.mir.{
+    MirBlockId, MirFunction, MirModule, MirStmtKind, MirTerminatorKind, noMirBlock, noMirLocal,
+}
+use compiler.verify.vcIr.{
+    Obligation, ObligationKind, VerificationReport, computeObligationBaseHash,
+    finalizeObligationHash,
+}
+
 @Derive(Eq, Debug)
 pub copy enum ConcError {
     None
@@ -321,6 +331,286 @@ pub fun verifyLivenessClaim(spec: LivenessSpec) -> ConcError {
         return .UnconditionalLivenessWithoutFairness
     }
     return .None
+}
+
+// ============================================================================
+// 6. Live MIR CFG Concurrency & Async Safety Pass (Guard-Across-Await & Lock-Order)
+// ============================================================================
+
+fun pushConcRefutedObligation(
+    mut report: VerificationReport,
+    fnDefId: Text,
+    fnName: Text,
+    rule: Text,
+    goalText: Text,
+    hint: Text,
+    span: Span,
+) {
+    let emptyAssumps = Vec::<U32>.withCapacity(0)
+    let goalProp = report.arena.addBoolProp(false)
+    let baseHash = computeObligationBaseHash(
+        report.arena,
+        fnDefId,
+        ObligationKind.StaticAssert,
+        report.targetTriple.view(),
+        report.ptrBits,
+        emptyAssumps,
+        goalProp,
+    )
+    let trustDeps = Vec::<String>.withCapacity(0)
+    let unresolvedDeps = Vec::<String>.withCapacity(0)
+    let finalHash = finalizeObligationHash(baseHash.view(), trustDeps, unresolvedDeps)
+    let nextId = U32.truncate(report.obligations.len() as U64)
+    report.obligations.push(Obligation {
+        id: nextId,
+        fnDefId: String.from(fnDefId),
+        fnName: String.from(fnName),
+        kind: .StaticAssert,
+        status: .Refuted,
+        action: .Rejected,
+        span: span,
+        pathSummary: String.empty(),
+        goalText: String.from(goalText),
+        rule: String.from(rule),
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        hint: String.from(hint),
+        suggestedClause: String.empty(),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+        assumptions: move emptyAssumps,
+        goal: goalProp,
+        baseContentHash: move baseHash,
+        contentHash: move finalHash,
+        trustDeps: move trustDeps,
+        unresolvedDeps: move unresolvedDeps,
+        activeAssumptions: Vec::<String>.withCapacity(0),
+        proofVerified: false,
+        zpf1Certified: false,
+        zpf1Hash: String.empty(),
+    })
+}
+
+fun declLeafName(raw: Text) -> Text {
+    var end = raw.len()
+    for i in 0..raw.len() {
+        if raw.byteAt(i) == 36u8 { // '$'
+            end = i
+            break
+        }
+    }
+    var start: USize = 0
+    for i in 0..end {
+        if raw.byteAt(i) == 46u8 { // '.'
+            start = i + 1
+        }
+    }
+    return raw.slice(start, end)
+}
+
+fun hirTypeIsLockGuard(hir: HirModule, tyId: U32) -> Bool {
+    if tyId == noHirType || (tyId as USize) >= hir.types.len() { return false }
+    let ty = hir.typeAt(tyId)
+    if ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+        let leaf = declLeafName(hir.decls.at(ty.declId as USize).name.view())
+        if leaf == "MutexGuard" || leaf == "RwLockReadGuard" || leaf == "RwLockWriteGuard" {
+            return true
+        }
+    }
+    return false
+}
+
+fun fnHasGuardLocals(mf: MirFunction, hir: HirModule) -> Vec<Bool> {
+    var isGuard = Vec::<Bool>.withCapacity(mf.locals.len())
+    for i in 0..mf.locals.len() {
+        isGuard.push(hirTypeIsLockGuard(hir, mf.locals.at(i).typeId()))
+    }
+    return move isGuard
+}
+
+/// Live MIR CFG dataflow pass detecting:
+/// 1. Any `MutexGuard` / `RwLock*Guard` held live across `AwaitCheck` or `Suspend` (`conc-guard-held-across-await`).
+/// 2. Nested lock acquisition cycles on typed lock ranks (`conc-lock-order-cycle`).
+pub fun checkPackageConcurrencyAndAsyncSafety(
+    mir: MirModule,
+    hir: HirModule,
+    rootPackage: Text,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) {
+    let rootPrefix = String.from(rootPackage)
+    for fi in 0..mir.functions.len() {
+        let mf = mir.functions.at(fi)
+        if mf.isExtern || mf.blocks.len() == 0 { continue }
+        let qName = if mf.defId.len() > 0 { mf.defId.view() } else { mf.name.view() }
+        if !qName.startsWith(rootPrefix.view()) { continue }
+        if filterPattern.len() > 0 && !qName.contains(filterPattern) { continue }
+
+        let isGuard = fnHasGuardLocals(mf, hir)
+        var anyGuard = false
+        for li in 0..isGuard.len() {
+            if isGuard.at(li) {
+                anyGuard = true
+                break
+            }
+        }
+        if !anyGuard { continue }
+
+        // Forward bitmask dataflow over MIR CFG tracking live lock guards (up to 64 guard locals).
+        let blkCount = mf.blocks.len()
+        var inMask = Vec::<U64>.withCapacity(blkCount)
+        var visited = Vec::<Bool>.withCapacity(blkCount)
+        for _ in 0..blkCount {
+            inMask.push(0u64)
+            visited.push(false)
+        }
+        var worklist = Vec::<USize>.withCapacity(blkCount)
+        if mf.entryBlock != noMirBlock && (mf.entryBlock as USize) < blkCount {
+            let eb = mf.entryBlock as USize
+            let _ = visited.replaceAt(eb, true)
+            worklist.push(eb)
+        }
+        var reportedAwait = false
+        var lockGraph = LockOrderGraph.new()
+        var iterations: USize = 0
+        while worklist.len() > 0 && iterations < blkCount * 8 + 32 {
+            iterations += 1
+            let bIdx = match worklist.pop() {
+                Some(v) => v
+                None => break
+            }
+            let blk = mf.blocks.at(bIdx)
+            var mask = inMask.at(bIdx)
+            for si in 0..blk.statements.len() {
+                let st = blk.statements.at(si)
+                match st.kind {
+                    .Assign => {
+                        let dst = st.destination.local as USize
+                        if dst < isGuard.len() && dst < 64 && isGuard.at(dst) {
+                            let bit = 1u64 << (dst as U64)
+                            if mask != 0u64 {
+                                // Record static nested lock-acquisition edge from held guards -> newly acquired guard.
+                                for h in 0usize..64usize {
+                                    if (mask & (1u64 << (h as U64))) != 0u64 && h != dst {
+                                        lockGraph.addAcquisition(U32.truncate(h as U64), U32.truncate(dst as U64))
+                                    }
+                                }
+                            }
+                            mask = mask | bit
+                        }
+                    }
+                    .StorageDead | .Deinit => {
+                        let lid = st.local() as USize
+                        if lid < 64 {
+                            mask = mask & (~(1u64 << (lid as U64)))
+                        }
+                    }
+                    .Suspend => {
+                        if mask != 0u64 && !reportedAwait {
+                            reportedAwait = true
+                            pushConcRefutedObligation(
+                                mut report,
+                                qName,
+                                qName,
+                                "conc-guard-held-across-await",
+                                "lock guard held live across async suspension point",
+                                "drop or unlock the MutexGuard before `await` so the task cannot deadlock while suspended",
+                                mf.spanOf(st.spanId),
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let term = blk.terminator
+            match term.kind {
+                .AwaitCheck => {
+                    if mask != 0u64 && !reportedAwait {
+                        reportedAwait = true
+                        pushConcRefutedObligation(
+                            mut report,
+                            qName,
+                            qName,
+                            "conc-guard-held-across-await",
+                            "lock guard held live across `await` suspension point",
+                            "drop or unlock the MutexGuard before `await` to prevent cross-task deadlock",
+                            mf.spanOf(term.spanId),
+                        )
+                    }
+                }
+                .Call => {
+                    if term.payloadId < U32.truncate(mf.callPayloads.len() as U64) {
+                        let cp = mf.callPayloads.at(term.payloadId as USize)
+                        if cp.hasDestination {
+                            let dst = cp.destination.local as USize
+                            if dst < isGuard.len() && dst < 64 && isGuard.at(dst) {
+                                let bit = 1u64 << (dst as U64)
+                                if mask != 0u64 {
+                                    for h in 0usize..64usize {
+                                        if (mask & (1u64 << (h as U64))) != 0u64 && h != dst {
+                                            lockGraph.addAcquisition(U32.truncate(h as U64), U32.truncate(dst as U64))
+                                        }
+                                    }
+                                }
+                                mask = mask | bit
+                            }
+                        }
+                    }
+                }
+                .Drop => {
+                    if term.payloadId < U32.truncate(mf.dropPayloads.len() as U64) {
+                        let dp = mf.dropPayloads.at(term.payloadId as USize)
+                        let lid = dp.dropPlace.local as USize
+                        if lid < 64 {
+                            mask = mask & (~(1u64 << (lid as U64)))
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // Propagate `mask` to normal successor blocks.
+            var succs = Vec::<MirBlockId>.withCapacity(4)
+            if term.next != noMirBlock { succs.push(term.next) }
+            if term.kind == .AwaitCheck && term.payloadId < U32.truncate(mf.awaitPayloads.len() as U64) {
+                let ap = mf.awaitPayloads.at(term.payloadId as USize)
+                if ap.otherwise != noMirBlock { succs.push(ap.otherwise) }
+            }
+            if term.kind == .SwitchInt && term.payloadId < U32.truncate(mf.switchPayloads.len() as U64) {
+                let sw = mf.switchPayloads.at(term.payloadId as USize)
+                if sw.otherwise != noMirBlock { succs.push(sw.otherwise) }
+                let s0 = sw.targetStart as USize
+                let s1 = s0 + (sw.targetLen as USize)
+                for ti in s0..s1 {
+                    if ti < mf.switchTargets.len() {
+                        succs.push(mf.switchTargets.at(ti).target)
+                    }
+                }
+            }
+            for si in 0..succs.len() {
+                let nxt = succs.at(si) as USize
+                if nxt < blkCount {
+                    let prev = inMask.at(nxt)
+                    let merged = prev | mask
+                    if !visited.at(nxt) || merged != prev {
+                        let _ = inMask.replaceAt(nxt, merged)
+                        let _ = visited.replaceAt(nxt, true)
+                        worklist.push(nxt)
+                    }
+                }
+            }
+        }
+        if lockGraph.edges.len() > 0 && lockGraph.verifyAcyclic() == .LockOrderCycle {
+            pushConcRefutedObligation(
+                mut report,
+                mf.defId.view(),
+                mf.name.view(),
+                "conc-lock-order-cycle",
+                "static lock acquisition order cycle detected",
+                "acquire locks in a strict global LockLevel order to guarantee deadlock freedom",
+                mf.fnSpan(),
+            )
+        }
+    }
 }
 
 example m4ConcurrencyRc11GhostInvAndLivenessGates {

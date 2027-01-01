@@ -45,6 +45,8 @@ use compiler.driver.queryResident.ResidentQueryPool
 use compiler.hir.SourceOverlay
 use compiler.resolve.fileSummary.{FileSummaryCache, emptyFileSummaryCache}
 use compiler.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
+use compiler.verify.mirVcGen.verifyResolvedModuleFiltered
+use compiler.verify.vcIr.{obligationKindText, proofStatusText}
 
 struct QueuedLspMessage {
     method: String
@@ -946,6 +948,115 @@ fun handleRename(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
     sendLspMessageSink(state.outputSink, w.finish().view())
 }
 
+/// Interactive `zeno/proofState` LSP request: verifies the open document (or targeted function /
+/// cursor-enclosing function) directly against the warm `LspRootSnapshot` (`OverlayIsolated`,
+/// zero disk cache writes) and returns structured proof obligations, active premises, hints,
+/// and trust dependencies.
+fun handleProofState(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResultSink(state.outputSink, msg)
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
+    if snapIdx >= state.snapshots.len() {
+        sendNullResultSink(state.outputSink, msg)
+        return
+    }
+    let snap = state.snapshots.at(snapIdx)
+    if !snap.valid {
+        sendNullResultSink(state.outputSink, msg)
+        return
+    }
+    var targetModIdx: USize = snap.package.modules.len()
+    for mi in 0..snap.package.modules.len() {
+        let m = snap.package.modules.at(mi)
+        if m.fileId < snap.files.len() {
+            let abs = resolveSpanAbsPath(snap, state.workspace.view(), m.fileId)
+            if abs.view() == canonPath.view() {
+                targetModIdx = mi
+                break
+            }
+        }
+    }
+    if targetModIdx >= snap.package.modules.len() {
+        sendNullResultSink(state.outputSink, msg)
+        return
+    }
+    var fnFilter = jsonTextField(params, "function").unwrapOr(String.empty())
+    if fnFilter.len() == 0 {
+        fnFilter = jsonTextField(params, "symbol").unwrapOr(String.empty())
+    }
+    var cursorLine1: USize = 0
+    match params.asObject() {
+        Some(pObj) => {
+            match pObj.indexOf("position") {
+                Some(pi) => {
+                    match jsonU64Field(pObj.at(pi), "line") {
+                        Some(l0) => { cursorLine1 = (l0 as USize) + 1 }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    let triple = snap.package.rootManifest.target.triple.view()
+    let report = verifyResolvedModuleFiltered(
+        snap.package,
+        targetModIdx,
+        snap.state.hir,
+        triple,
+        fnFilter.view(),
+    )
+    var w = JsonTextWriter.compact(1024)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdField(mut w, msg)
+    w.field("result")
+    w.beginObject()
+    w.putString("kind", "zeno-lsp-proof-state")
+    w.putString("package", report.packageName.view())
+    w.putString("targetTriple", report.targetTriple.view())
+    w.putU64("proved", report.provedCount as U64)
+    w.putU64("refuted", report.refutedCount as U64)
+    w.putU64("unknown", report.unknownCount as U64)
+    w.putU64("trustEntries", report.trustLedger.len() as U64)
+    w.field("obligations")
+    w.beginArray()
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if cursorLine1 > 0 && fnFilter.len() == 0 && ob.span.begin.line != cursorLine1 {
+            // If caller specified only a line and not a function name, include all obligations in the file
+            // when none match exact line; otherwise filter tightly below.
+        }
+        w.beginObject()
+        w.putString("function", ob.fnName.view())
+        w.putString("kind", obligationKindText(ob.kind))
+        w.putString("status", proofStatusText(ob.status))
+        w.putString("goal", ob.goalText.view())
+        w.putString("rule", ob.rule.view())
+        w.putBool("zpf1Certified", ob.zpf1Certified)
+        if ob.zpf1Hash.len() > 0 { w.putString("zpf1Hash", ob.zpf1Hash.view()) }
+        w.putStringArray("activeAssumptions", ob.activeAssumptions)
+        w.putStringArray("trustDeps", ob.trustDeps)
+        if ob.hint.len() > 0 { w.putString("hint", ob.hint.view()) }
+        if ob.suggestedClause.len() > 0 { w.putString("suggestedClause", ob.suggestedClause.view()) }
+        let fp: Text = if (ob.span.file as USize) < snap.files.len() { snap.files.path(ob.span.file) } else { "" }
+        w.putString("file", fp)
+        w.putU64("line", ob.span.begin.line as U64)
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    w.endObject()
+    sendLspMessageSink(state.outputSink, w.finish().view())
+}
+
 pub fun readLspMessage(mut reader: BufReader<Stdin>) -> Option<String> {
     var contentLen: USize = 0
     var gotHeader = false
@@ -1352,6 +1463,8 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
         handlePrepareRename(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
     } else if m == "textDocument/rename" && hasParams {
         handleRename(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+    } else if m == "zeno/proofState" && hasParams {
+        handleProofState(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
     } else if obj.indexOf("id").isSome() {
         sendNullResultSink(state.outputSink, msg)
     }

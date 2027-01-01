@@ -63,6 +63,8 @@ use compiler.driver.buildState.{projectRootForOptions, resolveCacheLayoutForOpti
 use compiler.driver.compileConfig.releaseCompileConfig
 use compiler.driver.queryResident.ResidentQueryPool
 use compiler.hir.SourceOverlay
+use compiler.resolve.fileSummary.FileSummaryCache
+use compiler.resolve.moduleSummary.ModuleSummaryCache
 use compiler.resolve.osFilter.targetOsFromTriple
 use compiler.resolve.types.pathIsDirectory
 use compiler.session.run.runResidentSourceCommand
@@ -80,10 +82,29 @@ pub fun resolveCompilerDigestForDaemon(options: CliOptions) -> String {
     return String.from("zeno-0.3.0")
 }
 
+pub struct DaemonVerifyRequest {
+    pub options: CliOptions
+    pub overlays: Vec<SourceOverlay>
+    pub captureOutput: Bool
+    pub fileCache: FileSummaryCache
+    pub modCache: ModuleSummaryCache
+}
+
+pub struct DaemonVerifyResult {
+    pub exitCode: I32
+    pub fileCache: FileSummaryCache
+    pub modCache: ModuleSummaryCache
+    pub stdoutText: String
+    pub stderrText: String
+}
+
+pub type DaemonVerifyCallback = fun(DaemonVerifyRequest) -> DaemonVerifyResult
+
 pub struct DaemonHub {
     pub compilerDigest: String
     pub endpointDir: String
     pub baseOptions: CliOptions
+    pub verifyCallback: Option<DaemonVerifyCallback>
     pub scheduler: DaemonScheduler
     pub governor: MemoryGovernor
     pub workspaces: WorkspaceRegistry
@@ -105,6 +126,15 @@ impl DaemonHub {
         compilerDigestOverride: Text,
         authToken: Text,
     ) -> Result<Shared<DaemonHub>, String> {
+        return DaemonHub.newWithVerify(options, compilerDigestOverride, authToken, None)
+    }
+
+    pub fun newWithVerify(
+        options: CliOptions,
+        compilerDigestOverride: Text,
+        authToken: Text,
+        move verifyCallback: Option<DaemonVerifyCallback>,
+    ) -> Result<Shared<DaemonHub>, String> {
         let sched = DaemonScheduler.new(options.jobs)?
         let maxMemMb = if options.daemon.maxMemMb >= 128u64 { options.daemon.maxMemMb } else { 1024u64 }
         let l2BudgetMb = if maxMemMb >= 256u64 { maxMemMb / 4u64 } else { 64u64 }
@@ -124,6 +154,7 @@ impl DaemonHub {
             compilerDigest: move compDig,
             endpointDir: move epDir,
             baseOptions: cloneCliOptions(options),
+            verifyCallback: move verifyCallback,
             scheduler: move sched,
             governor: move gov,
             workspaces: move workspaces,
@@ -378,11 +409,12 @@ fun buildSingleFlightKey(
 fun executeRequestBlocking(
     method: String,
     reqJson: String,
-    baseOptions: CliOptions,
+    hub: Shared<DaemonHub>,
     move execCtx: DaemonExecCtx,
     actor: Shared<WorkspaceActor>,
     captureOutput: Bool,
 ) -> DaemonExecResult {
+    let baseOptions = cloneCliOptions(hub.baseOptions)
     let value = match parseJson(reqJson.view()) {
         Ok(v) => move v
         Err(_) => {
@@ -497,6 +529,28 @@ fun executeRequestBlocking(
         )
     } else if m == "preview" {
         code = runPreviewCaptured(options, captureOutput, mut outStdout, mut outStderr)
+    } else if m == "verify" {
+        match hub.verifyCallback {
+            Some(cb) => {
+                let vReq = DaemonVerifyRequest {
+                    options: cloneCliOptions(options),
+                    overlays: move overlays,
+                    captureOutput: captureOutput,
+                    fileCache: move wsFileCache,
+                    modCache: move wsModCache,
+                }
+                let vRes = cb(vReq)
+                code = vRes.exitCode
+                wsFileCache = move vRes.fileCache
+                wsModCache = move vRes.modCache
+                outStdout = move vRes.stdoutText
+                outStderr = move vRes.stderrText
+            }
+            None => {
+                code = 2
+                reason = String.from("verify handler not registered in daemon")
+            }
+        }
     } else {
         code = 2
         reason = String.from("unknown daemon method")
@@ -855,12 +909,12 @@ async fun runConcurrentStreamRequest(
     }
     let methodCopy = String.from(method.view())
     let reqJsonCopy = String.from(reqJson.view())
-    let baseCopy = cloneCliOptions(hub.baseOptions)
+    let hubCopy = hub.clone()
     let actorCopy = actor.clone()
     let execTask = offload(|| [
-        move methodCopy, move reqJsonCopy, move baseCopy, move execCtx, move actorCopy
+        move methodCopy, move reqJsonCopy, move hubCopy, move execCtx, move actorCopy
     ] {
-        executeRequestBlocking(methodCopy, reqJsonCopy, baseCopy, execCtx.share(), actorCopy, true)
+        executeRequestBlocking(methodCopy, reqJsonCopy, hubCopy, execCtx.share(), actorCopy, true)
     })
 
     let res = match await execTask {
@@ -1476,6 +1530,14 @@ async fun runDaemonAcceptLoop(move hub: Shared<DaemonHub>, move listener: Daemon
 
 /// Runs the global single-instance pure-Zeno `zeno-daemon` server (zero `libLLVM`).
 pub fun runDaemonServer(options: CliOptions, compilerDigestOverride: Text) -> I32 {
+    return runDaemonServerWithVerify(options, compilerDigestOverride, None)
+}
+
+pub fun runDaemonServerWithVerify(
+    options: CliOptions,
+    compilerDigestOverride: Text,
+    move verifyCallback: Option<DaemonVerifyCallback>,
+) -> I32 {
     let compDig = if compilerDigestOverride.len() > 0 {
         String.from(compilerDigestOverride)
     } else {
@@ -1516,7 +1578,7 @@ pub fun runDaemonServer(options: CliOptions, compilerDigestOverride: Text) -> I3
         }
     }
 
-    let hub = match DaemonHub.new(options, compDig.view(), authToken.view()) {
+    let hub = match DaemonHub.newWithVerify(options, compDig.view(), authToken.view(), move verifyCallback) {
         Ok(h) => move h
         Err(_) => {
             (move listener).cleanup()
@@ -1559,13 +1621,20 @@ fun writeStdioDone(id: U64, status: I32, revision: U64, reason: Text) {
 
 /// Interactive NDJSON `stdio` transport running directly on the unified `DaemonHub`.
 pub fun runDaemonStdio(options: CliOptions) -> I32 {
+    return runDaemonStdioWithVerify(options, None)
+}
+
+pub fun runDaemonStdioWithVerify(
+    options: CliOptions,
+    move verifyCallback: Option<DaemonVerifyCallback>,
+) -> I32 {
     let wsRoot = projectRootForOptions(options)
     var base = cloneCliOptions(options)
     if !base.hasInput {
         base.input = String.from(wsRoot.view())
         base.hasInput = true
     }
-    let hub = match DaemonHub.new(base, "", "") {
+    let hub = match DaemonHub.newWithVerify(base, "", "", move verifyCallback) {
         Ok(h) => move h
         Err(_) => return 2
     }
@@ -1654,7 +1723,7 @@ pub fun runDaemonStdio(options: CliOptions) -> I32 {
         let res = executeRequestBlocking(
             String.from(m),
             String.from(trimmed),
-            cloneCliOptions(hub.baseOptions),
+            hub.clone(),
             move execCtx,
             actor,
             false,

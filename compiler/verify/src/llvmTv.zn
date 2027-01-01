@@ -12,7 +12,14 @@
 //!      active verification theories, `ConfigFingerprint`, coverage status, and strict zero-trust counts.
 
 use alloc.json.JsonTextWriter
-use compiler.verify.vcIr.VerificationReport
+use compiler.diag.Span
+use compiler.emitLlvm.emitLlvmIr
+use compiler.hir.{HirModule, HirPrimitiveKind, HirTypeKind, ResolvedPackage, noHirDecl, noHirType}
+use compiler.mir.{MirModule, defaultLlvmEmitOptions}
+use compiler.verify.vcIr.{
+    Obligation, ObligationKind, VerificationReport, computeObligationBaseHash,
+    finalizeObligationHash,
+}
 
 pub struct LlvmTvSpec {
     pub llvmSymbolSubstring: String
@@ -134,6 +141,197 @@ pub fun validateLlvmIrTranslation(llvmIr: Text, specs: Vec<LlvmTvSpec>) -> LlvmT
         ok: failures.len() == 0 && matchedDefines >= specs.len(),
         matchedDefines: matchedDefines,
         failures: move failures,
+    }
+}
+
+fun pushTvRefutedObligation(
+    mut report: VerificationReport,
+    fnDefId: Text,
+    fnName: Text,
+    detail: Text,
+    span: Span,
+) {
+    let emptyAssumps = Vec::<U32>.withCapacity(0)
+    let goalProp = report.arena.addBoolProp(false)
+    let baseHash = computeObligationBaseHash(
+        report.arena,
+        fnDefId,
+        ObligationKind.StaticAssert,
+        report.targetTriple.view(),
+        report.ptrBits,
+        emptyAssumps,
+        goalProp,
+    )
+    let trustDeps = Vec::<String>.withCapacity(0)
+    let unresolvedDeps = Vec::<String>.withCapacity(0)
+    let finalHash = finalizeObligationHash(baseHash.view(), trustDeps, unresolvedDeps)
+    let nextId = U32.truncate(report.obligations.len() as U64)
+    report.obligations.push(Obligation {
+        id: nextId,
+        fnDefId: String.from(fnDefId),
+        fnName: String.from(fnName),
+        kind: .StaticAssert,
+        status: .Refuted,
+        action: .Rejected,
+        span: span,
+        pathSummary: String.empty(),
+        goalText: String.from(detail),
+        rule: String.from("llvm-tv-violation"),
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        hint: String.from("emitted LLVM IR violated translation-validation ABI, Interior aliasing, or strict IEEE-754 invariant"),
+        suggestedClause: String.empty(),
+        counterexample: String.empty(),
+        counterexampleExample: String.empty(),
+        assumptions: move emptyAssumps,
+        goal: goalProp,
+        baseContentHash: move baseHash,
+        contentHash: move finalHash,
+        trustDeps: move trustDeps,
+        unresolvedDeps: move unresolvedDeps,
+        activeAssumptions: Vec::<String>.withCapacity(0),
+        proofVerified: false,
+        zpf1Certified: false,
+        zpf1Hash: String.empty(),
+    })
+}
+
+fun tvDeclLeafName(raw: Text) -> Text {
+    var end = raw.len()
+    for i in 0..raw.len() {
+        if raw.byteAt(i) == 36u8 {
+            end = i
+            break
+        }
+    }
+    var start: USize = 0
+    for i in 0..end {
+        if raw.byteAt(i) == 46u8 {
+            start = i + 1
+        }
+    }
+    return raw.slice(start, end)
+}
+
+/// Live LLVM IR Translation Validation Pass:
+/// Inspects root-package functions carrying `Interior<T>` parameters or strict IEEE-754 floats,
+/// emits LLVM IR only when audited targets exist, and validates ABI/aliasing/FP invariants!
+pub fun runLiveLlvmTranslationValidation(
+    move hir: HirModule,
+    move mir: MirModule,
+    rootPackage: Text,
+    targetTriple: Text,
+    filterPattern: Text,
+    mut report: VerificationReport,
+) {
+    var specs = Vec::<LlvmTvSpec>.withCapacity(8)
+    var specSpans = Vec::<Span>.withCapacity(8)
+    for fi in 0..mir.functions.len() {
+        let mf = mir.functions.at(fi)
+        if mf.isExtern || mf.blocks.len() == 0 { continue }
+        let qName = if mf.defId.len() > 0 { mf.defId.view() } else { mf.name.view() }
+        if !qName.startsWith(rootPackage) { continue }
+        if filterPattern.len() > 0 && !qName.contains(filterPattern) { continue }
+        var hasInterior = false
+        var hasFloat = false
+        var nonSpecParams: USize = 0
+        for li in 0..mf.locals.len() {
+            let loc = mf.locals.at(li)
+            let tid = loc.typeId()
+            if tid != noHirType && (tid as USize) < hir.types.len() {
+                let ty = hir.typeAt(tid)
+                if ty.kind == HirTypeKind.Primitive &&
+                    (ty.primitive == HirPrimitiveKind.F32 || ty.primitive == HirPrimitiveKind.F64) {
+                    hasFloat = true
+                }
+                if loc.kind == .Parameter && ty.declId != noHirDecl && (ty.declId as USize) < hir.decls.len() {
+                    if tvDeclLeafName(hir.decls.at(ty.declId as USize).name.view()) == "Interior" {
+                        hasInterior = true
+                    }
+                }
+            }
+            if loc.kind == .Parameter { nonSpecParams += 1 }
+        }
+        if hasInterior || hasFloat {
+            specs.push(LlvmTvSpec {
+                llvmSymbolSubstring: String.from(mf.llvmSymbol.view()),
+                expectedNonSpecParamCount: nonSpecParams,
+                hasInteriorParam: hasInterior,
+                strictIeeeFp: hasFloat,
+                forbidLlvmAssume: true,
+            })
+            specSpans.push(mf.fnSpan())
+        }
+    }
+    if specs.len() == 0 { return }
+    let emitOpts = defaultLlvmEmitOptions(targetTriple)
+    let emitRes = emitLlvmIr(move hir, move mir, move emitOpts)
+    if emitRes.ir.len() == 0 { return }
+    // Check strict FP + Interior readonly + unauthorized llvm.assume (skipping param count for sret/direct ABI shifts).
+    var activeIdx: Option<USize> = None
+    var pos: USize = 0
+    let llvmIr = emitRes.ir.view()
+    while pos < llvmIr.len() {
+        var lineEnd = pos
+        while lineEnd < llvmIr.len() && llvmIr.byteAt(lineEnd) != b'\n' {
+            lineEnd += 1
+        }
+        let line = llvmIr.slice(pos, lineEnd)
+        pos = if lineEnd < llvmIr.len() { lineEnd + 1 } else { llvmIr.len() }
+        if line.startsWith("define ") {
+            activeIdx = None
+            for si in 0..specs.len() {
+                let sp = specs.at(si)
+                if sp.llvmSymbolSubstring.len() > 0 && line.contains(sp.llvmSymbolSubstring.view()) {
+                    activeIdx = Some(si)
+                    if sp.hasInteriorParam && (line.contains("readonly") || line.contains("readnone")) {
+                        pushTvRefutedObligation(
+                            mut report,
+                            sp.llvmSymbolSubstring.view(),
+                            sp.llvmSymbolSubstring.view(),
+                            "LLVM IR emitted unsound readonly/readnone attribute on Interior<T> parameter",
+                            specSpans.at(si),
+                        )
+                    }
+                    break
+                }
+            }
+            continue
+        }
+        if line == "}}" {
+            activeIdx = None
+            continue
+        }
+        match activeIdx {
+            Some(si) => {
+                let sp = specs.at(si)
+                if sp.strictIeeeFp {
+                    if line.contains("fadd fast ") || line.contains("fsub fast ") ||
+                        line.contains("fmul fast ") || line.contains("fdiv fast ") ||
+                        line.contains(" nnan ") || line.contains(" ninf ") ||
+                        line.contains(" nsz ") || line.contains(" reassoc ") ||
+                        line.contains(" contract ") {
+                        pushTvRefutedObligation(
+                            mut report,
+                            sp.llvmSymbolSubstring.view(),
+                            sp.llvmSymbolSubstring.view(),
+                            "LLVM IR emitted fast-math flag violating strict IEEE-754 verification policy",
+                            specSpans.at(si),
+                        )
+                    }
+                }
+                if sp.forbidLlvmAssume && line.contains("@llvm.assume") {
+                    pushTvRefutedObligation(
+                        mut report,
+                        sp.llvmSymbolSubstring.view(),
+                        sp.llvmSymbolSubstring.view(),
+                        "LLVM IR emitted unauthorized @llvm.assume intrinsic",
+                        specSpans.at(si),
+                    )
+                }
+            }
+            None => {}
+        }
     }
 }
 

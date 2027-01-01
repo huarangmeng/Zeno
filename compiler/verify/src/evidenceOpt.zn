@@ -15,6 +15,13 @@
 //!   ZPF1 certificate hashes, coverage flag, and trust budget for zero-resolve offline replay.
 
 use alloc.json.{JsonTextWriter, parseJson}
+use std.temp.TempDir
+use compiler.cache.ed25519.{
+    bytesToHex, ed25519PublicKeyFromSeed, ed25519Sign, ed25519Verify, hexToBytes,
+}
+use compiler.cache.zpkgContainer.{
+    ZpkgInputEntry, readStoreFileText, verifyZpkgContainer, writeZpkgContainer,
+}
 use compiler.diag.FileTable
 use compiler.stableId.Digest256
 use compiler.verify.vcIr.{
@@ -325,6 +332,176 @@ pub fun verifyZpkgVerifySectionJson(
 }
 
 // ============================================================================
+// RFC 8032 Ed25519 Signed `.zpkg` Verification Section (`verify/section.json`)
+// ============================================================================
+
+pub const zpkgVerifySectionRelPath: Text = "verify/section.json"
+
+/// Builds a `.zpkg` verification section signed with real RFC 8032 Ed25519 over `manifestDigest`.
+pub fun buildEd25519SignedZpkgSection(
+    report: VerificationReport,
+    configFingerprint: Text,
+    zcsDigest: Text,
+    publisherKeyId: Text,
+    ed25519Seed32: Bytes,
+) -> Option<ZpkgVerifySection> {
+    var zHashes = Vec::<String>.withCapacity(report.zpf1VerifiedCount)
+    for i in 0..report.obligations.len() {
+        let ob = report.obligations.at(i)
+        if ob.zpf1Certified && ob.zpf1Hash.len() == 64 {
+            zHashes.push(String.from(ob.zpf1Hash.view()))
+        }
+    }
+    let mDigest = computeZpkgSectionDigest(
+        report.packageName.view(),
+        report.targetTriple.view(),
+        report.ptrBits,
+        configFingerprint,
+        zcsDigest,
+        report.coverageComplete,
+        report.purelyProvedCount,
+        zHashes,
+        report.trustAssumeCount,
+        publisherKeyId,
+    )
+    let sigBytes = match ed25519Sign(ed25519Seed32, mDigest.asBytes()) {
+        Some(b) => move b
+        None => return None
+    }
+    let sigHex = bytesToHex(sigBytes.view())
+    return Some(ZpkgVerifySection {
+        version: zpkgVerifySectionVersion,
+        packageName: String.from(report.packageName.view()),
+        targetTriple: String.from(report.targetTriple.view()),
+        ptrBits: report.ptrBits,
+        configFingerprint: String.from(configFingerprint),
+        zcsDigest: String.from(zcsDigest),
+        coverageComplete: report.coverageComplete,
+        purelyProvedCount: report.purelyProvedCount,
+        zpf1Hashes: move zHashes,
+        trustAssumeCount: report.trustAssumeCount,
+        publisherKeyId: String.from(publisherKeyId),
+        manifestDigest: move mDigest,
+        signatureHex: move sigHex,
+    })
+}
+
+/// Verifies a `.zpkg` verification section JSON payload against a real RFC 8032 Ed25519 public key.
+pub fun verifyZpkgVerifySectionEd25519Json(
+    rawJson: Text,
+    expectedPackage: Text,
+    expectedTriple: Text,
+    expectedPtrBits: U8,
+    expectedConfigFp: Text,
+    expectedPublisherKeyId: Text,
+    ed25519PubKey32: Bytes,
+    requireZeroTrustAssume: Bool,
+) -> Bool {
+    let parsed = match parseJson(rawJson) {
+        Ok(v) => move v
+        Err(_) => return false
+    }
+    let obj = match parsed.asObject() {
+        Some(o) => o
+        None => return false
+    }
+    let v: U64 = match obj.indexOf("v") { Some(i) => obj.at(i).asU64().unwrapOr(0u64), None => 0u64 }
+    if v != (zpkgVerifySectionVersion as U64) { return false }
+    let kind = match obj.indexOf("kind") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    if kind != "zeno-zpkg-verify-section" { return false }
+    let pkgName = match obj.indexOf("package") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let triple = match obj.indexOf("targetTriple") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let bits: U8 = match obj.indexOf("ptrBits") { Some(i) => U8.truncate(obj.at(i).asU64().unwrapOr(0u64)), None => 0u8 }
+    let cfgFp = match obj.indexOf("configFingerprint") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let zcs = match obj.indexOf("zcsDigest") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let cov = match obj.indexOf("coverageComplete") { Some(i) => obj.at(i).asBool().unwrapOr(false), None => false }
+    let purely: USize = match obj.indexOf("purelyProved") { Some(i) => obj.at(i).asU64().unwrapOr(0u64) as USize, None => 0u64 as USize }
+    let trusts: USize = match obj.indexOf("trustAssumes") { Some(i) => obj.at(i).asU64().unwrapOr(0u64) as USize, None => 0u64 as USize }
+    let pubKeyId = match obj.indexOf("publisherKeyId") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let mDig = match obj.indexOf("manifestDigest") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+    let sigHex = match obj.indexOf("signature") { Some(i) => obj.at(i).asString().unwrapOr(""), None => "" }
+
+    if pkgName != expectedPackage || triple != expectedTriple || bits != expectedPtrBits { return false }
+    if cfgFp != expectedConfigFp || pubKeyId != expectedPublisherKeyId { return false }
+    if !cov { return false }
+    if requireZeroTrustAssume && trusts > 0 { return false }
+
+    var zHashes = Vec::<String>.withCapacity(8)
+    match obj.indexOf("zpf1Hashes") {
+        Some(idx) => {
+            match obj.at(idx).asArray() {
+                Some(arr) => {
+                    for k in 0..arr.len() {
+                        match arr.at(k).asString() {
+                            Some(s) => zHashes.push(String.from(s))
+                            None => return false
+                        }
+                    }
+                }
+                None => return false
+            }
+        }
+        None => return false
+    }
+    let recomputed = computeZpkgSectionDigest(
+        pkgName, triple, bits, cfgFp, zcs, cov, purely, zHashes, trusts, pubKeyId,
+    )
+    if recomputed.view() != mDig { return false }
+    let sigBuf = match hexToBytes(sigHex) {
+        Some(b) => move b
+        None => return false
+    }
+    return ed25519Verify(ed25519PubKey32, recomputed.asBytes(), sigBuf.view())
+}
+
+/// Writes a signed `ZpkgVerifySection` directly into a `ZPKC` v1 `.zpkg` container entry
+/// (`verify/section.json`) alongside existing package entries.
+pub fun writeSignedZpkgVerifyArchive(
+    destZpkgPath: Text,
+    sec: ZpkgVerifySection,
+    mut entries: Vec<ZpkgInputEntry>,
+) -> Bool {
+    let raw = encodeZpkgVerifySectionJson(sec)
+    let rawBytes = raw.asBytes()
+    var buf = Buffer.withCapacity(rawBytes.len())
+    for i in 0..rawBytes.len() { buf.push(rawBytes.at(i)) }
+    entries.push(ZpkgInputEntry {
+        relPath: String.from(zpkgVerifySectionRelPath),
+        data: move buf,
+    })
+    return writeZpkgContainer(destZpkgPath, mut entries) > 0
+}
+
+/// Independently verifies both container integrity (`verifyZpkgContainer`) AND the embedded
+/// RFC 8032 Ed25519-signed `verify/section.json` inside a `ZPKC` v1 `.zpkg` archive!
+pub fun verifyZpkgArchiveWithEd25519(
+    zpkgPath: Text,
+    expectedPackage: Text,
+    expectedTriple: Text,
+    expectedPtrBits: U8,
+    expectedConfigFp: Text,
+    expectedPublisherKeyId: Text,
+    ed25519PubKey32: Bytes,
+    requireZeroTrustAssume: Bool,
+) -> Bool {
+    if verifyZpkgContainer(zpkgPath).isNone() { return false }
+    let raw = match readStoreFileText(zpkgPath, zpkgVerifySectionRelPath) {
+        Some(s) => move s
+        None => return false
+    }
+    return verifyZpkgVerifySectionEd25519Json(
+        raw.view(),
+        expectedPackage,
+        expectedTriple,
+        expectedPtrBits,
+        expectedConfigFp,
+        expectedPublisherKeyId,
+        ed25519PubKey32,
+        requireZeroTrustAssume,
+    )
+}
+
+// ============================================================================
 // Unified LSP Proof State Snapshot Formatter
 // ============================================================================
 
@@ -411,4 +588,44 @@ example m3EvidenceOptAndSignedZpkgSectionGates {
     expect !verifyZpkgVerifySectionJson(
         raw.view(), "demoPkg", "x86_64-unknown-linux-gnu", 64, fpA.view(), "key-prod-1", "secret-123", true,
     )
+
+    // RFC 8032 Ed25519 real signature + ZPKC v1 `.zpkg` container round-trip & tamper rejection!
+    var seed = Buffer.withCapacity(32)
+    for i in 0..32 { seed.push(U8.truncate((i * 7 + 11) as U64)) }
+    var pubKey = Buffer.withCapacity(0)
+    match ed25519PublicKeyFromSeed(seed.view()) {
+        Some(pk) => { pubKey = move pk }
+        None => { expect false }
+    }
+    var edSecOpt = buildEd25519SignedZpkgSection(rep, fpA.view(), "zcs-abc", "ed25519-prod-1", seed.view())
+    match edSecOpt {
+        Some(edSec) => {
+            match TempDir.create("zeno-zpkg-verify-sec") {
+                Ok(td) => {
+                    var archivePath = String.from(td.path())
+                    archivePath.push("/demoPkg.zpkg")
+                    var entries = Vec::<ZpkgInputEntry>.withCapacity(1)
+                    expect writeSignedZpkgVerifyArchive(archivePath.view(), edSec, mut entries)
+                    expect verifyZpkgArchiveWithEd25519(
+                        archivePath.view(), "demoPkg", "aarch64-apple-darwin", 64, fpA.view(),
+                        "ed25519-prod-1", pubKey.view(), true,
+                    )
+                    // Config mismatch MUST fail Ed25519 archive verification!
+                    expect !verifyZpkgArchiveWithEd25519(
+                        archivePath.view(), "demoPkg", "aarch64-apple-darwin", 64, fpB.view(),
+                        "ed25519-prod-1", pubKey.view(), true,
+                    )
+                    // Tampered Ed25519 public key MUST fail!
+                    var badPub = Buffer.withCapacity(32)
+                    for i in 0..32 { badPub.push(U8.truncate((i * 3 + 1) as U64)) }
+                    expect !verifyZpkgArchiveWithEd25519(
+                        archivePath.view(), "demoPkg", "aarch64-apple-darwin", 64, fpA.view(),
+                        "ed25519-prod-1", badPub.view(), true,
+                    )
+                }
+                Err(_) => { expect false }
+            }
+        }
+        None => { expect false }
+    }
 }
