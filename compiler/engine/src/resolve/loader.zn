@@ -2,12 +2,17 @@
 // Package graph construction and source module loading.
 // ============================================================================
 
+use alloc.shared.Shared
+use core.mem.replace
 use core.traits.Ordering
+use std.sync.{AtomicUsize, Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
 use compiler.session.sourceStage.SourceStage
+use compiler.scheduler.resolveAutoWorkers
 use std.fs.{FileKind, readToString, walkDir}
 use std.path.PathBuf
 use std.time.Instant
-use compiler.ast.{Annotation, AstArena, DocComment, ItemId, SourceFile}
+use compiler.ast.{Annotation, AstArena, DocComment, ItemId, SourceFile, UseDecl}
 use compiler.cache.zpkgContainer.{isZpkgStoreSpec, joinPackageStorePath}
 use compiler.diag.{
     Diagnostic, ErrorCode, FileTable, Position, Span, hasErrorDiagnostic, makeError,
@@ -44,6 +49,7 @@ pub struct LoadContext {
     pub filesSummaryReused: USize
     pub packageSummariesReused: USize
     pub overlays: Vec<SourceOverlay>
+    pub deferParse: Bool
 }
 
 pub fun emptyLoadContext(targetOs: U8) -> LoadContext {
@@ -61,7 +67,213 @@ pub fun emptyLoadContext(targetOs: U8) -> LoadContext {
         filesSummaryReused: 0,
         packageSummariesReused: 0,
         overlays: Vec::<SourceOverlay>.withCapacity(0),
+        deferParse: false,
     }
+}
+
+struct DeferredParseInput {
+    moduleId: USize
+    fileId: USize
+    packageName: String
+    sourceText: String
+}
+
+struct DeferredParseOutput {
+    ast: SourceFile
+    arena: AstArena
+    diagnostics: Vec<Diagnostic>
+    valid: Bool
+}
+
+struct ParallelParseState {
+    results: Vec<Option<DeferredParseOutput>>
+}
+
+fun runParallelParseWorker(
+    inputs: Shared<Vec<DeferredParseInput>>,
+    cursor: Shared<AtomicUsize>,
+    outState: Shared<Mutex<ParallelParseState>>,
+) -> USize {
+    let total = inputs.value.len()
+    var count: USize = 0
+    loop {
+        let idx = cursor.value.fetchAdd(1)
+        if idx >= total {
+            break
+        }
+        let item = inputs.value.at(idx)
+        var parsed = parseSource(item.fileId, item.sourceText.view())
+        for di in 0..parsed.diagnostics.len() {
+            var d = parsed.diagnostics.atMut(di)
+            d.setPackageIfEmpty(item.packageName.view())
+        }
+        let res = DeferredParseOutput {
+            ast: move parsed.file,
+            arena: move parsed.arena,
+            diagnostics: move parsed.diagnostics,
+            valid: true,
+        }
+        var g = outState.lock()
+        let _ = g.results.replaceAt(idx, Some(move res))
+        MutexGuard.unlock(move g)
+        count += 1
+    }
+    return count
+}
+
+fun finishDeferredModuleParses(
+    mut modules: Vec<ModuleEntry>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut loadCtx: LoadContext,
+    startModuleIdx: USize,
+) {
+    var pendingIds = Vec::<USize>.withCapacity(modules.len() - startModuleIdx)
+    for mi in startModuleIdx..modules.len() {
+        let m = modules.at(mi).module
+        if !m.parsed && !m.fileSummaryReused && !m.fromPreloadedArtifact && m.sourceText.len() > 0 {
+            pendingIds.push(mi)
+        }
+    }
+    if pendingIds.len() == 0 {
+        return
+    }
+    let parseStart = Instant.now()
+    let workers = resolveAutoWorkers(0, 16, pendingIds.len(), 2)
+    if workers <= 1 {
+        for pi in 0..pendingIds.len() {
+            let mi = pendingIds.at(pi)
+            let fileId = modules.at(mi).module.fileId
+            let pkgName = String.from(modules.at(mi).module.packageName.view())
+            var parsed = parseSource(fileId, modules.at(mi).module.sourceText.view())
+            for di in 0..parsed.diagnostics.len() {
+                var d = parsed.diagnostics.atMut(di)
+                d.setPackageIfEmpty(pkgName.view())
+            }
+            diagnostics.append(move parsed.diagnostics)
+            var entry = modules.atMut(mi)
+            entry.module.ast = move parsed.file
+            entry.module.arena = move parsed.arena
+            entry.module.parsed = true
+            loadCtx.filesParsed += 1
+        }
+        loadCtx.lexParseNanos += parseStart.elapsed().nanos
+        return
+    }
+    // Sort pending modules heaviest-first (sourceText.len DESC, moduleId ASC) for zero-tail work-stealing.
+    var order = Vec::<USize>.withCapacity(pendingIds.len())
+    for pi in 0..pendingIds.len() {
+        order.push(pi)
+    }
+    var gap = order.len() / 2
+    while gap > 0 {
+        for i in gap..order.len() {
+            let cur = order.at(i)
+            let curLen = modules.at(pendingIds.at(cur)).module.sourceText.len()
+            var j = i
+            while j >= gap {
+                let prev = order.at(j - gap)
+                let prevLen = modules.at(pendingIds.at(prev)).module.sourceText.len()
+                let moveBefore = curLen > prevLen || (curLen == prevLen && cur < prev)
+                if !moveBefore { break }
+                let _ = order.replaceAt(j, prev)
+                j -= gap
+            }
+            let _ = order.replaceAt(j, cur)
+        }
+        gap = gap / 2
+    }
+    var inputs = Vec::<DeferredParseInput>.withCapacity(pendingIds.len())
+    for oi in 0..order.len() {
+        let mi = pendingIds.at(order.at(oi))
+        var entry = modules.atMut(mi)
+        let src = replace(mut entry.module.sourceText, String.empty())
+        inputs.push(DeferredParseInput {
+            moduleId: mi,
+            fileId: entry.module.fileId,
+            packageName: String.from(entry.module.packageName.view()),
+            sourceText: move src,
+        })
+    }
+    var initRes = Vec::<Option<DeferredParseOutput>>.withCapacity(inputs.len())
+    for _ in 0..inputs.len() {
+        initRes.push(None)
+    }
+    let sharedInputs = Shared.new(move inputs)
+    let cursor = Shared.new(AtomicUsize.new(0))
+    let outState = Shared.new(Mutex.new(ParallelParseState { results: move initRes }))
+    var handles = Vec::<ThreadHandle<USize>>.withCapacity(workers)
+    for _ in 0..workers {
+        let inCopy = sharedInputs.clone()
+        let curCopy = cursor.clone()
+        let outCopy = outState.clone()
+        match Thread.spawn(|| [move inCopy, move curCopy, move outCopy] {
+            runParallelParseWorker(inCopy, curCopy, outCopy)
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {}
+        }
+    }
+    if handles.len() == 0 {
+        let _ = runParallelParseWorker(sharedInputs.clone(), cursor.clone(), outState.clone())
+    }
+    for h in (move handles).intoIter() {
+        let _ = h.join()
+    }
+    // Restore sourceText and write parsed ASTs/diagnostics strictly in original moduleId order!
+    var invOrder = Vec::<USize>.withCapacity(pendingIds.len())
+    for _ in 0..pendingIds.len() {
+        invOrder.push(0)
+    }
+    for oi in 0..order.len() {
+        let _ = invOrder.replaceAt(order.at(oi), oi)
+    }
+    var g = outState.lock()
+    var finalRes = replace(mut g.results, Vec::<Option<DeferredParseOutput>>.withCapacity(0))
+    MutexGuard.unlock(move g)
+    match Shared.tryUnwrap(move sharedInputs) {
+        Ok(rawInputs) => {
+            var restoredInputs = move rawInputs
+            for pi in 0..pendingIds.len() {
+                let oi = invOrder.at(pi)
+                let mi = pendingIds.at(pi)
+                var inp = restoredInputs.atMut(oi)
+                let src = replace(mut inp.sourceText, String.empty())
+                var entry = modules.atMut(mi)
+                entry.module.sourceText = move src
+            }
+        }
+        Err(_) => {}
+    }
+    for pi in 0..pendingIds.len() {
+        let oi = invOrder.at(pi)
+        let mi = pendingIds.at(pi)
+        match finalRes.replaceAt(oi, None) {
+            Some(parsed) => {
+                diagnostics.append(move parsed.diagnostics)
+                var entry = modules.atMut(mi)
+                entry.module.ast = move parsed.ast
+                entry.module.arena = move parsed.arena
+                entry.module.parsed = true
+                loadCtx.filesParsed += 1
+            }
+            None => {
+                let fileId = modules.at(mi).module.fileId
+                let pkgName = String.from(modules.at(mi).module.packageName.view())
+                var parsed = parseSource(fileId, modules.at(mi).module.sourceText.view())
+                for di in 0..parsed.diagnostics.len() {
+                    var d = parsed.diagnostics.atMut(di)
+                    d.setPackageIfEmpty(pkgName.view())
+                }
+                diagnostics.append(move parsed.diagnostics)
+                var entry = modules.atMut(mi)
+                entry.module.ast = move parsed.file
+                entry.module.arena = move parsed.arena
+                entry.module.parsed = true
+                loadCtx.filesParsed += 1
+            }
+        }
+    }
+    loadCtx.lexParseNanos += parseStart.elapsed().nanos
 }
 pub fun overlayTextFor(overlays: Vec<SourceOverlay>, filePath: Text, displayPath: Text) -> Option<String> {
     let normalizedFile = normalizePathText(filePath)
@@ -408,6 +620,12 @@ pub fun loadPackageModules(
     collectSourceFiles(sourceDir.view(), "", mut relatives)
     sortStrings(mut relatives)
 
+    let prevDefer = loadCtx.deferParse
+    let startModIdx = modules.len()
+    if relatives.len() >= 8 {
+        loadCtx.deferParse = true
+    }
+
     for i in 0..relatives.len() {
         let relative = relatives.at(i)
         let fullPath = pathJoin(sourceDir.view(), relative.view())
@@ -495,6 +713,10 @@ pub fun loadPackageModules(
             builtin,
             false,
         )
+    }
+    loadCtx.deferParse = prevDefer
+    if relatives.len() >= 8 {
+        finishDeferredModuleParses(mut modules, mut diagnostics, mut loadCtx, startModIdx)
     }
 }
 pub fun loadAuxiliaryModules(
@@ -1032,6 +1254,48 @@ fun loadSourceFileWithId(
                 None => {
                     loadCtx.fileSummaryNanos += fsumStart.elapsed().nanos
                 }
+            }
+            if loadCtx.deferParse {
+                let moduleId = modules.len()
+                modules.push(ModuleEntry {
+                    module: LoadedModule {
+                        id: moduleId,
+                        fileId: fileId,
+                        packageName: String.from(packageName),
+                        modulePath: String.from(modulePath),
+                        filePath: String.from(filePath),
+                        displayPath: String.from(displayPath),
+                        sourceText: move text,
+                        sourceHash: move sourceHash,
+                        builtin: builtin,
+                        hosted: true,
+                        isTest: isTest,
+                        parsed: false,
+                        osExcluded: false,
+                        fileSummaryReused: false,
+                        moduleSummaryReused: false,
+                        fromPreloadedArtifact: false,
+                        installedPackage: false,
+                        templateUnavailable: false,
+                        ast: SourceFile {
+                            file: fileId,
+                            docs: Vec::<DocComment>.withCapacity(0),
+                            annotations: Vec::<Annotation>.withCapacity(0),
+                            uses: Vec::<UseDecl>.withCapacity(0),
+                            items: Vec::<ItemId>.withCapacity(0),
+                            span: zeroSpan(fileId),
+                        },
+                        arena: AstArena.empty(),
+                        importedModules: Vec::<USize>.withCapacity(2),
+                        fileSummary: emptyFileSummary(),
+                        hasModuleSummary: false,
+                        moduleSummary: emptyModuleSummary(),
+                    },
+                    packageIndex: packageIndex,
+                    uses: Vec::<UseEntry>.withCapacity(4),
+                    localBindings: Vec::<ScopeBinding>.withCapacity(8),
+                })
+                return
             }
             let parseStart = Instant.now()
             var parsed = parseSource(fileId, text.view())

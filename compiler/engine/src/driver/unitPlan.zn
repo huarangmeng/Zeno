@@ -3,15 +3,19 @@
 //! object cache, and materializes only dirty codegen units on demand.
 
 use compiler.cache.codec.ImageSlice
+use core.mem.replace
+use std.sync.{AtomicUsize, Mutex, MutexGuard}
+use std.thread.{Thread, ThreadHandle}
 use std.time.Instant
 use std.env
 use compiler.driver.buildState.elapsed
+use compiler.scheduler.resolveAutoWorkers
 use compiler.sema.imageBindings.{ImageBindings, StringIndexTable}
 use core.char.{parseI64, parseU64}
 use compiler.backend.codegenUnits.{
     buildReleaseHeavyUnitTable, codegenUnitForHirFnWithCounts, codegenUnitForPackageHirFnWithCounts,
     codegenUnitForPackageKey, codegenUnitForKey, codegenUnitForReleaseHirFnWithHeavy,
-    codegenUnitForReleaseKeyWithHeavy, computeModuleFnCounts, computeReleaseHeavyUnitPlan,
+    codegenUnitForReleaseKeyWithHeavy, computeModuleFnCounts, computeReleaseHeavyUnitPlanWithImports,
     emptyReleaseHeavyPlan, moduleKeyFromDefId, stripClosureSegments,
 }
 use compiler.backend.linkConfig.probeUnitCacheKeysWithDigests
@@ -655,6 +659,84 @@ fun unitForHirFnInPlan(
     return codegenUnitForHirFnWithCounts(hir, fnId, moduleFnCounts, unitCount)
 }
 
+struct ParallelUnitHashConfig {
+    relProfile: Bool
+    unitCount: USize
+    separatePackageLink: Bool
+    upstreamGshareDigest: String
+    isPkgMode: Bool
+    packageEmitName: String
+    hasEmbeddedRes: Bool
+    envFingerprint: String
+    panicDesc: String
+    oomDesc: String
+}
+
+struct ParallelUnitHashState {
+    entries: Vec<Vec<String>>
+    hashes: Vec<String>
+}
+
+fun hashSingleUnitEntries(
+    u: USize,
+    mut entries: Vec<String>,
+    cfg: ParallelUnitHashConfig,
+) -> String {
+    sortStringsInPlace(mut entries)
+    var d = Digest256.new()
+    d.updateField("ZENO_UNIT_V4")
+    if cfg.relProfile && cfg.unitCount > 1 {
+        d.updateField("ZENO_REL_MOD_COHESIVE_V4")
+    }
+    if cfg.separatePackageLink {
+        d.updateField("ZENO_SEP_PKG_V1")
+        if cfg.upstreamGshareDigest.len() > 0 {
+            d.updateField(cfg.upstreamGshareDigest.view())
+        }
+    }
+    if cfg.isPkgMode {
+        d.updateField("ZENO_PKG_UNIT_V1")
+        d.updateField(cfg.packageEmitName.view())
+    } else if u == 0 && cfg.hasEmbeddedRes {
+        d.updateField("ZENO_RES_EMBED_V1")
+    }
+    d.updateU64(u as U64)
+    d.updateU64(cfg.unitCount as U64)
+    d.updateField(cfg.envFingerprint.view())
+    d.updateField(cfg.panicDesc.view())
+    d.updateField(cfg.oomDesc.view())
+    d.updateU64(entries.len() as U64)
+    for ei in 0..entries.len() {
+        d.updateField(entries.at(ei).view())
+    }
+    return d.finishHex()
+}
+
+fun runParallelUnitHashWorker(
+    cfg: Shared<ParallelUnitHashConfig>,
+    dirtyList: Shared<Vec<USize>>,
+    cursor: Shared<AtomicUsize>,
+    state: Shared<Mutex<ParallelUnitHashState>>,
+) -> USize {
+    let total = dirtyList.value.len()
+    var done: USize = 0
+    loop {
+        let pos = cursor.value.fetchAdd(1)
+        if pos >= total { break }
+        let u = dirtyList.value.at(pos)
+        var g = state.lock()
+        let unitVec = g.entries.replaceAt(u, Vec::<String>.withCapacity(0))
+        MutexGuard.unlock(move g)
+        var unitVecMut = move unitVec
+        let h = hashSingleUnitEntries(u, mut unitVecMut, cfg.value)
+        var gOut = state.lock()
+        let _ = gOut.hashes.replaceAt(u, move h)
+        MutexGuard.unlock(move gOut)
+        done += 1
+    }
+    return done
+}
+
 pub fun staticSymbolForDecl(decl: HirDecl) -> String {
     var out = String.from("zeno.static.")
     if decl.defId.len() > 0 {
@@ -935,7 +1017,61 @@ pub fun planCodegenUnitsWithDigests(
                 }
             }
         }
-        releaseHeavyPlan = computeReleaseHeavyUnitPlan(modKeys, modBytes, unitCount)
+        // Build undirected intra-package import affinity edges across concrete-body modules
+        // from deterministic `LoadedModule.importedModules` (identical across cold & warm builds).
+        var modImportEdges = Vec::<Vec<USize>>.withCapacity(modKeys.len())
+        for _ in 0..modKeys.len() {
+            modImportEdges.push(Vec::<USize>.withCapacity(4))
+        }
+        var modIdToSlot = Vec::<USize>.withCapacity(modCount)
+        for mi in 0..modCount {
+            let m = package.modules.at(mi)
+            var fullKey = String.withCapacity(m.packageName.len() + m.modulePath.len() + 2)
+            fullKey.push(m.packageName.view())
+            fullKey.push("::")
+            fullKey.push(m.modulePath.view())
+            modIdToSlot.push(modKeyIndex.get(fullKey.view()))
+        }
+        for mi in 0..modCount {
+            let srcSlot = modIdToSlot.at(mi)
+            if srcSlot == noIdx {
+                continue
+            }
+            let imps = package.modules.at(mi).importedModules
+            for ii in 0..imps.len() {
+                let depMi = imps.at(ii)
+                if depMi >= modIdToSlot.len() {
+                    continue
+                }
+                let dstSlot = modIdToSlot.at(depMi)
+                if dstSlot == noIdx || dstSlot == srcSlot {
+                    continue
+                }
+                var seenSrc = false
+                for ei in 0..modImportEdges.at(srcSlot).len() {
+                    if modImportEdges.at(srcSlot).at(ei) == dstSlot {
+                        seenSrc = true
+                        break
+                    }
+                }
+                if !seenSrc {
+                    modImportEdges.atMut(srcSlot).push(dstSlot)
+                }
+                var seenDst = false
+                for ei in 0..modImportEdges.at(dstSlot).len() {
+                    if modImportEdges.at(dstSlot).at(ei) == srcSlot {
+                        seenDst = true
+                        break
+                    }
+                }
+                if !seenDst {
+                    modImportEdges.atMut(dstSlot).push(srcSlot)
+                }
+            }
+        }
+        releaseHeavyPlan = computeReleaseHeavyUnitPlanWithImports(
+            modKeys, modBytes, modImportEdges, unitCount,
+        )
     }
     let releaseHeavyTable = buildReleaseHeavyUnitTable(releaseHeavyPlan.keys, releaseHeavyPlan.units)
     session.ensureClosuresIndexBuilt(state, stableCount)
@@ -1811,6 +1947,7 @@ pub fun planCodegenUnitsWithDigests(
     var unitMemberCounts = Vec::<USize>.withCapacity(unitCount)
     var unitMembersReplanned: USize = 0
     var unitHashesRecomputed: USize = 0
+    var dirtyToHash = Vec::<USize>.withCapacity(unitCount)
     for u in 0..unitCount {
         let mCount = unitEntries.at(u).len()
         unitMemberCounts.push(mCount)
@@ -1831,40 +1968,68 @@ pub fun planCodegenUnitsWithDigests(
         }
         if reusedHash.len() == 64 {
             unitContentHashes.push(move reusedHash)
-            continue
+        } else {
+            unitContentHashes.push(String.empty())
+            unitMembersReplanned += mCount
+            unitHashesRecomputed += 1
+            dirtyToHash.push(u)
         }
-        var entriesMut = unitEntries.atMut(u)
-        sortStringsInPlace(mut entriesMut)
-        unitMembersReplanned += entriesMut.len()
-        unitHashesRecomputed += 1
-        var d = Digest256.new()
-        d.updateField("ZENO_UNIT_V4")
-        if relProfile && unitCount > 1 {
-            d.updateField("ZENO_REL_MOD_COHESIVE_V3")
-        }
-        if separatePackageLink {
-            d.updateField("ZENO_SEP_PKG_V1")
-            if upstreamGshareDigest.len() > 0 {
-                d.updateField(upstreamGshareDigest.view())
+    }
+    let hashCfg = ParallelUnitHashConfig {
+        relProfile: relProfile,
+        unitCount: unitCount,
+        separatePackageLink: separatePackageLink,
+        upstreamGshareDigest: String.from(upstreamGshareDigest.view()),
+        isPkgMode: isPkgMode,
+        packageEmitName: String.from(packageEmitName),
+        hasEmbeddedRes: !isPkgMode && options.embeddedResObjPath.len() > 0,
+        envFingerprint: String.from(session.envFingerprint.view()),
+        panicDesc: String.from(panicDesc.view()),
+        oomDesc: String.from(oomDesc.view()),
+    }
+    let hashWorkers = resolveAutoWorkers(options.jobs, 16, dirtyToHash.len(), 2)
+    if hashWorkers >= 2 && dirtyToHash.len() >= 4 {
+        let sharedCfg = Shared.new(move hashCfg)
+        let sharedDirty = Shared.new(move dirtyToHash)
+        let cursor = Shared.new(AtomicUsize.new(0))
+        let state = Shared.new(Mutex.new(ParallelUnitHashState {
+            entries: move unitEntries,
+            hashes: move unitContentHashes,
+        }))
+        var handles = Vec::<ThreadHandle<USize>>.withCapacity(hashWorkers)
+        for _ in 0..hashWorkers {
+            let cCopy = sharedCfg.clone()
+            let dCopy = sharedDirty.clone()
+            let curCopy = cursor.clone()
+            let sCopy = state.clone()
+            match Thread.spawn(|| [move cCopy, move dCopy, move curCopy, move sCopy] {
+                runParallelUnitHashWorker(cCopy, dCopy, curCopy, sCopy)
+            }) {
+                Ok(h) => handles.push(move h)
+                Err(_) => {}
             }
         }
-        if isPkgMode {
-            d.updateField("ZENO_PKG_UNIT_V1")
-            d.updateField(packageEmitName)
-        } else if u == 0 && options.embeddedResObjPath.len() > 0 {
-            d.updateField("ZENO_RES_EMBED_V1")
+        if handles.len() == 0 {
+            let _ = runParallelUnitHashWorker(
+                sharedCfg.clone(),
+                sharedDirty.clone(),
+                cursor.clone(),
+                state.clone(),
+            )
         }
-        d.updateU64(u as U64)
-        d.updateU64(unitCount as U64)
-        d.updateField(session.envFingerprint.view())
-        d.updateField(panicDesc.view())
-        d.updateField(oomDesc.view())
-        let entries = unitEntries.at(u)
-        d.updateU64(entries.len() as U64)
-        for ei in 0..entries.len() {
-            d.updateField(entries.at(ei).view())
+        for h in (move handles).intoIter() {
+            let _ = h.join()
         }
-        unitContentHashes.push(d.finishHex())
+        var g = state.lock()
+        unitContentHashes = replace(mut g.hashes, Vec::<String>.withCapacity(0))
+        MutexGuard.unlock(move g)
+    } else {
+        for di in 0..dirtyToHash.len() {
+            let u = dirtyToHash.at(di)
+            var entriesMut = unitEntries.atMut(u)
+            let h = hashSingleUnitEntries(u, mut entriesMut, hashCfg)
+            let _ = unitContentHashes.replaceAt(u, move h)
+        }
     }
 
     // 6. Probe objects-v1 for each unit content hash (pass bounded object retention budget).

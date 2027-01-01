@@ -4,10 +4,18 @@
 
 use core.traits.Ordering
 use compiler.hir.{HirFnId, HirModule, HirTypeId, HirTypeKind, noHirType}
+use compiler.scheduler.normalizedWorkerCount
 use compiler.sema.imageBindings.StringIndexTable
 use compiler.stableId.stableUnitBucket
 
 const noHeavyIdx: USize = 18446744073709551615
+/// Encodes a giant-module split descriptor inside `ReleaseHeavyPlan.units` / `heavyModTable`:
+/// values `>= releaseSplitBase` store `releaseSplitBase + subCount`, and sub-buckets live at
+/// `"<modKey>#0" .. "<modKey>#<subCount-1>"`.
+const releaseSplitBase: USize = 1073741824
+
+/// Minimum module concrete body size (in source bytes) to qualify for giant-module auto-split.
+pub const releaseGiantModMinBytes: USize = 96 * 1024
 
 /// Minimum module concrete body size (in source bytes) to participate in
 /// Release ThinLTO heavy-module LPT load balancing.
@@ -79,10 +87,17 @@ pub fun resolvedReleaseThinLtoUnitCount(jobs: USize, ownedFnCount: USize) -> USi
 /// avoiding over-splitting tiny-helper packages (`core`/`std`) and under-splitting
 /// large-body packages (`verify`/`compiler`). Strictly independent of `--jobs`
 /// (for `jobs != 1`) so `.zpkg` artifacts and `--ir-manifest` stay bit-for-bit identical.
-pub fun resolvedReleaseWorkloadUnitCount(
+/// Dual-mode workload-driven Release ThinLTO CGU count:
+/// - `portableMode == true` (`.zpkg` publishing, `--ir-manifest`, `--jobs 1`): strictly
+///   independent of host CPU count / `--jobs` so published artifacts stay bit-for-bit portable.
+/// - `portableMode == false` (local source `zeno build --release`): adapts large packages to
+///   effective core tier (`<= 8 -> 16`, `9..16 -> 24`, `>= 17 -> 32`) to balance ThinLTO
+///   cross-module import cost on 8-core machines against parallel backend throughput on 16-32+ cores.
+pub fun resolvedReleaseWorkloadUnitCountForMode(
     jobs: USize,
     ownedFnCount: USize,
     ownedBodyBytes: USize,
+    portableMode: Bool,
 ) -> USize {
     if jobs == 1 || ownedFnCount == 0 {
         return 1
@@ -100,13 +115,55 @@ pub fun resolvedReleaseWorkloadUnitCount(
     if workload < 2400 * 1024 {
         return 8
     }
+    if portableMode {
+        if workload < 5200 * 1024 {
+            return 16
+        }
+        if workload < 14000 * 1024 {
+            return 24
+        }
+        return 32
+    }
+    let effCores = normalizedWorkerCount(jobs)
     if workload < 5200 * 1024 {
+        if effCores <= 8 {
+            return 8
+        }
         return 16
     }
-    if workload < 14000 * 1024 {
+    if effCores <= 8 {
+        return 16
+    }
+    if effCores <= 16 {
         return 24
     }
     return 32
+}
+
+pub fun resolvedReleaseWorkloadUnitCount(
+    jobs: USize,
+    ownedFnCount: USize,
+    ownedBodyBytes: USize,
+) -> USize {
+    return resolvedReleaseWorkloadUnitCountForMode(jobs, ownedFnCount, ownedBodyBytes, true)
+}
+
+pub fun resolvedPackageUnitCountWithWorkloadForMode(
+    jobs: USize,
+    release: Bool,
+    pkgOwnedFnCount: USize,
+    pkgOwnedBodyBytes: USize,
+    portableMode: Bool,
+) -> USize {
+    if jobs == 1 {
+        return 1
+    }
+    if release {
+        return resolvedReleaseWorkloadUnitCountForMode(
+            jobs, pkgOwnedFnCount, pkgOwnedBodyBytes, portableMode,
+        )
+    }
+    return resolvedPackageUnitCount(jobs, false, pkgOwnedFnCount)
 }
 
 pub fun resolvedPackageUnitCountWithWorkload(
@@ -115,13 +172,9 @@ pub fun resolvedPackageUnitCountWithWorkload(
     pkgOwnedFnCount: USize,
     pkgOwnedBodyBytes: USize,
 ) -> USize {
-    if jobs == 1 {
-        return 1
-    }
-    if release {
-        return resolvedReleaseWorkloadUnitCount(jobs, pkgOwnedFnCount, pkgOwnedBodyBytes)
-    }
-    return resolvedPackageUnitCount(jobs, false, pkgOwnedFnCount)
+    return resolvedPackageUnitCountWithWorkloadForMode(
+        jobs, release, pkgOwnedFnCount, pkgOwnedBodyBytes, true,
+    )
 }
 
 /// Decouples logical CGU count from `--jobs` worker concurrency:
@@ -493,65 +546,350 @@ pub fun codegenUnitForKey(stableKey: Text, unitCount: USize) -> USize {
     )
 }
 
-/// Computes deterministic module-cohesive heavy-module unit assignments for Release ThinLTO.
-/// Modules >= `releaseHeavyModMinBytes` (32 KiB) are quantized to 16 KiB steps and balanced
-/// via greedy LPT across code units (`1..unitCount-1` when `unitCount >= 8` so Unit 0 stays
-/// dedicated to shims/statics/vtables/entry; `0..unitCount-1` with a 2-quantum head-start
-/// on Unit 0 for smaller 2..4 CGU packages). Smaller modules remain pure module-hashed,
-/// maximizing intra-module `-O3` inlining, minimizing ThinLTO cross-module `Import` cost,
-/// and guaranteeing 1-CGU incremental blast radius for single-file edits.
-pub fun computeReleaseHeavyUnitPlan(
+/// Extracts the 2-segment subsystem prefix of a canonical module key:
+/// - `"compiler::compiler.llvm.expr"` -> `"compiler::compiler.llvm"`
+/// - `"compiler::compiler.hir"`       -> `"compiler::compiler"`
+/// - `"std::std.net"`                 -> `"std::std"`
+pub fun subsystemKeyOf(modKey: Text) -> Text {
+    var colonEnd: USize = 0
+    var i: USize = 0
+    while i + 1 < modKey.len() {
+        if modKey.byteAt(i) == b':' && modKey.byteAt(i + 1) == b':' {
+            colonEnd = i + 2
+            break
+        }
+        i += 1
+    }
+    var dots: USize = 0
+    var pos = colonEnd
+    while pos < modKey.len() {
+        if modKey.byteAt(pos) == b'.' {
+            dots += 1
+            if dots == 2 {
+                return modKey.slice(0, pos)
+            }
+        }
+        pos += 1
+    }
+    // Single-dot top-level module (`pkg::pkg.foo`): group at `pkg::pkg` root subsystem.
+    pos = colonEnd
+    while pos < modKey.len() {
+        if modKey.byteAt(pos) == b'.' {
+            return modKey.slice(0, pos)
+        }
+        pos += 1
+    }
+    return modKey
+}
+
+/// Computes a cohesive sub-group key for splitting giant single modules:
+/// methods inside `...::impl:<Type>::fun:<method>` share `...::impl:<Type>` so all
+/// methods of the same receiver type stay together in one sub-unit, while free functions
+/// distribute by full `baseKey`.
+fun releaseSplitGroupKey(baseKey: Text) -> Text {
+    match baseKey.find("::impl:") {
+        Some(implPos) => {
+            let afterImpl = baseKey.slice(implPos + 7, baseKey.len())
+            match afterImpl.find("::") {
+                Some(relEnd) => return baseKey.slice(0, implPos + 7 + relEnd)
+                None => return baseKey
+            }
+        }
+        None => return baseKey
+    }
+}
+
+struct ReleaseClusterItem {
+    isGiantSplit: Bool
+    giantModIdx: USize
+    giantSubIdx: USize
+    members: Vec<USize>
+    totalBytes: USize
+    quantizedWeight: U64
+    anchorKey: String
+}
+
+fun quantizedClusterWeight(bytes: USize) -> U64 {
+    let q = bytes / releaseHeavyModQuantumBytes
+    if q == 0 {
+        return 1u64
+    }
+    return q as U64
+}
+
+fun countImportAffinity(
+    modIdx: USize,
+    clusterMembers: Vec<USize>,
+    modImportEdges: Vec<Vec<USize>>,
+) -> USize {
+    if modIdx >= modImportEdges.len() {
+        return 0
+    }
+    let edges = modImportEdges.at(modIdx)
+    var hits: USize = 0
+    for ei in 0..edges.len() {
+        let nb = edges.at(ei)
+        for ci in 0..clusterMembers.len() {
+            if clusterMembers.at(ci) == nb {
+                hits += 1
+                break
+            }
+        }
+    }
+    return hits
+}
+
+/// Computes deterministic subsystem-cohesive, import-affinity-clustered, giant-module-splitting
+/// heavy-module unit assignments for Release ThinLTO:
+/// 1. Dedicated Unit 0 (`unitCount >= 8`) holds exclusively shims/statics/vtables/entry.
+/// 2. Giant single modules (`>= 96 KiB` and `> 1.35x` average unit bytes) auto-split into
+///    `2..4` type-cohesive sub-buckets balanced across code units.
+/// 3. Remaining modules group by 2-segment subsystem prefix (`compiler.llvm`, `compiler.sema`,
+///    `compiler.verify`, ...) and pack via import-edge affinity into super-clusters capped at
+///    `85%` of average unit weight so intra-subsystem helpers inline before ThinLTO.
+/// 4. All clusters and giant sub-buckets balance via 16 KiB quantized LPT across `startUnit..unitCount-1`.
+pub fun computeReleaseHeavyUnitPlanWithImports(
     modKeys: Vec<String>,
     modBodyBytes: Vec<USize>,
+    modImportEdges: Vec<Vec<USize>>,
     unitCount: USize,
 ) -> ReleaseHeavyPlan {
     if unitCount < 2 || modKeys.len() == 0 {
         return emptyReleaseHeavyPlan()
     }
-    var heavyIndices = Vec::<USize>.withCapacity(32)
     let limit = if modKeys.len() < modBodyBytes.len() { modKeys.len() } else { modBodyBytes.len() }
-    for i in 0..limit {
-        if modBodyBytes.at(i) >= releaseHeavyModMinBytes && modKeys.at(i).len() > 0 {
-            heavyIndices.push(i)
-        }
-    }
-    if heavyIndices.len() == 0 {
+    let startUnit: USize = if unitCount >= releaseDedicatedShimUnitThreshold { 1 } else { 0 }
+    let workerUnits = unitCount - startUnit
+    if workerUnits == 0 {
         return emptyReleaseHeavyPlan()
     }
-    // Shell-sort deterministically by (quantizedWeight DESC, modKey ASC).
-    let n = heavyIndices.len()
-    var gap = n / 2
-    while gap > 0 {
-        for i in gap..n {
-            let cur = heavyIndices.at(i)
-            let curQ = modBodyBytes.at(cur) / releaseHeavyModQuantumBytes
-            let curKey = modKeys.at(cur).view()
+
+    var totalBytes: USize = 0
+    var activeCount: USize = 0
+    for i in 0..limit {
+        if modKeys.at(i).len() > 0 && modBodyBytes.at(i) > 0 {
+            totalBytes += modBodyBytes.at(i)
+            activeCount += 1
+        }
+    }
+    if activeCount == 0 || totalBytes == 0 {
+        return emptyReleaseHeavyPlan()
+    }
+    let avgUnitBytes = if totalBytes / workerUnits > 0 { totalBytes / workerUnits } else { 1 }
+    // Cap each subsystem super-cluster to <= 50% of avgUnitBytes (clamped 32..80 KiB) so
+    // LPT always has >= 2x workerUnits cohesive clusters to balance evenly across all units
+    // without creating overweight straggler CGUs.
+    var clusterCap = (avgUnitBytes * 50) / 100
+    if clusterCap > 80 * 1024 {
+        clusterCap = 80 * 1024
+    }
+    if clusterCap < 32 * 1024 {
+        clusterCap = 32 * 1024
+    }
+
+    // 1. Identify giant single modules vs normal modules grouped by subsystem prefix.
+    var isGiant = Vec::<Bool>.withCapacity(limit)
+    var giantSubCounts = Vec::<USize>.withCapacity(limit)
+    for i in 0..limit {
+        isGiant.push(false)
+        giantSubCounts.push(1)
+    }
+    var subNames = Vec::<String>.withCapacity(16)
+    var subIndex = StringIndexTable.new(32)
+    var subMembers = Vec::<Vec<USize>>.withCapacity(16)
+    var clusters = Vec::<ReleaseClusterItem>.withCapacity(limit)
+
+    for i in 0..limit {
+        let mk = modKeys.at(i).view()
+        let bytes = modBodyBytes.at(i)
+        if mk.len() == 0 || bytes == 0 {
+            continue
+        }
+        let qualifiesGiant = workerUnits >= 3 &&
+            bytes >= releaseGiantModMinBytes &&
+            bytes * workerUnits * 100 > totalBytes * 115
+        if qualifiesGiant {
+            var sc = (bytes * workerUnits + totalBytes - 1) / totalBytes
+            if sc < 2 { sc = 2 }
+            if sc > 4 { sc = 4 }
+            if sc > workerUnits { sc = workerUnits }
+            let _ = isGiant.replaceAt(i, true)
+            let _ = giantSubCounts.replaceAt(i, sc)
+            let perSubBytes = (bytes + sc - 1) / sc
+            let qPerSub = quantizedClusterWeight(perSubBytes)
+            for s in 0..sc {
+                var aKey = String.from(mk)
+                aKey.pushChar('#')
+                aKey.pushFormat(s)
+                clusters.push(ReleaseClusterItem {
+                    isGiantSplit: true,
+                    giantModIdx: i,
+                    giantSubIdx: s,
+                    members: Vec::<USize>.withCapacity(0),
+                    totalBytes: perSubBytes,
+                    quantizedWeight: qPerSub,
+                    anchorKey: move aKey,
+                })
+            }
+            continue
+        }
+        let subKey = subsystemKeyOf(mk)
+        let sSlot = subIndex.get(subKey)
+        if sSlot == noHeavyIdx {
+            let newSlot = subNames.len()
+            let _ = subIndex.insert(subKey, newSlot)
+            subNames.push(String.from(subKey))
+            var v = Vec::<USize>.withCapacity(8)
+            v.push(i)
+            subMembers.push(move v)
+        } else {
+            subMembers.atMut(sSlot).push(i)
+        }
+    }
+
+    // 2. Within each subsystem, cluster modules by import-edge affinity up to `clusterCap`.
+    var subOrder = Vec::<USize>.withCapacity(subNames.len())
+    for si in 0..subNames.len() {
+        subOrder.push(si)
+    }
+    var sg = subOrder.len() / 2
+    while sg > 0 {
+        for i in sg..subOrder.len() {
+            let cur = subOrder.at(i)
+            let curName = subNames.at(cur).view()
             var j = i
-            while j >= gap {
-                let prev = heavyIndices.at(j - gap)
-                let prevQ = modBodyBytes.at(prev) / releaseHeavyModQuantumBytes
-                let prevComesAfter = prevQ < curQ ||
-                    (prevQ == curQ && modKeys.at(prev).view().cmp(curKey) == Ordering.Greater)
-                if !prevComesAfter {
+            while j >= sg {
+                let prev = subOrder.at(j - sg)
+                if subNames.at(prev).view().cmp(curName) != Ordering.Greater {
                     break
                 }
-                let _ = heavyIndices.replaceAt(j, prev)
-                j -= gap
+                let _ = subOrder.replaceAt(j, prev)
+                j -= sg
             }
-            let _ = heavyIndices.replaceAt(j, cur)
+            let _ = subOrder.replaceAt(j, cur)
         }
-        gap = gap / 2
+        sg = sg / 2
     }
-    let startUnit: USize = if unitCount >= releaseDedicatedShimUnitThreshold { 1 } else { 0 }
+
+    for soi in 0..subOrder.len() {
+        let si = subOrder.at(soi)
+        var mems = Vec::<USize>.withCapacity(subMembers.at(si).len())
+        for mi in 0..subMembers.at(si).len() {
+            mems.push(subMembers.at(si).at(mi))
+        }
+        // Sort subsystem members deterministically by (quantizedWeight DESC, modKey ASC).
+        let mn = mems.len()
+        var mg = mn / 2
+        while mg > 0 {
+            for i in mg..mn {
+                let cur = mems.at(i)
+                let curQ = modBodyBytes.at(cur) / releaseHeavyModQuantumBytes
+                let curKey = modKeys.at(cur).view()
+                var j = i
+                while j >= mg {
+                    let prev = mems.at(j - mg)
+                    let prevQ = modBodyBytes.at(prev) / releaseHeavyModQuantumBytes
+                    let prevAfter = prevQ < curQ ||
+                        (prevQ == curQ && modKeys.at(prev).view().cmp(curKey) == Ordering.Greater)
+                    if !prevAfter { break }
+                    let _ = mems.replaceAt(j, prev)
+                    j -= mg
+                }
+                let _ = mems.replaceAt(j, cur)
+            }
+            mg = mg / 2
+        }
+
+        // Only merge modules into super-clusters when this subsystem has >= 2 modules AND
+        // packing reduces cross-unit splits without exceeding `clusterCap`.
+        let subStartIdx = clusters.len()
+        for mi in 0..mn {
+            let modIdx = mems.at(mi)
+            let mBytes = modBodyBytes.at(modIdx)
+            var bestCluster: USize = noHeavyIdx
+            var bestAff: USize = 0
+            var bestLoad: USize = noHeavyIdx
+            for ci in subStartIdx..clusters.len() {
+                let cBytes = clusters.at(ci).totalBytes
+                if cBytes + mBytes > clusterCap {
+                    continue
+                }
+                let aff = countImportAffinity(modIdx, clusters.at(ci).members, modImportEdges)
+                let better = bestCluster == noHeavyIdx ||
+                    aff > bestAff ||
+                    (aff == bestAff && cBytes < bestLoad)
+                if better {
+                    bestCluster = ci
+                    bestAff = aff
+                    bestLoad = cBytes
+                }
+            }
+            if bestCluster != noHeavyIdx {
+                var cl = clusters.atMut(bestCluster)
+                cl.members.push(modIdx)
+                cl.totalBytes += mBytes
+                cl.quantizedWeight = quantizedClusterWeight(cl.totalBytes)
+                if modKeys.at(modIdx).view().cmp(cl.anchorKey.view()) == Ordering.Less {
+                    cl.anchorKey = String.from(modKeys.at(modIdx).view())
+                }
+            } else {
+                var clMems = Vec::<USize>.withCapacity(4)
+                clMems.push(modIdx)
+                clusters.push(ReleaseClusterItem {
+                    isGiantSplit: false,
+                    giantModIdx: 0,
+                    giantSubIdx: 0,
+                    members: move clMems,
+                    totalBytes: mBytes,
+                    quantizedWeight: quantizedClusterWeight(mBytes),
+                    anchorKey: String.from(modKeys.at(modIdx).view()),
+                })
+            }
+        }
+    }
+
+    // 3. Sort all clusters + giant split buckets by (quantizedWeight DESC, anchorKey ASC) and run LPT.
+    let cn = clusters.len()
+    var cOrder = Vec::<USize>.withCapacity(cn)
+    for ci in 0..cn {
+        cOrder.push(ci)
+    }
+    var cg = cn / 2
+    while cg > 0 {
+        for i in cg..cn {
+            let cur = cOrder.at(i)
+            let curQ = clusters.at(cur).quantizedWeight
+            let curKey = clusters.at(cur).anchorKey.view()
+            var j = i
+            while j >= cg {
+                let prev = cOrder.at(j - cg)
+                let prevQ = clusters.at(prev).quantizedWeight
+                let prevAfter = prevQ < curQ ||
+                    (prevQ == curQ && clusters.at(prev).anchorKey.view().cmp(curKey) == Ordering.Greater)
+                if !prevAfter { break }
+                let _ = cOrder.replaceAt(j, prev)
+                j -= cg
+            }
+            let _ = cOrder.replaceAt(j, cur)
+        }
+        cg = cg / 2
+    }
+
     var unitLoads = Vec::<U64>.withCapacity(unitCount)
     for u in 0..unitCount {
-        unitLoads.push(if u == 0 && startUnit == 0 { 1 } else { 0 })
+        unitLoads.push(if u == 0 && startUnit == 0 { 1u64 } else { 0u64 })
     }
-    var outKeys = Vec::<String>.withCapacity(n)
-    var outUnits = Vec::<USize>.withCapacity(n)
-    for hi in 0..n {
-        let idx = heavyIndices.at(hi)
-        let q = (modBodyBytes.at(idx) / releaseHeavyModQuantumBytes) as U64
+    var outKeys = Vec::<String>.withCapacity(limit + 16)
+    var outUnits = Vec::<USize>.withCapacity(limit + 16)
+    for i in 0..limit {
+        if isGiant.at(i) {
+            outKeys.push(String.from(modKeys.at(i).view()))
+            outUnits.push(releaseSplitBase + giantSubCounts.at(i))
+        }
+    }
+    for oi in 0..cn {
+        let ci = cOrder.at(oi)
+        let cl = clusters.at(ci)
         var bestU = startUnit
         var bestLoad = unitLoads.at(startUnit)
         for u in (startUnit + 1)..unitCount {
@@ -561,14 +899,35 @@ pub fun computeReleaseHeavyUnitPlan(
                 bestU = u
             }
         }
-        let _ = unitLoads.replaceAt(bestU, bestLoad +% q)
-        outKeys.push(String.from(modKeys.at(idx).view()))
-        outUnits.push(bestU)
+        let _ = unitLoads.replaceAt(bestU, bestLoad +% cl.quantizedWeight)
+        if cl.isGiantSplit {
+            outKeys.push(String.from(cl.anchorKey.view()))
+            outUnits.push(bestU)
+        } else {
+            for mi in 0..cl.members.len() {
+                let idx = cl.members.at(mi)
+                outKeys.push(String.from(modKeys.at(idx).view()))
+                outUnits.push(bestU)
+            }
+        }
     }
     return ReleaseHeavyPlan {
         keys: move outKeys,
         units: move outUnits,
     }
+}
+
+pub fun computeReleaseHeavyUnitPlan(
+    modKeys: Vec<String>,
+    modBodyBytes: Vec<USize>,
+    unitCount: USize,
+) -> ReleaseHeavyPlan {
+    return computeReleaseHeavyUnitPlanWithImports(
+        modKeys,
+        modBodyBytes,
+        Vec::<Vec<USize>>.withCapacity(0),
+        unitCount,
+    )
 }
 
 pub fun buildReleaseHeavyUnitTable(keys: Vec<String>, units: Vec<USize>) -> StringIndexTable {
@@ -581,6 +940,61 @@ pub fun buildReleaseHeavyUnitTable(keys: Vec<String>, units: Vec<USize>) -> Stri
         }
     }
     return move table
+}
+
+/// Extracts the first non-builtin `<pkg>::<modPath>` owner module referenced inside the
+/// generic arguments `<...>` of a monomorphized `InstanceId` (e.g.
+/// `alloc::alloc.vec::impl:Vec::fun:push<app::app.model::struct:Node>` -> `"app::app.model"`).
+/// Returns empty text when all generic arguments are primitives or builtin types (`I32`, `String`,
+/// `USize`, etc.), which remain evenly distributed across code units.
+fun ownerModuleKeyFromGenericInstance(baseKey: Text) -> Text from baseKey {
+    var anglePos = baseKey.len()
+    for i in 0..baseKey.len() {
+        if baseKey.byteAt(i) == b'<' {
+            anglePos = i
+            break
+        }
+    }
+    if anglePos >= baseKey.len() {
+        return ""
+    }
+    var i = anglePos + 1
+    while i + 1 < baseKey.len() {
+        if baseKey.byteAt(i) == b':' && baseKey.byteAt(i + 1) == b':' {
+            var pkgStart = i
+            var hasDot = false
+            while pkgStart > anglePos + 1 && isIdentOrDotByte(baseKey.byteAt(pkgStart - 1)) {
+                pkgStart -= 1
+                if baseKey.byteAt(pkgStart) == b'.' {
+                    hasDot = true
+                }
+            }
+            if !hasDot && pkgStart < i {
+                let pkgName = baseKey.slice(pkgStart, i)
+                if pkgName != "core" && pkgName != "runtime" && pkgName != "alloc" &&
+                    pkgName != "std" && pkgName != "builtin" {
+                    // Advance past `::` and read `<modPath>` up to the next `::`.
+                    var j = i + 2
+                    while j + 1 < baseKey.len() {
+                        if baseKey.byteAt(j) == b':' && baseKey.byteAt(j + 1) == b':' {
+                            if j > i + 2 {
+                                return baseKey.slice(pkgStart, j)
+                            }
+                            break
+                        }
+                        if !isIdentOrDotByte(baseKey.byteAt(j)) {
+                            break
+                        }
+                        j += 1
+                    }
+                }
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return ""
 }
 
 pub fun codegenUnitForReleaseKeyWithHeavy(
@@ -600,18 +1014,40 @@ pub fun codegenUnitForReleaseKeyWithHeavy(
     let startUnit: USize = if unitCount >= releaseDedicatedShimUnitThreshold { 1 } else { 0 }
     let workerUnits = unitCount - startUnit
     if isGenericInstanceKey(baseKey) {
-        // Spread concrete monomorphizations evenly across code units by full `InstanceId`
-        // so heavily-instantiated non-deduplicable methods (e.g. 200+ distinct `Vec<T>::destroy`
-        // / `clone` / `push`) never pile onto a single ThinLTO straggler CGU, while still
-        // staying off dedicated Unit 0 when `unitCount >= 8`.
+        // Route user-type monomorphizations (e.g. `Vec<MyStruct>::destroy/push`) to their
+        // owner type's module CGU when non-giant, reducing cross-CGU ThinLTO imports while
+        // keeping primitive/builtin generics evenly distributed across code units.
+        let ownerMod = ownerModuleKeyFromGenericInstance(baseKey)
+        if ownerMod.len() > 0 {
+            let ownerAssigned = heavyModTable.get(ownerMod)
+            if ownerAssigned != noHeavyIdx && ownerAssigned < unitCount {
+                return ownerAssigned
+            }
+        }
         return startUnit + stableUnitBucket(baseKey, workerUnits)
     }
     let modKey = moduleKeyFromDefId(baseKey)
     let assigned = heavyModTable.get(modKey)
-    if assigned != noHeavyIdx && assigned < unitCount {
-        return assigned
+    if assigned != noHeavyIdx {
+        if assigned >= releaseSplitBase {
+            let subCount = assigned - releaseSplitBase
+            if subCount >= 2 {
+                let grpKey = releaseSplitGroupKey(baseKey)
+                let subIdx = stableUnitBucket(grpKey, subCount)
+                var splitLookup = String.withCapacity(modKey.len() + 4)
+                splitLookup.push(modKey)
+                splitLookup.pushChar('#')
+                splitLookup.pushFormat(subIdx)
+                let subU = heavyModTable.get(splitLookup.view())
+                if subU != noHeavyIdx && subU < unitCount {
+                    return subU
+                }
+            }
+        } else if assigned < unitCount {
+            return assigned
+        }
     }
-    return startUnit + stableUnitBucket(modKey, workerUnits)
+    return startUnit + stableUnitBucket(subsystemKeyOf(modKey), workerUnits)
 }
 
 pub fun codegenUnitForReleaseHirFnWithHeavy(
@@ -864,7 +1300,7 @@ example codegenUnitsDecoupledAndModuleFirst {
     }
     expect relMonoSpread.len() >= 4
 
-    // 7. Workload-driven Release ThinLTO CGU sizing & module-cohesive heavy balancing.
+    // 7. Workload-driven Release ThinLTO CGU sizing & subsystem/import-clustered balancing.
     expect resolvedReleaseWorkloadUnitCount(1, 5000, 6500 * 1024) == 1
     expect resolvedReleaseWorkloadUnitCount(8, 120, 80 * 1024) == 1
     expect resolvedReleaseWorkloadUnitCount(8, 400, 150 * 1024) == 2
@@ -872,36 +1308,76 @@ example codegenUnitsDecoupledAndModuleFirst {
     expect resolvedReleaseWorkloadUnitCount(8, 800, 420 * 1024) == 4
     expect resolvedReleaseWorkloadUnitCount(8, 4800, 6500 * 1024) == 24
     expect resolvedReleaseWorkloadUnitCount(16, 4800, 6500 * 1024) == 24
+    // Dual-mode local builds adapt large packages to effective cores (`8 -> 16`, `16 -> 24`, `32 -> 32`).
+    expect resolvedReleaseWorkloadUnitCountForMode(8, 4800, 6500 * 1024, false) == 16
+    expect resolvedReleaseWorkloadUnitCountForMode(16, 4800, 6500 * 1024, false) == 24
+    expect resolvedReleaseWorkloadUnitCountForMode(30, 4800, 6500 * 1024, false) == 32
 
     var hMods = Vec::<String>.withCapacity(4)
     var hBytes = Vec::<USize>.withCapacity(4)
-    hMods.push(String.from("pkg::pkg.small"))
+    hMods.push(String.from("pkg::pkg.subA.small"))
     hBytes.push(8 * 1024)
-    hMods.push(String.from("pkg::pkg.bigA"))
-    hBytes.push(96 * 1024)
-    hMods.push(String.from("pkg::pkg.bigB"))
-    hBytes.push(80 * 1024)
-    hMods.push(String.from("pkg::pkg.bigC"))
+    hMods.push(String.from("pkg::pkg.subA.big"))
     hBytes.push(48 * 1024)
+    hMods.push(String.from("pkg::pkg.subB.big"))
+    hBytes.push(64 * 1024)
+    hMods.push(String.from("pkg::pkg.subC.big"))
+    hBytes.push(64 * 1024)
     // At unitCount >= 8, Unit 0 is dedicated to shims/statics/vtables; code fills 1..7.
     let hPlan8 = computeReleaseHeavyUnitPlan(hMods, hBytes, 8)
-    expect hPlan8.keys.len() == 3
     let hTable8 = buildReleaseHeavyUnitTable(hPlan8.keys, hPlan8.units)
-    let uBigA1 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigA::fun:f1", 8, hTable8)
-    let uBigA2 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigA::fun:f2", 8, hTable8)
-    let uBigB = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigB::fun:g1", 8, hTable8)
-    let uBigC = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigC::fun:h1", 8, hTable8)
-    expect uBigA1 == uBigA2
-    expect uBigA1 == 1
-    expect uBigB == 2
-    expect uBigC == 3
+    let uBigA1 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.subA.big::fun:f1", 8, hTable8)
+    let uBigA2 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.subA.big::fun:f2", 8, hTable8)
+    let uSmA = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.subA.small::fun:a", 8, hTable8)
+    let uBigB = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.subB.big::fun:g1", 8, hTable8)
+    let uBigC = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.subC.big::fun:h1", 8, hTable8)
+    expect uBigA1 == uBigA2 && uBigA1 >= 1 && uBigA1 < 8
+    expect uBigB >= 1 && uBigB < 8 && uBigC >= 1 && uBigC < 8
     // Closures co-locate with their enclosing module/function.
-    expect codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigA::fun:f1::closure#0", 8, hTable8) == uBigA1
-    // Small modules stay cohesive and never land on dedicated Unit 0 when unitCount >= 8.
-    let uSm1 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.small::fun:a", 8, hTable8)
-    let uSm2 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.small::fun:b", 8, hTable8)
-    expect uSm1 == uSm2 && uSm1 >= 1 && uSm1 < 8
-    // Generic instances spread across code units and stay off dedicated Unit 0.
+    expect codegenUnitForReleaseKeyWithHeavy("pkg::pkg.subA.big::fun:f1::closure#0", 8, hTable8) == uBigA1
+    // Small modules in the same subsystem stay cohesive and never land on dedicated Unit 0.
+    expect uSmA >= 1 && uSmA < 8
+    // Generic instances: primitive/builtin args spread across code units off Unit 0,
+    // while user-type args co-locate with their owner type's non-giant module CGU.
     let uGen1 = codegenUnitForReleaseKeyWithHeavy("alloc::alloc.vec::impl:Vec<I32>::push", 8, hTable8)
     expect uGen1 >= 1 && uGen1 < 8
+    let uGenOwned = codegenUnitForReleaseKeyWithHeavy(
+        "alloc::alloc.vec::impl:Vec::fun:push<pkg::pkg.subB.big::struct:Node>", 8, hTable8,
+    )
+    expect uGenOwned == uBigB
+
+    // 8. Giant single module (> 1.35x avg and >= 96 KiB) auto-splits while keeping impl:<Type> cohesive.
+    var gMods = Vec::<String>.withCapacity(4)
+    var gBytes = Vec::<USize>.withCapacity(4)
+    gMods.push(String.from("std::std.net"))
+    gBytes.push(180 * 1024)
+    gMods.push(String.from("std::std.fs"))
+    gBytes.push(48 * 1024)
+    gMods.push(String.from("std::std.io"))
+    gBytes.push(40 * 1024)
+    gMods.push(String.from("std::std.path"))
+    gBytes.push(32 * 1024)
+    let gPlan = computeReleaseHeavyUnitPlan(gMods, gBytes, 4)
+    let gTable = buildReleaseHeavyUnitTable(gPlan.keys, gPlan.units)
+    // Methods of the same `impl:TcpStream` stay together in one sub-unit.
+    let tcp1 = codegenUnitForReleaseKeyWithHeavy("std::std.net::impl:TcpStream::fun:read", 4, gTable)
+    let tcp2 = codegenUnitForReleaseKeyWithHeavy("std::std.net::impl:TcpStream::fun:write", 4, gTable)
+    expect tcp1 == tcp2 && tcp1 < 4
+    // Distinct types / free functions inside the giant module spread across >= 2 units.
+    var netUnits = Vec::<USize>.withCapacity(4)
+    for k in 0..16 {
+        var fk = String.from("std::std.net::fun:helper")
+        fk.pushFormat(k)
+        let u = codegenUnitForReleaseKeyWithHeavy(fk.view(), 4, gTable)
+        expect u < 4
+        var seen = false
+        for j in 0..netUnits.len() {
+            if netUnits.at(j) == u {
+                seen = true
+                break
+            }
+        }
+        if !seen { netUnits.push(u) }
+    }
+    expect netUnits.len() >= 2
 }

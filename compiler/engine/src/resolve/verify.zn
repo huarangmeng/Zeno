@@ -4,7 +4,9 @@
 
 use alloc.shared.Shared
 use core.mem.replace
+use std.sync.{AtomicUsize, Mutex, MutexGuard}
 use std.thread.{Thread, ThreadHandle}
+use compiler.scheduler.resolveAutoWorkers
 use compiler.ast.{
     AssociatedType, AstArena, BinaryExpr, BlockId, CallExpr, CastExpr, ClosureExpr, EnumDecl, ExprList,
     FieldExpr, FunctionDecl, GenericArgument, GenericArgumentKind, GenericParameter, Identifier, IfExpr,
@@ -1697,29 +1699,43 @@ pub struct VerifyModulesResult {
     pub depsHashes: Vec<String>
 }
 
-struct VerifyChunkJob {
-    tables: Shared<ResolveTables>
-    modules: Shared<Vec<ModuleEntry>>
-    indices: Vec<USize>
+struct VerifyWorkState {
+    perSlotDiags: Vec<Vec<Diagnostic>>
 }
 
-fun runVerifyChunkJob(job: VerifyChunkJob) -> Vec<Diagnostic> {
-    var localDiags = Vec::<Diagnostic>.withCapacity(4)
-    for i in 0..job.indices.len() {
-        let moduleId = job.indices.at(i)
-        let arena = job.modules.value.at(moduleId).module.arena
-        let source = job.modules.value.at(moduleId).module.ast
+fun runVerifyStealWorker(
+    tables: Shared<ResolveTables>,
+    modules: Shared<Vec<ModuleEntry>>,
+    pendingIds: Shared<Vec<USize>>,
+    cursor: Shared<AtomicUsize>,
+    outState: Shared<Mutex<VerifyWorkState>>,
+) -> USize {
+    let total = pendingIds.value.len()
+    var done: USize = 0
+    loop {
+        let idx = cursor.value.fetchAdd(1)
+        if idx >= total { break }
+        let moduleId = pendingIds.value.at(idx)
+        let arena = modules.value.at(moduleId).module.arena
+        let source = modules.value.at(moduleId).module.ast
+        var localDiags = Vec::<Diagnostic>.withCapacity(2)
         var state = NameState {
             moduleId: moduleId,
-            modulePath: String.from(job.modules.at(moduleId).module.modulePath.view()),
-            packageName: String.from(job.modules.at(moduleId).module.packageName.view()),
+            modulePath: String.from(modules.value.at(moduleId).module.modulePath.view()),
+            packageName: String.from(modules.value.at(moduleId).module.packageName.view()),
             importInsertSpan: computeImportInsertSpan(source),
             genericParams: Vec::<String>.withCapacity(4),
             scopes: Vec::<Vec<String>>.withCapacity(4),
         }
-        ncModule(job.tables.value, mut localDiags, mut state, arena, source)
+        ncModule(tables.value, mut localDiags, mut state, arena, source)
+        if localDiags.len() > 0 {
+            var g = outState.lock()
+            let _ = g.perSlotDiags.replaceAt(idx, move localDiags)
+            MutexGuard.unlock(move g)
+        }
+        done += 1
     }
-    return move localDiags
+    return done
 }
 
 pub fun validateAllModules(
@@ -1772,11 +1788,8 @@ pub fun validateAllModules(
         resolvedCount += 1
         moduleId += 1
     }
-    if pendingIds.len() >= 16 {
-        var workers: USize = 6
-        if pendingIds.len() < workers * 4 {
-            workers = pendingIds.len() / 4
-        }
+    if pendingIds.len() >= 12 {
+        let workers = resolveAutoWorkers(0, 16, pendingIds.len(), 3)
         if workers >= 2 {
             let emptyTbl = ResolveTables {
                 interners: CompilerInterners.new(),
@@ -1795,37 +1808,38 @@ pub fun validateAllModules(
             let movedMods = replace(mut modules, Vec::<ModuleEntry>.withCapacity(0))
             let sharedTables = Shared.new(move movedTables)
             let sharedMods = Shared.new(move movedMods)
-            var handles = Vec::<ThreadHandle<Vec<Diagnostic>>>.withCapacity(workers)
-            let perWorker = (pendingIds.len() + workers - 1) / workers
-            var spawnedEnd: USize = 0
-            for w in 0..workers {
-                let start = w * perWorker
-                if start >= pendingIds.len() { break }
-                var end = start + perWorker
-                if end > pendingIds.len() { end = pendingIds.len() }
-                var idxs = Vec::<USize>.withCapacity(end - start)
-                for pi in start..end {
-                    idxs.push(pendingIds.at(pi))
-                }
-                let job = VerifyChunkJob {
-                    tables: sharedTables.clone(),
-                    modules: sharedMods.clone(),
-                    indices: move idxs,
-                }
-                match Thread.spawn(|| [move job] { runVerifyChunkJob(job) }) {
-                    Ok(h) => {
-                        handles.push(move h)
-                        spawnedEnd = end
-                    }
-                    Err(_) => { break }
-                }
+            let sharedPending = Shared.new(move pendingIds)
+            let cursor = Shared.new(AtomicUsize.new(0))
+            var slots = Vec::<Vec<Diagnostic>>.withCapacity(sharedPending.value.len())
+            for _ in 0..sharedPending.value.len() {
+                slots.push(Vec::<Diagnostic>.withCapacity(0))
             }
-            var diagBatches = Vec::<Vec<Diagnostic>>.withCapacity(handles.len())
-            for h in (move handles).intoIter() {
-                match h.join() {
-                    Ok(d) => diagBatches.push(move d)
+            let outState = Shared.new(Mutex.new(VerifyWorkState { perSlotDiags: move slots }))
+            var handles = Vec::<ThreadHandle<USize>>.withCapacity(workers)
+            for _ in 0..workers {
+                let tCopy = sharedTables.clone()
+                let mCopy = sharedMods.clone()
+                let pCopy = sharedPending.clone()
+                let cCopy = cursor.clone()
+                let oCopy = outState.clone()
+                match Thread.spawn(|| [move tCopy, move mCopy, move pCopy, move cCopy, move oCopy] {
+                    runVerifyStealWorker(tCopy, mCopy, pCopy, cCopy, oCopy)
+                }) {
+                    Ok(h) => handles.push(move h)
                     Err(_) => {}
                 }
+            }
+            if handles.len() == 0 {
+                let _ = runVerifyStealWorker(
+                    sharedTables.clone(),
+                    sharedMods.clone(),
+                    sharedPending.clone(),
+                    cursor.clone(),
+                    outState.clone(),
+                )
+            }
+            for h in (move handles).intoIter() {
+                let _ = h.join()
             }
             match Shared.tryUnwrap(move sharedTables) {
                 Ok(rt) => { tables = move rt }
@@ -1835,24 +1849,13 @@ pub fun validateAllModules(
                 Ok(rm) => { modules = move rm }
                 Err(_) => {}
             }
-            for batch in (move diagBatches).intoIter() {
+            var g = outState.lock()
+            var finalDiags = replace(mut g.perSlotDiags, Vec::<Vec<Diagnostic>>.withCapacity(0))
+            MutexGuard.unlock(move g)
+            for batch in (move finalDiags).intoIter() {
                 for d in (move batch).intoIter() {
                     diagnostics.push(move d)
                 }
-            }
-            for pi in spawnedEnd..pendingIds.len() {
-                let mId = pendingIds.at(pi)
-                let arena = modules.at(mId).module.arena
-                let source = modules.at(mId).module.ast
-                var state = NameState {
-                    moduleId: mId,
-                    modulePath: String.from(modules.at(mId).module.modulePath.view()),
-                    packageName: String.from(modules.at(mId).module.packageName.view()),
-                    importInsertSpan: computeImportInsertSpan(source),
-                    genericParams: Vec::<String>.withCapacity(4),
-                    scopes: Vec::<Vec<String>>.withCapacity(4),
-                }
-                ncModule(tables, mut diagnostics, mut state, arena, source)
             }
             return VerifyModulesResult {
                 modulesResolved: resolvedCount,

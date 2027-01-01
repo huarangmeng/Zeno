@@ -9,10 +9,10 @@
 
 use alloc.shared.Shared
 use core.mem.replace
-use std.sync.{Mutex, MutexGuard}
+use std.sync.{AtomicUsize, Mutex, MutexGuard}
 use std.thread.{Thread, ThreadHandle}
 use compiler.arena.DropFlowScratch
-use compiler.diag.Span
+use compiler.diag.{Diagnostic, Span}
 use compiler.hir.{
     HirBinaryOp, HirConstKind, HirDeclId, HirDeclKind, HirLayoutKind, HirModule, HirTypeId,
     HirTypeKind, HirUnaryOp, emptyHirConstValue, noHirDecl, noHirFn, noHirType,
@@ -20,7 +20,10 @@ use compiler.hir.{
 use compiler.index.{SpanId, allocIndexU32, noMirPayload}
 use compiler.lowerMir.dropFlow.analyzeDropFlowInto
 use compiler.lowerMir.rangeOpt.optimizeRangesAndLoops
+use compiler.lowerMir.verify.verifyMirFunction
 use compiler.manifest.zeroSpan
+use compiler.scheduler.resolveAutoWorkers
+use compiler.verify.vcMirWp.applyMirWpCheckEliminationFn
 use compiler.mir.{
     MirAggregateKind, MirBasicBlock, MirBlockId, MirBuiltin, MirConstValue, MirDropFlag,
     MirDropFlagId, MirFunction, MirLocalId, MirLocalKind, MirModule, MirOperand, MirOperandId,
@@ -1979,6 +1982,201 @@ fun runParallelMirOptSlot(slot: Shared<Mutex<ParallelMirOptSlot>>) -> Vec<MirFun
     }
     flowScratch.release()
     return move funcs
+}
+
+struct ParallelMirFinalizeState {
+    funcs: Vec<Option<MirFunction>>
+    diags: Vec<Vec<Diagnostic>>
+}
+
+fun runFusedMirFinalizeWorker(
+    hir: Shared<HirModule>,
+    workOrder: Shared<Vec<USize>>,
+    cursor: Shared<AtomicUsize>,
+    state: Shared<Mutex<ParallelMirFinalizeState>>,
+) -> Vec<(USize, MirFunction, Vec<Diagnostic>)> {
+    let total = workOrder.value.len()
+    var flowScratch = DropFlowScratch.new()
+    var localDone = Vec::<(USize, MirFunction, Vec<Diagnostic>)>.withCapacity(64)
+    var batchIds = Vec::<USize>.withCapacity(8)
+    var batchFns = Vec::<MirFunction>.withCapacity(8)
+    loop {
+        let start = cursor.value.fetchAdd(8)
+        if start >= total {
+            break
+        }
+        let end = if start + 8 < total { start + 8 } else { total }
+        batchIds.clear()
+        batchFns.clear()
+        var g = state.lock()
+        for pos in start..end {
+            let fi = workOrder.value.at(pos)
+            match g.funcs.replaceAt(fi, None) {
+                Some(rawFn) => {
+                    batchIds.push(fi)
+                    batchFns.push(move rawFn)
+                }
+                None => {}
+            }
+        }
+        MutexGuard.unlock(move g)
+        var bi: USize = 0
+        for rawFn in (move batchFns).intoIter() {
+            let fi = batchIds.at(bi)
+            bi += 1
+            var fnItem = move rawFn
+            if !fnItem.alreadyOptimized {
+                optimizeMirFunctionWithScratch(hir.value, mut fnItem, mut flowScratch)
+                fnItem.alreadyOptimized = true
+            }
+            let _ = applyMirWpCheckEliminationFn(hir.value, mut fnItem)
+            var localDiags = Vec::<Diagnostic>.withCapacity(0)
+            let _ = verifyMirFunction(fnItem, mut localDiags)
+            localDone.push((fi, move fnItem, move localDiags))
+        }
+        batchFns = Vec::<MirFunction>.withCapacity(8)
+    }
+    flowScratch.release()
+    return move localDone
+}
+
+/// Fused heaviest-first work-stealing MIR pipeline executing:
+///   1. `optimizeMirFunctionWithScratch` (for unoptimized functions),
+///   2. `applyMirWpCheckEliminationFn`, and
+///   3. `verifyMirFunction`
+/// in a single L1-cache-hot pass across up to `min(maxWorkers, 10)` threads.
+/// Restores functions and diagnostics strictly in original ascending `MirFnId`
+/// order for bit-for-bit determinism across `--jobs 1` and `--jobs N`.
+pub fun finalizeMirModuleParallel(
+    mut hir: HirModule,
+    mut module: MirModule,
+    maxWorkers: USize,
+    mut diagnostics: Vec<Diagnostic>,
+) {
+    let totalFns = module.functions.len()
+    let workers = resolveAutoWorkers(maxWorkers, 10, totalFns, 16)
+    if workers <= 1 || totalFns < 32 {
+        var flowScratch = DropFlowScratch.new()
+        for i in 0..totalFns {
+            var fnItem = module.functions.atMut(i)
+            if !fnItem.alreadyOptimized {
+                optimizeMirFunctionWithScratch(hir, mut fnItem, mut flowScratch)
+                fnItem.alreadyOptimized = true
+            }
+            let _ = applyMirWpCheckEliminationFn(hir, mut fnItem)
+            let _ = verifyMirFunction(fnItem, mut diagnostics)
+        }
+        flowScratch.release()
+        return
+    }
+    // Order work indices heaviest-first by basic-block count (tie-break: fnIdx ASC)
+    // so large functions start at t=0 and tiny functions backfill tail gaps.
+    var workOrder = Vec::<USize>.withCapacity(totalFns)
+    var blockCounts = Vec::<USize>.withCapacity(totalFns)
+    for fi in 0..totalFns {
+        workOrder.push(fi)
+        let f = module.functions.at(fi)
+        let w: USize = if f.alreadyOptimized { 0 } else { f.blocks.len() + 1 }
+        blockCounts.push(w)
+    }
+    var gap = totalFns / 2
+    while gap > 0 {
+        for i in gap..totalFns {
+            let cur = workOrder.at(i)
+            let curW = blockCounts.at(cur)
+            var j = i
+            while j >= gap {
+                let prev = workOrder.at(j - gap)
+                let prevW = blockCounts.at(prev)
+                let moveBefore = curW > prevW || (curW == prevW && cur < prev)
+                if !moveBefore { break }
+                let _ = workOrder.replaceAt(j, prev)
+                j -= gap
+            }
+            let _ = workOrder.replaceAt(j, cur)
+        }
+        gap = gap / 2
+    }
+    let movedHir = replace(mut hir, HirModule.new("", "", zeroSpan(0)))
+    let sharedHir = Shared.new(move movedHir)
+    let allFns = replace(mut module.functions, Vec::<MirFunction>.withCapacity(0))
+    var optFuncs = Vec::<Option<MirFunction>>.withCapacity(totalFns)
+    var diagSlots = Vec::<Vec<Diagnostic>>.withCapacity(totalFns)
+    for f in (move allFns).intoIter() {
+        optFuncs.push(Some(move f))
+        diagSlots.push(Vec::<Diagnostic>.withCapacity(0))
+    }
+    let sharedOrder = Shared.new(move workOrder)
+    let cursor = Shared.new(AtomicUsize.new(0))
+    let state = Shared.new(Mutex.new(ParallelMirFinalizeState {
+        funcs: move optFuncs,
+        diags: move diagSlots,
+    }))
+    var handles = Vec::<ThreadHandle<Vec<(USize, MirFunction, Vec<Diagnostic>)>>>.withCapacity(workers)
+    for _ in 0..workers {
+        let hCopy = sharedHir.clone()
+        let oCopy = sharedOrder.clone()
+        let cCopy = cursor.clone()
+        let sCopy = state.clone()
+        match Thread.spawn(|| [move hCopy, move oCopy, move cCopy, move sCopy] {
+            runFusedMirFinalizeWorker(hCopy, oCopy, cCopy, sCopy)
+        }) {
+            Ok(h) => handles.push(move h)
+            Err(_) => {}
+        }
+    }
+    var doneFuncs = Vec::<Option<MirFunction>>.withCapacity(totalFns)
+    var doneDiags = Vec::<Vec<Diagnostic>>.withCapacity(totalFns)
+    for _ in 0..totalFns {
+        doneFuncs.push(None)
+        doneDiags.push(Vec::<Diagnostic>.withCapacity(0))
+    }
+    if handles.len() == 0 {
+        let batch = runFusedMirFinalizeWorker(
+            sharedHir.clone(),
+            sharedOrder.clone(),
+            cursor.clone(),
+            state.clone(),
+        )
+        for item in (move batch).intoIter() {
+            let (fi, f, ds) = move item
+            let _ = doneFuncs.replaceAt(fi, Some(move f))
+            if ds.len() > 0 {
+                let _ = doneDiags.replaceAt(fi, move ds)
+            }
+        }
+    }
+    for h in (move handles).intoIter() {
+        match h.join() {
+            Ok(batch) => {
+                for item in (move batch).intoIter() {
+                    let (fi, f, ds) = move item
+                    let _ = doneFuncs.replaceAt(fi, Some(move f))
+                    if ds.len() > 0 {
+                        let _ = doneDiags.replaceAt(fi, move ds)
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    var reassembled = Vec::<MirFunction>.withCapacity(totalFns)
+    for fi in 0..totalFns {
+        match doneFuncs.replaceAt(fi, None) {
+            Some(f) => reassembled.push(move f)
+            None => reassembled.push(MirFunction.new(noHirFn, zeroSpan(0), "", ""))
+        }
+    }
+    for batch in (move doneDiags).intoIter() {
+        for d in (move batch).intoIter() {
+            diagnostics.push(move d)
+        }
+    }
+    module.functions = move reassembled
+    match Shared.tryUnwrap(move sharedHir) {
+        Ok(restored) => { hir = move restored }
+        Err(_) => {}
+    }
 }
 
 /// Parallel MIR optimization across functions using zero-copy `Shared<HirModule>`

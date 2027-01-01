@@ -12,7 +12,7 @@ use std.os.availableParallelism
 use std.sync.{AsyncSemaphore, Channel, SemaphorePermit}
 use std.task.{CancellationToken, Executor, TaskError, offload}
 
-/// Normalized worker count (`1..=32`, defaulting to `std.os.availableParallelism()`
+/// Normalized worker count (`1..=64`, defaulting to `std.os.availableParallelism()`
 /// when `requested == 0`).
 pub fun normalizedWorkerCount(requested: USize) -> USize {
     var count = if requested == 0 {
@@ -23,10 +23,47 @@ pub fun normalizedWorkerCount(requested: USize) -> USize {
     if count == 0 {
         count = 1
     }
-    if count > 32 {
-        count = 32
+    if count > 64 {
+        count = 64
     }
     return count
+}
+
+/// Computes an adaptive worker count for a parallel compiler stage given optional
+/// explicit `requested` (`0` = auto `availableParallelism()`), a stage `cap`, total
+/// `itemCount`, and minimum items per worker. Always returns `1` when `requested == 1`.
+pub fun resolveAutoWorkers(
+    requested: USize,
+    cap: USize,
+    itemCount: USize,
+    minItemsPerWorker: USize,
+) -> USize {
+    if requested == 1 || itemCount == 0 || cap <= 1 {
+        return 1
+    }
+    let minPer: USize = if minItemsPerWorker == 0 { 1 } else { minItemsPerWorker }
+    if itemCount < minPer * 2 {
+        return 1
+    }
+    var w = normalizedWorkerCount(requested)
+    if w > cap {
+        w = cap
+    }
+    let byItems = itemCount / minPer
+    if w > byItems {
+        w = byItems
+    }
+    if w == 0 {
+        return 1
+    }
+    return w
+}
+
+fun resolvedMaxBgPackages(workers: USize) -> U64 {
+    if workers < 2 {
+        return 1u64
+    }
+    return 2u64
 }
 
 /// Process-level or daemon-injected build scheduler managing one shared `Executor`,
@@ -50,8 +87,8 @@ impl BuildScheduler {
         if queueBudget < 4 {
             queueBudget = 4
         }
-        if queueBudget > 32 {
-            queueBudget = 32
+        if queueBudget > 64 {
+            queueBudget = 64
         }
         let cancel = CancellationToken.new()
         if workers <= 1 {
@@ -64,12 +101,13 @@ impl BuildScheduler {
                 cancel: move cancel,
             }
         }
-        // Async workers = 4: up to 2 background package ObjectReady coordinators
-        // + 1 main-thread coordinator = max 3 <= 4, guaranteeing coordinators never
-        // starve each other while sharing ONE `workers` blocking pool.
-        let maxBg: U64 = if workers < 2 { 1u64 } else { 2u64 }
-        let blockPoolWorkers = workers + (if workers >= 4 { 4 } else { 1 })
-        match Executor.withWorkerCounts(4, blockPoolWorkers) {
+        let maxBg: U64 = resolvedMaxBgPackages(workers)
+        var asyncWorkers: USize = (maxBg as USize) + 2
+        if asyncWorkers < 4 {
+            asyncWorkers = 4
+        }
+        let blockPoolWorkers = workers + 8
+        match Executor.withWorkerCounts(asyncWorkers, blockPoolWorkers) {
             Ok(exec) => {
                 return BuildScheduler {
                     workers: workers,
@@ -106,10 +144,10 @@ impl BuildScheduler {
         if queueBudget < 4 {
             queueBudget = 4
         }
-        if queueBudget > 32 {
-            queueBudget = 32
+        if queueBudget > 64 {
+            queueBudget = 64
         }
-        let maxBg: U64 = if workers < 2 { 1u64 } else { 2u64 }
+        let maxBg: U64 = resolvedMaxBgPackages(workers)
         return BuildScheduler {
             workers: workers,
             maxQueuedIr: queueBudget,
@@ -150,6 +188,56 @@ impl BuildScheduler {
             bgPermits: move clonedPermits,
             cancel: self.cancel.clone(),
         }
+    }
+
+    /// Clones a foreground-respecting handle for background package-object compilation,
+    /// reserving P-core headroom so concurrent `lowerMir` / `emitLlvm` / `clang` jobs
+    /// never starve the single-threaded critical path (`resolve` / `sema` / `mono`).
+    pub fun backgroundShare(self) -> BuildScheduler {
+        if !self.hasPool || self.workers <= 2 {
+            return self.share()
+        }
+        var bgW = if self.workers >= 16 {
+            self.workers / 2
+        } else if self.workers >= 6 {
+            self.workers - 2
+        } else {
+            self.workers - 1
+        }
+        if bgW > 6 {
+            bgW = 6
+        }
+        if bgW < 2 {
+            bgW = 2
+        }
+        var bgQ = bgW * 2
+        if bgQ < 4 {
+            bgQ = 4
+        }
+        let clonedPool: Option<Shared<Executor>> = match self.pool {
+            Some(exec) => Some(exec.clone())
+            None => None
+        }
+        let clonedPermits: Option<AsyncSemaphore> = match self.bgPermits {
+            Some(p) => Some(p.share())
+            None => None
+        }
+        return BuildScheduler {
+            workers: bgW,
+            maxQueuedIr: bgQ,
+            hasPool: self.hasPool,
+            pool: move clonedPool,
+            bgPermits: move clonedPermits,
+            cancel: self.cancel.clone(),
+        }
+    }
+
+    /// Returns a bounded worker count for a parallel compiler stage.
+    pub fun stageWorkers(self, cap: USize, itemCount: USize, minItemsPerWorker: USize) -> USize {
+        if !self.hasPool || self.workers <= 1 {
+            return 1
+        }
+        return resolveAutoWorkers(self.workers, cap, itemCount, minItemsPerWorker)
     }
 
     /// Returns a cloned handle to the underlying shared `Executor`, if any.

@@ -3,9 +3,11 @@
 // ============================================================================
 
 use alloc.shared.Shared
+use std.sync.AtomicUsize
 use std.thread.{Thread, ThreadHandle}
 use std.time.Instant
 use core.mem.replace
+use compiler.scheduler.resolveAutoWorkers
 use compiler.session.sourceStage.SourceStage
 use compiler.ast.{Annotation, AstArena, DocComment, ItemId, SourceFile, UseDecl}
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic, sortDiagnostics}
@@ -49,18 +51,19 @@ use compiler.resolve.types.{
 }
 use compiler.resolve.verify.{ncIsPrimitiveName, validateAllModules}
 
-struct FileSummaryExtractChunk {
-    modules: Shared<Vec<ModuleEntry>>
-    indices: Vec<USize>
-    targetOs: U8
-}
-
-fun runExtractFileSummaryChunk(chunk: FileSummaryExtractChunk) -> Vec<(USize, FileSummary)> {
-    var out = Vec::<(USize, FileSummary)>.withCapacity(chunk.indices.len())
-    for i in 0..chunk.indices.len() {
-        let mi = chunk.indices.at(i)
-        let extracted = extractFileSummary(chunk.modules.at(mi).module, chunk.targetOs)
-        out.push((mi, move extracted))
+fun runFileSummaryStealWorker(
+    modules: Shared<Vec<ModuleEntry>>,
+    pending: Shared<Vec<USize>>,
+    cursor: Shared<AtomicUsize>,
+    targetOs: U8,
+) -> Vec<(USize, FileSummary)> {
+    var out = Vec::<(USize, FileSummary)>.withCapacity(16)
+    let total = pending.len()
+    loop {
+        let idx = cursor.fetchAdd(1)
+        if idx >= total { break }
+        let mi = pending.at(idx)
+        out.push((mi, extractFileSummary(modules.at(mi).module, targetOs)))
     }
     return move out
 }
@@ -83,10 +86,7 @@ fun extractFileSummariesParallel(mut modules: Vec<ModuleEntry>, targetOs: U8) {
         }
         return
     }
-    var workers: USize = 6
-    if pending.len() < workers * 4 {
-        workers = pending.len() / 4
-    }
+    let workers = resolveAutoWorkers(0, 16, pending.len(), 3)
     if workers < 2 {
         for i in 0..pending.len() {
             let mi = pending.at(i)
@@ -97,28 +97,15 @@ fun extractFileSummariesParallel(mut modules: Vec<ModuleEntry>, targetOs: U8) {
     }
     let taken = replace(mut modules, Vec::<ModuleEntry>.withCapacity(0))
     let sharedMods = Shared.new(move taken)
+    let sharedPending = Shared.new(move pending)
+    let cursor = Shared.new(AtomicUsize.new(0))
     var handles = Vec::<ThreadHandle<Vec<(USize, FileSummary)>>>.withCapacity(workers)
-    let perWorker = (pending.len() + workers - 1) / workers
-    for w in 0..workers {
-        let start = w * perWorker
-        if start >= pending.len() {
-            break
-        }
-        var end = start + perWorker
-        if end > pending.len() {
-            end = pending.len()
-        }
-        var idxs = Vec::<USize>.withCapacity(end - start)
-        for pi in start..end {
-            idxs.push(pending.at(pi))
-        }
-        let chunk = FileSummaryExtractChunk {
-            modules: sharedMods.clone(),
-            indices: move idxs,
-            targetOs: targetOs,
-        }
-        match Thread.spawn(|| [move chunk] {
-            runExtractFileSummaryChunk(chunk)
+    for _ in 0..workers {
+        let mCopy = sharedMods.clone()
+        let pCopy = sharedPending.clone()
+        let cCopy = cursor.clone()
+        match Thread.spawn(|| [move mCopy, move pCopy, move cCopy, targetOs] {
+            runFileSummaryStealWorker(mCopy, pCopy, cCopy, targetOs)
         }) {
             Ok(h) => handles.push(move h)
             Err(_) => {}
@@ -144,8 +131,8 @@ fun extractFileSummariesParallel(mut modules: Vec<ModuleEntry>, targetOs: U8) {
         }
     }
     // Safety net if any thread spawn failed: finish any remaining modules inline.
-    for i in 0..pending.len() {
-        let mi = pending.at(i)
+    for i in 0..sharedPending.len() {
+        let mi = sharedPending.at(i)
         if mi < modules.len() && modules.at(mi).module.parsed &&
             !modules.at(mi).module.fileSummary.valid {
             let extracted = extractFileSummary(modules.at(mi).module, targetOs)
