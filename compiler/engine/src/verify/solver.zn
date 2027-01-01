@@ -12,8 +12,8 @@
 
 use compiler.verify.vcIr.{
     ObligationKind, ProofStatus, VcArena, VcCmpOp, VcIntWidth, VcPropId, VcPropKind, VcQuantBound,
-    VcTermId, VcTermKind, flipCmpOp, formatVcProp, formatVcTerm, intWidthBounds, isUnsignedWidth,
-    negateCmpOp, noVcProp, noVcTerm,
+    VcTermId, VcTermKind, flipCmpOp, formatVcProp, formatVcTerm, intWidthBounds, isSignedWidth,
+    isUnsignedWidth, negateCmpOp, noVcProp, noVcTerm,
 }
 
 pub struct SolveOutcome {
@@ -522,12 +522,19 @@ fun makeNegFormLeq(form: LinearForm, extraConst: I64) -> LinearLeq {
     return mkLinearLeq(finalC, move atoms)
 }
 
-/// Injects machine-width bounds (`0 <= x`, `x <= MAX`) for all integer terms appearing in `termId`.
+/// Injects machine-width bounds (`0 <= x`, `x <= MAX`) and sound non-linear operator bounds
+/// (`BitAnd`, `Mod`, `Shr`, `Narrow`, constant `Div`) in post-order so child bounds feed parents.
 fun collectDomainBoundsForTerm(arena: VcArena, termId: VcTermId, mut ctx: SolverContext, depth: USize) {
     if termId == noVcTerm || (termId as USize) >= arena.terms.len() || depth > 24 {
         return
     }
     let t = arena.terms.at(termId as USize)
+    // Post-order: collect child bounds FIRST so parent rules (`Narrow`, `BitAnd`, `Mod`, `Shr`, `Div`) see them!
+    if t.lhs != noVcTerm { collectDomainBoundsForTerm(arena, t.lhs, mut ctx, depth + 1) }
+    if t.rhs != noVcTerm { collectDomainBoundsForTerm(arena, t.rhs, mut ctx, depth + 1) }
+    for i in 0..t.args.len() {
+        collectDomainBoundsForTerm(arena, t.args.at(i), mut ctx, depth + 1)
+    }
     let bounds = intWidthBounds(t.width, ctx.ptrBits)
     let safeBoundLimit: I64 = 1000000000000000
     if bounds.hasMin || bounds.hasMax {
@@ -579,44 +586,195 @@ fun collectDomainBoundsForTerm(arena: VcArena, termId: VcTermId, mut ctx: Solver
             }
         }
     }
-    // Division by constant 2 (midpoint lemma): if `0 <= num`, then `0 <= num/2` and `2*(num/2) <= num` and `num <= 2*(num/2) + 1`.
+    // Remainder bounds: for non-negative `a >= 0` and positive `b >= 1`, `0 <= (a % b) < b` and `(a % b) <= a`.
+    if t.kind == .Mod && t.lhs != noVcTerm && t.rhs != noVcTerm {
+        let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
+        let lTerm = arena.terms.at(t.lhs as USize)
+        let rTerm = arena.terms.at(t.rhs as USize)
+        let lForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
+        let rForm = toLinearForm(arena, t.rhs, ctx.equalities, 0)
+        let lNonNeg = isUnsignedWidth(lTerm.width) ||
+            (lTerm.kind == .ConstInt && lTerm.intVal >= 0) ||
+            (lForm.valid && isLeqEntailed(ctx.leqs, makeNegFormLeq(lForm, 0)))
+        let rPos = (rTerm.kind == .ConstInt && rTerm.intVal >= 1) ||
+            (rForm.valid && isLeqEntailed(ctx.leqs, makeNegFormLeq(rForm, 1)))
+        if selfForm.valid && lNonNeg && rPos {
+            // 0 <= (a % b)
+            pushLeqUnique(mut ctx.leqs, makeNegFormLeq(selfForm, 0))
+            // (a % b) <= b - 1  <==>  (a % b) - b + 1 <= 0
+            if rForm.valid {
+                pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, rForm, 1))
+            }
+            // (a % b) <= a
+            if lForm.valid {
+                pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, lForm, 0))
+            }
+        }
+    }
+    // Logical right shift by constant `0 <= k < 63` on non-negative `a`: `0 <= (a >> k) <= a`,
+    // plus tight shifted type-max bound (e.g., `(b: U8) >> 4 <= 15`).
+    if t.kind == .Shr && t.lhs != noVcTerm && t.rhs != noVcTerm {
+        let rTerm = arena.terms.at(t.rhs as USize)
+        if rTerm.kind == .ConstInt && rTerm.intVal >= 0 && rTerm.intVal < 63 {
+            let k = rTerm.intVal as U64
+            let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
+            let lTerm = arena.terms.at(t.lhs as USize)
+            let lForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
+            let lNonNeg = isUnsignedWidth(lTerm.width) ||
+                (lTerm.kind == .ConstInt && lTerm.intVal >= 0) ||
+                (lForm.valid && isLeqEntailed(ctx.leqs, makeNegFormLeq(lForm, 0)))
+            if selfForm.valid && lNonNeg {
+                pushLeqUnique(mut ctx.leqs, makeNegFormLeq(selfForm, 0))
+                if lForm.valid {
+                    pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, lForm, 0))
+                }
+                let lb = intWidthBounds(lTerm.width, ctx.ptrBits)
+                if lb.hasMax && lb.maxVal >= 0 {
+                    let shiftedMax = ((lb.maxVal as U64) >> k) as I64
+                    if shiftedMax <= safeBoundLimit {
+                        match safeSubI64(selfForm.constant, shiftedMax) {
+                            Some(c) => pushLeqUnique(mut ctx.leqs, mkLinearLeq(c, cloneAtoms(selfForm.atoms)))
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Exact left shift by small constant `0 <= k <= 16` when no bit overflow is possible:
+    // if `0 <= a <= (maxTarget >> k)`, then `(a << k) == a * (1 << k)`.
+    if t.kind == .Shl && t.lhs != noVcTerm && t.rhs != noVcTerm {
+        let rTerm = arena.terms.at(t.rhs as USize)
+        if rTerm.kind == .ConstInt && rTerm.intVal >= 0 && rTerm.intVal <= 16 {
+            let k = rTerm.intVal as U64
+            let mulFactor = (1u64 << k) as I64
+            let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
+            let lForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
+            if selfForm.valid && lForm.valid {
+                let lNonNeg = isLeqEntailed(ctx.leqs, makeNegFormLeq(lForm, 0))
+                let maxSafeBeforeShift: I64 = if bounds.hasMax && bounds.maxVal > 0 {
+                    ((bounds.maxVal as U64) >> k) as I64
+                } else if isUnsignedWidth(t.width) {
+                    // 64-bit unsigned: any `a <= 4294967295` shifted by `<= 16` fits well below 2^64 - 1.
+                    4294967295
+                } else {
+                    0
+                }
+                if lNonNeg && maxSafeBeforeShift > 0 {
+                    let hiOk = match safeSubI64(lForm.constant, maxSafeBeforeShift) {
+                        Some(c) => isLeqEntailed(ctx.leqs, mkLinearLeq(c, cloneAtoms(lForm.atoms)))
+                        None => false
+                    }
+                    if hiOk {
+                        var scaledOk = true
+                        var scaledAtoms = Vec::<LinearAtom>.withCapacity(lForm.atoms.len())
+                        for i in 0..lForm.atoms.len() {
+                            match safeMulI64(mulFactor, lForm.atoms.at(i).coeff) {
+                                Some(mc) => {
+                                    if !addAtomChecked(mut scaledAtoms, lForm.atoms.at(i).key.view(), mc) {
+                                        scaledOk = false
+                                        break
+                                    }
+                                }
+                                None => {
+                                    scaledOk = false
+                                    break
+                                }
+                            }
+                        }
+                        var scaledConst: I64 = 0
+                        match safeMulI64(mulFactor, lForm.constant) {
+                            Some(v) => { scaledConst = v }
+                            None => { scaledOk = false }
+                        }
+                        if scaledOk {
+                            let scaledForm = LinearForm { valid: true, constant: scaledConst, atoms: move scaledAtoms }
+                            pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, scaledForm, 0))
+                            pushLeqUnique(mut ctx.leqs, subtractLinearForms(scaledForm, selfForm, 0))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Sound value-preserving cast (`Narrow`): when `lhs` is provably inside target width's
+    // exact representable range `[lo, hi]`, no truncation/wrap occurs, so `narrow(lhs) == lhs`!
+    if t.kind == .Narrow && t.lhs != noVcTerm {
+        let selfForm = toLinearForm(arena, termId, ctx.equalities, 0)
+        let lTerm = arena.terms.at(t.lhs as USize)
+        let lForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
+        if selfForm.valid && lForm.valid {
+            var fitsTarget = false
+            if bounds.hasMin && bounds.hasMax &&
+                bounds.minVal >= (0 - safeBoundLimit) && bounds.maxVal <= safeBoundLimit {
+                let loOk = isLeqEntailed(ctx.leqs, makeNegFormLeq(lForm, bounds.minVal))
+                let hiOk = match safeSubI64(lForm.constant, bounds.maxVal) {
+                    Some(c) => isLeqEntailed(ctx.leqs, mkLinearLeq(c, cloneAtoms(lForm.atoms)))
+                    None => false
+                }
+                fitsTarget = loOk && hiOk
+            } else if isUnsignedWidth(t.width) && !bounds.hasMax {
+                // 64-bit unsigned (`U64` / `USize`): any provably non-negative term with machine width
+                // (or provably `<= U32_MAX`) cannot wrap when widened/cast to 64-bit unsigned.
+                let loOk = isUnsignedWidth(lTerm.width) ||
+                    (lTerm.kind == .ConstInt && lTerm.intVal >= 0) ||
+                    isLeqEntailed(ctx.leqs, makeNegFormLeq(lForm, 0))
+                if loOk {
+                    let hiOk = isUnsignedWidth(lTerm.width) ||
+                        isSignedWidth(lTerm.width) ||
+                        match safeSubI64(lForm.constant, 4294967295) {
+                            Some(c) => isLeqEntailed(ctx.leqs, mkLinearLeq(c, cloneAtoms(lForm.atoms)))
+                            None => false
+                        }
+                    fitsTarget = hiOk
+                }
+            }
+            if fitsTarget {
+                pushLeqUnique(mut ctx.leqs, subtractLinearForms(selfForm, lForm, 0))
+                pushLeqUnique(mut ctx.leqs, subtractLinearForms(lForm, selfForm, 0))
+            }
+        }
+    }
+    // Division by positive constant `K` (`2 <= K <= 1048576`): if `0 <= num`, then
+    // `0 <= num/K`, `K*(num/K) <= num`, `num <= K*(num/K) + (K - 1)`, and `num >= 1 ==> num/K < num`.
     if t.kind == .Div && t.lhs != noVcTerm && t.rhs != noVcTerm {
         let rTerm = arena.terms.at(t.rhs as USize)
-        if rTerm.kind == .ConstInt && rTerm.intVal == 2 {
+        if rTerm.kind == .ConstInt && rTerm.intVal >= 2 && rTerm.intVal <= 1048576 {
+            let kDiv = rTerm.intVal
             let numForm = toLinearForm(arena, t.lhs, ctx.equalities, 0)
             let qForm = toLinearForm(arena, termId, ctx.equalities, 0)
             if numForm.valid && qForm.valid {
-                var twoQOk = true
-                var twoQ = Vec::<LinearAtom>.withCapacity(qForm.atoms.len())
+                var kQOk = true
+                var kQ = Vec::<LinearAtom>.withCapacity(qForm.atoms.len())
                 for i in 0..qForm.atoms.len() {
-                    match safeMulI64(2, qForm.atoms.at(i).coeff) {
+                    match safeMulI64(kDiv, qForm.atoms.at(i).coeff) {
                         Some(mc) => {
-                            if !addAtomChecked(mut twoQ, qForm.atoms.at(i).key.view(), mc) {
-                                twoQOk = false
+                            if !addAtomChecked(mut kQ, qForm.atoms.at(i).key.view(), mc) {
+                                kQOk = false
                                 break
                             }
                         }
                         None => {
-                            twoQOk = false
+                            kQOk = false
                             break
                         }
                     }
                 }
-                var twoQConst: I64 = 0
-                match safeMulI64(2, qForm.constant) {
-                    Some(v) => { twoQConst = v }
-                    None => { twoQOk = false }
+                var kQConst: I64 = 0
+                match safeMulI64(kDiv, qForm.constant) {
+                    Some(v) => { kQConst = v }
+                    None => { kQOk = false }
                 }
-                if twoQOk {
-                    let twoQForm = LinearForm { valid: true, constant: twoQConst, atoms: move twoQ }
+                if kQOk {
+                    let kQForm = LinearForm { valid: true, constant: kQConst, atoms: move kQ }
                     let nonNegNum = makeNegFormLeq(numForm, 0)
                     if isLeqEntailed(ctx.leqs, nonNegNum) {
                         // 0 <= q  (-q <= 0)
                         pushLeqUnique(mut ctx.leqs, makeNegFormLeq(qForm, 0))
-                        // 2*q <= num
-                        pushLeqUnique(mut ctx.leqs, subtractLinearForms(twoQForm, numForm, 0))
-                        // num <= 2*q + 1
-                        pushLeqUnique(mut ctx.leqs, subtractLinearForms(numForm, twoQForm, -1))
+                        // K*q <= num
+                        pushLeqUnique(mut ctx.leqs, subtractLinearForms(kQForm, numForm, 0))
+                        // num <= K*q + (K - 1)  <==>  num - K*q - (K - 1) <= 0
+                        pushLeqUnique(mut ctx.leqs, subtractLinearForms(numForm, kQForm, 1 - kDiv))
                         // If num >= 1 (1 - num <= 0), then strictly q < num (q - num + 1 <= 0).
                         let posNum = makeNegFormLeq(numForm, 1)
                         if isLeqEntailed(ctx.leqs, posNum) {
@@ -626,11 +784,6 @@ fun collectDomainBoundsForTerm(arena: VcArena, termId: VcTermId, mut ctx: Solver
                 }
             }
         }
-    }
-    if t.lhs != noVcTerm { collectDomainBoundsForTerm(arena, t.lhs, mut ctx, depth + 1) }
-    if t.rhs != noVcTerm { collectDomainBoundsForTerm(arena, t.rhs, mut ctx, depth + 1) }
-    for i in 0..t.args.len() {
-        collectDomainBoundsForTerm(arena, t.args.at(i), mut ctx, depth + 1)
     }
 }
 

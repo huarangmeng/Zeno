@@ -16,9 +16,10 @@ use compiler.verify.vcState.{
     VarBinding, blockContainsBreak, cloneBindings, clonePathState, extractArrayLenFromAstType,
     extractMutexInnerTypeName, extractNamedTypeLeafFromAst, extractSingleExprFromBlock,
     fastBuildCompactCap, isBooleanPropExpr, isLocalParamName,
-    leafSegment, listHasName, lookupBinding, lookupLocalWidth, lookupMutexGuard,
-    lookupProphecyBorrow, pushUniqueName, recordObligation, rootPlaceName, setBindingDeclId,
-    setBindingMutexInner, setBindingTypeParamName, unwrapParensAndAccess, updateBindingTerm,
+    leafSegment, listHasName, lookupBinding, lookupLocalArrayLen, lookupLocalWidth, lookupMutexGuard,
+    lookupProphecyBorrow, pushUniqueName, recordObligation, registerStructFieldArrayLensForVar,
+    rootPlaceName, setBindingDeclId, setBindingMutexInner, setBindingTypeParamName,
+    setLocalArrayLen, unwrapParensAndAccess, updateBindingTerm,
     vcCollectionKindForAstType, vcWidthForAstType, writeAllowedByFrame,
 }
 use compiler.verify.vcHirTable.isSoundPurePrivateHelperExpr
@@ -31,7 +32,7 @@ use compiler.verify.vcSummaries.{
     injectReadOnlyCallsEnsuresInExpr, injectStructInvariantsForTerm,
 }
 use compiler.verify.vcPathFlow.{
-    bumpParentAggregateBindings, collectLoopMutationsInBlock, compactPathStates,
+    bumpParentAggregateBindings, collectLoopMutationsInBlockFiltered, compactPathStates,
     havocLoopModifiedVars, havocMutatedInExpr, havocVarRoot, linkDirectFieldToParent,
     pushStateBounded, pushStateBoundedWithCap,
 }
@@ -734,9 +735,11 @@ pub fun verifySingleStmt(
                             }
                         }
                         // Fixed-size `Array<T, N>` length assumption: `.len(varTerm) == N`!
+                        var inferredStructLeaf = String.empty()
                         if binding.hasType {
                             match extractArrayLenFromAstType(ast, binding.typeId) {
                                 Some(arrLen) => {
+                                    setLocalArrayLen(mut env, ident.name.view(), arrLen)
                                     var lenA = Vec::<VcTermId>.withCapacity(1)
                                     lenA.push(varTerm)
                                     let lt = report.arena.addCall(".len", move lenA, .USize)
@@ -745,9 +748,55 @@ pub fun verifySingleStmt(
                                 }
                                 None => {}
                             }
+                            inferredStructLeaf = extractNamedTypeLeafFromAst(ast, binding.typeId)
                             let mtxTy = extractMutexInnerTypeName(ast, binding.typeId)
                             if mtxTy.len() > 0 {
                                 setBindingMutexInner(mut state.bindings, ident.name.view(), mtxTy.view())
+                            }
+                        }
+                        if inferredStructLeaf.len() == 0 && cleanInitExpr != noNode && cleanInitExpr < ast.exprs.len() {
+                            match ast.exprs.at(cleanInitExpr).kind {
+                                .StructLiteral(sLit) => {
+                                    inferredStructLeaf = extractNamedTypeLeafFromAst(ast, sLit.typeId)
+                                }
+                                .Call(cExpr) => {
+                                    if cExpr.callee != noNode && cExpr.callee < ast.exprs.len() {
+                                        match ast.exprs.at(cExpr.callee).kind {
+                                            .Field(f) => {
+                                                if f.object != noNode && f.object < ast.exprs.len() {
+                                                    match ast.exprs.at(f.object).kind {
+                                                        .Name(tId) => {
+                                                            inferredStructLeaf = String.from(tId.name.view())
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if inferredStructLeaf.len() > 0 {
+                            registerStructFieldArrayLensForVar(
+                                mut env, ident.name.view(), inferredStructLeaf.view(),
+                                varTerm, mut state.assumptions, mut report.arena,
+                            )
+                        }
+                        if cleanInitExpr != noNode && cleanInitExpr < ast.exprs.len() {
+                            let srcKey = renderContractExpr(ast, cleanInitExpr)
+                            match lookupLocalArrayLen(env, srcKey.view()) {
+                                Some(copiedArrLen) => {
+                                    setLocalArrayLen(mut env, ident.name.view(), copiedArrLen)
+                                    var la = Vec::<VcTermId>.withCapacity(1)
+                                    la.push(varTerm)
+                                    let lt = report.arena.addCall(".len", move la, .USize)
+                                    let nt = report.arena.addConstInt(copiedArrLen, .MathInt)
+                                    state.assumptions.push(report.arena.addCmp(.Eq, lt, nt))
+                                }
+                                None => {}
                             }
                         }
                         // P2-3: Track `Mutex.new(val)` inner type & `m.lock()` MutexGuard acquisition!
@@ -1326,11 +1375,15 @@ pub fun verifySingleStmt(
                     decExprs.push((cl.decreasesList.at(0), cl.span))
                 }
             }
-            // 2) Havoc variables assigned or mutated in the loop body to fresh SSA versions
-            //    (inductively preserving `.len()` when every mutation in the loop is HIR-verified len-preserving).
+            // 2) Havoc variables assigned or mutated along loop back-edges to fresh SSA versions
+            //    (excluding branches that unconditionally `return`/`break`, while preserving post-loop
+            //    `break` mutations for the exit state).
             var modified = Vec::<String>.withCapacity(4)
             var nonLenPres = Vec::<String>.withCapacity(4)
-            collectLoopMutationsInBlock(ast, w.body, env, hirTable, mut modified, mut nonLenPres)
+            collectLoopMutationsInBlockFiltered(ast, w.body, env, hirTable, true, mut modified, mut nonLenPres)
+            var postModified = Vec::<String>.withCapacity(4)
+            var postNonLenPres = Vec::<String>.withCapacity(4)
+            collectLoopMutationsInBlockFiltered(ast, w.body, env, hirTable, false, mut postModified, mut postNonLenPres)
             // V5d: Sound machine-verified automatic loop invariant inference (Init + Preservation verified).
             let inferredInvs = inferSoundWhileLoopInvariants(
                 ast, w.condition, w.body, modified, state, env, hirTable, entryBindings, mut report.arena,
@@ -1386,7 +1439,7 @@ pub fun verifySingleStmt(
                 }
             }
             // 4) After loop exit: havoc modified vars + assume proved inferred/explicit invariants + `!cond` (only if body has no `break`).
-            havocLoopModifiedVars(modified, nonLenPres, mut env, hirTable, mut state, mut report.arena)
+            havocLoopModifiedVars(postModified, postNonLenPres, mut env, hirTable, mut state, mut report.arena)
             applyInferredLoopInvariants(
                 ast, inferredInvs, env, hirTable, state.bindings, entryBindings, mut state.assumptions, mut report.arena,
             )
@@ -1416,7 +1469,10 @@ pub fun verifySingleStmt(
             }
             var modified = Vec::<String>.withCapacity(4)
             var nonLenPres = Vec::<String>.withCapacity(4)
-            collectLoopMutationsInBlock(ast, f.body, env, hirTable, mut modified, mut nonLenPres)
+            collectLoopMutationsInBlockFiltered(ast, f.body, env, hirTable, true, mut modified, mut nonLenPres)
+            var postModified = Vec::<String>.withCapacity(4)
+            var postNonLenPres = Vec::<String>.withCapacity(4)
+            collectLoopMutationsInBlockFiltered(ast, f.body, env, hirTable, false, mut postModified, mut postNonLenPres)
             var bodyState = clonePathState(state)
             havocLoopModifiedVars(modified, nonLenPres, mut env, hirTable, mut bodyState, mut report.arena)
             // Synthesize range bounds `a <= i && i < b` for `for i in a..b`.
@@ -1466,7 +1522,7 @@ pub fun verifySingleStmt(
                 }
             }
             // After loop exit: havoc modified vars and carry verified invariants to post-loop state.
-            havocLoopModifiedVars(modified, nonLenPres, mut env, hirTable, mut state, mut report.arena)
+            havocLoopModifiedVars(postModified, postNonLenPres, mut env, hirTable, mut state, mut report.arena)
             for ii in 0..forInvs.len() {
                 let postInv = lowerExprToVcProp(ast, forInvs.at(ii).0, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
                 state.assumptions.push(postInv)
