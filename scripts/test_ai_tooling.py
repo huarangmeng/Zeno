@@ -261,7 +261,133 @@ def main() -> int:
         assert isinstance(by_id[7]["result"], list), by_id[7]
         assert by_id[8]["result"] is None, by_id[8]
 
-        print("OK: all AI tooling features (daemon, line:col, callers, impls, search, compact/expand, suggestions, fix, fmt, Derive(Debug), 3-way preview, LSP) verified!")
+        # 9. Ergonomics & diagnostics:
+        #    - OnceFn [move x] closure loop + closure `return expr` type inference
+        #    - unbraced match arm statements (`break,`, `+=`, `expect`)
+        #    - @NoPanic Vec.tryPush
+        ergo_pkg = root / "ergopkg"
+        (ergo_pkg / "src").mkdir(parents=True)
+        (ergo_pkg / "Zeno.toml").write_text(
+            '[package]\nname = "ergopkg"\nversion = "0.1.0"\nkind = "library"\n\n'
+            '[dependencies]\ncore = "builtin"\nstd = "builtin"\n\n'
+            '[target]\nprofile = "hosted"\n'
+        )
+        (ergo_pkg / "src/lib.zn").write_text(
+            "use core.alloc.AllocError\n"
+            "use std.sync.Mutex\n"
+            "use std.thread.Thread\n"
+            "\n"
+            "@NoPanic\n"
+            "pub fun safePush(mut xs: Vec<I32>, v: I32) -> Result<Unit, AllocError> {\n"
+            "    match xs.tryPush(v) {\n"
+            "        Ok(_) => return Ok(()),\n"
+            "        Err((err, _)) => return Err(err),\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "pub fun checkedAdd(a: I32, b: I32) -> I32\n"
+            "    requires a >= 0\n"
+            "    ensures result >= b\n"
+            "{\n"
+            "    return a + b\n"
+            "}\n"
+            "\n"
+            "example closureLoopAndMatchArms {\n"
+            "    var nums = Vec::<I32>.empty()\n"
+            "    nums.push(10)\n"
+            "    nums.push(20)\n"
+            "    let shared = Shared.new(Mutex.new(move nums))\n"
+            "    let workerShared = shared.clone()\n"
+            "    let spawned = Thread.spawn(|| [move workerShared] {\n"
+            "        var sum: I32 = 0\n"
+            "        while true {\n"
+            "            var guard = workerShared.lock()\n"
+            "            let nextVal = guard.pop()\n"
+            "            match nextVal {\n"
+            "                Some(v) => sum += v,\n"
+            "                None => break,\n"
+            "            }\n"
+            "        }\n"
+            "        return sum\n"
+            "    })\n"
+            "    match move spawned {\n"
+            "        Ok(handle) => {\n"
+            "            match (move handle).join() {\n"
+            "                Ok(total) => expect total == 30,\n"
+            "                Err(_) => expect false,\n"
+            "            }\n"
+            "        }\n"
+            "        Err(_) => expect false,\n"
+            "    }\n"
+            "}\n"
+        )
+        r_ergo = run(exe, ["test", str(ergo_pkg)], root)
+        assert r_ergo.returncode == 0, r_ergo
+
+        # 10. query outline/search --compact + contracts + context --function <exampleName>
+        r_out_full = run(exe, ["query", "outline", str(ergo_pkg), "--json"], root)
+        r_out_cmp = run(exe, ["query", "outline", str(ergo_pkg), "--compact", "--json"], root)
+        assert r_out_full.returncode == 0 and r_out_cmp.returncode == 0, (r_out_full, r_out_cmp)
+        out_cmp = json.loads(r_out_cmp.stdout)
+        checked_add = [it for it in out_cmp["items"] if it["symbol"].endswith(".checkedAdd")]
+        assert checked_add and "file" not in checked_add[0] and "startLine" not in checked_add[0], checked_add
+        assert any("Requires(a>=0)" in c for c in checked_add[0].get("contracts", [])), checked_add
+        assert any("Ensures(result>=b)" in c for c in checked_add[0].get("contracts", [])), checked_add
+        assert len(r_out_cmp.stdout) < len(r_out_full.stdout), (len(r_out_cmp.stdout), len(r_out_full.stdout))
+
+        r_srch_cmp = run(exe, ["query", "search", str(ergo_pkg), "checkedAdd", "--compact", "--json"], root)
+        assert r_srch_cmp.returncode == 0, r_srch_cmp
+        srch_cmp = json.loads(r_srch_cmp.stdout)
+        assert srch_cmp["items"], srch_cmp
+        assert "contracts" in srch_cmp["items"][0] and "file" not in srch_cmp["items"][0], srch_cmp["items"][0]
+
+        r_ex_ctx = run(exe, ["query", "context", str(ergo_pkg), "--function", "closureLoopAndMatchArms", "--json"], root)
+        assert r_ex_ctx.returncode == 0, r_ex_ctx
+        ex_ctx = json.loads(r_ex_ctx.stdout)
+        assert ex_ctx["queryStatus"] == "ok" and ex_ctx["symbol"] == "ergopkg.lib.closureLoopAndMatchArms", ex_ctx
+
+        # 11. Inline high-signal diagnostics:
+        #     - E0306 transitive effect call chain note
+        #     - E1001 missing field available-fields note
+        #     - lexer string interpolation '{{'/'}}' escape note
+        #     - Rust-style `move ||` closure syntax note
+        chain_file = root / "chain.zn"
+        chain_file.write_text(
+            "fun leaf() { panic(\"boom\") }\n"
+            "fun mid() { leaf() }\n"
+            "@NoPanic\n"
+            "fun outer() { mid() }\n"
+        )
+        r_chain = run(exe, ["check", str(chain_file), "--json"], root)
+        assert r_chain.returncode == 1, r_chain
+        chain_diags = [json.loads(l) for l in r_chain.stdout.splitlines() if l.strip()]
+        e306 = [d for d in chain_diags if d["code"] == "E0306"]
+        assert e306 and any("effect call chain:" in n and "mid" in n and "leaf" in n for n in e306[0].get("notes", [])), e306
+
+        field_file = root / "fields.zn"
+        field_file.write_text(
+            "struct Point { x: I32, y: I32 }\n"
+            "fun bad(p: Point) -> I32 { return p.z }\n"
+        )
+        r_fld = run(exe, ["check", str(field_file), "--json"], root)
+        assert r_fld.returncode == 1, r_fld
+        fld_diags = [json.loads(l) for l in r_fld.stdout.splitlines() if l.strip()]
+        assert any(
+            any("available fields on 'Point'" in n and "x" in n and "y" in n for n in d.get("notes", []))
+            for d in fld_diags
+        ), fld_diags
+
+        brace_file = root / "braces.zn"
+        brace_file.write_text("fun badJson() -> Text { return \"{\" }\n")
+        r_br = run(exe, ["check", str(brace_file)], root)
+        assert r_br.returncode == 1 and "{{" in r_br.stderr and "}}" in r_br.stderr, r_br
+
+        closure_file = root / "rust_move.zn"
+        closure_file.write_text("fun badClosure() { let x = 1\n let f = move || x }\n")
+        r_cl = run(exe, ["check", str(closure_file)], root)
+        assert r_cl.returncode == 1 and "[move x]" in r_cl.stderr, r_cl
+
+        print("OK: all AI tooling features (daemon, line:col, callers, impls, search, compact/expand, contracts, example context, diagnostics, ergonomics, suggestions, fix, fmt, Derive(Debug), 3-way preview, LSP) verified!")
         return 0
 
 

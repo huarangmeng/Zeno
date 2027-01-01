@@ -17,6 +17,92 @@ use compiler.sema.support.{
     semaError, semaErrorWithSuggestion,
 }
 
+fun stripMonoSuffix(name: Text) -> Text {
+    let bytes = name.asBytes()
+    for i in 0..bytes.len() {
+        if bytes.at(i) == 36u8 {
+            return name.slice(0, i)
+        }
+    }
+    return name
+}
+
+/// Finds the shortest transitive call path from `startFnId` to the source of `forbiddenBits`
+/// (e.g. `tryUpsert -> alloc.vec.Vec.tryPush -> alloc.vec.Vec.push -> core.panic.oom`).
+fun formatEffectCallChain(
+    state: SemaState,
+    startFnId: USize,
+    forbiddenBits: HirEffectBits,
+) -> String {
+    let n = state.fnMetas.len()
+    if startFnId >= n { return String.empty() }
+    let startMeta = state.fnMetas.at(startFnId)
+    if (startMeta.directEffects & forbiddenBits) != 0 {
+        var direct = String.from("direct forbidden effect inside ")
+        direct.push(stripMonoSuffix(startMeta.qualifiedName.view()))
+        return move direct
+    }
+    let noneParent: USize = 18446744073709551615
+    var parent = Vec::<USize>.withCapacity(n)
+    var visited = BitVec.withCapacity(n)
+    for _ in 0..n { parent.push(noneParent) }
+    var queue = VecDeque::<USize>.withCapacity(32)
+    visited.set(startFnId)
+    queue.pushBack(startFnId)
+    var culprit: USize = noneParent
+    var expanded: USize = 0
+    while !queue.isEmpty() && expanded < 512 {
+        let cur = match queue.popFront() {
+            Some(v) => v
+            None => break
+        }
+        expanded += 1
+        let curMeta = state.fnMetas.at(cur)
+        for ci in 0..curMeta.calls.len() {
+            let next = curMeta.calls.at(ci) as USize
+            if next >= n || visited.test(next) { continue }
+            if (state.hir.functions.at(next).effects & forbiddenBits) == 0 { continue }
+            visited.set(next)
+            let _ = parent.replaceAt(next, cur)
+            let nextMeta = state.fnMetas.at(next)
+            if (nextMeta.directEffects & forbiddenBits) != 0 || nextMeta.isExtern || nextMeta.isInterfaceMethod {
+                culprit = next
+                break
+            }
+            queue.pushBack(next)
+        }
+        if culprit != noneParent { break }
+    }
+    if culprit == noneParent { return String.empty() }
+    var chain = Vec::<USize>.withCapacity(8)
+    var node = culprit
+    while node != noneParent && chain.len() < 12 {
+        chain.push(node)
+        if node == startFnId { break }
+        node = parent.at(node)
+    }
+    var out = String.from("effect call chain: ")
+    var idx = chain.len()
+    while idx > 0 {
+        idx -= 1
+        if idx + 1 < chain.len() { out.push(" -> ") }
+        let fid = chain.at(idx)
+        let m = state.fnMetas.at(fid)
+        let rawName = if m.qualifiedName.len() > 0 { m.qualifiedName.view() } else { m.name.view() }
+        out.push(stripMonoSuffix(rawName))
+    }
+    return move out
+}
+
+fun attachEffectCallChainNote(mut state: SemaState, startFnId: USize, forbiddenBits: HirEffectBits) {
+    if state.diagnostics.len() == 0 { return }
+    let chain = formatEffectCallChain(state, startFnId, forbiddenBits)
+    if chain.len() > 0 {
+        var last = state.diagnostics.atMut(state.diagnostics.len() - 1)
+        last.addNote(chain.view())
+    }
+}
+
 fun effectViolationSpan(
     state: SemaState,
     meta: FnMeta,
@@ -121,6 +207,7 @@ fun checkEffectRequirementsForFn(
             "Replace the allocating operation with pre-allocated storage or a non-allocating API; do not drop @NoAlloc without authorization.",
             Vec::<DiagnosticEdit>.withCapacity(0),
         )
+        attachEffectCallChainNote(mut state, fnId, effectAllocates)
     }
     if hasAnnotationKind(meta.annotations, .NoPanic) &&
         hasEffect(effects, effectMayPanic) {
@@ -136,6 +223,7 @@ fun checkEffectRequirementsForFn(
             "Establish the failing call's precondition (bounds/slot/char-boundary) or switch to a checked Option/Result API; do not drop @NoPanic without authorization.",
             Vec::<DiagnosticEdit>.withCapacity(0),
         )
+        attachEffectCallChainNote(mut state, fnId, effectMayPanic)
     }
     if hasAnnotationKind(meta.annotations, .NoBlock) &&
         hasEffect(effects, effectMayBlock) {
@@ -151,6 +239,7 @@ fun checkEffectRequirementsForFn(
             "Replace the blocking operation with a non-blocking or async alternative.",
             Vec::<DiagnosticEdit>.withCapacity(0),
         )
+        attachEffectCallChainNote(mut state, fnId, effectMayBlock)
     }
     let pureForbidden = effectAllocates | effectWritesMemory | effectMayBlock |
         effectAsync | effectForeignCall
@@ -161,6 +250,7 @@ fun checkEffectRequirementsForFn(
         message.push(" reaches forbidden effect")
         let siteSpan = effectViolationSpan(state, meta, pureForbidden)
         semaError(mut state, .PureViolation, message.view(), "effect", siteSpan)
+        attachEffectCallChainNote(mut state, fnId, pureForbidden)
     }
     if hasAnnotationKind(meta.annotations, .Total) {
         var recursive = false
