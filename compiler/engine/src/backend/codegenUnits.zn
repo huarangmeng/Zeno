@@ -2,8 +2,39 @@
 // module-first stable grouping (small/normal/large modules + generic instances + stdlib isolation),
 // and direct Dev multi-unit codegen.
 
+use core.traits.Ordering
 use compiler.hir.{HirFnId, HirModule, HirTypeId, HirTypeKind, noHirType}
+use compiler.sema.imageBindings.StringIndexTable
 use compiler.stableId.stableUnitBucket
+
+const noHeavyIdx: USize = 18446744073709551615
+
+/// Minimum module concrete body size (in source bytes) to participate in
+/// Release ThinLTO heavy-module LPT load balancing.
+pub const releaseHeavyModMinBytes: USize = 16 * 1024
+
+/// Quantization bucket size (in source bytes) for Release heavy-module
+/// LPT balancing. Quantizing to 16 KiB prevents routine edits inside a module
+/// from shifting unit assignments of unrelated modules.
+pub const releaseHeavyModQuantumBytes: USize = 16 * 1024
+
+/// Dedicated Unit 0 (shims + statics + vtables + entry) threshold: when a Release
+/// package uses >= 8 CGUs, Unit 0 holds exclusively shims/statics/vtables/entry so
+/// ThinLTO opens only 1 module for all builtin shims with zero `gshare` duplication
+/// and zero regular-code pileup on Unit 0.
+pub const releaseDedicatedShimUnitThreshold: USize = 8
+
+pub struct ReleaseHeavyPlan {
+    pub keys: Vec<String>
+    pub units: Vec<USize>
+}
+
+pub fun emptyReleaseHeavyPlan() -> ReleaseHeavyPlan {
+    return ReleaseHeavyPlan {
+        keys: Vec::<String>.withCapacity(0),
+        units: Vec::<USize>.withCapacity(0),
+    }
+}
 
 /// Maximum concrete non-generic functions in a single module before splitting it into
 /// multiple stable sub-units. Small (<= 16) and normal (17..64) modules stay cohesive in
@@ -40,6 +71,57 @@ pub fun resolvedReleaseThinLtoUnitCount(jobs: USize, ownedFnCount: USize) -> USi
         return 16
     }
     return 8
+}
+
+/// Selects a workload-driven discrete-bucket CGU count for Release ThinLTO builds
+/// using deterministic source workload (`ownedBodyBytes + ownedFnCount * 256`).
+/// Wide discrete bucket boundaries keep incremental Release builds stable while
+/// avoiding over-splitting tiny-helper packages (`core`/`std`) and under-splitting
+/// large-body packages (`verify`/`compiler`). Strictly independent of `--jobs`
+/// (for `jobs != 1`) so `.zpkg` artifacts and `--ir-manifest` stay bit-for-bit identical.
+pub fun resolvedReleaseWorkloadUnitCount(
+    jobs: USize,
+    ownedFnCount: USize,
+    ownedBodyBytes: USize,
+) -> USize {
+    if jobs == 1 || ownedFnCount == 0 {
+        return 1
+    }
+    let workload = ownedBodyBytes + ownedFnCount * 256
+    if workload < 180 * 1024 {
+        return 1
+    }
+    if workload < 285 * 1024 {
+        return 2
+    }
+    if workload < 1100 * 1024 {
+        return 4
+    }
+    if workload < 2400 * 1024 {
+        return 8
+    }
+    if workload < 5200 * 1024 {
+        return 16
+    }
+    if workload < 14000 * 1024 {
+        return 24
+    }
+    return 32
+}
+
+pub fun resolvedPackageUnitCountWithWorkload(
+    jobs: USize,
+    release: Bool,
+    pkgOwnedFnCount: USize,
+    pkgOwnedBodyBytes: USize,
+) -> USize {
+    if jobs == 1 {
+        return 1
+    }
+    if release {
+        return resolvedReleaseWorkloadUnitCount(jobs, pkgOwnedFnCount, pkgOwnedBodyBytes)
+    }
+    return resolvedPackageUnitCount(jobs, false, pkgOwnedFnCount)
 }
 
 /// Decouples logical CGU count from `--jobs` worker concurrency:
@@ -411,6 +493,147 @@ pub fun codegenUnitForKey(stableKey: Text, unitCount: USize) -> USize {
     )
 }
 
+/// Computes deterministic module-cohesive heavy-module unit assignments for Release ThinLTO.
+/// Modules >= `releaseHeavyModMinBytes` (32 KiB) are quantized to 16 KiB steps and balanced
+/// via greedy LPT across code units (`1..unitCount-1` when `unitCount >= 8` so Unit 0 stays
+/// dedicated to shims/statics/vtables/entry; `0..unitCount-1` with a 2-quantum head-start
+/// on Unit 0 for smaller 2..4 CGU packages). Smaller modules remain pure module-hashed,
+/// maximizing intra-module `-O3` inlining, minimizing ThinLTO cross-module `Import` cost,
+/// and guaranteeing 1-CGU incremental blast radius for single-file edits.
+pub fun computeReleaseHeavyUnitPlan(
+    modKeys: Vec<String>,
+    modBodyBytes: Vec<USize>,
+    unitCount: USize,
+) -> ReleaseHeavyPlan {
+    if unitCount < 2 || modKeys.len() == 0 {
+        return emptyReleaseHeavyPlan()
+    }
+    var heavyIndices = Vec::<USize>.withCapacity(32)
+    let limit = if modKeys.len() < modBodyBytes.len() { modKeys.len() } else { modBodyBytes.len() }
+    for i in 0..limit {
+        if modBodyBytes.at(i) >= releaseHeavyModMinBytes && modKeys.at(i).len() > 0 {
+            heavyIndices.push(i)
+        }
+    }
+    if heavyIndices.len() == 0 {
+        return emptyReleaseHeavyPlan()
+    }
+    // Shell-sort deterministically by (quantizedWeight DESC, modKey ASC).
+    let n = heavyIndices.len()
+    var gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let cur = heavyIndices.at(i)
+            let curQ = modBodyBytes.at(cur) / releaseHeavyModQuantumBytes
+            let curKey = modKeys.at(cur).view()
+            var j = i
+            while j >= gap {
+                let prev = heavyIndices.at(j - gap)
+                let prevQ = modBodyBytes.at(prev) / releaseHeavyModQuantumBytes
+                let prevComesAfter = prevQ < curQ ||
+                    (prevQ == curQ && modKeys.at(prev).view().cmp(curKey) == Ordering.Greater)
+                if !prevComesAfter {
+                    break
+                }
+                let _ = heavyIndices.replaceAt(j, prev)
+                j -= gap
+            }
+            let _ = heavyIndices.replaceAt(j, cur)
+        }
+        gap = gap / 2
+    }
+    let startUnit: USize = if unitCount >= releaseDedicatedShimUnitThreshold { 1 } else { 0 }
+    var unitLoads = Vec::<U64>.withCapacity(unitCount)
+    for u in 0..unitCount {
+        unitLoads.push(if u == 0 && startUnit == 0 { 1 } else { 0 })
+    }
+    var outKeys = Vec::<String>.withCapacity(n)
+    var outUnits = Vec::<USize>.withCapacity(n)
+    for hi in 0..n {
+        let idx = heavyIndices.at(hi)
+        let q = (modBodyBytes.at(idx) / releaseHeavyModQuantumBytes) as U64
+        var bestU = startUnit
+        var bestLoad = unitLoads.at(startUnit)
+        for u in (startUnit + 1)..unitCount {
+            let l = unitLoads.at(u)
+            if l < bestLoad {
+                bestLoad = l
+                bestU = u
+            }
+        }
+        let _ = unitLoads.replaceAt(bestU, bestLoad +% q)
+        outKeys.push(String.from(modKeys.at(idx).view()))
+        outUnits.push(bestU)
+    }
+    return ReleaseHeavyPlan {
+        keys: move outKeys,
+        units: move outUnits,
+    }
+}
+
+pub fun buildReleaseHeavyUnitTable(keys: Vec<String>, units: Vec<USize>) -> StringIndexTable {
+    let limit = if keys.len() < units.len() { keys.len() } else { units.len() }
+    var table = StringIndexTable.new(limit * 2 + 4)
+    for i in 0..limit {
+        let k = keys.at(i).view()
+        if k.len() > 0 {
+            let _ = table.insert(k, units.at(i))
+        }
+    }
+    return move table
+}
+
+pub fun codegenUnitForReleaseKeyWithHeavy(
+    stableKey: Text,
+    unitCount: USize,
+    heavyModTable: StringIndexTable,
+) -> USize {
+    if unitCount <= 1 {
+        return 0
+    }
+    var ownedBase = String.empty()
+    var baseKey = stableKey
+    if stableKey.contains("::closure#") {
+        ownedBase = stripClosureSegments(stableKey)
+        baseKey = ownedBase.view()
+    }
+    let startUnit: USize = if unitCount >= releaseDedicatedShimUnitThreshold { 1 } else { 0 }
+    let workerUnits = unitCount - startUnit
+    if isGenericInstanceKey(baseKey) {
+        // Spread concrete monomorphizations evenly across code units by full `InstanceId`
+        // so heavily-instantiated non-deduplicable methods (e.g. 200+ distinct `Vec<T>::destroy`
+        // / `clone` / `push`) never pile onto a single ThinLTO straggler CGU, while still
+        // staying off dedicated Unit 0 when `unitCount >= 8`.
+        return startUnit + stableUnitBucket(baseKey, workerUnits)
+    }
+    let modKey = moduleKeyFromDefId(baseKey)
+    let assigned = heavyModTable.get(modKey)
+    if assigned != noHeavyIdx && assigned < unitCount {
+        return assigned
+    }
+    return startUnit + stableUnitBucket(modKey, workerUnits)
+}
+
+pub fun codegenUnitForReleaseHirFnWithHeavy(
+    hir: HirModule,
+    fnId: HirFnId,
+    unitCount: USize,
+    heavyTable: StringIndexTable,
+) -> USize {
+    if unitCount <= 1 || (fnId as USize) >= hir.functions.len() {
+        return 0
+    }
+    let func = hir.function(fnId)
+    let key: Text = if func.instanceId.len() > 0 {
+        func.instanceId.view()
+    } else if func.defId.len() > 0 {
+        func.defId.view()
+    } else {
+        func.llvmSymbol.view()
+    }
+    return codegenUnitForReleaseKeyWithHeavy(key, unitCount, heavyTable)
+}
+
 pub fun codegenUnitForReleaseKey(stableKey: Text, unitCount: USize) -> USize {
     return codegenUnitForStableItemWithPolicy(
         stableKey, isGenericInstanceKey(stableKey), 0, unitCount, false, false,
@@ -640,4 +863,45 @@ example codegenUnitsDecoupledAndModuleFirst {
         }
     }
     expect relMonoSpread.len() >= 4
+
+    // 7. Workload-driven Release ThinLTO CGU sizing & module-cohesive heavy balancing.
+    expect resolvedReleaseWorkloadUnitCount(1, 5000, 6500 * 1024) == 1
+    expect resolvedReleaseWorkloadUnitCount(8, 120, 80 * 1024) == 1
+    expect resolvedReleaseWorkloadUnitCount(8, 400, 150 * 1024) == 2
+    expect resolvedReleaseWorkloadUnitCount(8, 170, 260 * 1024) == 4
+    expect resolvedReleaseWorkloadUnitCount(8, 800, 420 * 1024) == 4
+    expect resolvedReleaseWorkloadUnitCount(8, 4800, 6500 * 1024) == 24
+    expect resolvedReleaseWorkloadUnitCount(16, 4800, 6500 * 1024) == 24
+
+    var hMods = Vec::<String>.withCapacity(4)
+    var hBytes = Vec::<USize>.withCapacity(4)
+    hMods.push(String.from("pkg::pkg.small"))
+    hBytes.push(8 * 1024)
+    hMods.push(String.from("pkg::pkg.bigA"))
+    hBytes.push(96 * 1024)
+    hMods.push(String.from("pkg::pkg.bigB"))
+    hBytes.push(80 * 1024)
+    hMods.push(String.from("pkg::pkg.bigC"))
+    hBytes.push(48 * 1024)
+    // At unitCount >= 8, Unit 0 is dedicated to shims/statics/vtables; code fills 1..7.
+    let hPlan8 = computeReleaseHeavyUnitPlan(hMods, hBytes, 8)
+    expect hPlan8.keys.len() == 3
+    let hTable8 = buildReleaseHeavyUnitTable(hPlan8.keys, hPlan8.units)
+    let uBigA1 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigA::fun:f1", 8, hTable8)
+    let uBigA2 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigA::fun:f2", 8, hTable8)
+    let uBigB = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigB::fun:g1", 8, hTable8)
+    let uBigC = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigC::fun:h1", 8, hTable8)
+    expect uBigA1 == uBigA2
+    expect uBigA1 == 1
+    expect uBigB == 2
+    expect uBigC == 3
+    // Closures co-locate with their enclosing module/function.
+    expect codegenUnitForReleaseKeyWithHeavy("pkg::pkg.bigA::fun:f1::closure#0", 8, hTable8) == uBigA1
+    // Small modules stay cohesive and never land on dedicated Unit 0 when unitCount >= 8.
+    let uSm1 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.small::fun:a", 8, hTable8)
+    let uSm2 = codegenUnitForReleaseKeyWithHeavy("pkg::pkg.small::fun:b", 8, hTable8)
+    expect uSm1 == uSm2 && uSm1 >= 1 && uSm1 < 8
+    // Generic instances spread across code units and stay off dedicated Unit 0.
+    let uGen1 = codegenUnitForReleaseKeyWithHeavy("alloc::alloc.vec::impl:Vec<I32>::push", 8, hTable8)
+    expect uGen1 >= 1 && uGen1 < 8
 }

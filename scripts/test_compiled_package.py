@@ -586,9 +586,13 @@ def verify(exe):
             bad_dep_res.stderr,
         )
 
-        # 8e. Release multi-CGU `.zpkg` (>= 256 exported functions) splits into 8 Release bitcode CGUs!
+        # 8e. Release multi-CGU `.zpkg` (workload >= 285 KiB) splits into 4 Release bitcode CGUs!
         big_lib = root / "bigMultiCguLib"
-        big_fns = [f"pub fun fn_{idx}(x: I32) -> I32 {{ return x +% {idx} }}\n" for idx in range(270)]
+        body_pad = "".join(f"    acc = acc +% (x ^ {k})\n" for k in range(36))
+        big_fns = [
+            f"pub fun fn_{idx}(x: I32) -> I32 {{\n    var acc: I32 = x +% {idx}\n{body_pad}    return acc\n}}\n"
+            for idx in range(320)
+        ]
         write(big_lib, "bigMultiCguLib", "library", "", "".join(big_fns))
         big_zpkg = root / "bigMultiCguLib.zpkg"
         subprocess.run(
@@ -600,7 +604,7 @@ def verify(exe):
         big_entries = read_zpkg_container(big_zpkg)
         big_bc_zobjs = [k for k in big_entries if k.startswith("objects/bitcode/") and k.endswith(".zobj")]
         big_nat_zobjs = [k for k in big_entries if k.startswith("objects/native/") and k.endswith(".zobj")]
-        assert len(big_bc_zobjs) == 8, f"expected 8 Release CGU bitcode .zobj files for 270-fn library, got {len(big_bc_zobjs)}"
+        assert len(big_bc_zobjs) == 4, f"expected 4 Release CGU bitcode .zobj files for multi-CGU library, got {len(big_bc_zobjs)}"
         assert len(big_nat_zobjs) >= 1, f"expected Debug native .zobj files in unified .zpkg, got {big_nat_zobjs}"
 
         # 9. Tampering with a single byte inside single-file ZPKC v1 `.zpkg` MUST be rejected!

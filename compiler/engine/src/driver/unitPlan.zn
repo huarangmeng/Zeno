@@ -9,10 +9,10 @@ use compiler.driver.buildState.elapsed
 use compiler.sema.imageBindings.{ImageBindings, StringIndexTable}
 use core.char.{parseI64, parseU64}
 use compiler.backend.codegenUnits.{
-    codegenUnitForHirFnWithCounts, codegenUnitForPackageHirFnWithCounts, codegenUnitForPackageKey,
-    codegenUnitForPackageReleaseHirFnWithCounts, codegenUnitForPackageReleaseKey,
-    codegenUnitForKey, codegenUnitForReleaseHirFnWithCounts, codegenUnitForReleaseKey,
-    computeModuleFnCounts, stripClosureSegments,
+    buildReleaseHeavyUnitTable, codegenUnitForHirFnWithCounts, codegenUnitForPackageHirFnWithCounts,
+    codegenUnitForPackageKey, codegenUnitForKey, codegenUnitForReleaseHirFnWithHeavy,
+    codegenUnitForReleaseKeyWithHeavy, computeModuleFnCounts, computeReleaseHeavyUnitPlan,
+    emptyReleaseHeavyPlan, moduleKeyFromDefId, stripClosureSegments,
 }
 use compiler.backend.linkConfig.probeUnitCacheKeysWithDigests
 use compiler.bodyMir.{bodyMirCacheKey, finishDecodeBodyMir, loadRawBodyMirFromCache}
@@ -537,6 +537,9 @@ pub struct CodegenUnitPlan {
     pub separatePackageLink: Bool
     pub releaseProfile: Bool
     pub moduleFnCounts: Vec<USize>
+    pub releaseHeavyKeys: Vec<String>
+    pub releaseHeavyUnits: Vec<USize>
+    pub releaseHeavyTable: StringIndexTable
     pub upstreamObjectStoreDirs: Vec<String>
     pub upstreamObjectKeys: Vec<String>
     pub upstreamPackageGroups: Vec<UpstreamPackageGroup>
@@ -618,15 +621,18 @@ fun fnIsPrecompiledInUpstream(func: HirFunction, precompiledSymSet: StringIndexT
     return false
 }
 
-fun unitForKeyInPlan(key: Text, unitCount: USize, packageEmitName: Text, releaseProfile: Bool) -> USize {
-    if packageEmitName.len() > 0 {
-        if releaseProfile {
-            return codegenUnitForPackageReleaseKey(key, unitCount)
-        }
-        return codegenUnitForPackageKey(key, unitCount)
-    }
+fun unitForKeyInPlan(
+    key: Text,
+    unitCount: USize,
+    packageEmitName: Text,
+    releaseProfile: Bool,
+    releaseHeavyTable: StringIndexTable,
+) -> USize {
     if releaseProfile {
-        return codegenUnitForReleaseKey(key, unitCount)
+        return codegenUnitForReleaseKeyWithHeavy(key, unitCount, releaseHeavyTable)
+    }
+    if packageEmitName.len() > 0 {
+        return codegenUnitForPackageKey(key, unitCount)
     }
     return codegenUnitForKey(key, unitCount)
 }
@@ -635,18 +641,16 @@ fun unitForHirFnInPlan(
     hir: HirModule,
     fnId: HirFnId,
     moduleFnCounts: Vec<USize>,
+    releaseHeavyTable: StringIndexTable,
     unitCount: USize,
     packageEmitName: Text,
     releaseProfile: Bool,
 ) -> USize {
-    if packageEmitName.len() > 0 {
-        if releaseProfile {
-            return codegenUnitForPackageReleaseHirFnWithCounts(hir, fnId, moduleFnCounts, unitCount)
-        }
-        return codegenUnitForPackageHirFnWithCounts(hir, fnId, moduleFnCounts, unitCount)
-    }
     if releaseProfile {
-        return codegenUnitForReleaseHirFnWithCounts(hir, fnId, moduleFnCounts, unitCount)
+        return codegenUnitForReleaseHirFnWithHeavy(hir, fnId, unitCount, releaseHeavyTable)
+    }
+    if packageEmitName.len() > 0 {
+        return codegenUnitForPackageHirFnWithCounts(hir, fnId, moduleFnCounts, unitCount)
     }
     return codegenUnitForHirFnWithCounts(hir, fnId, moduleFnCounts, unitCount)
 }
@@ -884,10 +888,56 @@ pub fun planCodegenUnitsWithDigests(
     precomputedClangDigest: Text,
 ) -> CodegenUnitPlan {
     let isPkgMode = packageEmitName.len() > 0
+    let relProfile = isReleaseProfile(options)
     var stageStart = Instant.now()
     let moduleFnCounts = computeModuleFnCounts(state.hir)
     let stableCount = state.bodyReuse.len()
     let totalFns = state.hir.functions.len()
+    var releaseHeavyPlan = emptyReleaseHeavyPlan()
+    if relProfile && unitCount > 1 {
+        let modCount = package.modules.len()
+        var modKeys = Vec::<String>.withCapacity(modCount)
+        var modBytes = Vec::<USize>.withCapacity(modCount)
+        var modKeyIndex = StringIndexTable.new(modCount * 2 + 8)
+        for fi in 0..stableCount {
+            if fi >= totalFns || fi >= state.fnMetas.len() {
+                break
+            }
+            let fnId = U32.truncate(fi as U64)
+            let func = state.hir.function(fnId)
+            if !func.hasBody || func.isExtern || func.isExample || func.isInterfaceMethod ||
+                isGenericTemplateFn(state, fnId) || func.defId.len() == 0 {
+                continue
+            }
+            if isPkgMode {
+                if func.moduleId >= modCount ||
+                    package.modules.at(func.moduleId).packageName.view() != packageEmitName {
+                    continue
+                }
+            } else if separatePackageLink {
+                if func.moduleId >= modCount ||
+                    package.modules.at(func.moduleId).packageName.view() != package.rootPackage.view() {
+                    continue
+                }
+            }
+            let meta = state.fnMetas.at(fi)
+            if meta.bodyEndByte > meta.bodyStartByte {
+                let sz = meta.bodyEndByte - meta.bodyStartByte
+                let mk = moduleKeyFromDefId(func.defId.view())
+                let slot = modKeyIndex.get(mk)
+                if slot == noIdx {
+                    let newIdx = modKeys.len()
+                    let _ = modKeyIndex.insert(mk, newIdx)
+                    modKeys.push(String.from(mk))
+                    modBytes.push(sz)
+                } else {
+                    let _ = modBytes.replaceAt(slot, modBytes.at(slot) + sz)
+                }
+            }
+        }
+        releaseHeavyPlan = computeReleaseHeavyUnitPlan(modKeys, modBytes, unitCount)
+    }
+    let releaseHeavyTable = buildReleaseHeavyUnitTable(releaseHeavyPlan.keys, releaseHeavyPlan.units)
     session.ensureClosuresIndexBuilt(state, stableCount)
     var precompiledSymSet = StringIndexTable.new(upstreamLink.definedSymbols.len() * 2 + 16)
     for si in 0..upstreamLink.definedSymbols.len() {
@@ -1408,7 +1458,9 @@ pub fun planCodegenUnitsWithDigests(
             }
             continue
         }
-        let u = unitForHirFnInPlan(state.hir, fnId, moduleFnCounts, unitCount, packageEmitName, isReleaseProfile(options))
+        let u = unitForHirFnInPlan(
+            state.hir, fnId, moduleFnCounts, releaseHeavyTable, unitCount, packageEmitName, relProfile,
+        )
         // Fast path: restored bodies carry precomputed `unitFp` in the Hot shard -> 0 Cold reads!
         var hotFp = String.empty()
         if state.bodyReuse.at(fi) == BodyReuse.Restored &&
@@ -1470,7 +1522,9 @@ pub fun planCodegenUnitsWithDigests(
             continue
         }
         let func = state.hir.function(cFn)
-        let u = unitForHirFnInPlan(state.hir, cFn, moduleFnCounts, unitCount, packageEmitName, isReleaseProfile(options))
+        let u = unitForHirFnInPlan(
+            state.hir, cFn, moduleFnCounts, releaseHeavyTable, unitCount, packageEmitName, relProfile,
+        )
         let _ = unitDirtyMask.replaceAt(u, true)
         if session.ensureFunctionSummary(state, package, stableCount, cFn, true) {
             match session.fnSummaries.at(cFn as USize) {
@@ -1524,7 +1578,9 @@ pub fun planCodegenUnitsWithDigests(
                                 unitEntries.atMut(0).push(move entry)
                             }
                         } else {
-                            let u = unitForKeyInPlan(row.instanceId.view(), unitCount, packageEmitName, isReleaseProfile(options))
+                            let u = unitForKeyInPlan(
+                                row.instanceId.view(), unitCount, packageEmitName, relProfile, releaseHeavyTable,
+                            )
                             let _ = unitDirtyMask.replaceAt(u, true)
                             var entry = String.from("M:")
                             entry.push(row.instanceId.view())
@@ -1557,7 +1613,9 @@ pub fun planCodegenUnitsWithDigests(
                     unitEntries.atMut(0).push(move entry)
                 }
             } else {
-                let u = unitForKeyInPlan(hRow.instanceId.view(), unitCount, packageEmitName, isReleaseProfile(options))
+                let u = unitForKeyInPlan(
+                    hRow.instanceId.view(), unitCount, packageEmitName, relProfile, releaseHeavyTable,
+                )
                 var entry = String.from("M:")
                 entry.push(hRow.instanceId.view())
                 entry.push("\t")
@@ -1714,6 +1772,11 @@ pub fun planCodegenUnitsWithDigests(
     for mci in 0..moduleFnCounts.len() {
         planKeyDig.updateU64(moduleFnCounts.at(mci) as U64)
     }
+    planKeyDig.updateU64(releaseHeavyPlan.keys.len() as U64)
+    for rhi in 0..releaseHeavyPlan.keys.len() {
+        planKeyDig.updateField(releaseHeavyPlan.keys.at(rhi).view())
+        planKeyDig.updateU64(releaseHeavyPlan.units.at(rhi) as U64)
+    }
     let planKey = planKeyDig.finishHex()
 
     // Check if any module owning globals/vtables/entry changed; if so mark unit 0 dirty.
@@ -1775,7 +1838,10 @@ pub fun planCodegenUnitsWithDigests(
         unitMembersReplanned += entriesMut.len()
         unitHashesRecomputed += 1
         var d = Digest256.new()
-        d.updateField("ZENO_UNIT_V3")
+        d.updateField("ZENO_UNIT_V4")
+        if relProfile && unitCount > 1 {
+            d.updateField("ZENO_REL_MOD_COHESIVE_V3")
+        }
         if separatePackageLink {
             d.updateField("ZENO_SEP_PKG_V1")
             if upstreamGshareDigest.len() > 0 {
@@ -1872,8 +1938,11 @@ pub fun planCodegenUnitsWithDigests(
         unitCount: unitCount,
         packageEmitName: String.from(packageEmitName),
         separatePackageLink: separatePackageLink,
-        releaseProfile: isReleaseProfile(options),
+        releaseProfile: relProfile,
         moduleFnCounts: move moduleFnCounts,
+        releaseHeavyKeys: move releaseHeavyPlan.keys,
+        releaseHeavyUnits: move releaseHeavyPlan.units,
+        releaseHeavyTable: move releaseHeavyTable,
         upstreamObjectStoreDirs: move upstreamLink.objectStoreDirs,
         upstreamObjectKeys: move upstreamLink.objectKeys,
         upstreamPackageGroups: move upstreamLink.packageGroups,
@@ -2117,7 +2186,7 @@ pub fun materializeDirtyUnits(
         let u: USize = if isShim {
             0
         } else {
-            unitForKeyInPlan(instIdText, unitCount, pkgEmit.view(), plan.releaseProfile)
+            unitForKeyInPlan(instIdText, unitCount, pkgEmit.view(), plan.releaseProfile, plan.releaseHeavyTable)
         }
         if u < unitCount && isDirty.at(u) {
             match session.loadCachedInstanceColdSpec(ci) {
@@ -2177,7 +2246,9 @@ pub fun materializeDirtyUnits(
                 continue
             }
         }
-        let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view(), plan.releaseProfile)
+        let u = unitForHirFnInPlan(
+            state.hir, fnId, plan.moduleFnCounts, plan.releaseHeavyTable, unitCount, pkgEmit.view(), plan.releaseProfile,
+        )
         if u < unitCount && isDirty.at(u) {
             let fpText = if fi < plan.fnUnitFps.len() {
                 plan.fnUnitFps.at(fi).view()
@@ -2363,7 +2434,9 @@ pub fun materializeDirtyUnits(
                 continue
             }
         }
-        let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view(), plan.releaseProfile)
+        let u = unitForHirFnInPlan(
+            state.hir, fnId, plan.moduleFnCounts, plan.releaseHeavyTable, unitCount, pkgEmit.view(), plan.releaseProfile,
+        )
         if u < unitCount && isDirty.at(u) && !bodyMirRestored.at(fi) {
             let fpText = if fi < plan.fnUnitFps.len() {
                 plan.fnUnitFps.at(fi).view()
@@ -2477,7 +2550,9 @@ pub fun materializeDirtyUnits(
                 continue
             }
         }
-        let u = unitForHirFnInPlan(state.hir, fnId, plan.moduleFnCounts, unitCount, pkgEmit.view(), plan.releaseProfile)
+        let u = unitForHirFnInPlan(
+            state.hir, fnId, plan.moduleFnCounts, plan.releaseHeavyTable, unitCount, pkgEmit.view(), plan.releaseProfile,
+        )
         if u < unitCount && isDirty.at(u) {
             let _ = lowerMask.replaceAt(fi, true)
         }
