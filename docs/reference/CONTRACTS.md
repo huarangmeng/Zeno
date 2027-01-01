@@ -1,6 +1,6 @@
 # 注解、效果、契约与 AI 工具协议
 
-本文规定当前语言与工具的行为。验证引擎的现行范围、证据限制与 V6 目标见[形式化验证](FORMAL_VERIFICATION.md)；AI 任务理解、API 发现与验收协议见 [AI 友好度](AI_UNDERSTANDING.md)。
+本文规定当前语言与工具的行为。验证引擎的完整语义、证书内核与 TCB 边界见[形式化验证规范](FORMAL_VERIFICATION.md)；AI 任务理解、API 发现与验收协议见 [AI 友好度](AI_UNDERSTANDING.md)。
 
 ## 1. 效果：推导事实，明示承诺
 

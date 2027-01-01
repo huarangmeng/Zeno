@@ -844,7 +844,7 @@ flowchart TB
 #### 平面 3：Per-Workspace MVCC 不可变状态、Single-Flight 与原生事件监听
 - **多工作区分片管理**：全局由 `ConcurrentMap<String, Shared<WorkspaceActor>>` 索引工作区（按规范化工作区根隔离），彻底消灭全局单 `activeWorkspace` 互相清空问题。
 - **MVCC 不可变快照**：
-  - 每个工作区维护原子切换的 `Shared<WorkspaceSnapshot>`，包含 `revision`、`FileMetaTable`、不可变写时复制的 `FileSummaryTable` 与 `ModuleSummaryTable`、`Active` 态保留的 `Option<Shared<WarmSemaImage>>`（含 LSP O(1) 符号/文件/位置索引与 LKG 残缺语法兜底）、`Option<Shared<ResidentUnitPlanView>>`，以及供 `packages/verify` 零拷贝复用的 `Option<Shared<PolyMirProgram>>` 与 `Option<Shared<VerifyResidentView>>`（详见[形式化验证架构方案 §7.1](FORMAL_VERIFICATION_ARCHITECTURE.md#71-五级处理与统一核验)）。
+  - 每个工作区维护原子切换的 `Shared<WorkspaceSnapshot>`，包含 `revision`、`FileMetaTable`、不可变写时复制的 `FileSummaryTable` 与 `ModuleSummaryTable`、`Active` 态保留的 `Option<Shared<WarmSemaImage>>`（含 LSP O(1) 符号/文件/位置索引与 LKG 残缺语法兜底）、`Option<Shared<ResidentUnitPlanView>>`，以及供 `packages/verify` 零拷贝复用的 `Option<Shared<PolyMirProgram>>` 与 `Option<Shared<VerifyResidentView>>`（详见[形式化验证架构 §4.1](FORMAL_VERIFICATION_ARCHITECTURE.md#41-五级处理与统一核验)）。
   - 读请求绑定某一版本的 `Shared<WorkspaceSnapshot>` 后全程无锁读取，即使并发写者提交了版本 `V+1` 也不会破坏旧读者；`build`/`check`/`test` 的 `InputSnapshot` 不包含 `proofs/`，修改 `proofs/` 天然不使构建快照失效。
 - **全局单份共享层**：内建标准包（`core`/`runtime`/`alloc`/`std`）及已安装 `.zpkg` 的只读接口镜像在全局内容寻址 L2 池仅保留 **1 份**，所有工作区与 LSP 会话共享引用，不再按工作区重复驻留；内容寻址 `ResidentQueryPool` 继续提供 O(1) 零拷贝热分片共享。
 - **Single-Flight 计算合并**：对同一 `(workspaceKey, inputDigest, overlayDigest, compileProfile, scope)` 的并发前端解析/语义分析请求自动合并为单次 `InFlightCompute`，所有等待者共享产出的 `Shared` 快照；仅当全部等待者均取消时才取消本次计算，彻底消除 IDE 保存或 AI 多并发时的计算惊群与内存倍增。

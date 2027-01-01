@@ -1,40 +1,32 @@
 # 形式化验证总体设计
 
-Zeno 按**性质**给出结论。读一个库接口时，先看它对哪些输入承诺什么，再看当前实现兑现了哪些承诺，最后看发布的程序还依赖哪些外部假设。函数通过验证命令，只能说明本次检查满足了所选门禁。
+Zeno 按**性质**给出验证结论。阅读一个库接口时，先看它对哪些合法输入承诺什么，再看当前实现兑现了哪些承诺，最后看传递信任账本披露了哪些不可消除的底层假设。
 
 ## 怎样读一份验证结果
 
-[标准库的二分查找](../lib/zeno/core/src/slice.zn)有如下返回契约（节选）。
+[标准库的二分查找](../lib/zeno/core/src/slice.zn)声明了如下返回契约（节选）：
 
 ```zeno
 pub fun binarySearch(self, target: T) -> Option<USize>
     ensures result is Some(index) ==> index < self.len()
 ```
 
-这条契约保证返回的下标合法。如果实现对所有输入都返回 `None`，它依然满足这条契约。要据此判断元素是否存在，调用者还需要输入有序、比较器满足约定、命中时值相等、未命中时全域不存在等条件。循环终止和访问安全也各有证明义务。
-
-在仓库根目录可单独查看此方法生成的义务：
+在仓库根目录可单独查看此方法的完整验证结果：
 
 ```sh
 zeno verify lib/zeno/core --filter core.slice.Slice.binarySearch --tier 2 --json
 ```
 
-先看 `obligations` 中的目标、路径和规则，再看 `unknown`、`refuted` 与信任清单。未生成的性质不会出现在这些计数里。过滤运行也不能代表全包。
+报告分别列出 `obligations`（每条义务的目标、路径、规则、是否经 `verifyKernel` 独立核验）、`coverage`（基于 `PolyMir` 的独立站点覆盖比对）、`trustDeps` / `unresolvedDeps`（传递信任与上游兑现状态）以及 `summary` 汇总计数。过滤运行只反映匹配函数子集，不会覆盖全包 `.zcs` 摘要。
 
-## 现行能力与限制
+## 编译与验证的双路径架构
 
-- `zeno check` / `build` 依据类型、所有权、效果和内置确定性规则判断程序是否合法。可执行的未证检查按[契约规则](reference/CONTRACTS.md)保留或拒绝。普通构建不需要外部求解器。
-- `zeno verify` 先从 AST 和 HIR 生成义务，再按需进行有界反例搜索和可选 SMT 求解。CLI 对剩余的未知后置条件补做 MIR 最弱前置条件推理。内置算术、借用、集合、锁和挂起点已有试点，完整并发协议属于后续目标。
-- 目前写集合变化可能漏掉缓存失效，跨包信任可能缺失，证书只核对部分规则，摘要和账本可能早于最终结论生成。Tier 2 通过、账本命中和 `eliminatedChecks` 计数都不足以独立担保发布产物。详见[已知限制和 M0 门槛](reference/FORMAL_VERIFICATION.md#8-现行限制与-m0-发布门槛)。
+- **`zeno check` / `zeno build` / `zeno test`**：仅运行 `compiler/engine` 内置的确定性规则与安全检查消除，不读取 `<pkg>/proofs/`，也不依赖外部 SMT 求解器。
+- **`zeno verify`**：默认经纯 Zeno `zeno daemon` 热路径复用工作区快照与上游摘要，统一执行：
+  1. 内置确定性求解与 MIR CFG 单公式 WP 补证；
+  2. 独立零 `trust` 内核 `compiler/verifyKernel`（`< 3,000` 行）对 ZPF1 证明证书（命题/EUF/精确 `BigInt` Farkas/整数切割/数组/位向量）的逐步重放核验；
+  3. 有界反例搜索（BMC）、受监管 `WarmSmtWorkerPool`（Z3 / cvc5，配 Z3 与 Alethe 独立证明检查）；
+  4. `PolyMir` 覆盖审计、跨包 `.zcs` 传递信任闭合、MIR 锁守卫跨 `await` 与锁序环检测、ZMM 权限审计、`Secret<T>` 常时间非干涉、Tier 2 实时 LLVM IR 翻译验证与 RFC 8032 Ed25519 `.zpkg` 验证段签名。
+- **IDE 交互**：`zeno lsp` 直接在热 `LspRootSnapshot` 上响应 `zeno/proofState`，提供毫秒级单函数/光标处证明状态与修复建议，不写磁盘缓存。
 
-## V6 要建立的跨包保证
-
-| 问题 | 需要的证据 | 上游更新时的处理 |
-| --- | --- | --- |
-| 调用者能推出什么 | 公开前后置条件、写集合、效果、来源与实际使用的类型事实 | 前提仍满足时复用推导 |
-| 被调者是否兑现了承诺 | 当前实现及每条执行路径的证明 | 更换实现须重新验证提供方 |
-| 本次发布能保证什么 | 实际选中的依赖、目标、代码变体、证明与传递信任清单 | 即使接口未改，也要重新核对证据和信任变化 |
-
-举例说，库改用外部函数并保留原签名，调用者关于接口的推导可以保留。若外部函数只有人工承诺，发布工具必须把这条假设传给所有依赖它的性质，并撤销需要无条件证明的优化资格。
-
-终局目标是在日常系统编程速度下实现全栈机器可证明正确性。先使现有结果可复核，再逐步扩展至真实容器、可复现的证明驱动优化、内存与并发协议及目标产物。详见[语言与证明规范](reference/FORMAL_VERIFICATION.md)、[架构与验收矩阵](reference/FORMAL_VERIFICATION_ARCHITECTURE.md)和[现行 CLI](reference/CLI_CONTRACT.md#210-zeno-verify)。
+详细语法、证明语义与 TCB 边界见[形式化验证规范](reference/FORMAL_VERIFICATION.md)，包边界与内部模块设计见[形式化验证架构](reference/FORMAL_VERIFICATION_ARCHITECTURE.md)，命令行参数见 [CLI 契约](reference/CLI_CONTRACT.md#210-zeno-verify)。

@@ -236,7 +236,7 @@ zeno clean [path] [--deps] [--global] [--all] [--cache-dir <dir>] [--json]
 
 ### 2.10 `zeno verify`
 
-按选定范围生成并检查证明义务。以下为现行命令。V6 的覆盖等级、独立证书与发布协议仍是[目标设计](FORMAL_VERIFICATION_ARCHITECTURE.md)。
+按选定范围生成、求解并核验证明义务；包级验证默认通过纯 Zeno 常驻服务 `zeno daemon` 复用工作区快照与上游摘要（单文件回退直连）。详细语义与包架构见[形式化验证规范](FORMAL_VERIFICATION.md)与[形式化验证架构](FORMAL_VERIFICATION_ARCHITECTURE.md)。
 
 ```sh
 zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit-trust] \
@@ -244,14 +244,13 @@ zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit
   [--jobs <1..32>] [--cache-dir <dir>] [--manifest <Zeno.toml>] [--json]
 ```
 
-- 默认 `--solver=none` 使用内置确定性推理。先基于 AST/HIR 处理契约、算术、集合、帧、循环与接口等义务。对未知项自动尝试有界反例搜索（默认深度 6），未发现反例不构成无界证明。
-- `--solver=auto|z3|cvc5` 可对余下未知项使用 SMT-LIB2 增量会话，支持 `--jobs N` 分片和按序归并。单项超时默认 3000 ms，可用清单 `[verify] timeoutMs` 或 `ZENO_VERIFY_TIMEOUT_MS` 调整。超时保留未知。外部求解器不参与普通 `check` / `build` 接受判定。
-- `--tier 0|1|2` 覆盖[清单默认值](MANIFEST.md)。所有等级均阻断 `refuted`、请求核对时的账本不匹配和策略禁止的假设。Tier 0 为默认。Tier 1 还阻断标为 `rejected` 的未证硬义务。Tier 2 阻断报告内任一 `unknown` 和 `trust assume`，并在实际使用 Z3 时启用 `smtProofCheck`。该检查核对断言与部分推理结构，未完整重算算术组合、重写和量词实例化。当前 `proofsVerified` 不能证明求解器已退出可信基础。
-- CLI 在上述处理后对未知后置条件补做 MIR CFG 最弱前置条件（WP）推理，并重新判级。现有 `.zcs` 在有界搜索及 SMT 前写出，账本在这次 WP 前生成与核对。最终报告、摘要和账本可能不一致。
-- 默认使用函数缓存、跨包 `.zcs` 摘要和义务级 SMT 缓存。写集合变化存在漏失效风险，包级摘要变化也可能触发无关函数重验。独立 `--cache-dir` 可对比冷验，但无法补全传递信任。
-- `--json` 输出 `tool: "zeno-verify"` 的结构化报告。未证义务可附 `hint`、`suggestedClause`、`activeAssumptions` 或反例片段。生成片段不表示已实跑。`eliminatedChecks` 按标为消除的义务计数，含后置条件和循环义务，不能当作实际删除的指令数。
-- `--emit-ledger <file>` 写出目标、指针位宽、验证器版本、义务哈希、状态与 `trustDeps` 等字段。`--check-ledger <file>` 可离线核对目标及本次未证义务是否有对应已证哈希。本次已证的义务可缺少历史匹配，未逐项验证全部头字段、双向集合一致性或推理过程。
-- `--audit-trust` 展示本次收集的 `trust-block`、`trust-extern` 与 `trust-assume`。过滤范围或上游依赖可能使清单不完整。发布前须了解[现行限制与 M0 发布门槛](FORMAL_VERIFICATION.md#8-现行限制与-m0-发布门槛)。
+- 默认 `--solver=none` 执行确定性内置求解器、MIR CFG 单公式 WP 补证、独立零 `trust` 内核 `verifyKernel` ZPF1 证书核验（带每义务内容寻址 `.zpf1` 缓存）、`PolyMir` 覆盖审计、实时 MIR 锁守卫跨 `await` / 锁序环检测、`Secret<T>` 常时间非干涉、ZMM 权限审计，并对剩余未知项运行有界反例搜索（默认深度 6）。同时自动加载 `<pkg>/proofs/**/*.zn` 外置证明（普通 `check`/`build`/`test` 不读取 `proofs/`）。
+- `--solver=auto|z3|cvc5` 通过受监管的 `WarmSmtWorkerPool` 进程池并行求解余下未知项，支持 `--jobs N` 分片、确定性归并与义务级持久化缓存；单项超时默认 3000 ms（可通过 `[verify] timeoutMs` 或 `ZENO_VERIFY_TIMEOUT_MS` 调整），超时一律保留 `unknown`。外部求解器绝不参与普通 `check`/`build` 接受判定。
+- `--tier 0|1|2` 覆盖[清单默认值](MANIFEST.md)。所有等级均阻断 `refuted`、账本失配与策略禁止的 `trust assume`。Tier 0 为默认；Tier 1 额外阻断标为 `rejected` 的未证硬义务；Tier 2 阻断任意 `unknown`、空真警告与 `trust assume`，启用外部 Z3/Alethe 证明独立严格复核（`verifyKernel`）及针对 `Interior<T>` / 严格 IEEE-754 的实时 LLVM IR 翻译验证。
+- 所有后处理与核验均在冻结最终报告前完成，仅当全包无过滤且无草稿覆盖层时才原子发布 `.zcs` 契约摘要，确保终端报告、JSON、账本与 `.zcs` 严格同源。
+- `--json` 输出 `tool: "zeno-verify"` 的结构化报告，包含每条义务的状态、规则、`zpf1Certified`/`proofVerified`、`trustDeps`/`unresolvedDeps`、`coverageRequired`/`coverageMatched`/`coverageComplete`、以及未证项的 `hint`/`suggestedClause`/`activeAssumptions`/反例片段。
+- `--emit-ledger <file>` 与 `--check-ledger <file>` 写出并离线双向核对包身份、目标三元组、指针位宽、验证器版本、义务集合、判定、信任依赖与证书摘要。
+- `--audit-trust` 展示沿调用图与跨包 `.zcs` 闭合收集的 `trust-block`（含 `[zmm-perm-governed]` 权限审计标记）、`trust-extern` 与 `trust-assume`。
 
 ### 2.11 `zeno daemon`
 
@@ -261,7 +260,7 @@ zeno verify <file.zn | dir> [--tier 0|1|2] [--solver none|auto|z3|cvc5] [--audit
 zeno daemon <status|stop|gc|serve|stdio> [workspace] [--cache-dir <dir>] [--max-mem-mb <N>] [--idle-secs <N>]
 ```
 
-- 纯 Zeno 主控常驻服务 `zeno daemon serve` 由 `check`/`build`/`test`/`api`/`query *`/`lsp` 透明自动拉起（按 `(compilerDigest, toolchainEnv)` 隔离端点，通过 0ms OS 内核文件排他锁 `daemon.lock` 选主，POSIX 使用 `0600` Unix Domain Socket、Windows 使用环回 TCP + 32 字节随机令牌鉴权，经 10 字节小端多路复用帧协议承载多连接并发流、控制面零阻塞响应与客户端 `SIGINT` 级联取消）。
+- 纯 Zeno 主控常驻服务 `zeno daemon serve` 由 `check`/`build`/`test`/`verify`/`api`/`query *`/`lsp` 透明自动拉起（按 `(compilerDigest, toolchainEnv)` 隔离端点，通过 0ms OS 内核文件排他锁 `daemon.lock` 选主，POSIX 使用 `0600` Unix Domain Socket、Windows 使用环回 TCP + 32 字节随机令牌鉴权，经 10 字节小端多路复用帧协议承载多连接并发流、控制面零阻塞响应与客户端 `SIGINT` 级联取消）。
 - 内置 Per-Workspace MVCC 不可变 `WorkspaceSnapshot` + `Single-Flight` 去重、原生 `std.fs.FileWatcher` 零轮询监听、全局单 `Executor` 3 级优先级通道、单一总账 `MemoryGovernor`（真实 `processMemoryInfo()` RSS、Green/Yellow/Red 三级水位、`AsyncSemaphore` 字节租约背压、`releaseUnusedMemory()`），并按需懒拉起受监管的隔离 `zeno-llvm-worker`（`SharedMemory` 零拷贝环 + 多线程 `libLLVM-23` + `SIGKILL` 崩溃自愈）与并行单线程 fork 隔离 `JitWorkerPool`。
 - `status` 汇报运行状态、PID、协议版本、真实 RSS（主控与 Worker）、活跃并发流、LSP 会话数、Single-Flight 命中数与 Worker 池健康度；`gc` 主动触发 L1/L2 收缩、Worker 平滑轮换与空闲页归还；`stop` 优雅停机并清理全部子进程；`serve` 前台运行服务（支持 `--max-mem-mb`、`--idle-secs`）；`stdio` 提供单会话 NDJSON 覆盖层接口。
 

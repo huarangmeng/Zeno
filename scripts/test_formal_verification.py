@@ -2584,6 +2584,133 @@ def test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler: str, tmpdir: Path):
     print(f"  [ok] M4 verifyKernel ({vk_loc} LOC < 3000, 0 trust), layoutAbi self-proof, Secret<T> constant-time non-interference, and LLVM TV")
 
 
+def test_decoupled_daemon_lsp_concurrency_and_stdlib_proofs(compiler: str, tmpdir: Path):
+    # 1. Zero-cycle decoupling: compiler/engine must NOT depend on verifyKernel or verify!
+    eng_toml = (ROOT / "compiler/engine/Zeno.toml").read_text(encoding="utf-8")
+    assert "verifyKernel" not in eng_toml, "compiler/engine must not depend on verifyKernel"
+    assert "\nverify =" not in eng_toml, "compiler/engine must not depend on verify"
+
+    # 2. Live daemon hot `zeno verify` routing with warm resident summaries.
+    ddir = tmpdir / "fv_daemon_dir"
+    ddir.mkdir(parents=True, exist_ok=True)
+    dcdir = tmpdir / "fv_daemon_cache"
+    dcdir.mkdir(parents=True, exist_ok=True)
+    env_d = os.environ.copy()
+    env_d.pop("ZENO_NO_DAEMON", None)
+    env_d.pop("ZENO_DAEMON_NESTED", None)
+    env_d["ZENO_DAEMON_DIR"] = str(ddir)
+    try:
+        r1 = subprocess.run(
+            [compiler, "verify", str(ROOT / "compiler/verifyKernel"), "--filter", "verifyKernel.bigInt.BigInt.isZero", "--tier=2", "--solver=none", "--cache-dir", str(dcdir)],
+            env=env_d, capture_output=True, text=True, timeout=120,
+        )
+        assert r1.returncode == 0, f"daemon verify cold failed: {r1.stdout}\n{r1.stderr}"
+        r2 = subprocess.run(
+            [compiler, "verify", str(ROOT / "compiler/verifyKernel"), "--filter", "verifyKernel.bigInt.BigInt.isZero", "--tier=2", "--solver=none", "--cache-dir", str(dcdir)],
+            env=env_d, capture_output=True, text=True, timeout=120,
+        )
+        assert r2.returncode == 0, f"daemon verify warm failed: {r2.stdout}\n{r2.stderr}"
+        st_r = subprocess.run([compiler, "daemon", "status"], env=env_d, capture_output=True, text=True, timeout=30)
+        assert st_r.returncode == 0, st_r.stderr
+        st = json.loads(st_r.stdout)
+        assert st["requestsServed"] >= 2, f"expected daemon to serve >=2 verify requests: {st}"
+        assert st["residentFileSummaries"] > 0, f"expected warm resident file summaries > 0: {st}"
+    finally:
+        subprocess.run([compiler, "daemon", "stop"], env=env_d, capture_output=True, timeout=30)
+
+    # 3. Live LSP `zeno/proofState` JSON-RPC query on warm LspRootSnapshot.
+    def _send_lsp(proc, obj):
+        body = json.dumps(obj).encode("utf-8")
+        proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+        proc.stdin.flush()
+
+    def _recv_lsp(proc, target_id):
+        while True:
+            headers = {}
+            while True:
+                line = proc.stdout.readline().decode("ascii")
+                if line in ("", "\r\n", "\n"):
+                    break
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+            payload = json.loads(proc.stdout.read(int(headers["content-length"])).decode("utf-8"))
+            if payload.get("id") == target_id:
+                return payload
+
+    env_lsp = os.environ.copy()
+    env_lsp["ZENO_NO_DAEMON"] = "1"
+    lsp = subprocess.Popen([compiler, "lsp"], env=env_lsp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        root_uri = (ROOT / "lib/zeno/core").resolve().as_uri()
+        slice_path = (ROOT / "lib/zeno/core/src/slice.zn").resolve()
+        slice_uri = slice_path.as_uri()
+        _send_lsp(lsp, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": root_uri, "capabilities": {}}})
+        _recv_lsp(lsp, 1)
+        _send_lsp(lsp, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        _send_lsp(lsp, {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": slice_uri, "languageId": "zeno", "version": 1, "text": slice_path.read_text(encoding="utf-8")}}})
+        _send_lsp(lsp, {"jsonrpc": "2.0", "id": 2, "method": "zeno/proofState", "params": {"textDocument": {"uri": slice_uri}, "symbol": "Slice.binarySearch"}})
+        ps = _recv_lsp(lsp, 2)["result"]
+        assert ps["kind"] == "zeno-lsp-proof-state", ps
+        assert ps["refuted"] == 0 and ps["proved"] >= 10, ps
+        _send_lsp(lsp, {"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None})
+        _recv_lsp(lsp, 3)
+        _send_lsp(lsp, {"jsonrpc": "2.0", "method": "exit", "params": None})
+    finally:
+        lsp.terminate()
+        lsp.wait(timeout=10)
+
+    # 4. Live MIR concurrency guard-across-await (refutes held guard, accepts unlock-before-await) + Tier-2 IEEE FP LLVM TV.
+    conc_pkg = tmpdir / "fv_live_conc_tv"
+    (conc_pkg / "src").mkdir(parents=True, exist_ok=True)
+    (conc_pkg / "Zeno.toml").write_text('[package]\nname = "liveConcTv"\nversion = "0.1.0"\n', encoding="utf-8")
+    (conc_pkg / "src" / "lib.zn").write_text(
+        "pub struct MutexGuard { pub id: I64 }\n"
+        "pub fun acquireLock() -> MutexGuard { return MutexGuard { id: 1 } }\n"
+        "pub fun releaseLock(move g: MutexGuard) { let _ = g.id }\n"
+        "pub async fun helper() -> I64 { return 42 }\n"
+        "pub async fun goodUnlockBeforeAwait() -> I64 {\n"
+        "    let g = acquireLock()\n"
+        "    let k = g.id\n"
+        "    releaseLock(move g)\n"
+        "    let v = await helper()\n"
+        "    return v + k\n"
+        "}\n"
+        "pub async fun badHoldAcrossAwait() -> I64 {\n"
+        "    let g = acquireLock()\n"
+        "    let v = await helper()\n"
+        "    return v + g.id\n"
+        "}\n"
+        "pub fun strictIeeeAdd(a: F64, b: F64) -> F64 { return a + b }\n",
+        encoding="utf-8",
+    )
+    r_bad = run_cmd([compiler, "verify", str(conc_pkg), "--filter", "badHoldAcrossAwait", "--solver=none", "--json"], check=False)
+    assert r_bad.returncode != 0
+    d_bad = json.loads(r_bad.stdout)
+    assert any(o["rule"] == "conc-guard-held-across-await" and o["status"] == "refuted" for o in d_bad["obligations"]), d_bad
+    r_good = run_cmd([compiler, "verify", str(conc_pkg), "--filter", "goodUnlockBeforeAwait", "--solver=none", "--json"], check=True)
+    d_good = json.loads(r_good.stdout)
+    assert d_good["summary"]["refuted"] == 0, d_good
+    r_fp = run_cmd([compiler, "verify", str(conc_pkg), "--filter", "strictIeeeAdd", "--tier=2", "--solver=none", "--json"], check=True)
+    d_fp = json.loads(r_fp.stdout)
+    assert d_fp["summary"]["refuted"] == 0, d_fp
+
+    # 5. Stdlib out-of-line `proofs/` verified with 0 unknown/refuted & core auto-proof rate >= 90%.
+    assert (ROOT / "lib/zeno/core/proofs/sliceAndCodecProofs.zn").exists()
+    assert (ROOT / "lib/zeno/alloc/proofs/vecAndStringProofs.zn").exists()
+    core_cdir = tmpdir / "core_proofs_cache"
+    core_cdir.mkdir(parents=True, exist_ok=True)
+    r_core = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/core"), "--solver=none", "--cache-dir", str(core_cdir), "--json"], check=True)
+    d_core = json.loads(r_core.stdout)
+    s_core = d_core["summary"]
+    assert s_core["refuted"] == 0, s_core
+    assert s_core["proved"] * 100 >= s_core["total"] * 90, f"core auto-proof rate dropped below 90%: {s_core}"
+    core_proof_obs = [o for o in d_core["obligations"] if ".proofs." in o["function"]]
+    assert len(core_proof_obs) >= 5, f"expected core out-of-line proofs/ obligations: {len(core_proof_obs)}"
+    assert all(o["status"] == "proved" for o in core_proof_obs), core_proof_obs
+
+    print("  [ok] decoupled engine, daemon hot verify, LSP zeno/proofState, live conc/LLVM-TV, and core/alloc proofs/ (>=90% core auto-proof)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(ROOT / "out/debug/zeno-fv"))
@@ -2620,6 +2747,7 @@ def main():
         test_m2_syntax_soundness_semver_and_stdlib_proofs(compiler, tmpdir)
         test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler, tmpdir)
         test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler, tmpdir)
+        test_decoupled_daemon_lsp_concurrency_and_stdlib_proofs(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")

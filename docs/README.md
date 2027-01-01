@@ -13,7 +13,7 @@ Zeno 用一套语言规则描述值、资源和外部能力；编译器负责验
 | [语义工具与 AI](AI_UNDERSTANDING.md) | 编辑前后的判断怎么与真实编译使用同一份语义？ |
 | [形式化验证](FORMAL_VERIFICATION.md) | 怎样为一个具体性质提供可跨模块复用的证明？ |
 
-形式化验证已有内置检查与独立命令。[现行限制](reference/FORMAL_VERIFICATION.md#8-现行限制与-m0-发布门槛)和 [V6 目标架构](reference/FORMAL_VERIFICATION_ARCHITECTURE.md)分别说明证据边界与验收条件。Benchmark 统计比较和部分 AI 语义工具能力也含目标设计。
+形式化验证由编译器确定性规则、`compiler/verify` 深度验证编排与零 `trust` 证书内核 `compiler/verifyKernel` 共同实现，详见[形式化验证规范](reference/FORMAL_VERIFICATION.md)与[形式化验证架构](reference/FORMAL_VERIFICATION_ARCHITECTURE.md)。Benchmark 统计比较和部分 AI 语义工具能力仍含演进设计。
 
 ## 定位与有意取舍
 
