@@ -1060,6 +1060,68 @@ def verify_app_packaging_and_resources(exe: Path, root: Path, triple: str, env: 
     tampered_out = subprocess.check_output([renamed_exe], cwd=iso_ext).replace(b"\r\n", b"\n")
     assert tampered_out == b"BAD_VERIFY\n", f"expected BAD_VERIFY after tampering .zres, got {tampered_out!r}"
 
+    # Missing sibling `.zres` MUST fail binding (`MISSING_CFG`)!
+    renamed_zres.unlink()
+    missing_out = subprocess.check_output([renamed_exe], cwd=iso_ext).replace(b"\r\n", b"\n")
+    assert missing_out == b"MISSING_CFG\n", f"expected MISSING_CFG without sibling .zres, got {missing_out!r}"
+
+    # Explicit `ZENO_RES_FILE` override still works when sibling is absent!
+    env_override_out = subprocess.check_output(
+        [renamed_exe], cwd=iso_ext, env=dict(os.environ, ZENO_RES_FILE=str(ext_zres))
+    ).replace(b"\r\n", b"\n")
+    assert env_override_out == expected_out
+
+    # 8b. `zeno package --res-mode external --emit-symbols --archive --force`:
+    #     - emits stripped Release binary + sidecar `.dSYM`/`.debug` + `.tar.gz`/`.zip` + `.sha256`
+    #     - archive contains ONLY runtime deliverables (exe + `.zres`, NEVER debug symbols)
+    #     - library packages reject `--emit-symbols` and `--archive` with exit code 2
+    bad_lib_sym = subprocess.run([exe, "package", db_src, "--emit-symbols"], env=env, capture_output=True)
+    assert bad_lib_sym.returncode == 2, (bad_lib_sym.returncode, bad_lib_sym.stderr)
+    bad_lib_arch = subprocess.run([exe, "package", db_src, "--archive"], env=env, capture_output=True)
+    assert bad_lib_arch.returncode == 2, (bad_lib_arch.returncode, bad_lib_arch.stderr)
+
+    pkg_full = json.loads(
+        subprocess.check_output(
+            [exe, "package", "--res-mode", "external", "--emit-symbols", "--archive", "--force", "--json"],
+            cwd=my_app,
+            env=env,
+        )
+    )
+    assert pkg_full["status"] == "ok", pkg_full
+    full_out = pkg_full["outputs"][0]
+    if platform.system() == "Darwin" and shutil.which("dsymutil"):
+        sym_path = Path(full_out["symbols_path"])
+        assert sym_path.is_dir() and sym_path.name == f"myApp{exe_ext}.dSYM", full_out
+        if shutil.which("dwarfdump"):
+            dw = subprocess.check_output(["dwarfdump", "--uuid", str(sym_path)], text=True)
+            assert "UUID:" in dw, dw
+    elif platform.system() == "Linux" and (shutil.which("objcopy") or shutil.which("llvm-objcopy")):
+        sym_path = Path(full_out["symbols_path"])
+        assert sym_path.is_file() and sym_path.name == f"myApp{exe_ext}.debug", full_out
+
+    arch_path = Path(full_out["archive_path"])
+    sha_path = Path(str(arch_path) + ".sha256")
+    assert arch_path.is_file() and sha_path.is_file(), full_out
+    expected_sha = hashlib.sha256(arch_path.read_bytes()).hexdigest()
+    assert sha_path.read_text().strip() == f"{expected_sha}  {arch_path.name}", sha_path.read_text()
+
+    # Extract archive into clean directory: must contain ONLY runtime exe + `.zres` (no `.dSYM`/`.debug`)!
+    iso_arch = root / "isolated-archive"
+    iso_arch.mkdir()
+    if platform.system() == "Windows":
+        import zipfile
+        with zipfile.ZipFile(arch_path, "r") as zf:
+            members = sorted(zf.namelist())
+            zf.extractall(iso_arch)
+    else:
+        import tarfile
+        with tarfile.open(arch_path, "r:gz") as tf:
+            members = sorted(tf.getnames())
+            tf.extractall(iso_arch)
+    assert all(".dSYM" not in m and not m.endswith(".debug") and not m.endswith(".pdb") for m in members), members
+    assert f"myApp{exe_ext}" in members and "myApp.zres" in members, members
+    assert subprocess.check_output([iso_arch / f"myApp{exe_ext}"], cwd=iso_arch).replace(b"\r\n", b"\n") == expected_out
+
     # 9. Incremental compile performance: editing a resource file MUST NOT invalidate `check`
     #    and MUST compile 0 code CGUs on rebuild!
     inc_cache = root / "app-res-inc-cache"
@@ -1096,6 +1158,21 @@ def verify_app_packaging_and_resources(exe: Path, root: Path, triple: str, env: 
     )
     expected_updated = b"APP_RES_OK|title=updated-zeno|body[color:#fff]|CREATE TABLE t(id INT);|logo=12\n"
     assert subprocess.check_output([inc_bin2], cwd=root).replace(b"\r\n", b"\n") == expected_updated
+
+    # 9b. External `.zres` version-mismatch binding: swapping v1 exe's sibling `.zres` with a
+    #     brand-new VALID v2 `.zres` MUST immediately reject it on open (`MISSING_CFG`)!
+    subprocess.run(
+        [exe, "package", "--res-mode", "external", "--force"],
+        cwd=my_app,
+        env=env,
+        check=True,
+    )
+    v2_zres = expected_rel_exe.parent / "myApp.zres"
+    shutil.copy2(v2_zres, renamed_zres)
+    mismatch_out = subprocess.check_output([renamed_exe], cwd=iso_ext).replace(b"\r\n", b"\n")
+    assert mismatch_out == b"MISSING_CFG\n", (
+        f"expected v1 exe to reject swapped valid v2 .zres, got {mismatch_out!r}"
+    )
 
     # 10. Direct `lld` + embedded `res.o` link test when host `lld` is available!
     if _detect_host_lld():

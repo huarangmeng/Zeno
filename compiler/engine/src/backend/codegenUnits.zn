@@ -609,6 +609,20 @@ struct ReleaseClusterItem {
     anchorKey: String
 }
 
+fun quantizedModBytesForPlan(rawBytes: USize) -> USize {
+    if rawBytes == 0 {
+        return 0
+    }
+    // Quantize module body sizes to coarse steps so small edits never shift cluster
+    // capacities, giant-module thresholds, or packing tie-breakers across unrelated CGUs.
+    if rawBytes < releaseHeavyModQuantumBytes {
+        let step: USize = 4 * 1024
+        return ((rawBytes + step - 1) / step) * step
+    }
+    let step: USize = 8 * 1024
+    return ((rawBytes + step / 2) / step) * step
+}
+
 fun quantizedClusterWeight(bytes: USize) -> U64 {
     let q = bytes / releaseHeavyModQuantumBytes
     if q == 0 {
@@ -664,22 +678,37 @@ pub fun computeReleaseHeavyUnitPlanWithImports(
         return emptyReleaseHeavyPlan()
     }
 
+    var qModBytes = Vec::<USize>.withCapacity(limit)
     var totalBytes: USize = 0
     var activeCount: USize = 0
     for i in 0..limit {
-        if modKeys.at(i).len() > 0 && modBodyBytes.at(i) > 0 {
-            totalBytes += modBodyBytes.at(i)
+        let qb = if modKeys.at(i).len() > 0 && modBodyBytes.at(i) > 0 {
+            quantizedModBytesForPlan(modBodyBytes.at(i))
+        } else {
+            0
+        }
+        qModBytes.push(qb)
+        if qb > 0 {
+            totalBytes += qb
             activeCount += 1
         }
     }
     if activeCount == 0 || totalBytes == 0 {
         return emptyReleaseHeavyPlan()
     }
-    let avgUnitBytes = if totalBytes / workerUnits > 0 { totalBytes / workerUnits } else { 1 }
-    // Cap each subsystem super-cluster to <= 50% of avgUnitBytes (clamped 32..80 KiB) so
-    // LPT always has >= 2x workerUnits cohesive clusters to balance evenly across all units
-    // without creating overweight straggler CGUs.
-    var clusterCap = (avgUnitBytes * 50) / 100
+    let totalStep: USize = 64 * 1024
+    let qTotalBytes = if totalBytes > totalStep {
+        ((totalBytes + totalStep / 2) / totalStep) * totalStep
+    } else {
+        totalBytes
+    }
+    let avgUnitBytes = if qTotalBytes / workerUnits > 0 { qTotalBytes / workerUnits } else { 1 }
+    // Cap each subsystem super-cluster to <= 50% of avgUnitBytes (quantized to 16 KiB steps,
+    // clamped 32..80 KiB) so LPT always has >= 2x workerUnits cohesive clusters to balance
+    // evenly across all units without edit-length boundary churn.
+    let rawClusterCap = (avgUnitBytes * 50) / 100
+    var clusterCap = ((rawClusterCap + releaseHeavyModQuantumBytes / 2) / releaseHeavyModQuantumBytes) *
+        releaseHeavyModQuantumBytes
     if clusterCap > 80 * 1024 {
         clusterCap = 80 * 1024
     }
@@ -701,15 +730,15 @@ pub fun computeReleaseHeavyUnitPlanWithImports(
 
     for i in 0..limit {
         let mk = modKeys.at(i).view()
-        let bytes = modBodyBytes.at(i)
+        let bytes = qModBytes.at(i)
         if mk.len() == 0 || bytes == 0 {
             continue
         }
         let qualifiesGiant = workerUnits >= 3 &&
             bytes >= releaseGiantModMinBytes &&
-            bytes * workerUnits * 100 > totalBytes * 115
+            bytes * workerUnits * 100 > qTotalBytes * 115
         if qualifiesGiant {
-            var sc = (bytes * workerUnits + totalBytes - 1) / totalBytes
+            var sc = (bytes * workerUnits + qTotalBytes - 1) / qTotalBytes
             if sc < 2 { sc = 2 }
             if sc > 4 { sc = 4 }
             if sc > workerUnits { sc = workerUnits }
@@ -783,12 +812,12 @@ pub fun computeReleaseHeavyUnitPlanWithImports(
         while mg > 0 {
             for i in mg..mn {
                 let cur = mems.at(i)
-                let curQ = modBodyBytes.at(cur) / releaseHeavyModQuantumBytes
+                let curQ = qModBytes.at(cur) / releaseHeavyModQuantumBytes
                 let curKey = modKeys.at(cur).view()
                 var j = i
                 while j >= mg {
                     let prev = mems.at(j - mg)
-                    let prevQ = modBodyBytes.at(prev) / releaseHeavyModQuantumBytes
+                    let prevQ = qModBytes.at(prev) / releaseHeavyModQuantumBytes
                     let prevAfter = prevQ < curQ ||
                         (prevQ == curQ && modKeys.at(prev).view().cmp(curKey) == Ordering.Greater)
                     if !prevAfter { break }
@@ -805,7 +834,7 @@ pub fun computeReleaseHeavyUnitPlanWithImports(
         let subStartIdx = clusters.len()
         for mi in 0..mn {
             let modIdx = mems.at(mi)
-            let mBytes = modBodyBytes.at(modIdx)
+            let mBytes = qModBytes.at(modIdx)
             var bestCluster: USize = noHeavyIdx
             var bestAff: USize = 0
             var bestLoad: USize = noHeavyIdx

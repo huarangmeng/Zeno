@@ -8,11 +8,12 @@
 #          compiler (`ZENO_PGO_USE`).
 #
 # Usage:
-#   scripts/build_pgo_compiler.sh [--seed PATH] [--runtime-dir DIR] [-o out/release/zeno-pgo]
+#   scripts/build_pgo_compiler.sh [--seed PATH] [--runtime-dir DIR] [--jobs N] [-o out/release/zeno-pgo]
 
 set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+export ZENO_DAEMON_NESTED=1
 if [[ "$(uname -s)" == Darwin ]]; then
     ulimit -S -s hard
 fi
@@ -22,11 +23,13 @@ SEED_BIN="${ZENO_SEED:-$ROOT/out/debug/zeno}"
 RUNTIME_DIR="${ZENO_RUNTIME_DIR:-$ROOT/out/debug}"
 OUT_BIN="$ROOT/out/release/zeno-pgo"
 WORK_DIR="$ROOT/out/pgo-work"
+JOBS_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --seed) SEED_BIN="$2"; shift 2 ;;
         --runtime-dir) RUNTIME_DIR="$2"; shift 2 ;;
+        --jobs|-j) JOBS_ARGS=(--jobs "$2"); shift 2 ;;
         -o|--out) OUT_BIN="$2"; shift 2 ;;
         --work-dir) WORK_DIR="$2"; shift 2 ;;
         -h|--help)
@@ -69,21 +72,25 @@ mkdir -p "$WORK_DIR/profraw" "$WORK_DIR/train-cache" "$(dirname "$OUT_BIN")"
 echo "==> [PGO 1/3] Building instrumented Release compiler"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_PGO_GENERATE="$WORK_DIR/profraw" \
-    "$SEED_BIN" build "$ROOT/apps/cli" --release --cache-dir "$WORK_DIR/gen-cache" -o "$WORK_DIR/zeno-instr"
+    "$SEED_BIN" build "$ROOT/apps/cli" --release "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/gen-cache" -o "$WORK_DIR/zeno-instr"
 
-echo "==> [PGO 2/3] Collecting profile data on self-check, self-test, and self-build"
+echo "==> [PGO 2/3] Collecting profile data on self-check, self-test, debug & release self-build"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
-    "$WORK_DIR/zeno-instr" check "$ROOT/compiler/engine" --cache-dir "$WORK_DIR/train-cache"
+    "$WORK_DIR/zeno-instr" check "$ROOT/compiler/engine" "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/train-check-cache"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
-    "$WORK_DIR/zeno-instr" test "$ROOT/compiler/engine" --cache-dir "$WORK_DIR/train-cache"
+    "$WORK_DIR/zeno-instr" check "$ROOT/compiler/verify" "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/train-verify-cache"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
-    "$WORK_DIR/zeno-instr" build "$ROOT/apps/cli" --cache-dir "$WORK_DIR/train-cache" -o "$WORK_DIR/zeno-train-out"
+    "$WORK_DIR/zeno-instr" test "$ROOT/compiler/engine" "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/train-test-cache"
+ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
+    "$WORK_DIR/zeno-instr" build "$ROOT/apps/cli" --release --emit=ir-manifest "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/train-rel-cache" -o "$WORK_DIR/train-rel.manifest"
+ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
+    "$WORK_DIR/zeno-instr" build "$ROOT/apps/cli" "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/train-dbg-cache" -o "$WORK_DIR/zeno-train-out"
 
 "$PROFDATA_BIN" merge -output="$WORK_DIR/zeno.profdata" "$WORK_DIR/profraw"/*.profraw
 
 echo "==> [PGO 3/3] Building final PGO-optimized Release compiler -> $OUT_BIN"
 ZENO_RUNTIME_DIR="$RUNTIME_DIR" \
 ZENO_PGO_USE="$WORK_DIR/zeno.profdata" \
-    "$SEED_BIN" build "$ROOT/apps/cli" --release --cache-dir "$WORK_DIR/use-cache" -o "$OUT_BIN"
+    "$SEED_BIN" build "$ROOT/apps/cli" --release "${JOBS_ARGS[@]}" --cache-dir "$WORK_DIR/use-cache" -o "$OUT_BIN"
 
 echo "PASS: PGO Release compiler built at $OUT_BIN"

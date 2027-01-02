@@ -167,13 +167,14 @@ zeno package [path] [--target <triple>] [-o <out>] \
 # 应用根目录零参数打包（默认 --release、静态链接、embed 单文件自包含，产物不含开发源码/语义索引）
 zeno package
 
-# 可选参数：切换 Debug（静态链接，macOS 伴生 <name>.dSYM）、外置 .zres 资源包、覆盖已有产物或干跑
+# 可选参数：切换 Debug（静态链接，macOS 伴生 <name>.dSYM）、外置 .zres 资源包、旁路符号、分发归档、覆盖已有产物或干跑
 zeno package [path] [--target <triple>] [--debug] [--release] \
-  [--res-mode embed|external] [--force] [--no-verify] [--dry-run] [--jobs <N>] [--json]
+  [--res-mode embed|external] [--emit-symbols] [--archive] [--force] [--no-verify] [--dry-run] [--jobs <N>] [--json]
 ```
 
 - **`embed` 模式（默认）**：多模块原始字节 `ZPKC` v1 资源镜像经纯 Zeno 最小目标文件生成器（ELF64 / Mach-O64 / COFF64，零重定位、绕过 LLVM IR 与 ThinLTO）直接链接进只读数据段（`.rodata` / `__TEXT,__const` / `.rdata`）。
-- **`external` 模式（`[resources].mode = "external"` 或 `--res-mode external`）**：同目录产出静态可执行文件 `<name>[.exe]` 与旁路 `<name>.zres`，运行时按可执行文件路径自动定位同目录 `<exeStem>.zres` 并一次性只读 `mmap`。
+- **`external` 模式（`[resources].mode = "external"` 或 `--res-mode external`）**：同目录产出静态可执行文件 `<name>[.exe]` 与旁路 `<name>.zres`，可执行文件内置目标 `.zres` 的内容哈希绑定（`zpkc-hash:<64hex>`），运行时按可执行文件路径自动定位同目录 `<exeStem>.zres` 并一次性只读 `mmap`；若同级 `.zres` 缺失或版本不匹配，运行时立即拒绝挂载（显式 `ZENO_RES_FILE` 覆盖除外），`std.res.verifyAll()` 同步校验完整负载哈希。
+- **旁路调试符号（`--emit-symbols`）与分发归档（`--archive`）**：Release 默认不输出调试符号；传 `--emit-symbols` 可额外生成同目录旁路 `<name>.dSYM`（macOS）/ `<name>.debug`（Linux）用于线上崩溃符号化，同时对主可执行文件执行 debug strip 保持体积极致精简；传 `--archive` 在输出目录生成 `<name>-<triple>-<profile>.tar.gz`（Windows 为 `.zip`）及标准 SHA-256 `<archive>.sha256`，归档内严格仅含运行时可执行文件与（`external` 模式下的）同级 `.zres`，绝不含调试符号。
 - **固定 `res/`、零压缩原样存储与运行时零拷贝**：每个包资源固定来自 `<pkgRoot>/res/`，按 `<pkgName>/<posixRelPath>` 隔离，`std.res.open` / `appOpen` 返回 16 字节 `ResData` 直接指向 `.rodata`/`mmap`（零堆分配、无锁 O(log N) 二分查找）。
 
 ---

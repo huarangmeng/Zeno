@@ -15,13 +15,16 @@ use compiler.sema.hirReachability.isGenericTemplateFn
 use compiler.cache.resPack.{
     PreparedAppResources, ResourcePackageInput, emptyPreparedResources, prepareAppResources,
 }
-use compiler.cache.snapshotStore.{probeCheckSnapshot, publishCheckSnapshot}
-use compiler.cache.store.CacheLayout
+use compiler.cache.snapshotStore.{
+    computeRootInterfaceRelinkKey, loadRootInterfaceRelinkObjects, probeCheckSnapshot,
+    publishCheckSnapshot, saveRootInterfaceRelinkObjects,
+}
+use compiler.cache.store.{CacheLayout, VerifiedObject}
 use compiler.cache.zpkgContainer.{isZpkgStoreSpec, readStoreFileText}
 use compiler.driver.buildState.{
     buildReceiptForSnapshot, buildReceiptWithStage, discoverBuildSnapshotInputs, discoverCheckSnapshotInputs,
-    discoverTestSnapshotInputs, elapsed, explain, printTimingNanos, publishBuildReceiptWithHint,
-    publishBuildReceiptWithPrune, resolveCacheLayoutForOptions,
+    discoverRootOwnSnapshotInputs, discoverTestSnapshotInputs, elapsed, explain, printTimingNanos,
+    publishBuildReceiptWithHint, publishBuildReceiptWithPrune, resolveCacheLayoutForOptions,
 }
 use compiler.driver.packageAnalysis.{
     PackageRole, analyzePackage, defaultPackageAnalysisRequest, recordAnalysisTelemetry,
@@ -31,7 +34,8 @@ use compiler.driver.packagePlan.{
     PendingUpstreamObjects, canUseSeparatePackageObjects, collectUpstreamLinkSummary,
     requestHasCompiledZpkgDep,
 }
-use compiler.backend.emitPipeline.PackageIrManifestEntry
+use compiler.backend.emitPipeline.{PackageIrManifestEntry, runOverlappedUnitsAndLink}
+use compiler.emitLlvm.UnitLlvmSession
 use compiler.packageArtifactTypes.{UpstreamLinkSummary, UpstreamPackageGroup}
 use compiler.driver.queryPublish.{PendingAsyncCacheBuild, spawnAsyncCacheBuild}
 use compiler.driver.unitPlan.{materializeDirtyUnits, planCodegenUnitsWithDigests}
@@ -46,8 +50,8 @@ use compiler.cli.testReport.{
 use compiler.backend.debugDylib.ensureRuntimeSharedLibPublic
 use compiler.backend.cHeader.generateCHeader
 use compiler.backend.linkConfig.{
-    clangTargetTriple, executableOutputPath, isWindowsTriple, resolveClangPath,
-    resolveFastLinkerArg, resolveRuntimeArtifact,
+    clangTargetTriple, executableOutputPath, isWindowsTriple, requireRuntimeArtifactForLink,
+    resolveClangPath, resolveFastLinkerArg, resolveRuntimeArtifact,
 }
 use compiler.backend.workerPool.{
     WorkerIrJob, compileIrBatchViaPool, runJitViaPool,
@@ -635,6 +639,153 @@ fun runSourceCommandInner(
         request.preloadedArtifacts = move upstream.artifacts
     }
     let upstreamActive = upstream.active && request.preloadedArtifacts.len() > 0
+
+    // Root-Interface-Invariant Direct Relink fast path:
+    // When building a binary whose root files AND every upstream package's
+    // (interfaceFingerprint, definedSymbols, definedInstIds, referencesStdEnv)
+    // are unchanged (e.g. an upstream private body edit), skip root resolve +
+    // sema + query + unit_plan and relink cached root objects directly with the
+    // newly built upstream objects!
+    var rootIfaceKey = String.empty()
+    let eligibleRootIfaceRelink = command == "build" &&
+        optionsMut.emitKind.view() == "bin" &&
+        !optionsMut.hasIrManifest && !optionsMut.hasCHeader &&
+        upstreamActive && needPkgObjects && !request.singleFile && !relinkFailed &&
+        layout.buildRoot.len() > 0 &&
+        effectiveManifest.panic.strategy != .Handler &&
+        effectiveManifest.oom.strategy != .Handler
+    if eligibleRootIfaceRelink {
+        let rootOwnInputs = discoverRootOwnSnapshotInputs(optionsMut, request)
+        rootIfaceKey = computeRootInterfaceRelinkKey(
+            layout.buildRoot.view(),
+            optionsMut,
+            effectiveManifest,
+            rootOwnInputs,
+            request.preloadedArtifacts,
+            preCompDigest.view(),
+            preClangDigest.view(),
+            preRuntimeDigest.view(),
+            mut stage,
+        )
+        if rootIfaceKey.len() == 64 {
+            let riHit = loadRootInterfaceRelinkObjects(layout.buildRoot.view(), rootIfaceKey.view())
+            if riHit.hit {
+                var upDiagFiles = FileTable.new()
+                if !upstream.pendingObjects.isEmpty() {
+                    let waitStart = Instant.now()
+                    var upBytes: USize = 0
+                    let upOk = upstream.pendingObjects.waitAll(
+                        mut diagnostics,
+                        mut upDiagFiles,
+                        mut upBytes,
+                        mut upstream.cachedManifestEntries,
+                    )
+                    telemetry.cacheBytesWritten += upBytes
+                    telemetry.packageCompileNs += waitStart.elapsed().nanos
+                    elapsed(optionsMut, "package-objects-wait", waitStart)
+                    if !upOk {
+                        if upDiagFiles.len() > 0 {
+                            return reportDiagnosticsCaptured(mut diagnostics, upDiagFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+                        }
+                        return reportDiagnosticsCaptured(mut diagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+                    }
+                }
+                let upLink = collectUpstreamLinkSummary(
+                    request.preloadedArtifacts,
+                    effectiveManifest.target.profile,
+                )
+                let riTriple = effectiveManifest.target.triple.view()
+                let riClang = resolveClangPath(optionsMut)
+                let riRuntime = resolveRuntimeArtifact(
+                    effectiveManifest.target.profile,
+                    optionsMut.programPath.view(),
+                    optionsMut.compile,
+                    riTriple,
+                )
+                if requireRuntimeArtifactForLink(
+                    effectiveManifest.target.profile,
+                    optionsMut.compile,
+                    riTriple,
+                    riRuntime.view(),
+                    mut diagnostics,
+                ) {
+                    var allHits = Vec::<Bool>.withCapacity(riHit.objectKeys.len())
+                    for _ in 0..riHit.objectKeys.len() {
+                        allHits.push(true)
+                    }
+                    let toolStart = Instant.now()
+                    let pipeRes = runOverlappedUnitsAndLink(
+                        scheduler.share(),
+                        optionsMut,
+                        layout.buildRoot.view(),
+                        receipt.view(),
+                        riClang.view(),
+                        output.view(),
+                        riTriple,
+                        effectiveManifest.target.profile,
+                        riRuntime.view(),
+                        None::<UnitLlvmSession>,
+                        Vec::<USize>.withCapacity(0),
+                        move allHits,
+                        move riHit.objectKeys,
+                        move upLink.objectStoreDirs,
+                        move upLink.objectKeys,
+                        upLink.packageGroups,
+                        move riHit.verified,
+                    )
+                    elapsed(optionsMut, "toolchain", toolStart)
+                    appendDiagnostics(mut diagnostics, pipeRes.diagnostics)
+                    let toolRes = pipeRes.toolchain
+                    telemetry.objectsCompiled += toolRes.objectsCompiled
+                    telemetry.objectsReused += toolRes.objectsReused
+                    telemetry.compileObjectsNs += toolRes.compileNs
+                    telemetry.linkTimeNs += toolRes.linkNs
+                    telemetry.cacheBytesRead += toolRes.cacheBytesRead + riHit.verifiedBytes
+                    telemetry.cacheBytesWritten += toolRes.cacheBytesWritten
+                    telemetry.verifiedObjectReusedBytes += pipeRes.verifiedReusedBytes
+                    telemetry.duplicateObjectReadBytes += pipeRes.duplicateReadBytes
+                    telemetry.objectBytesReread += pipeRes.duplicateReadBytes
+                    telemetry.cacheHitKind = String.from("incremental")
+                    telemetry.filesDiscovered = snapshotInputs.len()
+                    if !toolRes.ok || hasErrorDiagnostic(diagnostics) {
+                        return reportDiagnosticsCaptured(mut diagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+                    }
+                    if optionsMut.externalZresPath.len() > 0 {
+                        if !syncExternalZresBesideExe(optionsMut.externalZresPath.view(), output.view()) {
+                            diagnostics.push(makeError(.InvalidConfig, "failed to write external .zres beside executable", "package", "resources", zeroSpan(0)))
+                            return reportDiagnosticsCaptured(mut diagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+                        }
+                    }
+                    if receipt.len() == 64 {
+                        let publishStart = Instant.now()
+                        telemetry.cacheBytesWritten += publishBuildReceiptWithHint(
+                            layout.buildRoot.view(),
+                            optionsMut,
+                            effectiveManifest,
+                            snapshotInputs,
+                            output.view(),
+                            receipt.view(),
+                            false,
+                            preCompDigest.view(),
+                            preClangDigest.view(),
+                            preRuntimeDigest.view(),
+                            freshColdBuild,
+                            telemetry.cacheBytesWritten as U64,
+                        )
+                        telemetry.cachePublishNs += publishStart.elapsed().nanos
+                        elapsed(optionsMut, "cache-publish", publishStart)
+                    }
+                    explain(optionsMut, "zeno reuse: root interface invariant, skipped root sema, objects=0 links=1")
+                    if optionsMut.format == DiagnosticFormat.Text {
+                        emitStdoutLine(output.view(), capture, mut outStdout)
+                    }
+                    return reportDiagnosticsCaptured(mut diagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+                }
+                return reportDiagnosticsCaptured(mut diagnostics, projectFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
+            }
+        }
+    }
+
     let resolveStart = Instant.now()
     var resolved = resolveEditorRequestWithCaches(request, move stage, resident, mut memo, mut modMemo)
     elapsed(options, "resolve", resolveStart)
@@ -946,6 +1097,14 @@ fun runSourceCommandInner(
             ensureParentDirectory(options.cHeaderPath.view())
             let _ = writeText(options.cHeaderPath.view(), headerText.view())
         }
+        var savedRootObjectKeys = Vec::<String>.withCapacity(
+            if rootIfaceKey.len() == 64 { plan.objectKeys.len() } else { 0 }
+        )
+        if rootIfaceKey.len() == 64 {
+            for rki in 0..plan.objectKeys.len() {
+                savedRootObjectKeys.push(String.from(plan.objectKeys.at(rki).view()))
+            }
+        }
         var upstreamDiagFiles = FileTable.new()
         let ok = compileMultiUnitProduct(
             scheduler.share(),
@@ -960,6 +1119,13 @@ fun runSourceCommandInner(
                 return reportDiagnosticsCaptured(mut diagnostics, upstreamDiagFiles, optionsMut.format, capture, mut outStdout, mut outStderr)
             }
             return reportDiagnosticsCaptured(mut diagnostics, files, optionsMut.format, capture, mut outStdout, mut outStderr)
+        }
+        if !isManifestOnly && rootIfaceKey.len() == 64 && savedRootObjectKeys.len() > 0 {
+            telemetry.cacheBytesWritten += saveRootInterfaceRelinkObjects(
+                layout.buildRoot.view(),
+                rootIfaceKey.view(),
+                savedRootObjectKeys,
+            )
         }
         if optionsMut.emitKind.view() == "bin" && optionsMut.externalZresPath.len() > 0 {
             if !syncExternalZresBesideExe(optionsMut.externalZresPath.view(), output.view()) {

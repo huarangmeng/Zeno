@@ -38,6 +38,13 @@ static gResEmbeddedPtr: U64 = 0
 static gResEmbeddedLen: U64 = 0
 static gResExternalPathPtr: U64 = 0
 static gResExternalPathLen: U64 = 0
+static gResHasExpectedHash: U64 = 0
+static gResExpectedHash0: U64 = 0
+static gResExpectedHash1: U64 = 0
+static gResExpectedHash2: U64 = 0
+static gResExpectedHash3: U64 = 0
+static gResLoadedFromEnv: U64 = 0
+static gResIntegrityFailed: U64 = 0
 
 /// 0 = uninitialized, 1 = initializing, 2 = initialized
 static gResInitState: U64 = 0
@@ -98,6 +105,61 @@ fun comparePathRaw(a: CConstPointer<U8>, aLen: USize, b: CConstPointer<U8>, bLen
         return 1
     }
     return 0
+}
+
+@NoAlloc @NoPanic @Total
+fun parseHexNibbleRes(b: U8) -> I32 {
+    if b >= b'0' && b <= b'9' {
+        return (b -% b'0') as I32
+    }
+    if b >= b'a' && b <= b'f' {
+        return ((b -% b'a') +% 10) as I32
+    }
+    if b >= b'A' && b <= b'F' {
+        return ((b -% b'A') +% 10) as I32
+    }
+    return -1
+}
+
+@NoAlloc @NoPanic @Total
+fun parseHexU64Res(base: CConstPointer<U8>, off: USize, outVal: CPointer<U64>) -> Bool {
+    var acc: U64 = 0
+    var i: USize = 0
+    while i < 16 {
+        let nib = parseHexNibbleRes(ptrRead::<U8>(constPtrAdd::<U8>(base, off +% i)))
+        if nib < 0 {
+            return false
+        }
+        acc = (acc << 4) | (nib as U64)
+        i = i +% 1
+    }
+    ptrWrite::<U64>(outVal, acc)
+    return true
+}
+
+/// Parses an internal binding token `"zpkc-hash:<64hex>"` (74 bytes) carrying
+/// the expected `ZPKC` v1 `payloadHash` (`w0..w3`) for sibling `<exeStem>.zres`.
+@NoAlloc @NoPanic @Total
+fun tryParseZpkcBindingToken(
+    ptr: CConstPointer<U8>,
+    len: USize,
+    out0: CPointer<U64>,
+    out1: CPointer<U64>,
+    out2: CPointer<U64>,
+    out3: CPointer<U64>,
+) -> Bool {
+    let prefix = "zpkc-hash:"
+    if len != prefix.len() +% 64 {
+        return false
+    }
+    if !bytesEqualRaw(ptr, prefix.len(), textAsPtr(prefix), prefix.len()) {
+        return false
+    }
+    let hexBase = prefix.len()
+    return parseHexU64Res(ptr, hexBase, out0) &&
+        parseHexU64Res(ptr, hexBase +% 16, out1) &&
+        parseHexU64Res(ptr, hexBase +% 32, out2) &&
+        parseHexU64Res(ptr, hexBase +% 48, out3)
 }
 
 @NoAlloc @NoPanic @Total
@@ -304,6 +366,7 @@ fun ensureResInitialized() {
     var base = nullConstPtr::<U8>()
     var length: USize = 0
     var loaded = false
+    var fromEnvOverride = false
 
     // 1. Explicit runtime override `ZENO_RES_FILE` (used by MCJIT test runner & user overrides).
     let envName = "ZENO_RES_FILE"
@@ -320,6 +383,7 @@ fun ensureResInitialized() {
             addressOfMut::<USize>(mut length),
         ) == statusOk {
             loaded = true
+            fromEnvOverride = true
         }
     }
     freeHostBuffer(addressOfMut::<RuntimeHostBuffer>(mut envVal))
@@ -363,7 +427,38 @@ fun ensureResInitialized() {
         }
     }
 
-    if loaded && !isNullConst::<U8>(base) && length >= zpkcHeaderSize {
+    if fromEnvOverride {
+        atomicStoreU64(addressOfMut::<U64>(mut gResLoadedFromEnv), 1u64)
+    }
+
+    let hasExpected = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResHasExpectedHash))) != 0u64
+    var bindingOk = true
+    if hasExpected && !fromEnvOverride {
+        if !loaded || isNullConst::<U8>(base) || length < zpkcHeaderSize {
+            bindingOk = false
+        } else if ptrRead::<U8>(base) != b'Z' ||
+            ptrRead::<U8>(constPtrAdd::<U8>(base, 1)) != b'P' ||
+            ptrRead::<U8>(constPtrAdd::<U8>(base, 2)) != b'K' ||
+            ptrRead::<U8>(constPtrAdd::<U8>(base, 3)) != b'C' {
+            bindingOk = false
+        } else {
+            let exp0 = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash0)))
+            let exp1 = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash1)))
+            let exp2 = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash2)))
+            let exp3 = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash3)))
+            if readU64Le(base, 28) != exp0 ||
+                readU64Le(base, 36) != exp1 ||
+                readU64Le(base, 44) != exp2 ||
+                readU64Le(base, 52) != exp3 {
+                bindingOk = false
+            }
+        }
+        if !bindingOk {
+            atomicStoreU64(addressOfMut::<U64>(mut gResIntegrityFailed), 1u64)
+        }
+    }
+
+    if bindingOk && loaded && !isNullConst::<U8>(base) && length >= zpkcHeaderSize {
         parseZpkcRegionIndex(base, length)
     }
 
@@ -502,12 +597,33 @@ pub fun resInitEmbedded(start: CConstPointer<U8>, end: CConstPointer<U8>) {
     }
 }
 
-/// C ABI `runtime.res.initExternal`: registers a static external `.zres` path for lazy read-only `mmap`.
+/// C ABI `runtime.res.initExternal`: registers either a static external `.zres` path
+/// for lazy read-only `mmap` OR an integrity binding token `"zpkc-hash:<64hex>"`
+/// verifying the relocatable sibling `<exeStem>.zres` against the exact build-time digest.
 @Export("runtime.res.initExternal") @May(State)
 @Abi(C)
 pub fun resInitExternal(pathData: CConstPointer<U8>, pathLen: USize) {
     let pAddr = constPtrAddr::<U8>(pathData)
     if pAddr != 0 && pathLen > 0 {
+        var h0: U64 = 0
+        var h1: U64 = 0
+        var h2: U64 = 0
+        var h3: U64 = 0
+        if tryParseZpkcBindingToken(
+            pathData,
+            pathLen,
+            addressOfMut::<U64>(mut h0),
+            addressOfMut::<U64>(mut h1),
+            addressOfMut::<U64>(mut h2),
+            addressOfMut::<U64>(mut h3),
+        ) {
+            atomicStoreU64(addressOfMut::<U64>(mut gResExpectedHash0), h0)
+            atomicStoreU64(addressOfMut::<U64>(mut gResExpectedHash1), h1)
+            atomicStoreU64(addressOfMut::<U64>(mut gResExpectedHash2), h2)
+            atomicStoreU64(addressOfMut::<U64>(mut gResExpectedHash3), h3)
+            atomicStoreU64(addressOfMut::<U64>(mut gResHasExpectedHash), 1u64)
+            return
+        }
         atomicStoreU64(addressOfMut::<U64>(mut gResExternalPathPtr), pAddr as U64)
         atomicStoreU64(addressOfMut::<U64>(mut gResExternalPathLen), pathLen as U64)
     }
@@ -612,14 +728,23 @@ pub fun resRootName(outName: CPointer<RuntimeBytes>) -> I32 {
 
 /// C ABI `runtime.res.verifyAll`: cryptographically verifies the active `ZPKC` v1 payload hash.
 ///
-/// Returns `1` when valid (or no resource bundle is attached) and `0` on corruption.
+/// Returns `1` when valid (or no resource bundle is attached) and `0` on corruption or
+/// external `.zres` binding mismatch / absence.
 @Export("runtime.res.verifyAll") @May(IO, Alloc, State)
 @Abi(C)
 pub fun resVerifyAll() -> I32 {
     ensureResInitialized()
+    if atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResIntegrityFailed))) != 0u64 {
+        return 0
+    }
     let regAddr = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRegionPtr))) as USize
     let regLen = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResRegionLen))) as USize
+    let hasExpected = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResHasExpectedHash))) != 0u64
+    let fromEnv = atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResLoadedFromEnv))) != 0u64
     if regAddr == 0 || regLen == 0 {
+        if hasExpected && !fromEnv {
+            return 0
+        }
         return 1
     }
     if regLen < zpkcHeaderSize {
@@ -630,6 +755,14 @@ pub fun resVerifyAll() -> I32 {
     let exp1 = readU64Le(region, 36)
     let exp2 = readU64Le(region, 44)
     let exp3 = readU64Le(region, 52)
+    if hasExpected && !fromEnv {
+        if exp0 != atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash0))) ||
+            exp1 != atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash1))) ||
+            exp2 != atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash2))) ||
+            exp3 != atomicLoadU64(ptrAsConst::<U64>(addressOfMut::<U64>(mut gResExpectedHash3))) {
+            return 0
+        }
+    }
     let payloadPtr = constPtrAdd::<U8>(region, zpkcHeaderSize)
     let payloadLen = regLen -% zpkcHeaderSize
     return if verifyRegionPayloadHash(payloadPtr, payloadLen, exp0, exp1, exp2, exp3) { 1 } else { 0 }

@@ -6,6 +6,7 @@
 //! When a `build` output is missing/modified but a verified link plan (`links/<req>.zlnk`)
 //! and sharded object blobs (`objects/<h2>/<key>.zobj`) exist, relinks directly via `clang`.
 
+use alloc.shared.Shared
 use core.traits.Ordering
 use std.env
 use compiler.session.sourceStage.SourceStage
@@ -29,10 +30,11 @@ use compiler.cache.codec.{
     BinReader, BinWriter, StrPool, StrPoolBuilder, openAuthenticatedChunk,
 }
 use compiler.cache.store.{
-    batchCachedToolContentDigests, cachedToolContentDigest, cachedToolContentDigestOr,
-    isValidHex64, linkPlanPath, maybeAutoPruneCacheWithHint, objectsDir, restoreObjectBlob,
-    snapshotsDir, writeBytesAtomicSafe,
+    VerifiedObject, batchCachedToolContentDigests, cachedToolContentDigest,
+    cachedToolContentDigestOr, isValidHex64, linkPlanPath, linksDir, maybeAutoPruneCacheWithHint,
+    objectsDir, readVerifiedObject, restoreObjectBlob, snapshotsDir, writeBytesAtomicSafe,
 }
+use compiler.packageArtifactTypes.PackageArtifact
 use compiler.cli.options.{
     CliOptions, isDebugMonoEnabled, isReleaseProfile, optionsShouldUseJitWorker,
     optionsShouldUseLlvmWorker,
@@ -142,9 +144,19 @@ fun buildModeTag(options: CliOptions, manifest: Manifest) -> String {
         mode.push("-dylib")
     }
     if options.embeddedResObjPath.len() > 0 {
-        mode.push("-resembed")
+        mode.push("-resembed-")
+        let pb = PathBuf.from(options.embeddedResObjPath.view())
+        match pb.fileName() {
+            Some(fn) => mode.push(if fn.len() > 16 { fn.slice(0, 16) } else { fn })
+            None => mode.push("1")
+        }
     } else if options.externalZresPath.len() > 0 {
-        mode.push("-resext")
+        mode.push("-resext-")
+        let pb = PathBuf.from(options.externalZresPath.view())
+        match pb.fileName() {
+            Some(fn) => mode.push(if fn.len() > 16 { fn.slice(0, 16) } else { fn })
+            None => mode.push("1")
+        }
     }
     if isDebugMonoEnabled(options) && !isReleaseProfile(options) {
         mode.push("-debugmono")
@@ -227,7 +239,10 @@ fun computeEnvIdentity(
     appendEnvVar(mut d, "ZENO_DEBUG_STATIC")
     appendEnvVar(mut d, "ZENO_DEBUG_MONO")
     appendEnvVar(mut d, "ZENO_PACKAGE_APP")
+    appendEnvVar(mut d, "ZENO_EMIT_SYMBOLS")
     appendEnvVar(mut d, "ZENO_RES_MODE")
+    appendEnvVar(mut d, "ZENO_PGO_GENERATE")
+    appendEnvVar(mut d, "ZENO_PGO_USE")
     appendEnvVar(mut d, "ZENO_EXTRA_LINK_FLAGS")
     appendEnvVar(mut d, "ZENO_BACKEND")
     appendEnvVar(mut d, "SDKROOT")
@@ -1422,6 +1437,241 @@ pub fun publishCheckSnapshot(
         }
     }
     return written
+}
+
+// ============================================================================
+// Root-Interface-Invariant Direct Relink Cache (`links/root_iface_<key64>.zri`)
+// ============================================================================
+
+const rootIfaceMagic: Text = "ZRI1"
+
+pub struct RootInterfaceRelinkHit {
+    pub hit: Bool
+    pub objectKeys: Vec<String>
+    pub verified: Vec<Option<VerifiedObject>>
+    pub verifiedBytes: USize
+}
+
+fun rootIfaceRelinkPath(cacheDir: Text, key64: Text) -> String {
+    var name = String.withCapacity(key64.len() + 15)
+    name.push("root_iface_")
+    name.push(key64)
+    name.push(".zri")
+    return pathJoin(linksDir(cacheDir).view(), name.view())
+}
+
+fun isSortedTextVecSnap(items: Vec<String>) -> Bool {
+    var i: USize = 1
+    while i < items.len() {
+        if items.at(i).view().cmp(items.at(i - 1).view()) == Ordering.Less {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fun hashSortedTextVecSnap(mut d: Digest256, items: Vec<String>) {
+    let n = items.len()
+    d.updateU64(n as U64)
+    if n == 0 {
+        return
+    }
+    if isSortedTextVecSnap(items) {
+        for i in 0..n {
+            d.updateField(items.at(i).view())
+        }
+        return
+    }
+    // O(N log N) Shell sort over indices (zero String clones!).
+    var order = Vec::<USize>.withCapacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    var gap = n / 2
+    while gap > 0 {
+        var i = gap
+        while i < n {
+            let cur = order.at(i)
+            let curView = items.at(cur).view()
+            var j = i
+            while j >= gap && curView.cmp(items.at(order.at(j - gap)).view()) == Ordering.Less {
+                let _ = order.replaceAt(j, order.at(j - gap))
+                j -= gap
+            }
+            let _ = order.replaceAt(j, cur)
+            i += 1
+        }
+        gap = gap / 2
+    }
+    for i in 0..n {
+        d.updateField(items.at(order.at(i)).view())
+    }
+}
+
+/// Computes a cryptographically sound key for the root package's compiled objects
+/// depending ONLY on:
+/// - build environment & tool/mode identity (including embedded/external res hash tag!)
+/// - root package's own files (NOT upstream source files!)
+/// - each upstream package's `(packageName, interfaceFingerprint, referencesStdEnv,
+///   definedSymbols, definedInstIds)`.
+///
+/// Whenever an upstream private body changes without changing any upstream interface
+/// or precompiled symbol set, this key stays identical so the root package skips
+/// `resolve + sema + query + unit_plan` and relinks directly with the new upstream objects.
+pub fun computeRootInterfaceRelinkKey(
+    cacheDir: Text,
+    options: CliOptions,
+    manifest: Manifest,
+    rootOwnInputs: Vec<String>,
+    preloadedArtifacts: Vec<Shared<PackageArtifact>>,
+    compilerDigest: Text,
+    clangDigest: Text,
+    runtimeDigest: Text,
+    mut stage: SourceStage,
+) -> String {
+    if cacheDir.len() == 0 || preloadedArtifacts.len() == 0 {
+        return String.empty()
+    }
+    let clangPath = resolveClangPath(options)
+    let runtimePath = resolveRuntimeArtifact(
+        manifest.target.profile,
+        options.programPath.view(),
+        options.compile,
+        manifest.target.triple.view(),
+    )
+    let compDig = cachedToolContentDigestOr(cacheDir, options.programPath.view(), compilerDigest)
+    let clangDig = cachedToolContentDigestOr(cacheDir, clangPath.view(), clangDigest)
+    let runtimeDig = cachedToolContentDigestOr(cacheDir, runtimePath.view(), runtimeDigest)
+    let mode = buildModeTag(options, manifest)
+    let envId = computeEnvIdentity(
+        snapKindBuild,
+        manifest.target.triple.view(),
+        mode.view(),
+        compDig.view(),
+        clangPath.view(),
+        clangDig.view(),
+        runtimePath.view(),
+        runtimeDig.view(),
+    )
+    let hashedRoot = hashAndStageInputs(rootOwnInputs, false, mut stage)
+
+    var order = Vec::<USize>.withCapacity(preloadedArtifacts.len())
+    for i in 0..preloadedArtifacts.len() {
+        order.push(i)
+    }
+    var oi: USize = 1
+    while oi < order.len() {
+        var j = oi
+        while j > 0 &&
+            preloadedArtifacts.at(order.at(j)).value.packageName.view().cmp(
+                preloadedArtifacts.at(order.at(j - 1)).value.packageName.view()
+            ) == Ordering.Less {
+            order.swap(j, j - 1)
+            j -= 1
+        }
+        oi += 1
+    }
+
+    var d = Digest256.new()
+    d.updateField("ZRI1_ROOT_IFACE_KEY")
+    d.updateField(envId.view())
+    d.updateU64(hashedRoot.len() as U64)
+    for i in 0..hashedRoot.len() {
+        let e = hashedRoot.at(i)
+        d.updateField(e.path.view())
+        d.updateBool(e.present)
+        d.updateField(e.hash128.view())
+    }
+    d.updateU64(order.len() as U64)
+    for i in 0..order.len() {
+        let art = preloadedArtifacts.at(order.at(i)).value
+        d.updateField(art.packageName.view())
+        d.updateField(art.interfaceFingerprint.view())
+        d.updateBool(art.objectManifest.referencesStdEnv)
+        hashSortedTextVecSnap(mut d, art.objectManifest.definedSymbols)
+        hashSortedTextVecSnap(mut d, art.objectManifest.definedInstIds)
+    }
+    return d.finishHex()
+}
+
+pub fun saveRootInterfaceRelinkObjects(
+    cacheDir: Text,
+    key64: Text,
+    rootObjectKeys: Vec<String>,
+) -> USize {
+    if cacheDir.len() == 0 || key64.len() != 64 || rootObjectKeys.len() == 0 {
+        return 0
+    }
+    var bw = BinWriter.new(rootObjectKeys.len() * 40 + 64)
+    bw.writeU32(U32.truncate(rootObjectKeys.len() as U64))
+    for i in 0..rootObjectKeys.len() {
+        let k = rootObjectKeys.at(i).view()
+        if !isValidHex64(k) {
+            return 0
+        }
+        bw.writeDigestText(k)
+    }
+    let chunk = (move bw).finishChunk(
+        rootIfaceMagic,
+        1u16,
+        0,
+        U32.truncate(rootObjectKeys.len() as U64),
+    )
+    let path = rootIfaceRelinkPath(cacheDir, key64)
+    return writeBytesAtomicSafe(path.view(), chunk.view())
+}
+
+pub fun loadRootInterfaceRelinkObjects(
+    cacheDir: Text,
+    key64: Text,
+) -> RootInterfaceRelinkHit {
+    let miss = RootInterfaceRelinkHit {
+        hit: false,
+        objectKeys: Vec::<String>.withCapacity(0),
+        verified: Vec::<Option<VerifiedObject>>.withCapacity(0),
+        verifiedBytes: 0,
+    }
+    if cacheDir.len() == 0 || key64.len() != 64 {
+        return move miss
+    }
+    let path = rootIfaceRelinkPath(cacheDir, key64)
+    let raw = match readBytes(path.view()) {
+        Ok(b) => move b
+        Err(_) => return move miss
+    }
+    let frame = match openAuthenticatedChunk(move raw, rootIfaceMagic, 1u16) {
+        Some(f) => move f
+        None => return move miss
+    }
+    var reader = move frame.reader
+    let count = reader.readU32() as USize
+    if reader.failed || count == 0 || count > 512 {
+        return move miss
+    }
+    var keys = Vec::<String>.withCapacity(count)
+    var verified = Vec::<Option<VerifiedObject>>.withCapacity(count)
+    var vBytes: USize = 0
+    for _ in 0..count {
+        let k = reader.readDigestText()
+        if reader.failed || !isValidHex64(k.view()) {
+            return move miss
+        }
+        match readVerifiedObject(cacheDir, k.view()) {
+            Some(obj) => {
+                vBytes += obj.byteCount()
+                verified.push(Some(move obj))
+                keys.push(move k)
+            }
+            None => return move miss
+        }
+    }
+    return RootInterfaceRelinkHit {
+        hit: true,
+        objectKeys: move keys,
+        verified: move verified,
+        verifiedBytes: vBytes,
+    }
 }
 
 example snapshotBinaryRoundTripAndCorruption {
