@@ -22,7 +22,7 @@ flowchart TD
 
 | 包 | 依赖 | 核心职责 | 隔离红线 |
 | --- | --- | --- | --- |
-| `compiler/verifyKernel` | 仅 `core` + `alloc` | `BigInt` 精确整数、Farkas 线性矛盾与整数切割、ZPF1 证明核验演算（命题/EUF/LIA/Array/BitVec）、ZPF1 确定性线协议编解码、cvc5 Alethe 步骤检查 | **零 `trust`**、零 `std` IO/进程/网络、零 `compiler` 依赖、总代码量 `< 3,000` 行 |
+| `compiler/verifyKernel` | 仅 `core` + `alloc` | `BigInt` 精确整数、Farkas 线性矛盾与整数切割、ZPF1 自然演绎与反驳证明核验演算（命题/德摩根/EUF/LIA/FarkasDerive/整序/Array/BitVec）、ZPF1 确定性线协议编解码、cvc5 Alethe 步骤检查 | **零 `trust`**、零 `std` IO/进程/网络、零 `compiler` 依赖、总代码量 `< 3,000` 行、自身 100% 自证通过 |
 | `compiler/engine`（包名 `compiler`） | `core` + `alloc` + `std` | 契约语法解析与 0 字节规格擦除、确定性内置求解器（`solver.zn`）、VC 生成（`mirVcGen.zn`）、MIR CFG 单公式 WP 与检查消除（`vcMirWp.zn`）、函数/包级增量缓存、常驻 `DaemonHub` 回调槽与 LSP `zeno/proofState` | **不依赖 `compiler/verify` 也不依赖 `compiler/verifyKernel`**；普通编译不读取 `proofs/`，不启动外部 SMT 进程 |
 | `compiler/verify` | `compiler` + `verifyKernel` + `std` | 全流程编排（`orchestrator.zn`）、`zeno verify` CLI 与 daemon 回调（`verifyCmd.zn`）、外置 `proofs/` 加载器、`PolyMir` 覆盖审计、传递信任闭合、SemVer 兼容检查、ZPF1 证书发射与缓存、BMC、受监管 `WarmSmtWorkerPool`、Z3/Alethe 独立证明检查、ZMM/并发/异步/平台/常时间分析、实时 LLVM TV、Ed25519 `.zpkg` 验证段与 `refInterp` 参考解释器 | 修改深度验证策略与搜索器时无需重编 `compiler/engine` 与 `apps/zeno-core`；不污染普通构建缓存 |
 | `apps/cli` | `compiler` + `verify` | 统一 CLI 路由；启动 `zeno daemon serve` 时通过无环回调注入 `runVerifyDaemonCallback`，`zeno verify` 透明经 daemon 热路径执行 | 不直接链接 `libLLVM`；不绕过冻结结果修改义务 |
@@ -35,7 +35,7 @@ flowchart TD
 | --- | --- |
 | `bigInt.zn` | 任意精度有符号整数（`BigInt`），精确支持 `I64.MIN` 与无溢出乘加除模 |
 | `farkas.zn` | 精确线性不等式规范化、`BigInt` Farkas 矛盾验证与整数切割（`applyIntegerCut`） |
-| `zpf1.zn` | ZPF1 类型化 DAG 证明内核（含 `ArraySelectStoreSame`/`Diff`、`BvAndUpperBound`、`BvModWrap`）及 `cvc5` Alethe 步骤核验器（`verifyAletheProofText`） |
+| `zpf1.zn` | ZPF1 类型化 DAG 证明内核（含 `TrueIntro`、`FalseElim`、`NotOrElim`、`FarkasDerive`、`EqFromLeGe`、`NeFromStrict`、`GtFromGeNe`、`ArraySelectStoreSame`/`Diff`、`BvAndUpperBound`、`BvModWrap`）及 `cvc5` Alethe 步骤核验器（`verifyAletheProofText`） |
 | `codec.zn` | ZPF1 确定性文本线协议编解码（`encodeZpf1` / `decodeZpf1`），用于磁盘缓存、账本与跨进程重放 |
 
 ### 2.2 `compiler/engine/src/verify/`（编译期确定性核心）
@@ -56,7 +56,7 @@ flowchart TD
 | `orchestrator.zn` / `verifyCmd.zn` | 统一单发布点验证流水线、`zeno verify` CLI 入口与 `zeno daemon` 热回调（`runVerifyDaemonCallback`） |
 | `proofsDir.zn` | `<pkg>/proofs/**/*.zn` 发现、纯证明声明门禁、`proof impl` 同包目标解析与外置引理验证 |
 | `vcPolyMir.zn` / `vcTrustClosure.zn` / `vcSoundness.zn` | 独立 `PolyMir` 站点覆盖审计、调用图 SCC 传递信任闭合与依赖兑现、逻辑健全性（正性/擦除/空类型）与 SemVer 契约兼容检查 |
-| `vcZpf1Emit.zn` | 为内置求解器与 MIR WP 已证义务合成 ZPF1 证书并交由 `verifyKernel` 独立核验（带每义务内容寻址 `.zpf1` 磁盘缓存） |
+| `vcZpf1Emit.zn` | 为内置求解器与 MIR WP 已证义务合成 ZPF1 证书（支持 0 前提常量快路径、影响锥线性剪枝、德摩根拆解与构造器变体公理）并交由 `verifyKernel` 独立核验（带每义务内容寻址 `.zpf1` 磁盘缓存） |
 | `vcBmc.zn` / `smt.zn` / `smtPool.zn` / `smtProofCheck.zn` | 有界反例搜索（BMC）、SMT-LIB2 编码与多核分片、受监管 `WarmSmtWorkerPool`（独立进程组 + RSS 水位监控 + 崩溃/超时整树回收）、Z3/Alethe 独立证书复核 |
 | `zmmTheory.zn` / `concurrencyTheory.zn` / `platformTheory.zn` | ZMM 线性内存模型与权限信任审计、实时 MIR 锁守卫跨 `await` 与锁序环数据流检测、崩溃一致性与严格 IEEE-754、以及 `Secret<T>` 常时间非干涉检查 |
 | `llvmTv.zn` / `evidenceOpt.zn` / `refInterp.zn` | Tier 2 实时 LLVM IR 翻译验证、显式证据优化资格与 RFC 8032 Ed25519 `.zpkg` 验证段签名/验签、以及支持结构体/数组/模块内调用的参考 MIR 解释器与差分健全性审计 |

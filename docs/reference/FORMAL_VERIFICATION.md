@@ -113,7 +113,7 @@ quantVar        = ident (":" type | "in" specExpr) ;
   - 递归 `spec fun` 须提供良基 `decreases` 度量，递归规格类型检查严格正性，空类型禁止无依据存在见证，`@Total const fun` 须保持纯、无 panic 且与规格语义一致。
 - **外置证明目录 `proofs/`**：
   - `<pkg>/proofs/**/*.zn` 仅允许 `spec`、`lemma` 与 `proof impl` 声明，禁止任何可执行函数、`struct`/`enum`/`const`/`static`/`extern`。
-  - `proof impl Type` 仅允许附着到当前包内唯一确定的目标类型，具备同包私有字段的规格只读可见性。标准库在 `lib/zeno/core/proofs/` 与 `lib/zeno/alloc/proofs/` 维护外置引理集。
+  - `proof impl Type` 仅允许附着到当前包内唯一确定的目标类型，具备同包私有字段的规格只读可见性。仓库在 `lib/zeno/core/proofs/`（含 `Slice.binarySearch` 功能正确性与 RFC 4648 `base64` 编解码双射引理）、`lib/zeno/alloc/proofs/` 与 `compiler/verifyKernel/proofs/`（ZPF1 线协议与演算健全性引理）维护外置引理集。
 
 ## 3. 义务生成、求解与独立证书核验
 
@@ -121,17 +121,18 @@ quantVar        = ident (":" type | "in" specExpr) ;
 
 验证器对每个函数构建覆盖入口前置、实参求值、写集合帧条件、算术溢出/回绕/移位/除零、数组与切片边界、类型不变式重建、循环初始化/保持/下降以及所有正常与错误出口后置条件的强类型 `VcTerm` / `VcProp` / `Obligation`。
 
-- **内置确定性求解器**：支持规范化线性整数算术（含平台字长边界）、等式同余闭包、命题与蕴含分解、O(N) 路径合流 Phi 区间连接、固定长度 `Array<T, N>` 与常量 `Text`/`Array` 长度传播、跨早期退出（`return`/`break`）分支的精准循环写入分析、位掩码（`&`）、取模（`%`）、逻辑右移（`>>`）、安全左移（`<<`）、无截断窄化（`narrow`）以及任意正整数常量除法边界，同时自动检测矛盾前置条件并报告空真警告（`vacuityWarnings`）。
+- **内置确定性求解器**：支持规范化线性整数算术（含平台字长边界、最大系数 64 的 Fourier-Motzkin 消元与基于 GCD 的精确 Gomory 整数切割）、等式同余闭包、命题与蕴含分解、O(N) 路径合流 Phi 区间连接、跨字段更新与 Phi 合流的固定长度 `Array<T, N>` 与常量长度传播、完整 `loop`/`while`/`for`/`destroy` 与赋值左值索引检查、跨早期退出分支的精准循环写入分析、位掩码（`&`）、取模（`%`）、逻辑右移（`>>`）、安全左移（`<<`）、无截断窄化（`narrow`）以及任意正整数常量除法边界，同时自动检测矛盾前置条件并报告空真警告（`vacuityWarnings`）。
 - **MIR CFG 单公式 WP**：对内置路径探索未能立即闭合的后置条件，直接在降级后的类型化 MIR 控制流图上构造单公式最弱前置条件并做有界迭代求解；同时为安全算术与边界站点执行 MIR 级检查消除。
-- **独立覆盖审计（`PolyMir`）**：从降级后的 MIR 独立枚举必需检查站点，与最终报告中的义务列表逐项比对，报告 `coverageRequired`、`coverageMatched`、`coverageMissing` 与 `coverageComplete`。
+- **独立覆盖审计（`PolyMir`）**：从降级后的 MIR/HIR 独立枚举必需检查站点（按 HIR 契约识别边界索引调用、规范化 Trait 实现方法名、排除测试 `example`），与最终报告中的义务列表及非 `@NoPanic` 运行时守卫保留集合（`blockedElimSpans`）逐项一对一比对，报告 `coverageRequired`、`coverageMatched`、`coverageMissing`、`coverageComplete` 与 `coverageDiagnostics`。
 - **有界反例搜索（BMC）与外部 SMT**：对剩余 `Unknown` 义务默认执行有界反例搜索（可生成可复现反例输入）；开启 `--solver=z3|cvc5|auto` 时，通过受监管的 `WarmSmtWorkerPool` 进程池并行求解并支持离线义务级缓存。
 
 ### 3.2 独立零 `trust` 证书内核（`verifyKernel`）
 
-`compiler/verifyKernel` 是完全独立于编译器与宿主 IO 的最小核验内核（仅依赖 `core` + `alloc`，**零 `trust`**，代码规模严格控制在 `< 3,000` 行以内）：
+`compiler/verifyKernel` 是完全独立于编译器与宿主 IO 的最小核验内核（仅依赖 `core` + `alloc`，**零 `trust`**，代码规模严格控制在 `< 3,000` 行以内，自身全部义务经自证 100% 通过）：
 
-- **ZPF1 证明演算**：支持命题逻辑、EUF 等式与同余、基于任意精度 `BigInt` 的精确 Farkas 线性矛盾与整数切割（`IntCut`）、McCarthy 数组读写公理（`ArraySelectStoreSame`、`ArraySelectStoreDiff`）、位向量掩码上界与精确模 $2^w$ 归约（`BvAndUpperBound`、`BvModWrap`），以及显式白名单 `TrustRef`。
+- **ZPF1 证明演算**：支持自然演绎与反驳双模式，覆盖命题逻辑（含 `TrueIntro`、`FalseElim`、`NotOrElim` 德摩根拆解）、EUF 等式与同余、基于任意精度 `BigInt` 的精确 Farkas 线性矛盾（`FarkasContradiction`）、自然演绎 Farkas 线性推导（`FarkasDerive`）、整序反对称与三分律（`EqFromLeGe`、`NeFromStrict`、`GtFromGeNe`）、整数切割（`IntCut`）、McCarthy 数组读写公理（`ArraySelectStoreSame`、`ArraySelectStoreDiff`）、位向量掩码上界与精确模 $2^w$ 归约（`BvAndUpperBound`、`BvModWrap`），以及显式白名单 `TrustRef`。
 - **不信任提交者结论**：每一步均从已验证前驱步骤独立重算派生公式并校验全部边条件，强制拓扑 DAG 顺序、拒绝前向引用、环、越界引用、未解除局部假设及未授权前提。
+- **条件证明与信任边界解耦**：对依赖上游未兑现契约的条件证明，`verifyKernel` 仍可独立重放调用方自身的逻辑推导（保留 `zpf1Certified = true`），同时保持 `action = assumed` 与非空 `unresolvedDeps` 严格阻断 Tier 2 检查消除；对含 `trust-assume` 公理的证明则一律禁止证书认证。
 - **外部求解器证书复核**：Z3 `get-proof` 与 cvc5 Alethe 输出均经独立检验（包含精确 `BigInt` Farkas 重算与拓扑 DAG 校验，拒绝 `hole`/`trust`/未重放规则）。
 
 ### 3.3 结果维度与判定分级
@@ -159,7 +160,7 @@ quantVar        = ident (":" type | "in" specExpr) ;
 
 ## 5. 系统级安全模型与翻译验证
 
-- **Zeno 内存模型（ZMM）**：建模逻辑分配身份 `(allocId, generation)`、字节级初始化掩码、对齐、权限守恒拆分/合并与全范围布局释放检查，并对信任账本标记受 `RawMemPerm` / `PointsTo` / `SlicePerm` / `ReadPerm` 规格权限约束的信任块（`[zmm-perm-governed]`）。
+- **Zeno 内存模型（ZMM）**：`core.verifySpec` 提供真正的 0 字节 `spec struct` 线性权限类型（`RawMemPerm`、`PointsTo<T>`、`SlicePerm<T>`、`ReadPerm<T>`），标准库核心容器（`Allocation`、`ArenaRegion`、`ArenaHandle`、`Box`、`Vec`、`VecIntoIter`、`String`、`VecDeque`、`RequestArena`、`RequestArenaRef`、`Shared`、`JsonObject`）通过 `spec perm` 幽灵字段绑定权限，在 HIR→MIR→LLVM 边界按 0 字节彻底擦除（与未标注实现产出逐字节一致的 LLVM IR 与零运行时性能开销），并由 `zmmTheory` 对信任账本自动标记 `[zmm-perm-governed]`。
 - **并发与异步安全**：在降级后的 MIR CFG 上运行前向位掩码数据流分析，精确跟踪 `MutexGuard` / `RwLock*Guard` 的获取与显式消费/解锁（包括 `MutexGuard.unlock(move g)`、`Drop`、`Deinit`、`StorageDead`、`SetDropFlag`），静态证伪跨 `await` / `Suspend` 持有锁守卫（`conc-guard-held-across-await`）与静态锁序环（`conc-lock-order-cycle`）。
 - **常时间非干涉**：对携带 `Secret<T>` 参数的函数检查禁止秘密依赖条件分支与秘密索引访存。
 - **实时 LLVM IR 翻译验证（Tier 2）**：针对包含 `Interior<T>` 参数或严格 IEEE-754 浮点的函数检查实际发射的 LLVM IR，确认不存在对 `Interior<T>` 的非法 `readonly`/`readnone` 属性、无隐式 fast-math 标志且无未授权 `@llvm.assume`。
@@ -168,7 +169,7 @@ quantVar        = ident (":" type | "in" specExpr) ;
 ## 6. 常驻热验证与 IDE 交互
 
 - **`zeno daemon` 常驻热验证**：`zeno verify` 默认经纯 Zeno 常驻服务执行，通过无环回调注入共享工作区 MVCC 不可变快照与内存 `FileSummaryCache` / `ModuleSummaryCache`，避免重复解析未变动的上游标准库；编辑器未保存草稿（`OverlayIsolated`）严格隔离且绝不写入正式磁盘缓存。
-- **LSP `zeno/proofState`**：`zeno lsp` 直接基于内存中已热的 `LspRootSnapshot` 响应 `zeno/proofState` JSON-RPC 请求（支持按 `function` / `symbol` 或光标行号定位），返回结构化义务列表、当前有效前提、修复建议与信任依赖，零磁盘写入。
+- **LSP `zeno/proofState` 与 VS Code 集成**：`zeno lsp` 直接基于内存中已热的 `LspRootSnapshot` 响应 `zeno/proofState` JSON-RPC 请求（支持按 `function` / `symbol` 或光标行号定位），返回结构化义务列表、当前有效前提、ZPF1 证书状态、修复建议与信任依赖，零磁盘写入；[VS Code 扩展](../../editors/vscode/README.md) 实时消费该接口，提供状态栏统计、逐行内联证明徽章、悬停前提/证书视图以及一键应用 `suggestedClause` 快速修复。
 
 ## 7. 可信计算基础（TCB）与诚实边界
 

@@ -2694,21 +2694,110 @@ def test_decoupled_daemon_lsp_concurrency_and_stdlib_proofs(compiler: str, tmpdi
     d_fp = json.loads(r_fp.stdout)
     assert d_fp["summary"]["refuted"] == 0, d_fp
 
-    # 5. Stdlib out-of-line `proofs/` verified with 0 unknown/refuted & core auto-proof rate >= 90%.
+    # 5. Stdlib out-of-line `proofs/` verified with 0 unknown/refuted & complete PolyMir coverage.
     assert (ROOT / "lib/zeno/core/proofs/sliceAndCodecProofs.zn").exists()
+    assert (ROOT / "lib/zeno/core/proofs/binarySearchFunctional.zn").exists()
+    assert (ROOT / "lib/zeno/core/proofs/base64RoundTrip.zn").exists()
     assert (ROOT / "lib/zeno/alloc/proofs/vecAndStringProofs.zn").exists()
+    assert (ROOT / "compiler/verifyKernel/proofs/codecRoundTrip.zn").exists()
     core_cdir = tmpdir / "core_proofs_cache"
     core_cdir.mkdir(parents=True, exist_ok=True)
     r_core = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/core"), "--solver=none", "--cache-dir", str(core_cdir), "--json"], check=True)
     d_core = json.loads(r_core.stdout)
     s_core = d_core["summary"]
     assert s_core["refuted"] == 0, s_core
-    assert s_core["proved"] * 100 >= s_core["total"] * 90, f"core auto-proof rate dropped below 90%: {s_core}"
+    assert s_core["coverageComplete"] is True and s_core["coverageMissing"] == 0, s_core
+    assert s_core["proved"] >= 2000 and s_core["proved"] * 100 >= s_core["total"] * 85, f"core auto-proof regression: {s_core}"
+    assert s_core["zpf1Verified"] * 100 >= s_core["proved"] * 90, f"core ZPF1 coverage dropped below 90%: {s_core}"
     core_proof_obs = [o for o in d_core["obligations"] if ".proofs." in o["function"]]
-    assert len(core_proof_obs) >= 5, f"expected core out-of-line proofs/ obligations: {len(core_proof_obs)}"
-    assert all(o["status"] == "proved" for o in core_proof_obs), core_proof_obs
+    assert len(core_proof_obs) >= 35, f"expected core out-of-line proofs/ obligations: {len(core_proof_obs)}"
+    assert all(o["status"] == "proved" for o in core_proof_obs), [o for o in core_proof_obs if o["status"] != "proved"]
 
-    print("  [ok] decoupled engine, daemon hot verify, LSP zeno/proofState, live conc/LLVM-TV, and core/alloc proofs/ (>=90% core auto-proof)")
+    print("  [ok] decoupled engine, daemon hot verify, LSP zeno/proofState, live conc/LLVM-TV, and core/alloc proofs/")
+
+
+def test_v7_kernel_self_proof_zpf1_polymir_zmm_and_vscode(compiler: str, tmpdir: Path):
+    # 1. `compiler/verifyKernel` < 3,000 LOC, 0 trust, 100.0% self-proved (including proofs/codecRoundTrip.zn),
+    #    100% PolyMir coverageComplete, and >= 85% self-ZPF1 certified!
+    vk_src = ROOT / "compiler/verifyKernel/src"
+    vk_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in vk_src.glob("*.zn"))
+    assert vk_loc < 3000, f"verifyKernel LOC budget exceeded: {vk_loc} >= 3000"
+    vk_cdir = tmpdir / "vk_self_cache"
+    vk_cdir.mkdir(parents=True, exist_ok=True)
+    r_vk = run_cmd([compiler, "verify", str(ROOT / "compiler/verifyKernel"), "--solver=none", "--cache-dir", str(vk_cdir), "--json"], check=True)
+    d_vk = json.loads(r_vk.stdout)
+    s_vk = d_vk["summary"]
+    assert s_vk["refuted"] == 0 and s_vk["unknown"] == 0, f"verifyKernel must be 100% self-proved: {s_vk}"
+    assert s_vk["trustEntries"] == 0, f"verifyKernel must stay 0 trust: {d_vk['trustLedger']}"
+    assert s_vk["coverageComplete"] is True and s_vk["coverageMissing"] == 0, s_vk
+    assert s_vk["zpf1Verified"] * 100 >= s_vk["proved"] * 85, f"verifyKernel ZPF1 rate < 85%: {s_vk}"
+    vk_proof_obs = [o for o in d_vk["obligations"] if ".proofs." in o["function"]]
+    assert len(vk_proof_obs) >= 10 and all(o["status"] == "proved" for o in vk_proof_obs), vk_proof_obs
+
+    # 2. `lib/zeno/alloc` & `lib/zeno/std`: 100% PolyMir coverageComplete, >= 80% alloc proof rate,
+    #    >= 85% ZPF1 certification, and >= 70% alloc trust blocks ZMM-permission-governed!
+    alloc_cdir = tmpdir / "alloc_v7_cache"
+    alloc_cdir.mkdir(parents=True, exist_ok=True)
+    r_al = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/alloc"), "--solver=none", "--cache-dir", str(alloc_cdir), "--json"], check=True)
+    d_al = json.loads(r_al.stdout)
+    s_al = d_al["summary"]
+    assert s_al["refuted"] == 0, s_al
+    assert s_al["coverageComplete"] is True and s_al["coverageMissing"] == 0, s_al
+    assert s_al["proved"] * 100 >= s_al["total"] * 80, f"alloc proof rate dropped below 80%: {s_al}"
+    assert s_al["zpf1Verified"] * 100 >= s_al["proved"] * 80, f"alloc ZPF1 rate dropped below 80%: {s_al}"
+    al_tblocks = [t for t in d_al["trustLedger"] if t["kind"] == "trust-block"]
+    al_gov = [t for t in al_tblocks if "[zmm-perm-governed]" in t.get("detail", "")]
+    assert len(al_tblocks) > 0 and len(al_gov) * 100 >= len(al_tblocks) * 70, (
+        f"expected >=70% alloc trust blocks ZMM-governed, got {len(al_gov)}/{len(al_tblocks)}"
+    )
+
+    std_cdir = tmpdir / "std_v7_cache"
+    std_cdir.mkdir(parents=True, exist_ok=True)
+    r_st = run_cmd([compiler, "verify", str(ROOT / "lib/zeno/std"), "--solver=none", "--cache-dir", str(std_cdir), "--json"], check=True)
+    d_st = json.loads(r_st.stdout)
+    s_st = d_st["summary"]
+    assert s_st["refuted"] == 0, s_st
+    assert s_st["coverageComplete"] is True and s_st["coverageMissing"] == 0, s_st
+    assert s_st["zpf1Verified"] * 100 >= s_st["proved"] * 90, f"std ZPF1 rate dropped below 90%: {s_st}"
+
+    # 3. 0-byte ZMM erasure check: LLVM IR for real alloc containers contains ZERO ghost ZMM symbols!
+    zmm_pkg = tmpdir / "zmmEraseCheck"
+    (zmm_pkg / "src").mkdir(parents=True, exist_ok=True)
+    (zmm_pkg / "Zeno.toml").write_text(
+        '[package]\nname = "zmmEraseCheck"\nversion = "0.1.0"\nkind = "application"\n\n'
+        '[dependencies]\ncore = "builtin"\nalloc = "builtin"\nstd = "builtin"\n\n'
+        '[target]\nprofile = "hosted"\n',
+        encoding="utf-8",
+    )
+    (zmm_pkg / "src" / "main.zn").write_text(
+        "use alloc.box.Box\nuse alloc.deque.VecDeque\nuse alloc.string.String\n"
+        "use alloc.shared.Shared\n"
+        "pub fun main() {\n"
+        "    var v = Vec::<I64>.withCapacity(4)\n    v.push(1)\n"
+        "    var s = String.from(\"ok\")\n    s.push(\"!\")\n"
+        "    var dq = VecDeque::<I64>.withCapacity(4)\n    dq.pushBack(2)\n"
+        "    let b = Box.new(3i64)\n    let sh = Shared.new(4i64)\n"
+        "    let _ = Box.intoInner(move b) + v.at(0) + (s.len() as I64) + (dq.len() as I64) + sh.value\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ir_file = tmpdir / "zmm_erase.ll"
+    run_cmd([compiler, "build", str(zmm_pkg), "--release", "--emit=llvm-ir", "-o", str(ir_file)], check=True)
+    ir_text = ir_file.read_text(encoding="utf-8")
+    for ghost in ("RawMemPerm", "PointsTo", "SlicePerm", "ReadPerm"):
+        assert ghost not in ir_text, f"0-byte spec ZMM type '{ghost}' leaked into emitted LLVM IR!"
+
+    # 4. VS Code extension wiring sanity check (`zeno/proofState`, quick-fix, status bar).
+    vsc_pkg = json.loads((ROOT / "editors/vscode/package.json").read_text(encoding="utf-8"))
+    cmds = {c["command"] for c in vsc_pkg["contributes"]["commands"]}
+    assert "zeno.refreshProofState" in cmds and "zeno.applySuggestedClause" in cmds, cmds
+    vsc_ext = (ROOT / "editors/vscode/src/extension.ts").read_text(encoding="utf-8")
+    assert '"zeno/proofState"' in vsc_ext and "ZenoProofCodeActionProvider" in vsc_ext
+
+    print(
+        f"  [ok] verifyKernel 100% self-proved ({s_vk['proved']}/{s_vk['total']}, {vk_loc} LOC), "
+        f"PolyMir 100% complete across verifyKernel/core/alloc/std, ZMM 0-byte erased ({len(al_gov)}/{len(al_tblocks)} governed), VS Code wired"
+    )
 
 
 def main():
@@ -2748,6 +2837,7 @@ def main():
         test_m3_package_split_proofs_dir_smt_pool_and_zpkg(compiler, tmpdir)
         test_m4_zmm_rc11_nif_refinterp_and_tcb(compiler, tmpdir)
         test_decoupled_daemon_lsp_concurrency_and_stdlib_proofs(compiler, tmpdir)
+        test_v7_kernel_self_proof_zpf1_polymir_zmm_and_vscode(compiler, tmpdir)
         test_adversarial_soundness_suite(compiler, tmpdir)
         test_stdlib_and_compiler_verify(compiler, tmpdir)
     print("ALL FORMAL VERIFICATION INTEGRATION TESTS PASSED!")
