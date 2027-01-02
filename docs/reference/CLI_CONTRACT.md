@@ -198,15 +198,16 @@ zeno query preview <pkg-dir> --against <baseline-dir|git-rev> [--task-base <dir|
 #### 2.7.3 `zeno query outline` / `search` / `callers` / `impls`
 
 ```sh
-zeno query outline <path> [qualified-module] [--deps] [--module-graph] [--compact] [--json]
+zeno query outline <path> [qualified-module] [--deps] [--module-graph] [--compact] [--limit <N>] [--json]
 zeno query search  <path> [name-fragment] [-i|--ignore-case] [--receiver <type>] [--param <type>] \
-  [--returns <type>] [--effect <declared-effect>] [--failure option|result|plain] [--deps] [--compact] [--json]
+  [--returns <type>] [--effect <declared-effect>] [--failure option|result|plain] [--deps] [--compact] [--limit <N>] [--json]
 zeno query callers <path> <symbol> [--deps] [--json]
 zeno query impls   <path> <type-or-interface> [--deps] [--json]
 ```
 
-- `outline --module-graph` 额外输出 `rootModules`（按编译器模块顺序给出根包模块与直接 `use` 边）。
-- `outline` 与 `search` 对含契约子句的函数与类型附带 `contracts`（`requires`/`ensures`/`writes`/`decreases`/`PubInvariant`）；加 `--compact` 省略冗余位置与路径元数据，仅保留 `symbol`/`kind`/`signature`/`importPath`/`declaredEffects`/`contracts` 以大幅压缩输出体积。
+- `outline --module-graph` 额外输出 `rootModules`（按编译器模块顺序给出根包模块与直接 `use` 边）；搭配 `--deps --compact` 且未指定具体模块时返回精简 `depModules` 模块目录而不倾倒全量依赖符号。
+- `search` 按相关性分层排序（精确同名 > 精确类型直属成员 > 前缀匹配 > 模块段前缀 > 子串匹配）；`--limit <N>` 控制返回上限（`0` 表示不限；`--compact` 模式在未显式指定 `--limit` 时默认上限 `60`，截断时输出 `totalMatched` 与 `truncated: true`）。
+- `outline` 与 `search` 对函数/类型附带 `contracts`（`requires`/`ensures`/`writes`/`decreases`/`PubInvariant`），并对类型声明内联 `viewKind`、`autoProjectsValue`、`traits`、公开 `fields` 与枚举 `variants`；加 `--compact` 省略冗余位置与路径元数据以大幅压缩输出体积。
 - `callers` 基于只读语义调用图与单态化基定义反查工作区生产调用者（`callers[]`）与关联测试（`tests[]`），并显式报告 `externalCallers: "unknown"`。
 - `impls` 基于声明表反查目标类型的固有方法与已实现接口，或目标接口的全部实现类型，并显式报告 `externalImpls: "unknown"`。
 - 全部输出单行 JSON（`schemaVersion: 1`），`--deps` 将检索范围扩展至根包与直接依赖（支持直接从 `.zpkg` 读取接口摘要）。

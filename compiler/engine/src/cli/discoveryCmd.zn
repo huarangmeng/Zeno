@@ -8,7 +8,10 @@ use compiler.cli.tomlHelpers.appendDiagnosticsJson
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use compiler.driver.buildState.resolveCacheLayoutForOptions
 use compiler.driver.dependencyGraph.{PackageGraph, pathJoin}
-use compiler.hir.{ResolvedPackage, ResolvedSymbolKind, SymbolId, noSymbol, defaultSemaOptions}
+use compiler.hir.{
+    HirBuiltinTypeRole, HirDeclKind, HirViewKind, ResolvedPackage, ResolvedSymbolKind, SymbolId,
+    defaultSemaOptions, noSymbol,
+}
 use compiler.driver.packageBuild.prepareUpstreamPackageArtifacts
 use compiler.scheduler.BuildScheduler
 use compiler.toolchain.{installedRoot, installedStdlibSourceRoot, preferInstalledPackages}
@@ -50,14 +53,92 @@ fun textEqualsOrEndsWithType(candidate: Text, filter: Text, ignoreCase: Bool) ->
     return c.view().contains(f.view())
 }
 
+fun simpleNameOf(qualified: Text) -> Text {
+    var lastDot: USize = 0
+    var found = false
+    for i in 0..qualified.len() {
+        if qualified.byteAt(i) == b'.' {
+            lastDot = i
+            found = true
+        }
+    }
+    return if found { qualified.dropFirst(lastDot + 1) } else { qualified }
+}
+
+fun textEqFold(a: Text, b: Text, ignoreCase: Bool) -> Bool {
+    if !ignoreCase { return a == b }
+    let la = lowerAsciiText(a)
+    let lb = lowerAsciiText(b)
+    return la.view() == lb.view()
+}
+
+fun textStartsWithFold(haystack: Text, prefix: Text, ignoreCase: Bool) -> Bool {
+    if prefix.len() == 0 { return true }
+    if !ignoreCase { return haystack.startsWith(prefix) }
+    let h = lowerAsciiText(haystack)
+    let p = lowerAsciiText(prefix)
+    return h.view().startsWith(p.view())
+}
+
+fun searchMatchRank(qualified: Text, ownerQualified: Text, query: Text, ignoreCase: Bool) -> U8 {
+    if query.len() == 0 { return 0 }
+    let simple = simpleNameOf(qualified)
+    if textEqFold(simple, query, ignoreCase) || textEqFold(qualified, query, ignoreCase) {
+        return 0
+    }
+    if ownerQualified.len() > 0 {
+        let ownerSimple = simpleNameOf(ownerQualified)
+        if textEqFold(ownerSimple, query, ignoreCase) || textEqFold(ownerQualified, query, ignoreCase) {
+            return 1
+        }
+    }
+    if textStartsWithFold(simple, query, ignoreCase) {
+        return 2
+    }
+    var dotNeedle = String.from(".")
+    dotNeedle.push(query)
+    if textMatchesFilter(qualified, dotNeedle.view(), ignoreCase) {
+        return 3
+    }
+    return 4
+}
+
 fun importSpelling(qualified: Text, identity: Text, alias: Text) -> String {
-    var result = String.from(alias)
-    result.push(qualified.dropFirst(identity.len()))
-    return move result
+    if identity.len() > 0 && qualified.startsWith(identity) &&
+        (qualified.len() == identity.len() || qualified.byteAt(identity.len()) == b'.') {
+        var result = String.from(alias)
+        result.push(qualified.dropFirst(identity.len()))
+        return move result
+    }
+    return String.from(qualified)
+}
+
+fun viewKindLabel(kind: HirViewKind) -> Text {
+    match kind {
+        .Shared => return "view"
+        .Exclusive => return "mut-view"
+        .Guard => return "guard-view"
+        _ => return ""
+    }
+}
+
+fun pushUniqueName(mut list: Vec<String>, name: Text) {
+    if name.len() == 0 { return }
+    for i in 0..list.len() {
+        if list.at(i).view() == name { return }
+    }
+    list.push(String.from(name))
+}
+
+copy struct DiscoveryStats {
+    totalMatched: USize
+    emitted: USize
+    itemsOmitted: Bool
 }
 
 fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPackage, command: Text, query: Text,
-    graph: PackageGraph, options: CliOptions, mut indexed: Vec<String>, mut missing: Vec<String>) {
+    graph: PackageGraph, options: CliOptions, mut indexed: Vec<String>, mut missing: Vec<String>,
+    mut depModules: Vec<String>) -> DiscoveryStats {
     let deps = options.discoveryDeps
     let filtered = options.returnFilter.len() + options.effectFilter.len() + options.failureFilter.len() +
         options.receiverFilter.len() + options.paramFilter.len() > 0
@@ -86,6 +167,7 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
                     if aliases.at(m).len() == 0 {
                         let _ = aliases.replaceAt(m, String.from(edge.key.view()))
                     }
+                    pushUniqueName(mut depModules, source.modulePath.view())
                 }
                 if found { indexed.push(String.from(edge.key.view())) }
                 else { missing.push(String.from(edge.key.view())) }
@@ -112,6 +194,16 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
             let _ = owners.replaceAt(record.methods.at(j) as USize, target.id)
         }
     }
+    // For `outline --module-graph --deps --compact` without a module filter (and without explicit --limit),
+    // omit the huge cross-dependency symbol dump and return the module map cleanly.
+    let omitGraphItems = options.compact && command == "outline" && options.moduleGraph &&
+        options.discoveryDeps && query.len() == 0 && !options.hasQueryLimit
+    if omitGraphItems {
+        return DiscoveryStats { totalMatched: 0, emitted: 0, itemsOmitted: true }
+    }
+    // Collect matching symbol indices (and relevance rank for `search`).
+    var matchedIndices = Vec::<USize>.withCapacity(64)
+    var matchedRanks = Vec::<U8>.withCapacity(64)
     for i in 0..package.symbols.len() {
         let symbol = package.symbols.at(i)
         let alias = aliases.at(symbol.moduleId).view()
@@ -126,29 +218,119 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
         if command == "search" && !textMatchesFilter(symbol.qualifiedName.view(), query, options.ignoreCase) {
             continue
         }
+        if filtered {
+            var returns = String.empty()
+            var failure = String.empty()
+            var effects = Vec::<String>.withCapacity(0)
+            var receiverName = String.empty()
+            var paramTypesText = String.empty()
+            if owners.at(i) != noSymbol {
+                let ownerSym = package.symbols.at(owners.at(i) as USize)
+                receiverName = String.from(ownerSym.qualifiedName.view())
+            }
+            if symbol.kind == .Function || symbol.kind == .Method {
+                let id = state.symbolFnAt(symbol.id)
+                if (id as USize) < state.hir.functionCount() {
+                    let func = state.hir.function(id)
+                    let gnames = queryGenericNames(state.hir, id)
+                    appendType(mut returns, state, func.returnType, gnames)
+                    if receiverName.len() == 0 && symbol.kind == .Method && func.params.len() > 0 {
+                        appendType(mut receiverName, state, func.params.at(0).typeId, gnames)
+                    }
+                    for pi in 0..func.params.len() {
+                        if pi > 0 { paramTypesText.push(", ") }
+                        appendType(mut paramTypesText, state, func.params.at(pi).typeId, gnames)
+                    }
+                    let role = declRoleOf(state, declOfNamedType(state, func.returnType))
+                    failure = String.from(if role == .Option { "option" } else if role == .Result { "result" } else { "plain" })
+                    for a in 0..func.annotations.len() {
+                        let ann = func.annotations.at(a)
+                        if ann.kind == .Pure || ann.kind == .NoAlloc || ann.kind == .NoBlock ||
+                            ann.kind == .NoPanic || ann.kind == .Total || ann.kind == .May {
+                            effects.push(annotationSummaryText(ann))
+                        }
+                    }
+                }
+            }
+            if returns.len() == 0 { continue }
+            if options.returnFilter.len() > 0 && options.returnFilter.view() != returns.view() { continue }
+            if options.failureFilter.len() > 0 && options.failureFilter.view() != failure.view() { continue }
+            if options.receiverFilter.len() > 0 &&
+                !textEqualsOrEndsWithType(receiverName.view(), options.receiverFilter.view(), options.ignoreCase) {
+                continue
+            }
+            if options.paramFilter.len() > 0 &&
+                !textMatchesFilter(paramTypesText.view(), options.paramFilter.view(), options.ignoreCase) {
+                continue
+            }
+            if options.effectFilter.len() > 0 {
+                var found = false
+                for a in 0..effects.len() {
+                    if effects.at(a).view() == options.effectFilter.view() { found = true }
+                }
+                if !found { continue }
+            }
+        }
+        var rank: U8 = 0
+        if command == "search" {
+            let ownerQual = if owners.at(i) != noSymbol {
+                package.symbols.at(owners.at(i) as USize).qualifiedName.view()
+            } else {
+                ""
+            }
+            rank = searchMatchRank(symbol.qualifiedName.view(), ownerQual, query, options.ignoreCase)
+        }
+        matchedIndices.push(i)
+        matchedRanks.push(rank)
+    }
+    let totalMatched = matchedIndices.len()
+    // Build emission order: relevance-tiered for `search`, deterministic symbol order for `outline`.
+    var ordered = Vec::<USize>.withCapacity(totalMatched)
+    if command == "search" && query.len() > 0 {
+        for tier in 0u8..5u8 {
+            for mi in 0..totalMatched {
+                if matchedRanks.at(mi) == tier {
+                    ordered.push(matchedIndices.at(mi))
+                }
+            }
+        }
+    } else {
+        for mi in 0..totalMatched {
+            ordered.push(matchedIndices.at(mi))
+        }
+    }
+    let effectiveLimit: USize = if options.hasQueryLimit {
+        options.queryLimit
+    } else if options.compact && (command == "search" || (command == "outline" && options.discoveryDeps && query.len() == 0)) {
+        60
+    } else {
+        0
+    }
+    let emitCount = if effectiveLimit > 0 && ordered.len() > effectiveLimit {
+        effectiveLimit
+    } else {
+        ordered.len()
+    }
+    for oi in 0..emitCount {
+        let i = ordered.at(oi)
+        let symbol = package.symbols.at(i)
+        let alias = aliases.at(symbol.moduleId).view()
+        let source = package.modules.at(symbol.moduleId)
         var returns = String.empty()
         var failure = String.empty()
         var effects = Vec::<String>.withCapacity(0)
         var contracts = Vec::<String>.withCapacity(0)
-        var receiverName = String.empty()
-        var paramTypesText = String.empty()
-        if owners.at(i) != noSymbol {
-            let ownerSym = package.symbols.at(owners.at(i) as USize)
-            receiverName = String.from(ownerSym.qualifiedName.view())
-        }
+        var traits = Vec::<String>.withCapacity(0)
+        var fields = Vec::<String>.withCapacity(0)
+        var variants = Vec::<String>.withCapacity(0)
+        var viewLabel = ""
+        var autoProjects = false
         if symbol.kind == .Function || symbol.kind == .Method {
             let id = state.symbolFnAt(symbol.id)
             if (id as USize) < state.hir.functionCount() {
                 let func = state.hir.function(id)
                 let gnames = queryGenericNames(state.hir, id)
                 appendType(mut returns, state, func.returnType, gnames)
-                if receiverName.len() == 0 && symbol.kind == .Method && func.params.len() > 0 {
-                    appendType(mut receiverName, state, func.params.at(0).typeId, gnames)
-                }
-                for pi in 0..func.params.len() {
-                    if pi > 0 { paramTypesText.push(", ") }
-                    appendType(mut paramTypesText, state, func.params.at(pi).typeId, gnames)
-                }
                 let role = declRoleOf(state, declOfNamedType(state, func.returnType))
                 failure = String.from(if role == .Option { "option" } else if role == .Result { "result" } else { "plain" })
                 for a in 0..func.annotations.len() {
@@ -172,28 +354,46 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
                         contracts.push(annotationSummaryText(ann))
                     }
                 }
-            }
-        }
-        if filtered {
-            if returns.len() == 0 { continue }
-            if options.returnFilter.len() > 0 && options.returnFilter.view() != returns.view() { continue }
-            if options.failureFilter.len() > 0 && options.failureFilter.view() != failure.view() { continue }
-            if options.receiverFilter.len() > 0 &&
-                !textEqualsOrEndsWithType(receiverName.view(), options.receiverFilter.view(), options.ignoreCase) {
-                continue
-            }
-            if options.paramFilter.len() > 0 &&
-                !textMatchesFilter(paramTypesText.view(), options.paramFilter.view(), options.ignoreCase) {
-                continue
-            }
-            if options.effectFilter.len() > 0 {
-                var found = false
-                for a in 0..effects.len() {
-                    if effects.at(a).view() == options.effectFilter.view() { found = true }
+                viewLabel = if declRef.builtinRole == HirBuiltinTypeRole.MutexGuard ||
+                    (declRef.viewKind != HirViewKind.None && declRef.hasDestroyFn) {
+                    "guard-view"
+                } else {
+                    viewKindLabel(declRef.viewKind)
                 }
-                if !found { continue }
+                if declRef.autoProjectValue || declRef.builtinRole == HirBuiltinTypeRole.MutexGuard ||
+                    declRef.builtinRole == HirBuiltinTypeRole.Shared || declRef.builtinRole == HirBuiltinTypeRole.Box {
+                    autoProjects = true
+                }
+                if declRef.isCopy {
+                    pushUniqueName(mut traits, "Copy")
+                }
+                for im in 0..state.hir.impls.len() {
+                    let rec = state.hir.impls.at(im)
+                    if rec.hasInterface && rec.targetDecl == declId &&
+                        (rec.interfaceDecl as USize) < state.hir.declCount() {
+                        pushUniqueName(mut traits, state.hir.decl(rec.interfaceDecl).name.view())
+                    }
+                }
+                if declRef.kind == HirDeclKind.Struct {
+                    let fLimit: USize = if declRef.fields.len() > 8 { 8 } else { declRef.fields.len() }
+                    for fi in 0..fLimit {
+                        let fld = declRef.fields.at(fi)
+                        if fld.visibility == Visibility.Public {
+                            var fs = String.from(fld.name.view())
+                            fs.push(": ")
+                            appendType(mut fs, state, fld.typeId, declRef.genericParams)
+                            fields.push(move fs)
+                        }
+                    }
+                } else if declRef.kind == HirDeclKind.Enum {
+                    let vLimit: USize = if declRef.variants.len() > 12 { 12 } else { declRef.variants.len() }
+                    for vi in 0..vLimit {
+                        variants.push(String.from(declRef.variants.at(vi).name.view()))
+                    }
+                }
             }
         }
+        let isBuiltin = symbol.qualifiedName.view().startsWith("builtin.")
         out.beginObject()
         if options.compact {
             out.putString("symbol", symbol.qualifiedName.view())
@@ -205,15 +405,16 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
                         queryGenericNames(state.hir, id)).view())
                 }
             }
-            if !symbol.hasMemberIndex {
+            if !symbol.hasMemberIndex && !isBuiltin {
                 out.putString("importPath", importSpelling(symbol.qualifiedName.view(), symbol.packageName.view(), alias).view())
             }
-            if effects.len() > 0 {
-                out.putStringArray("declaredEffects", effects)
-            }
-            if contracts.len() > 0 {
-                out.putStringArray("contracts", contracts)
-            }
+            if viewLabel.len() > 0 { out.putString("viewKind", viewLabel) }
+            if autoProjects { out.putBool("autoProjectsValue", true) }
+            if traits.len() > 0 { out.putStringArray("traits", traits) }
+            if fields.len() > 0 { out.putStringArray("fields", fields) }
+            if variants.len() > 0 { out.putStringArray("variants", variants) }
+            if effects.len() > 0 { out.putStringArray("declaredEffects", effects) }
+            if contracts.len() > 0 { out.putStringArray("contracts", contracts) }
             out.endObject()
             continue
         }
@@ -225,6 +426,11 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
         if contracts.len() > 0 {
             out.putStringArray("contracts", contracts)
         }
+        if viewLabel.len() > 0 { out.putString("viewKind", viewLabel) }
+        if autoProjects { out.putBool("autoProjectsValue", true) }
+        if traits.len() > 0 { out.putStringArray("traits", traits) }
+        if fields.len() > 0 { out.putStringArray("fields", fields) }
+        if variants.len() > 0 { out.putStringArray("variants", variants) }
         out.putString("symbol", symbol.qualifiedName.view())
         out.putString("kind", symbolKindText(symbol.kind).view())
         out.putString("module", source.modulePath.view())
@@ -236,9 +442,9 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
             }
         }
         if deps { out.putString("package", symbol.packageName.view()) }
-        // Members are accessed through their owner. Only top-level declarations
+        // Members are accessed through their owner. Only top-level non-builtin declarations
         // have a directly usable declaration import.
-        if !symbol.hasMemberIndex {
+        if !symbol.hasMemberIndex && !isBuiltin {
             out.putString("importPath", importSpelling(symbol.qualifiedName.view(), symbol.packageName.view(), alias).view())
         } else {
             out.putNull("importPath")
@@ -257,6 +463,7 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
         out.putU64("endColumn", symbol.span.end.column as U64)
         out.endObject()
     }
+    return DiscoveryStats { totalMatched: totalMatched, emitted: emitCount, itemsOmitted: false }
 }
 
 fun appendRootModules(mut out: JsonTextWriter, package: ResolvedPackage) {
@@ -299,9 +506,19 @@ pub fun appendResolvedDiscovery(mut out: JsonTextWriter, mut package: ResolvedPa
     semaOptions.checkOnly = true
     semaOptions.profile = package.rootManifest.target.profile
     let state = prepareDeclarations(mut package, semaOptions)
-    appendEntries(mut out, state, package, command, options.secondaryInput.view(),
-        graph, options, mut indexed, mut missing)
+    var depModules = Vec::<String>.withCapacity(16)
+    let stats = appendEntries(mut out, state, package, command, options.secondaryInput.view(),
+        graph, options, mut indexed, mut missing, mut depModules)
     out.endArray()
+    if stats.itemsOmitted {
+        out.putBool("itemsOmitted", true)
+        if depModules.len() > 0 {
+            out.putStringArray("depModules", depModules)
+        }
+    } else if stats.emitted < stats.totalMatched {
+        out.putU64("totalMatched", stats.totalMatched as U64)
+        out.putBool("truncated", true)
+    }
     return state.timings.reusedDecls
 }
 

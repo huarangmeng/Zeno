@@ -387,7 +387,147 @@ def main() -> int:
         r_cl = run(exe, ["check", str(closure_file)], root)
         assert r_cl.returncode == 1 and "[move x]" in r_cl.stderr, r_cl
 
-        print("OK: all AI tooling features (daemon, line:col, callers, impls, search, compact/expand, contracts, example context, diagnostics, ergonomics, suggestions, fix, fmt, Derive(Debug), 3-way preview, LSP) verified!")
+        # 12. Systemic ownership soundness, rich E0309 + let-alias facts, scope-sound verify,
+        #     ranked/limited/enriched query, @NoPanic String.tryFrom, and JsonObjectView.get*
+        sys_pkg = root / "syspkg"
+        (sys_pkg / "src").mkdir(parents=True)
+        (sys_pkg / "Zeno.toml").write_text(
+            '[package]\nname = "syspkg"\nversion = "0.1.0"\nkind = "library"\n\n'
+            '[dependencies]\ncore = "builtin"\nalloc = "builtin"\nstd = "builtin"\n\n'
+            '[target]\nprofile = "hosted"\n'
+        )
+        # 12a. Expression-position match returning owned non-Copy local without `move` must emit
+        #      machine-applicable E0402 and be auto-fixable via `zeno check --fix --write`.
+        (sys_pkg / "src/lib.zn").write_text(
+            "use core.alloc.AllocError\n"
+            "use alloc.json.parseJson\n"
+            "\n"
+            "fun makeLong() -> Result<String, I32> {\n"
+            "    return Ok(String.from(\"a-very-long-heap-allocated-string-exceeding-sso-cap-1234567890\"))\n"
+            "}\n"
+            "pub fun unwrapMatch() -> Result<String, I32> {\n"
+            "    let s = match makeLong() {\n"
+            "        Ok(v) => v,\n"
+            "        Err(e) => return Err(e),\n"
+            "    }\n"
+            "    return Ok(move s)\n"
+            "}\n"
+            "@NoPanic\n"
+            "pub fun letAliasAndTryString(xs: Vec<I32>) -> Result<String, AllocError> {\n"
+            "    let count = xs.len()\n"
+            "    var i: USize = 0\n"
+            "    var acc: I32 = 0\n"
+            "    while i < count {\n"
+            "        acc +%= xs.at(i)\n"
+            "        i +%= 1\n"
+            "    }\n"
+            "    var s = String.tryFrom(\"ok:\")?\n"
+            "    s.tryPush(\"done\")?\n"
+            "    s.tryPushChar('!')?\n"
+            "    return Ok(move s)\n"
+            "}\n"
+            "example systemicChecks {\n"
+            "    match unwrapMatch() {\n"
+            "        Ok(s) => expect s.view() == \"a-very-long-heap-allocated-string-exceeding-sso-cap-1234567890\",\n"
+            "        Err(_) => expect false,\n"
+            "    }\n"
+            "    var xs = Vec::<I32>.empty()\n"
+            "    xs.push(1)\n"
+            "    xs.push(2)\n"
+            "    match letAliasAndTryString(xs) {\n"
+            "        Ok(s) => expect s.view() == \"ok:done!\",\n"
+            "        Err(_) => expect false,\n"
+            "    }\n"
+            "    match parseJson(\"{{\\\"op\\\":\\\"set\\\",\\\"val\\\":42,\\\"ok\\\":true}}\") {\n"
+            "        Ok(doc) => {\n"
+            "            match doc.asObject() {\n"
+            "                Some(obj) => {\n"
+            "                    expect obj.getString(\"op\") == Some(\"set\")\n"
+            "                    expect obj.getI64(\"val\") == Some(42)\n"
+            "                    expect obj.getBool(\"ok\") == Some(true)\n"
+            "                }\n"
+            "                None => expect false,\n"
+            "            }\n"
+            "        }\n"
+            "        Err(_) => expect false,\n"
+            "    }\n"
+            "}\n"
+        )
+        r_uaf_chk = run(exe, ["check", str(sys_pkg), "--json"], root)
+        assert r_uaf_chk.returncode == 1, r_uaf_chk
+        uaf_diags = [json.loads(l) for l in r_uaf_chk.stdout.splitlines() if l.strip()]
+        assert any(
+            d["code"] == "E0402"
+            and any(s["applicability"] == "machine_applicable" and s["edits"] and s["edits"][0]["replacement"] == "move " for s in d.get("suggestions", []))
+            for d in uaf_diags
+        ), uaf_diags
+        # Auto-fix inserts `move ` and the package then compiles and passes runtime tests with zero UAF!
+        assert run(exe, ["check", str(sys_pkg), "--fix", "--write"], root).returncode == 0
+        r_sys_test = run(exe, ["test", str(sys_pkg)], root)
+        assert r_sys_test.returncode == 0, r_sys_test
+
+        # 12b. Rich E0309 precondition diagnostic prints instantiated predicate and @NoPanic note.
+        req_file = root / "bad_req.zn"
+        req_file.write_text(
+            "@NoPanic\n"
+            "fun badAt(xs: Vec<I32>, idx: USize) -> I32 {\n"
+            "    return xs.at(idx)\n"
+            "}\n"
+        )
+        r_req = run(exe, ["check", str(req_file), "--json"], root)
+        assert r_req.returncode == 1, r_req
+        req_diags = [json.loads(l) for l in r_req.stdout.splitlines() if l.strip()]
+        e309 = [d for d in req_diags if d["code"] == "E0309"]
+        assert e309 and "idx < xs.len()" in e309[0]["message"] and any("@NoPanic" in n for n in e309[0].get("notes", [])), e309
+
+        # 12c. Query ranking, --limit, --module-graph --deps --compact, builtin importPath fix, and type enrichment.
+        r_vec = run(exe, ["query", "search", str(sys_pkg), "Vec", "--deps", "--compact", "--limit", "5", "--json"], root)
+        assert r_vec.returncode == 0, r_vec
+        vec_j = json.loads(r_vec.stdout)
+        assert len(vec_j["items"]) == 5 and vec_j.get("truncated") is True and vec_j.get("totalMatched", 0) > 5, vec_j
+        assert vec_j["items"][0]["symbol"] == "alloc.vec.Vec", vec_j["items"][:3]
+
+        r_once = run(exe, ["query", "search", str(sys_pkg), "OnceFn", "--deps", "--compact", "--json"], root)
+        assert r_once.returncode == 0 and "coretin" not in r_once.stdout, r_once
+
+        r_mg = run(exe, ["query", "outline", str(sys_pkg), "--deps", "--module-graph", "--compact", "--json"], root)
+        assert r_mg.returncode == 0, r_mg
+        mg_j = json.loads(r_mg.stdout)
+        assert mg_j.get("itemsOmitted") is True and len(mg_j.get("depModules", [])) > 0 and len(r_mg.stdout) < 10000, (len(r_mg.stdout), mg_j)
+
+        r_mgd = run(exe, ["query", "search", str(sys_pkg), "MutexGuard", "--deps", "--compact", "--json"], root)
+        assert r_mgd.returncode == 0, r_mgd
+        mgd_j = json.loads(r_mgd.stdout)
+        guard_item = [it for it in mgd_j["items"] if it["symbol"] == "std.sync.MutexGuard"]
+        assert guard_item and guard_item[0].get("viewKind") == "guard-view" and guard_item[0].get("autoProjectsValue") is True, guard_item
+
+        # 12d. Scope-sound verifier suggestion (must NOT suggest out-of-scope loop-body `mid` or `.len(arr)`).
+        ver_pkg = root / "verpkg"
+        (ver_pkg / "src").mkdir(parents=True)
+        (ver_pkg / "Zeno.toml").write_text(
+            '[package]\nname = "verpkg"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n\n[target]\nprofile = "hosted"\n'
+        )
+        (ver_pkg / "src/lib.zn").write_text(
+            "pub fun bsearch(arr: Slice<I64>, target: I64) -> Option<USize> {\n"
+            "    var lo: USize = 0\n"
+            "    var hi: USize = arr.len()\n"
+            "    while lo < hi {\n"
+            "        let mid = lo + (hi - lo) / 2\n"
+            "        let v = arr.at(mid)\n"
+            "        if v == target { return Some(mid) }\n"
+            "        if v < target { lo = mid + 1 } else { hi = mid }\n"
+            "    }\n"
+            "    return None\n"
+            "}\n"
+        )
+        r_ver = run(exe, ["verify", str(ver_pkg), "--tier", "2", "--json"], root)
+        assert r_ver.returncode == 1, r_ver
+        ver_j = json.loads(r_ver.stdout)
+        for ob in ver_j.get("obligations", []):
+            sug = ob.get("suggestedClause", "")
+            assert "invariant mid" not in sug and ".len(" not in sug, ob
+
+        print("OK: all AI tooling features (daemon, line:col, callers, impls, search ranking/limit, compact/expand, module-graph, type traits/fields, contracts, example context, diagnostics, E0309+let-alias, match/if move soundness, scope-sound verify, ergonomics, suggestions, fix, fmt, Derive(Debug), 3-way preview, LSP) verified!")
         return 0
 
 
