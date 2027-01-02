@@ -418,6 +418,10 @@ ZENO_RUNTIME_API void
 zeno_runtime_res_init_external(const uint8_t *path_data, size_t path_length)
     ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.initExternal");
 
+ZENO_RUNTIME_API void
+zeno_runtime_res_bind_external_hash(uint64_t h0, uint64_t h1, uint64_t h2, uint64_t h3)
+    ZENO_RUNTIME_NOEXCEPT ZENO_RUNTIME_ASM("runtime.res.bindExternalHash");
+
 ZENO_RUNTIME_API int32_t
 zeno_runtime_res_lookup(const uint8_t *path_data,
                         size_t path_length,

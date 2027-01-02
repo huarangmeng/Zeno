@@ -222,6 +222,14 @@ EXPECTED_SYMBOLS=(
     runtime.proc.waitTimeout
     runtime.random.fill
     runtime.random.u64
+    runtime.res.bindExternalHash
+    runtime.res.count
+    runtime.res.entryPathAt
+    runtime.res.initEmbedded
+    runtime.res.initExternal
+    runtime.res.lookup
+    runtime.res.rootName
+    runtime.res.verifyAll
     runtime.signal.raise
     runtime.signal.setDefault
     runtime.signal.setIgnore
