@@ -9,8 +9,8 @@ use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use compiler.driver.buildState.resolveCacheLayoutForOptions
 use compiler.driver.dependencyGraph.{PackageGraph, pathJoin}
 use compiler.hir.{
-    HirBuiltinTypeRole, HirDeclKind, HirViewKind, ResolvedPackage, ResolvedSymbolKind, SymbolId,
-    defaultSemaOptions, noSymbol,
+    HirBuiltinTypeRole, HirDecl, HirDeclKind, HirFnId, HirViewKind, ResolvedPackage,
+    ResolvedSymbolKind, SymbolId, defaultSemaOptions, noSymbol,
 }
 use compiler.driver.packageBuild.prepareUpstreamPackageArtifacts
 use compiler.scheduler.BuildScheduler
@@ -84,6 +84,77 @@ fun isTraitBoilerplateMethod(qualified: Text) -> Bool {
     return qualified.endsWith(".Debug.debug") || qualified.endsWith(".Eq.eq") ||
         qualified.endsWith(".Ord.cmp") || qualified.endsWith(".Hash.hash") ||
         qualified.endsWith(".Drop.drop")
+}
+
+fun isBoilerplateInterfaceName(name: Text) -> Bool {
+    return name == "Debug" || name == "Eq" || name == "Ord" || name == "Hash" || name == "Drop"
+}
+
+fun vecHasFnId(ids: Vec<HirFnId>, target: HirFnId) -> Bool {
+    for i in 0..ids.len() {
+        if ids.at(i) == target { return true }
+    }
+    return false
+}
+
+fun formatEnumVariant(state: SemaState, declRef: HirDecl, variantIdx: USize) -> String {
+    let v = declRef.variants.at(variantIdx)
+    var out = String.from(v.name.view())
+    if v.fields.len() == 0 {
+        return move out
+    }
+    let first = v.fields.at(0).name.view()
+    let positional = first.len() > 0 && first.byteAt(0) >= b'0' && first.byteAt(0) <= b'9'
+    if positional {
+        out.push("(")
+        for fi in 0..v.fields.len() {
+            if fi > 0 { out.push(", ") }
+            appendType(mut out, state, v.fields.at(fi).typeId, declRef.genericParams)
+        }
+        out.push(")")
+    } else {
+        out.push(" {{ ")
+        for fi in 0..v.fields.len() {
+            if fi > 0 { out.push(", ") }
+            let fld = v.fields.at(fi)
+            out.push(fld.name.view())
+            out.push(": ")
+            appendType(mut out, state, fld.typeId, declRef.genericParams)
+        }
+        out.push(" }}")
+    }
+    return move out
+}
+
+fun appendCompactMethodObject(
+    mut out: JsonTextWriter,
+    state: SemaState,
+    fnId: HirFnId,
+    methodName: Text,
+    traitName: Text,
+) {
+    let func = state.hir.function(fnId)
+    var mEffects = Vec::<String>.withCapacity(0)
+    var mContracts = Vec::<String>.withCapacity(0)
+    for a in 0..func.annotations.len() {
+        let ann = func.annotations.at(a)
+        if ann.kind == .Pure || ann.kind == .NoAlloc || ann.kind == .NoBlock ||
+            ann.kind == .NoPanic || ann.kind == .Total || ann.kind == .May {
+            mEffects.push(annotationSummaryText(ann))
+        } else if ann.kind == .Requires || ann.kind == .Ensures ||
+            ann.kind == .Writes || ann.kind == .Decreases {
+            mContracts.push(annotationSummaryText(ann))
+        }
+    }
+    out.beginObject()
+    out.putString("name", methodName)
+    if traitName.len() > 0 {
+        out.putString("trait", traitName)
+    }
+    out.putString("signature", functionSignatureUsing(state, func, queryGenericNames(state.hir, fnId)).view())
+    if mEffects.len() > 0 { out.putStringArray("declaredEffects", mEffects) }
+    if mContracts.len() > 0 { out.putStringArray("contracts", mContracts) }
+    out.endObject()
 }
 
 fun searchMatchRank(qualified: Text, ownerQualified: Text, query: Text, ignoreCase: Bool) -> U8 {
@@ -397,7 +468,7 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
                 } else if declRef.kind == HirDeclKind.Enum {
                     let vLimit: USize = if declRef.variants.len() > 12 { 12 } else { declRef.variants.len() }
                     for vi in 0..vLimit {
-                        variants.push(String.from(declRef.variants.at(vi).name.view()))
+                        variants.push(formatEnumVariant(state, declRef, vi))
                     }
                 }
             }
@@ -551,7 +622,14 @@ fun appendCompactTypeCard(
                 pushUniqueName(mut traits, state.hir.decl(rec.interfaceDecl).name.view())
             }
         }
-        if declRef.kind == HirDeclKind.Struct {
+        if declRef.kind == HirDeclKind.Interface {
+            for si in 0..declRef.supertraits.len() {
+                let stId = declRef.supertraits.at(si)
+                if (stId as USize) < state.hir.declCount() {
+                    pushUniqueName(mut traits, state.hir.decl(stId).name.view())
+                }
+            }
+        } else if declRef.kind == HirDeclKind.Struct {
             let fLimit: USize = if declRef.fields.len() > 8 { 8 } else { declRef.fields.len() }
             for fi in 0..fLimit {
                 let fld = declRef.fields.at(fi)
@@ -565,7 +643,7 @@ fun appendCompactTypeCard(
         } else if declRef.kind == HirDeclKind.Enum {
             let vLimit: USize = if declRef.variants.len() > 12 { 12 } else { declRef.variants.len() }
             for vi in 0..vLimit {
-                variants.push(String.from(declRef.variants.at(vi).name.view()))
+                variants.push(formatEnumVariant(state, declRef, vi))
             }
         }
     }
@@ -585,32 +663,47 @@ fun appendCompactTypeCard(
     if includeMethods {
         out.field("methods")
         out.beginArray()
-        for mi in 0..package.symbols.len() {
-            if owners.at(mi) != symbol.id { continue }
-            let ms = package.symbols.at(mi)
-            if ms.visibility != Visibility.Public || aliases.at(ms.moduleId).len() == 0 { continue }
-            if isTraitBoilerplateMethod(ms.qualifiedName.view()) { continue }
-            let fnId = state.symbolFnAt(ms.id)
-            if (fnId as USize) >= state.hir.functionCount() { continue }
-            let func = state.hir.function(fnId)
-            var mEffects = Vec::<String>.withCapacity(0)
-            var mContracts = Vec::<String>.withCapacity(0)
-            for a in 0..func.annotations.len() {
-                let ann = func.annotations.at(a)
-                if ann.kind == .Pure || ann.kind == .NoAlloc || ann.kind == .NoBlock ||
-                    ann.kind == .NoPanic || ann.kind == .Total || ann.kind == .May {
-                    mEffects.push(annotationSummaryText(ann))
-                } else if ann.kind == .Requires || ann.kind == .Ensures ||
-                    ann.kind == .Writes || ann.kind == .Decreases {
-                    mContracts.push(annotationSummaryText(ann))
+        var emittedFns = Vec::<HirFnId>.withCapacity(8)
+        let hasDecl = (declId as USize) < state.hir.declCount()
+        if hasDecl && state.hir.decl(declId).kind == HirDeclKind.Interface {
+            let ifaceDecl = state.hir.decl(declId)
+            for imi in 0..ifaceDecl.interfaceMethods.len() {
+                let fnId = ifaceDecl.interfaceMethods.at(imi)
+                if (fnId as USize) >= state.hir.functionCount() || vecHasFnId(emittedFns, fnId) { continue }
+                emittedFns.push(fnId)
+                let fnName = simpleNameOf(state.hir.function(fnId).name.view())
+                appendCompactMethodObject(mut out, state, fnId, fnName, "")
+            }
+        } else {
+            for mi in 0..package.symbols.len() {
+                if owners.at(mi) != symbol.id { continue }
+                let ms = package.symbols.at(mi)
+                if ms.visibility != Visibility.Public || aliases.at(ms.moduleId).len() == 0 { continue }
+                if isTraitBoilerplateMethod(ms.qualifiedName.view()) { continue }
+                let fnId = state.symbolFnAt(ms.id)
+                if (fnId as USize) >= state.hir.functionCount() || vecHasFnId(emittedFns, fnId) { continue }
+                emittedFns.push(fnId)
+                appendCompactMethodObject(mut out, state, fnId, simpleNameOf(ms.qualifiedName.view()), "")
+            }
+            if hasDecl {
+                for im in 0..state.hir.impls.len() {
+                    let rec = state.hir.impls.at(im)
+                    if !rec.hasInterface || rec.targetDecl != declId { continue }
+                    if rec.moduleId >= aliases.len() || aliases.at(rec.moduleId).len() == 0 { continue }
+                    if (rec.interfaceDecl as USize) >= state.hir.declCount() { continue }
+                    let ifaceDecl = state.hir.decl(rec.interfaceDecl)
+                    if ifaceDecl.visibility != Visibility.Public { continue }
+                    let ifaceName = ifaceDecl.name.view()
+                    if isBoilerplateInterfaceName(ifaceName) { continue }
+                    for rmi in 0..rec.methods.len() {
+                        let fnId = rec.methods.at(rmi)
+                        if (fnId as USize) >= state.hir.functionCount() || vecHasFnId(emittedFns, fnId) { continue }
+                        emittedFns.push(fnId)
+                        let fnName = simpleNameOf(state.hir.function(fnId).name.view())
+                        appendCompactMethodObject(mut out, state, fnId, fnName, ifaceName)
+                    }
                 }
             }
-            out.beginObject()
-            out.putString("name", simpleNameOf(ms.qualifiedName.view()))
-            out.putString("signature", functionSignatureUsing(state, func, queryGenericNames(state.hir, fnId)).view())
-            if mEffects.len() > 0 { out.putStringArray("declaredEffects", mEffects) }
-            if mContracts.len() > 0 { out.putStringArray("contracts", mContracts) }
-            out.endObject()
         }
         out.endArray()
     }

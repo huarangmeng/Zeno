@@ -30,19 +30,19 @@
 
 ### L1：自动化 CI 代理门禁（`scripts/test_ai_friendliness.py`）
 
-零 LLM 调用、确定性、可在 CI 每次提交上运行（< 20s），守住 4 类与盲测强相关的客观不变量：
+零 LLM 调用、确定性、已接入 `scripts/verify_bootstrap.sh`、`scripts/dev_verify.sh` 与 `.github/workflows/ci.yml`（Linux / macOS / Windows 三平台每次编译器/CLI 变更自动执行，< 20s），守住 4 类与盲测强相关的客观不变量：
 
 1. **D1 对外 API 简洁度与负载预算**：
-   - `zeno query show <pkg> alloc.json` / `std.sync` / `OrderedMap` / `Vec.tryPush` 单次命中（`matchKind` 正确）、自动过滤 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板并满足严格字节预算（模块卡片 < 25 KB、单类型 < 5 KB、单函数 < 1 KB）；
-   - `zeno query outline --deps --module-graph --compact` 返回精简 `depModules`（< 5 KB，绝不退化为 300+ KB 全量转储）；
+   - `zeno query show <pkg> alloc.json` / `std.sync` / `OrderedMap` / `Vec.tryPush` / `core.traits.Clone` / `core.traits.Iterator` / `TextLines` / `JsonValue` / `core.result.Result` 单次命中（`matchKind` 正确）、输出 `interface` 方法、非样板 trait 实现方法（如 `TextLines.next`）与 `enum` 变体 payload（如 `JsonValue.Object(...)`、`Ok(T)`/`Err(E)`），自动过滤 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板并满足严格字节预算（模块卡片 < 40 KB / `std.sync` < 20 KB、单类型 < 12 KB、单函数 < 1.5 KB）；
+   - `zeno query outline --deps --module-graph --compact` 返回精简 `depModules`（< 8 KB，绝不退化为 300+ KB 全量转储）；
    - `zeno query search` 在核心类型（如 `Vec`）上 Top-1 精度 = 100%，且前 15 条无样板噪音。
 2. **D2 CLI 表面一致性**：
    - `query context` 支持位置参数 `<symbol>` 且错误时打印子命令专属用法；
    - `query callers` / `impls` 统一接受 `--compact`；
    - `query search` 对 `builtin.*` 不输出错误 `importPath`；
    - `check --fix` 干跑明确提示 `--write`；`fmt --check` 明确输出待格式化文件路径与 `--write` 提示。
-3. **D3 高频失败模式自解释诊断集（10 类）**：
-   - `E0306` 传递调用链、`E0309` 实例化 `requires` 谓词与 `@NoPanic` 提示、`E0402` 表达位置 `match` 臂自动可修复 `move `（并经 `check --fix --write` 零 UAF 运行通过）、`E1001` 可用字段列表、字符串 `{`/`}` 转义提示、`move ||` 捕获位置提示、闭包 `-> Type` 省略提示、`import` → `use` 提示、`example "..."` 标识符提示、验证器不建议作用域外循环体局部变量。
+3. **D3 高频失败模式自解释诊断集（14 类）**：
+   - `E0306` 传递调用链、`E0309` 实例化 `requires` 谓词与 `@NoPanic` 提示、`E0402` 表达位置 `match` 臂自动可修复 `move `（并经 `check --fix --write` 零 UAF 运行通过）、`E1001` 可用字段列表、字符串 `{`/`}` 及 `E0002`/`\{` 转义提示、`move ||` 捕获位置提示、闭包 `-> Type` 省略提示、`import` → `use` 提示、`fn`/`func` → `fun` 提示（顶层与 `impl`/`interface` 成员）、`example "..."` 标识符提示、`E0501` `move x: T` 参数语法提示、验证器不建议作用域外循环体局部变量。
 4. **D4 标准库契约诚实性与零摩擦惯用法**：
    - 端到端编译运行：`@NoPanic` 下组合 `Vec.tryPush` + `String.tryFrom`/`tryPush`/`tryPushChar` + `let count = xs.len(); while i < count`、`JsonObjectView.getString`/`getI64`/`getBool`、`Thread.spawn(|| [move q] { while ... { match ... { Some(v) => sum += v, None => break, } } return sum })`。
 
@@ -59,4 +59,4 @@
 | **T5** | **12 模块中型代码库影响分析与修复**（`ledger`：多模块依赖图 + 公共接口兼容） | 规模化代码库导航、调用者/影响面定位（无法靠通读全部文件解决） | **工具组 B 相对基线组 A 的真实规模化优势** |
 | **T6** | **跨语言迁移陷阱集**（含 `import`、`move || -> I64`、`"{a:1}"`、`Ok(v) => v`、`@NoPanic` 下 `xs.at(i)`、错字段名） | 纯诊断自解释能力（禁用文档/源码读取，仅靠编译器报错修复） | **纯 MTRE（目标每类错误 ≤ 1.0 轮修复）** |
 
-> 工程规范提示：L2 盲测产物和运行日志仅生成在 `out/` 下供本地分析，不提交进 Git 仓库；L1 门禁脚本与 L2 脚手架随代码库持续维护。
+> 工程规范提示：L2 盲测临时工作区与原始运行日志仅生成在 `out/` 下供本地分析，不提交进 Git 仓库；L1 门禁脚本、L2 脚手架与经评审沉淀的阶段基线结论（[BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)）随代码库持续维护。

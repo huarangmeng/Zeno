@@ -55,6 +55,7 @@ SELF_BUILD=0
 NO_SELF=0
 RUN_SPEC=0
 RUN_PIPELINE=0
+RUN_AI_EVAL=0
 TEST_FILTER=""
 SPEC_NO_EXAMPLES=0
 CHANGED_MODE=0
@@ -132,6 +133,7 @@ usage() {
   --no-examples        配合 --spec 跳过 examples/
   --pipeline           构建后运行真实增量/缓存/摘要端到端回归 test_build_pipeline.py
   --no-pipeline        明确跳过端到端回归（--test/--spec 默认跳过）
+  --ai-eval            构建后运行 AI 友好度确定性门禁 test_ai_friendliness.py（随 --pipeline 默认开启）
   -j, --jobs N         规格与流水线并发数（默认 min(8, CPU 核数)）
   -o, --out PATH       输出编译器二进制路径（默认 out/debug/zeno）
   -h, --help           显示本帮助
@@ -240,6 +242,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-pipeline)
             RUN_PIPELINE=0
+            shift
+            ;;
+        --ai-eval)
+            RUN_AI_EVAL=1
             shift
             ;;
         --category)
@@ -552,6 +558,14 @@ if [[ "$RUN_PIPELINE" -eq 1 ]]; then
     DEV_PIDS+=($!)
     DEV_TITLES+=("[自验证] 真实增量、构建复用与公开摘要端到端回归 (jobs=$SPEC_JOBS)")
     DEV_LOGFILES+=("$DEV_LOGS/pipeline.log")
+fi
+
+if [[ "$RUN_PIPELINE" -eq 1 || "$RUN_AI_EVAL" -eq 1 ]]; then
+    (cd "$ROOT" && ZENO_LLVM_CLANG="$CLANG_BIN" ZENO_RUNTIME_DIR="$ACTIVE_RT_DIR" \
+        "$PYTHON_BIN" "$ROOT/scripts/test_ai_friendliness.py" --compiler "$ACTIVE_CLI_BIN") >"$DEV_LOGS/ai_friendliness.log" 2>&1 &
+    DEV_PIDS+=($!)
+    DEV_TITLES+=("[自验证] AI 友好度确定性门禁 (test_ai_friendliness.py)")
+    DEV_LOGFILES+=("$DEV_LOGS/ai_friendliness.log")
 fi
 
 DEV_FAIL=0

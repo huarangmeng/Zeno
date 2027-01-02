@@ -9,5 +9,5 @@
 | 库 | [标准库](STDLIB.md) · [并发](CONCURRENCY.md) · [网络](NETWORKING.md) |
 | 编译与工具链 | [架构与实现](COMPILER_ARCHITECTURE.md) · [增量与缓存](COMPILATION.md) · [IR](IR.md) · [CLI](CLI_CONTRACT.md) |
 | 依赖与交付 | [清单](MANIFEST.md) · [包解析](PACKAGE.md) · [编译包](COMPILED_PACKAGES.md) |
-| 验收 | [测试](TESTING.md) · [性能](PERFORMANCE.md) · [AI 友好度评测](ai/EVALUATION.md) |
+| 验收 | [测试](TESTING.md) · [性能](PERFORMANCE.md) · [AI 友好度评测](ai/EVALUATION.md) · [AI 评测报告](ai/BENCHMARK_REPORT.md) |
 | 目标方案 | [编译架构优化](COMPILER_ARCHITECTURE_PLAN.md) · [Benchmark](BENCHMARK_DESIGN.md) · [AI 语义工具](AI_UNDERSTANDING.md) |

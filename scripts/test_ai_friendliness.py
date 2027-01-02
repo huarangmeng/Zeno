@@ -4,7 +4,7 @@
 Verifies four objective, blind-agent-derived dimensions:
   D1. Simplified external API (`zeno query show`) & payload/ranking budgets
   D2. CLI surface consistency (`context <pos>`, `callers/impls --compact`, `check --fix`, `fmt --check`)
-  D3. Self-explaining diagnostic battery (10 top blind-agent failure modes -> MTRE <= 1.0)
+  D3. Self-explaining diagnostic battery (14 top blind-agent failure modes -> MTRE <= 1.0)
   D4. Zero-friction ergonomics & stdlib @NoPanic / JSON API honesty
 """
 
@@ -21,7 +21,14 @@ def run(exe: Path, args: list[str], cwd: Path, timeout: int = 120) -> subprocess
     env = dict(os.environ)
     env["ZENO_DAEMON_NESTED"] = "1"
     return subprocess.run(
-        [str(exe), *args], cwd=str(cwd), capture_output=True, text=True, timeout=timeout, env=env
+        [str(exe), *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
     )
 
 
@@ -37,7 +44,8 @@ def main() -> int:
         (pkg / "Zeno.toml").write_text(
             '[package]\nname = "gatepkg"\nversion = "0.1.0"\nkind = "library"\n\n'
             '[dependencies]\ncore = "builtin"\nalloc = "builtin"\nstd = "builtin"\n\n'
-            '[target]\nprofile = "hosted"\n'
+            '[target]\nprofile = "hosted"\n',
+            encoding="utf-8",
         )
         (pkg / "src/lib.zn").write_text(
             "use core.alloc.AllocError\n"
@@ -132,7 +140,7 @@ def main() -> int:
         r_show_sync = run(exe, ["query", "show", str(pkg), "std.sync"], root)
         assert r_show_sync.returncode == 0, r_show_sync
         show_sync = json.loads(r_show_sync.stdout)
-        assert show_sync["matchKind"] == "module" and len(r_show_sync.stdout) < 16000, len(r_show_sync.stdout)
+        assert show_sync["matchKind"] == "module" and len(r_show_sync.stdout) < 20000, len(r_show_sync.stdout)
         sync_types = {t["symbol"]: t for t in show_sync["types"]}
         assert sync_types["std.sync.MutexGuard"].get("viewKind") == "guard-view", sync_types["std.sync.MutexGuard"]
         assert sync_types["std.sync.MutexGuard"].get("autoProjectsValue") is True, sync_types["std.sync.MutexGuard"]
@@ -143,6 +151,32 @@ def main() -> int:
         show_type = json.loads(r_show_type.stdout)
         assert show_type["matchKind"] == "type" and show_type["type"]["symbol"] == "alloc.orderedMap.OrderedMap", show_type
         assert len(r_show_type.stdout) < 12000, len(r_show_type.stdout)
+
+        # Interface methods, trait impl methods on concrete types, and enum variant payloads
+        r_show_clone = run(exe, ["query", "show", str(pkg), "core.traits.Clone"], root)
+        assert r_show_clone.returncode == 0, r_show_clone
+        clone_methods = {m["name"] for m in json.loads(r_show_clone.stdout)["type"].get("methods", [])}
+        assert "clone" in clone_methods, r_show_clone.stdout
+
+        r_show_iter = run(exe, ["query", "show", str(pkg), "core.traits.Iterator"], root)
+        assert r_show_iter.returncode == 0, r_show_iter
+        iter_methods = {m["name"] for m in json.loads(r_show_iter.stdout)["type"].get("methods", [])}
+        assert "next" in iter_methods, r_show_iter.stdout
+
+        r_show_tl = run(exe, ["query", "show", str(pkg), "TextLines"], root)
+        assert r_show_tl.returncode == 0, r_show_tl
+        tl_methods = json.loads(r_show_tl.stdout)["type"].get("methods", [])
+        assert any(m.get("name") == "next" and m.get("trait") == "Iterator" for m in tl_methods), tl_methods
+
+        r_show_jv = run(exe, ["query", "show", str(pkg), "JsonValue"], root)
+        assert r_show_jv.returncode == 0, r_show_jv
+        jv_variants = json.loads(r_show_jv.stdout)["type"].get("variants", [])
+        assert "Null" in jv_variants and "Bool(Bool)" in jv_variants and any(v.startswith("Object(") for v in jv_variants), jv_variants
+
+        r_show_res = run(exe, ["query", "show", str(pkg), "core.result.Result"], root)
+        assert r_show_res.returncode == 0, r_show_res
+        res_variants = json.loads(r_show_res.stdout)["type"].get("variants", [])
+        assert res_variants == ["Ok(T)", "Err(E)"], res_variants
 
         r_show_fn = run(exe, ["query", "show", str(pkg), "Vec.tryPush"], root)
         assert r_show_fn.returncode == 0, r_show_fn
@@ -195,7 +229,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         def check_file(name: str, src: str, json_mode: bool = False) -> subprocess.CompletedProcess:
             f = root / name
-            f.write_text(src)
+            f.write_text(src, encoding="utf-8")
             args = ["check", str(f)] + (["--json"] if json_mode else [])
             return run(exe, args, root)
 
@@ -239,30 +273,39 @@ def main() -> int:
         d4 = [json.loads(l) for l in r4.stdout.splitlines() if l.strip()]
         assert any(any("available fields on 'Pt'" in n for n in d.get("notes", [])) for d in d4), d4
 
-        # 5-9. Lexer/Parser migration hints
+        # 5-13. Lexer/Parser/Ownership migration hints
         assert "{{" in check_file("d5.zn", 'fun f() -> Text { return "{" }\n').stderr
+        assert "{{" in check_file("d5b.zn", 'fun f() -> Text { return "{\\"k\\":1}" }\n').stderr
+        assert "{{" in check_file("d5c.zn", 'fun f() -> Text { return "\\{\\"k\\":1\\}" }\n').stderr
         assert "[move x]" in check_file("d6.zn", "fun f() { let x = 1\n let g = move || x }\n").stderr
         assert "omit '-> Type'" in check_file("d7.zn", "fun f() { let g = || -> I64 { 1 } }\n").stderr
         assert "use" in check_file("d8.zn", "import std.fs\n").stderr
         assert "identifier" in check_file("d9.zn", 'example "bad" { expect true }\n').stderr
+        assert "'fun'" in check_file("d11.zn", "fn f() -> I32 { return 1 }\n").stderr
+        assert "'fun'" in check_file("d12.zn", "struct S {}\nimpl S { func m(self) -> I32 { return 1 } }\n").stderr
+        assert "move x: T" in check_file("d13.zn", "fun take(x: String) -> String { return move x }\n").stderr
 
-        # 10. Scope-sound verifier suggestion
+        # 14. Scope-sound verifier suggestion
         ver_pkg = root / "vergate"
         (ver_pkg / "src").mkdir(parents=True)
-        (ver_pkg / "Zeno.toml").write_text('[package]\nname = "vergate"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n\n[target]\nprofile = "hosted"\n')
+        (ver_pkg / "Zeno.toml").write_text(
+            '[package]\nname = "vergate"\nversion = "0.1.0"\nkind = "library"\n\n[dependencies]\ncore = "builtin"\n\n[target]\nprofile = "hosted"\n',
+            encoding="utf-8",
+        )
         (ver_pkg / "src/lib.zn").write_text(
             "pub fun bs(arr: Slice<I64>, t: I64) -> Option<USize> {\n"
             "    var lo: USize = 0\n    var hi: USize = arr.len()\n"
             "    while lo < hi {\n        let mid = lo + (hi - lo) / 2\n"
             "        if arr.at(mid) == t { return Some(mid) }\n"
             "        if arr.at(mid) < t { lo = mid + 1 } else { hi = mid }\n"
-            "    }\n    return None\n}\n"
+            "    }\n    return None\n}\n",
+            encoding="utf-8",
         )
         r10 = run(exe, ["verify", str(ver_pkg), "--tier", "2", "--json"], root)
         for ob in json.loads(r10.stdout).get("obligations", []):
             sug = ob.get("suggestedClause", "")
             assert "invariant mid" not in sug and ".len(" not in sug, ob
-        print("  [PASS] D3 Self-Explaining Diagnostic Battery (10/10 failure modes verified)")
+        print("  [PASS] D3 Self-Explaining Diagnostic Battery (14/14 failure modes verified)")
 
         # ------------------------------------------------------------------
         # D4: Zero-Friction Ergonomics & Stdlib Honesty

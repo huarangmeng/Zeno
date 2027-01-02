@@ -207,7 +207,7 @@ zeno query callers <path> <symbol> [--deps] [--compact] [--json]
 zeno query impls   <path> <type-or-interface> [--deps] [--compact] [--json]
 ```
 
-- `show <path> <module|type|symbol>` 是面向开发者与 AI 的单一高内聚查询入口（默认覆盖根包与直接依赖并输出紧凑格式，无需手动拼接 `--deps --compact`）：传入模块名（如 `alloc.json`、`std.sync`）时按类型分组返回全部公开类型（含 `viewKind`/`autoProjectsValue`/`traits`/`fields`/`variants`/固有方法签名与契约，自动过滤 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板方法）及模块顶层函数；传入类型名（如 `Mutex`、`OrderedMap`）时一次返回该类型的完整卡片与方法表；传入函数/方法名（如 `Vec.tryPush`、`parseJson`）时直接返回签名、效果与契约；松散片段自动回退为按相关性排序的紧凑列表。
+- `show <path> <module|type|symbol>` 是面向开发者与 AI 的单一高内聚查询入口（默认覆盖根包与直接依赖并输出紧凑格式，无需手动拼接 `--deps --compact`）：传入模块名（如 `alloc.json`、`std.sync`）时按类型分组返回全部公开类型（含 `viewKind`/`autoProjectsValue`/`traits`/`fields`/带 payload 类型的 `variants`/固有方法、非样板 trait 实现方法、`interface` 方法签名与契约，自动过滤 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板方法）及模块顶层函数；传入类型或接口名（如 `Mutex`、`OrderedMap`、`core.traits.Iterator`）时一次返回该类型/接口的完整卡片与方法表；传入函数/方法名（如 `Vec.tryPush`、`parseJson`）时直接返回签名、效果与契约；松散片段自动回退为按相关性排序的紧凑列表。
 - `outline --module-graph` 额外输出 `rootModules`（按编译器模块顺序给出根包模块与直接 `use` 边）；搭配 `--deps --compact` 且未指定具体模块时返回精简 `depModules` 模块目录而不倾倒全量依赖符号。
 - `search` 按相关性分层排序（精确同名 > 精确类型直属成员 > 前缀匹配 > 模块段前缀 > 子串匹配，并将 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板方法沉底）；`--limit <N>` 控制返回上限（`0` 表示不限；`--compact` 模式在未显式指定 `--limit` 时默认上限 `60`，截断时输出 `totalMatched` 与 `truncated: true`）。
 - `outline` 与 `search` 对函数/类型附带 `contracts`（`requires`/`ensures`/`writes`/`decreases`/`PubInvariant`），并对类型声明内联 `viewKind`、`autoProjectsValue`、`traits`、公开 `fields` 与枚举 `variants`；加 `--compact` 省略冗余位置与路径元数据以大幅压缩输出体积。
