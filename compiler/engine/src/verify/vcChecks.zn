@@ -1,6 +1,6 @@
 //! Expression-level VC checks (overflow, division, bounds, preconditions) and return-exit verification.
 
-use compiler.ast.{AccessMode, AstArena, BinaryOperator, NodeId, StructLiteralExpr, UnaryOperator, noNode, noPattern}
+use compiler.ast.{AccessMode, AstArena, BinaryOperator, BlockId, NodeId, StmtId, StructLiteralExpr, UnaryOperator, noBlock, noNode, noPattern, noStmt}
 use compiler.diag.Span
 use compiler.hir.{HirDeclId, noHirDecl, noHirFn}
 use compiler.sema.annotations.renderContractExpr
@@ -1003,7 +1003,20 @@ pub fun checkExprObligations(
                 let lhsTerm = lowerExprToVcTerm(ast, b.left, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
                 let rhsTerm = lowerExprToVcTerm(ast, b.right, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
                 if lhsTerm != noVcTerm && rhsTerm != noVcTerm {
-                    let lw = report.arena.term(lhsTerm).width
+                    var lw = report.arena.term(lhsTerm).width
+                    if !isUnsignedWidth(lw) && !isSignedWidth(lw) {
+                        let fIdx = expr.span.file as USize
+                        if fIdx < hirTable.shiftsByFile.len() {
+                            let sList = hirTable.shiftsByFile.at(fIdx)
+                            for si in 0..sList.len() {
+                                let sh = hirTable.shifts.at(sList.at(si))
+                                if sh.beginByte == expr.span.begin.byte && sh.endByte == expr.span.end.byte {
+                                    lw = sh.width
+                                    break
+                                }
+                            }
+                        }
+                    }
                     if isUnsignedWidth(lw) || isSignedWidth(lw) {
                         checkShiftCountSafety(rhsTerm, lw, expr.span, env, state, mut report)
                     }
@@ -1046,7 +1059,50 @@ pub fun checkExprObligations(
                 detail: String.from("trust {{ ... }}"),
                 span: expr.span,
             })
-            let _ = blk
+            checkInlineBlockExprObligations(ast, blk.block, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        }
+        .Block(blk) => {
+            checkInlineBlockExprObligations(ast, blk.block, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        }
+        .Loop(lp) => {
+            checkInlineBlockExprObligations(ast, lp.body, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        }
+        .If(ie) => {
+            checkExprObligations(ast, ie.condition, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            let condProp = lowerExprToVcProp(ast, ie.condition, env, hirTable, state.bindings, entryBindings, noVcTerm, mut report.arena, 0)
+            var tState = clonePathState(state)
+            tState.assumptions.push(condProp)
+            checkInlineBlockExprObligations(ast, ie.thenBlock, mut env, hirTable, tState, entryBindings, mut report, depth + 1)
+            var eState = clonePathState(state)
+            eState.assumptions.push(report.arena.addNot(condProp))
+            if ie.hasElseBlock {
+                checkInlineBlockExprObligations(ast, ie.elseBlock, mut env, hirTable, eState, entryBindings, mut report, depth + 1)
+            } else if ie.hasElseIf {
+                checkExprObligations(ast, ie.elseIf, mut env, hirTable, eState, entryBindings, mut report, depth + 1)
+            }
+        }
+        .Match(m) => {
+            checkExprObligations(ast, m.scrutinee, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            for ai in 0..m.arms.len() {
+                let arm = m.arms.at(ai)
+                if arm.hasGuard && arm.guard != noNode {
+                    checkExprObligations(ast, arm.guard, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+                }
+                if arm.body != noNode {
+                    checkExprObligations(ast, arm.body, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+                }
+                if arm.hasStatementBody && arm.statementBody != noStmt && arm.statementBody < ast.statements.len() {
+                    checkInlineStmtExprObligations(ast, arm.statementBody, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+                }
+            }
+        }
+        .StructLiteral(sl) => {
+            for ei in 0..sl.entries.len() {
+                let ent = sl.entries.at(ei)
+                if ent.hasValue && ent.value != noNode {
+                    checkExprObligations(ast, ent.value, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+                }
+            }
         }
         .Paren(op) | .Try(op) | .Await(op) => checkExprObligations(ast, op.operand, mut env, hirTable, state, entryBindings, mut report, depth + 1)
         .Cast(c) => checkExprObligations(ast, c.operand, mut env, hirTable, state, entryBindings, mut report, depth + 1)
@@ -1080,6 +1136,64 @@ pub fun checkExprObligations(
             checkExprObligations(ast, cl.body, mut env, hirTable, state, entryBindings, mut report, depth + 1)
         }
         _ => {}
+    }
+}
+
+fun checkInlineStmtExprObligations(
+    ast: AstArena,
+    stId: StmtId,
+    mut env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    depth: USize,
+) {
+    if stId == noStmt || stId >= ast.statements.len() || depth > 32 { return }
+    let st = ast.statements.at(stId)
+    match st.kind {
+        .Expression(op) => checkExprObligations(ast, op.operand, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        .Assignment(asgn) => {
+            checkExprObligations(ast, asgn.target, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            checkExprObligations(ast, asgn.value, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        }
+        .Binding(bnd) => {
+            if bnd.hasInitializer && bnd.initializer != noNode {
+                checkExprObligations(ast, bnd.initializer, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            }
+        }
+        .Return(ret) => {
+            if ret.hasValue && ret.value != noNode {
+                checkExprObligations(ast, ret.value, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+                verifyReturnExit(ast, ret.value, st.span, mut env, hirTable, state, entryBindings, mut report)
+            }
+        }
+        .While(w) => {
+            checkExprObligations(ast, w.condition, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            checkInlineBlockExprObligations(ast, w.body, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        }
+        .For(f) => {
+            checkExprObligations(ast, f.iterable, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+            checkInlineBlockExprObligations(ast, f.body, mut env, hirTable, state, entryBindings, mut report, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+fun checkInlineBlockExprObligations(
+    ast: AstArena,
+    blockId: BlockId,
+    mut env: FnVerifyEnv,
+    hirTable: HirMethodTable,
+    state: PathState,
+    entryBindings: Vec<VarBinding>,
+    mut report: VerificationReport,
+    depth: USize,
+) {
+    if blockId == noBlock || blockId >= ast.blocks.len() || depth > 32 { return }
+    let blk = ast.blocks.at(blockId)
+    for si in 0..blk.statements.len() {
+        checkInlineStmtExprObligations(ast, blk.statements.at(si), mut env, hirTable, state, entryBindings, mut report, depth + 1)
     }
 }
 
