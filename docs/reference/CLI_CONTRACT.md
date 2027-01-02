@@ -157,6 +157,7 @@ zeno api [--update | --check] [--manifest <Zeno.toml>] [--json]
 在指定源码位置查询“这里允许写什么”：
 
 ```sh
+zeno query context <file.zn | dir> <symbol> [--compact] [--expand <ref>] [--json]
 zeno query context <file.zn | dir> --hole <name> [--compact] [--expand <ref>] [--json]
 zeno query context <file.zn | dir> --at <file>:<line>:<col>|<file>:<byte> [--compact] [--expand <ref>] [--json]
 zeno query context <file.zn | dir> --function <name> [--compact] [--expand <ref>] [--json]
@@ -195,18 +196,20 @@ zeno query preview <pkg-dir> --against <baseline-dir|git-rev> [--task-base <dir|
 
 额外的 `workspace` 对象列出模块增删、清单／锁／公开摘要文件变化、信任授权的改变，以及两侧发生变化且含有 `trust` 或 `extern` 的模块（提示人工复核，不等同于证明权限已扩大）。`testSelection: "none_found"` 表示没找到关联测试。无法判定完整兼容性时返回 `compatibility: "unknown"`。仅提供两份快照时 `attribution: "unknown"`；同时提供 `--task-base` 时返回三方归因 `attribution: "task_separated"`，并附 `taskBaseSnapshotId`、`taskChangedModules`、`preExistingChangedModules` 与 `mixedChangedModules`。
 
-#### 2.7.3 `zeno query outline` / `search` / `callers` / `impls`
+#### 2.7.3 `zeno query show` / `outline` / `search` / `callers` / `impls`
 
 ```sh
+zeno query show    <path> <module|type|symbol> [--limit <N>] [--json]
 zeno query outline <path> [qualified-module] [--deps] [--module-graph] [--compact] [--limit <N>] [--json]
 zeno query search  <path> [name-fragment] [-i|--ignore-case] [--receiver <type>] [--param <type>] \
   [--returns <type>] [--effect <declared-effect>] [--failure option|result|plain] [--deps] [--compact] [--limit <N>] [--json]
-zeno query callers <path> <symbol> [--deps] [--json]
-zeno query impls   <path> <type-or-interface> [--deps] [--json]
+zeno query callers <path> <symbol> [--deps] [--compact] [--json]
+zeno query impls   <path> <type-or-interface> [--deps] [--compact] [--json]
 ```
 
+- `show <path> <module|type|symbol>` 是面向开发者与 AI 的单一高内聚查询入口（默认覆盖根包与直接依赖并输出紧凑格式，无需手动拼接 `--deps --compact`）：传入模块名（如 `alloc.json`、`std.sync`）时按类型分组返回全部公开类型（含 `viewKind`/`autoProjectsValue`/`traits`/`fields`/`variants`/固有方法签名与契约，自动过滤 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板方法）及模块顶层函数；传入类型名（如 `Mutex`、`OrderedMap`）时一次返回该类型的完整卡片与方法表；传入函数/方法名（如 `Vec.tryPush`、`parseJson`）时直接返回签名、效果与契约；松散片段自动回退为按相关性排序的紧凑列表。
 - `outline --module-graph` 额外输出 `rootModules`（按编译器模块顺序给出根包模块与直接 `use` 边）；搭配 `--deps --compact` 且未指定具体模块时返回精简 `depModules` 模块目录而不倾倒全量依赖符号。
-- `search` 按相关性分层排序（精确同名 > 精确类型直属成员 > 前缀匹配 > 模块段前缀 > 子串匹配）；`--limit <N>` 控制返回上限（`0` 表示不限；`--compact` 模式在未显式指定 `--limit` 时默认上限 `60`，截断时输出 `totalMatched` 与 `truncated: true`）。
+- `search` 按相关性分层排序（精确同名 > 精确类型直属成员 > 前缀匹配 > 模块段前缀 > 子串匹配，并将 `Debug`/`Eq`/`Ord`/`Hash`/`Drop` 样板方法沉底）；`--limit <N>` 控制返回上限（`0` 表示不限；`--compact` 模式在未显式指定 `--limit` 时默认上限 `60`，截断时输出 `totalMatched` 与 `truncated: true`）。
 - `outline` 与 `search` 对函数/类型附带 `contracts`（`requires`/`ensures`/`writes`/`decreases`/`PubInvariant`），并对类型声明内联 `viewKind`、`autoProjectsValue`、`traits`、公开 `fields` 与枚举 `variants`；加 `--compact` 省略冗余位置与路径元数据以大幅压缩输出体积。
 - `callers` 基于只读语义调用图与单态化基定义反查工作区生产调用者（`callers[]`）与关联测试（`tests[]`），并显式报告 `externalCallers: "unknown"`。
 - `impls` 基于声明表反查目标类型的固有方法与已实现接口，或目标接口的全部实现类型，并显式报告 `externalImpls: "unknown"`。

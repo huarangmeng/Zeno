@@ -80,8 +80,17 @@ fun textStartsWithFold(haystack: Text, prefix: Text, ignoreCase: Bool) -> Bool {
     return h.view().startsWith(p.view())
 }
 
+fun isTraitBoilerplateMethod(qualified: Text) -> Bool {
+    return qualified.endsWith(".Debug.debug") || qualified.endsWith(".Eq.eq") ||
+        qualified.endsWith(".Ord.cmp") || qualified.endsWith(".Hash.hash") ||
+        qualified.endsWith(".Drop.drop")
+}
+
 fun searchMatchRank(qualified: Text, ownerQualified: Text, query: Text, ignoreCase: Bool) -> U8 {
     if query.len() == 0 { return 0 }
+    if isTraitBoilerplateMethod(qualified) && !textMatchesFilter("debug eq cmp hash drop", query, true) {
+        return 5
+    }
     let simple = simpleNameOf(qualified)
     if textEqFold(simple, query, ignoreCase) || textEqFold(qualified, query, ignoreCase) {
         return 0
@@ -287,7 +296,7 @@ fun appendEntries(mut out: JsonTextWriter, state: SemaState, package: ResolvedPa
     // Build emission order: relevance-tiered for `search`, deterministic symbol order for `outline`.
     var ordered = Vec::<USize>.withCapacity(totalMatched)
     if command == "search" && query.len() > 0 {
-        for tier in 0u8..5u8 {
+        for tier in 0u8..6u8 {
             for mi in 0..totalMatched {
                 if matchedRanks.at(mi) == tier {
                     ordered.push(matchedIndices.at(mi))
@@ -494,11 +503,345 @@ fun appendRootModules(mut out: JsonTextWriter, package: ResolvedPackage) {
     out.endArray()
 }
 
+fun appendCompactTypeCard(
+    mut out: JsonTextWriter,
+    state: SemaState,
+    package: ResolvedPackage,
+    symIdx: USize,
+    aliases: Vec<String>,
+    owners: Vec<SymbolId>,
+    includeMethods: Bool,
+) {
+    let symbol = package.symbols.at(symIdx)
+    let alias = aliases.at(symbol.moduleId).view()
+    let source = package.modules.at(symbol.moduleId)
+    let isBuiltin = symbol.qualifiedName.view().startsWith("builtin.")
+    var contracts = Vec::<String>.withCapacity(0)
+    var traits = Vec::<String>.withCapacity(0)
+    var fields = Vec::<String>.withCapacity(0)
+    var variants = Vec::<String>.withCapacity(0)
+    var viewLabel = ""
+    var autoProjects = false
+    let declId = state.symbolDeclAt(symbol.id)
+    if (declId as USize) < state.hir.declCount() {
+        let declRef = state.hir.decl(declId)
+        for a in 0..declRef.annotations.len() {
+            let ann = declRef.annotations.at(a)
+            if ann.kind == .Invariant && ann.name.view() == "PubInvariant" {
+                contracts.push(annotationSummaryText(ann))
+            }
+        }
+        viewLabel = if declRef.builtinRole == HirBuiltinTypeRole.MutexGuard ||
+            (declRef.viewKind != HirViewKind.None && declRef.hasDestroyFn) {
+            "guard-view"
+        } else {
+            viewKindLabel(declRef.viewKind)
+        }
+        if declRef.autoProjectValue || declRef.builtinRole == HirBuiltinTypeRole.MutexGuard ||
+            declRef.builtinRole == HirBuiltinTypeRole.Shared || declRef.builtinRole == HirBuiltinTypeRole.Box {
+            autoProjects = true
+        }
+        if declRef.isCopy {
+            pushUniqueName(mut traits, "Copy")
+        }
+        for im in 0..state.hir.impls.len() {
+            let rec = state.hir.impls.at(im)
+            if rec.hasInterface && rec.targetDecl == declId &&
+                (rec.interfaceDecl as USize) < state.hir.declCount() {
+                pushUniqueName(mut traits, state.hir.decl(rec.interfaceDecl).name.view())
+            }
+        }
+        if declRef.kind == HirDeclKind.Struct {
+            let fLimit: USize = if declRef.fields.len() > 8 { 8 } else { declRef.fields.len() }
+            for fi in 0..fLimit {
+                let fld = declRef.fields.at(fi)
+                if fld.visibility == Visibility.Public {
+                    var fs = String.from(fld.name.view())
+                    fs.push(": ")
+                    appendType(mut fs, state, fld.typeId, declRef.genericParams)
+                    fields.push(move fs)
+                }
+            }
+        } else if declRef.kind == HirDeclKind.Enum {
+            let vLimit: USize = if declRef.variants.len() > 12 { 12 } else { declRef.variants.len() }
+            for vi in 0..vLimit {
+                variants.push(String.from(declRef.variants.at(vi).name.view()))
+            }
+        }
+    }
+    out.beginObject()
+    out.putString("symbol", symbol.qualifiedName.view())
+    out.putString("kind", symbolKindText(symbol.kind).view())
+    out.putString("module", source.modulePath.view())
+    if !symbol.hasMemberIndex && !isBuiltin {
+        out.putString("importPath", importSpelling(symbol.qualifiedName.view(), symbol.packageName.view(), alias).view())
+    }
+    if viewLabel.len() > 0 { out.putString("viewKind", viewLabel) }
+    if autoProjects { out.putBool("autoProjectsValue", true) }
+    if traits.len() > 0 { out.putStringArray("traits", traits) }
+    if fields.len() > 0 { out.putStringArray("fields", fields) }
+    if variants.len() > 0 { out.putStringArray("variants", variants) }
+    if contracts.len() > 0 { out.putStringArray("contracts", contracts) }
+    if includeMethods {
+        out.field("methods")
+        out.beginArray()
+        for mi in 0..package.symbols.len() {
+            if owners.at(mi) != symbol.id { continue }
+            let ms = package.symbols.at(mi)
+            if ms.visibility != Visibility.Public || aliases.at(ms.moduleId).len() == 0 { continue }
+            if isTraitBoilerplateMethod(ms.qualifiedName.view()) { continue }
+            let fnId = state.symbolFnAt(ms.id)
+            if (fnId as USize) >= state.hir.functionCount() { continue }
+            let func = state.hir.function(fnId)
+            var mEffects = Vec::<String>.withCapacity(0)
+            var mContracts = Vec::<String>.withCapacity(0)
+            for a in 0..func.annotations.len() {
+                let ann = func.annotations.at(a)
+                if ann.kind == .Pure || ann.kind == .NoAlloc || ann.kind == .NoBlock ||
+                    ann.kind == .NoPanic || ann.kind == .Total || ann.kind == .May {
+                    mEffects.push(annotationSummaryText(ann))
+                } else if ann.kind == .Requires || ann.kind == .Ensures ||
+                    ann.kind == .Writes || ann.kind == .Decreases {
+                    mContracts.push(annotationSummaryText(ann))
+                }
+            }
+            out.beginObject()
+            out.putString("name", simpleNameOf(ms.qualifiedName.view()))
+            out.putString("signature", functionSignatureUsing(state, func, queryGenericNames(state.hir, fnId)).view())
+            if mEffects.len() > 0 { out.putStringArray("declaredEffects", mEffects) }
+            if mContracts.len() > 0 { out.putStringArray("contracts", mContracts) }
+            out.endObject()
+        }
+        out.endArray()
+    }
+    out.endObject()
+}
+
+fun appendCompactFnCard(
+    mut out: JsonTextWriter,
+    state: SemaState,
+    package: ResolvedPackage,
+    symIdx: USize,
+    aliases: Vec<String>,
+    owners: Vec<SymbolId>,
+) {
+    let symbol = package.symbols.at(symIdx)
+    let alias = aliases.at(symbol.moduleId).view()
+    let source = package.modules.at(symbol.moduleId)
+    let isBuiltin = symbol.qualifiedName.view().startsWith("builtin.")
+    let fnId = state.symbolFnAt(symbol.id)
+    out.beginObject()
+    out.putString("symbol", symbol.qualifiedName.view())
+    out.putString("kind", symbolKindText(symbol.kind).view())
+    out.putString("module", source.modulePath.view())
+    if !symbol.hasMemberIndex && !isBuiltin {
+        out.putString("importPath", importSpelling(symbol.qualifiedName.view(), symbol.packageName.view(), alias).view())
+    }
+    let owner = owners.at(symIdx)
+    if owner != noSymbol {
+        let target = package.symbols.at(owner as USize)
+        out.putString("receiverImportPath", importSpelling(target.qualifiedName.view(), target.packageName.view(), aliases.at(target.moduleId).view()).view())
+    }
+    if (fnId as USize) < state.hir.functionCount() {
+        let func = state.hir.function(fnId)
+        out.putString("signature", functionSignatureUsing(state, func, queryGenericNames(state.hir, fnId)).view())
+        var effects = Vec::<String>.withCapacity(0)
+        var contracts = Vec::<String>.withCapacity(0)
+        for a in 0..func.annotations.len() {
+            let ann = func.annotations.at(a)
+            if ann.kind == .Pure || ann.kind == .NoAlloc || ann.kind == .NoBlock ||
+                ann.kind == .NoPanic || ann.kind == .Total || ann.kind == .May {
+                effects.push(annotationSummaryText(ann))
+            } else if ann.kind == .Requires || ann.kind == .Ensures ||
+                ann.kind == .Writes || ann.kind == .Decreases {
+                contracts.push(annotationSummaryText(ann))
+            }
+        }
+        if effects.len() > 0 { out.putStringArray("declaredEffects", effects) }
+        if contracts.len() > 0 { out.putStringArray("contracts", contracts) }
+    }
+    out.endObject()
+}
+
+fun isTypeSymbolKind(kind: ResolvedSymbolKind) -> Bool {
+    return kind == .Record || kind == .Enum || kind == .Interface || kind == .TypeAlias
+}
+
+fun appendShowResult(
+    mut out: JsonTextWriter,
+    state: SemaState,
+    package: ResolvedPackage,
+    query: Text,
+    graph: PackageGraph,
+    options: CliOptions,
+    mut indexed: Vec<String>,
+    mut missing: Vec<String>,
+) {
+    var aliases = Vec::<String>.withCapacity(package.modules.len())
+    for i in 0..package.modules.len() {
+        let source = package.modules.at(i)
+        if !source.osExcluded && source.packageName.view() == package.rootPackage.view() {
+            aliases.push(String.from(package.rootPackage.view()))
+        } else {
+            aliases.push(String.empty())
+        }
+    }
+    if options.discoveryDeps {
+        for i in 0..graph.packages.len() {
+            let node = graph.packages.at(i)
+            if node.name.view() != package.rootPackage.view() { continue }
+            for j in 0..node.edges.len() {
+                let edge = node.edges.at(j)
+                var found = false
+                for m in 0..package.modules.len() {
+                    let source = package.modules.at(m)
+                    if source.osExcluded || source.packageName.view() != edge.packageName.view() { continue }
+                    found = true
+                    if aliases.at(m).len() == 0 {
+                        let _ = aliases.replaceAt(m, String.from(edge.key.view()))
+                    }
+                }
+                if found { indexed.push(String.from(edge.key.view())) }
+                else { missing.push(String.from(edge.key.view())) }
+            }
+        }
+    }
+    var owners = Vec::<SymbolId>.withCapacity(package.symbols.len())
+    for i in 0..package.symbols.len() { owners.push(noSymbol) }
+    for i in 0..package.impls.len() {
+        let record = package.impls.at(i)
+        if record.hasInterface || record.targetSymbol == noSymbol ||
+            aliases.at(record.moduleId).len() == 0 {
+            continue
+        }
+        let target = package.symbols.at(record.targetSymbol as USize)
+        if target.visibility != Visibility.Public || aliases.at(target.moduleId).len() == 0 {
+            continue
+        }
+        for j in 0..record.methods.len() {
+            let _ = owners.replaceAt(record.methods.at(j) as USize, target.id)
+        }
+    }
+    // 1. Exact module match (e.g. `alloc.json`, `std.sync`, `std.fs`).
+    var modFound = false
+    for m in 0..package.modules.len() {
+        if aliases.at(m).len() == 0 { continue }
+        let src = package.modules.at(m)
+        if textEqFold(src.modulePath.view(), query, options.ignoreCase) {
+            modFound = true
+            out.putString("matchKind", "module")
+            out.putString("module", src.modulePath.view())
+            out.field("types")
+            out.beginArray()
+            for i in 0..package.symbols.len() {
+                let sym = package.symbols.at(i)
+                if sym.moduleId != m || sym.visibility != Visibility.Public || !isTypeSymbolKind(sym.kind) { continue }
+                appendCompactTypeCard(mut out, state, package, i, aliases, owners, true)
+            }
+            out.endArray()
+            out.field("functions")
+            out.beginArray()
+            for i in 0..package.symbols.len() {
+                let sym = package.symbols.at(i)
+                if sym.moduleId != m || sym.visibility != Visibility.Public || sym.kind != .Function || sym.hasMemberIndex { continue }
+                appendCompactFnCard(mut out, state, package, i, aliases, owners)
+            }
+            out.endArray()
+            break
+        }
+    }
+    if modFound { return }
+
+    // 2. Exact type match (qualified name or simple name, e.g. `Mutex`, `alloc.vec.Vec`, `OrderedMap`).
+    var typeMatches = Vec::<USize>.withCapacity(4)
+    for i in 0..package.symbols.len() {
+        let sym = package.symbols.at(i)
+        if aliases.at(sym.moduleId).len() == 0 || sym.visibility != Visibility.Public || !isTypeSymbolKind(sym.kind) {
+            continue
+        }
+        let qn = sym.qualifiedName.view()
+        if textEqFold(qn, query, options.ignoreCase) || textEqFold(simpleNameOf(qn), query, options.ignoreCase) {
+            typeMatches.push(i)
+        }
+    }
+    if typeMatches.len() > 0 {
+        out.putString("matchKind", "type")
+        out.field("type")
+        appendCompactTypeCard(mut out, state, package, typeMatches.at(0), aliases, owners, true)
+        if typeMatches.len() > 1 {
+            var others = Vec::<String>.withCapacity(typeMatches.len() - 1)
+            for ti in 1..typeMatches.len() {
+                others.push(String.from(package.symbols.at(typeMatches.at(ti)).qualifiedName.view()))
+            }
+            out.putStringArray("otherMatches", others)
+        }
+        return
+    }
+
+    // 3. Exact function or Owner.method match (e.g. `Vec.tryPush`, `parseJson`, `std.fs.readToString`).
+    var dotSuffix = String.from(".")
+    dotSuffix.push(query)
+    var fnMatches = Vec::<USize>.withCapacity(4)
+    for i in 0..package.symbols.len() {
+        let sym = package.symbols.at(i)
+        if aliases.at(sym.moduleId).len() == 0 || sym.visibility != Visibility.Public { continue }
+        if sym.kind != .Function && sym.kind != .Method { continue }
+        let qn = sym.qualifiedName.view()
+        let exactSuffix = qn.endsWith(dotSuffix.view())
+        if textEqFold(qn, query, options.ignoreCase) || exactSuffix ||
+            (!sym.hasMemberIndex && textEqFold(simpleNameOf(qn), query, options.ignoreCase)) {
+            fnMatches.push(i)
+        }
+    }
+    if fnMatches.len() > 0 {
+        out.putString("matchKind", "function")
+        out.field("function")
+        appendCompactFnCard(mut out, state, package, fnMatches.at(0), aliases, owners)
+        if fnMatches.len() > 1 {
+            var others = Vec::<String>.withCapacity(fnMatches.len() - 1)
+            for fi in 1..fnMatches.len() {
+                others.push(String.from(package.symbols.at(fnMatches.at(fi)).qualifiedName.view()))
+            }
+            out.putStringArray("otherMatches", others)
+        }
+        return
+    }
+
+    // 4. Fallback ranked compact matches for loose fragments.
+    out.putString("matchKind", "matches")
+    out.field("items")
+    out.beginArray()
+    var showOpts = cloneCliOptions(options)
+    if !showOpts.hasQueryLimit {
+        showOpts.queryLimit = 20
+        showOpts.hasQueryLimit = true
+    }
+    var unusedIndexed = Vec::<String>.withCapacity(0)
+    var unusedMissing = Vec::<String>.withCapacity(0)
+    var unusedDeps = Vec::<String>.withCapacity(0)
+    let stats = appendEntries(mut out, state, package, "search", query, graph, showOpts,
+        mut unusedIndexed, mut unusedMissing, mut unusedDeps)
+    out.endArray()
+    if stats.emitted < stats.totalMatched {
+        out.putU64("totalMatched", stats.totalMatched as U64)
+        out.putBool("truncated", true)
+    }
+}
+
 /// Writes the graph and items for a successful resolve. Exposes the same
 /// discovery pass to offline performance probes. Returns restored decl count.
 pub fun appendResolvedDiscovery(mut out: JsonTextWriter, mut package: ResolvedPackage,
     command: Text, graph: PackageGraph, options: CliOptions, mut indexed: Vec<String>,
     mut missing: Vec<String>) -> USize {
+    if command == "show" {
+        var semaOptions = defaultSemaOptions()
+        semaOptions.checkOnly = true
+        semaOptions.profile = package.rootManifest.target.profile
+        let state = prepareDeclarations(mut package, semaOptions)
+        appendShowResult(mut out, state, package, options.secondaryInput.view(),
+            graph, options, mut indexed, mut missing)
+        return state.timings.reusedDecls
+    }
     if options.moduleGraph { appendRootModules(mut out, package) }
     out.field("items")
     out.beginArray()
@@ -541,11 +884,13 @@ pub fun runDiscoveryCaptured(
     mut outStderr: String,
 ) -> I32 {
     let _ = outStderr
-    if !options.hasInput || (command == "search" && !options.hasSecondaryInput &&
+    if !options.hasInput ||
+        (command == "show" && (!options.hasSecondaryInput || options.secondaryInput.len() == 0)) ||
+        (command == "search" && !options.hasSecondaryInput &&
         options.returnFilter.len() + options.effectFilter.len() + options.failureFilter.len() +
         options.receiverFilter.len() + options.paramFilter.len() == 0) ||
         (options.hasSecondaryInput && options.secondaryInput.len() == 0) {
-        return usageError("expected outline <path> [qualified-module] or search <path> <name-fragment>")
+        return usageError("expected show <path> <module|type|symbol>, outline <path> [qualified-module], or search <path> <name-fragment>")
     }
     if options.hasOverlay || options.hasEdits || options.hasQueryFunction || options.hasQueryHole || options.hasQueryAt {
         return usageError("discovery queries accept saved source and a positional filter")
@@ -557,7 +902,7 @@ pub fun runDiscoveryCaptured(
     var out = JsonTextWriter.compact(1024)
     out.beginObject()
     out.putU64("schemaVersion", 1)
-    out.putString("tool", if command == "search" { "zeno-search" } else { "zeno-outline" })
+    out.putString("tool", if command == "show" { "zeno-show" } else if command == "search" { "zeno-search" } else { "zeno-outline" })
     out.putString("scope", if options.discoveryDeps { "root-and-direct-public" } else { "root-public" })
     var ok = false
     match loadProjectRequest(options, command, mut diagnostics, mut files) {
