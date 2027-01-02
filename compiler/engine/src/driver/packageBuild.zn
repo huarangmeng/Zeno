@@ -32,6 +32,7 @@ use compiler.backend.linkConfig.{
     shouldUseDebugDylib,
 }
 use compiler.cache.packageArtifact.{
+    LoadedPackageArtifact,
     clonePackageArtifact,
     computePackageCheckKey,
     computePackageObjKey,
@@ -60,8 +61,12 @@ use compiler.cli.options.{
     emitToolStderr,
     isDebugMonoEnabled,
     isReleaseProfile,
+    optionsArtifactPool,
     optionsLlvmWorkerPath,
     optionsShouldUseLlvmWorker,
+}
+use compiler.daemon.artifactPool.{
+    SharedLoadedArtifact, SharedPackageArtifactPool, buildArtifactPoolKey,
 }
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use compiler.driver.dependencyGraph.{gitCacheBaseDir, pathJoin}
@@ -124,7 +129,7 @@ struct DagPackageTaskPayload {
     portableObjKey: String
     portableCompileTag: String
     llvmMajor: String
-    upstreamArtifacts: Vec<PackageArtifact>
+    upstreamArtifacts: Vec<Shared<PackageArtifact>>
     options: CliOptions
     targetManifest: Manifest
     builtinRoot: String
@@ -179,7 +184,7 @@ fun runDagPackageInterfaceSlot(slot: Shared<Mutex<DagPackageTaskSlot>>) -> USize
 }
 
 fun findReadyArtifactByName(
-    artifactsByIdx: Vec<Option<PackageArtifact>>,
+    artifactsByIdx: Vec<Option<Shared<PackageArtifact>>>,
     plan: Vec<PlannedUpstreamPackage>,
     name: Text,
 ) -> Option<USize> {
@@ -192,12 +197,12 @@ fun findReadyArtifactByName(
 }
 
 fun collectReadyArtifactsSnapshot(
-    artifactsByIdx: Vec<Option<PackageArtifact>>,
-) -> Vec<PackageArtifact> {
-    var out = Vec::<PackageArtifact>.withCapacity(artifactsByIdx.len())
+    artifactsByIdx: Vec<Option<Shared<PackageArtifact>>>,
+) -> Vec<Shared<PackageArtifact>> {
+    var out = Vec::<Shared<PackageArtifact>>.withCapacity(artifactsByIdx.len())
     for i in 0..artifactsByIdx.len() {
         match artifactsByIdx.at(i) {
-            Some(art) => out.push(clonePackageArtifact(art))
+            Some(art) => out.push(art.clone())
             None => {}
         }
     }
@@ -371,16 +376,19 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
     // real sub-quota `BuildScheduler` (never `BuildScheduler.inline()`).
     var remainingDeps = Vec::<USize>.withCapacity(planLen)
     var dependents = Vec::<Vec<USize>>.withCapacity(planLen)
-    var artifactsByIdx = Vec::<Option<PackageArtifact>>.withCapacity(planLen)
+    var artifactsByIdx = Vec::<Option<Shared<PackageArtifact>>>.withCapacity(planLen)
     var cachedManifestByIdx = Vec::<Option<PackageIrManifestEntry>>.withCapacity(planLen)
     var explainByIdx = Vec::<String>.withCapacity(planLen)
+    var poolKeyByIdx = Vec::<String>.withCapacity(planLen)
     for _ in 0..planLen {
         remainingDeps.push(0)
         dependents.push(Vec::<USize>.withCapacity(2))
         artifactsByIdx.push(None)
         cachedManifestByIdx.push(None)
         explainByIdx.push(String.empty())
+        poolKeyByIdx.push(String.empty())
     }
+    let artPoolOpt = optionsArtifactPool(options)
     for pi in 0..planLen {
         let deps = plan.at(pi).directDepNames
         var depCnt: USize = 0
@@ -668,53 +676,91 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
 
             var loadedHit = false
             let forceFreshManifest = options.emitKind.view() == "ir-manifest" && pkgNeedObjects
+            // Read-only semantic commands (!pkgNeedObjects: check/query/LSP/verify) and
+            // immutable `.zpkg` archives share zero-copy `Shared<PackageArtifact>` in RAM.
+            // Mutable on-disk build object caches (`pkgNeedObjects && !compiledDep`) always
+            // validate `.zpa`/`.zobj` integrity from disk so corruption recovery stays exact.
+            let allowArtPool = !forceFreshManifest && (!pkgNeedObjects || compiledDep)
+            let poolKey = buildArtifactPoolKey(
+                if compiledDep { portableCheckKey.view() } else { checkKey.view() },
+                if compiledDep { "" } else { objKey.view() },
+                if compiledDep { portableObjKey.view() } else { "" },
+                planned.name.view(),
+                llvmMajor.view(),
+                pkgNeedObjects,
+            )
+            if allowArtPool {
+                let _ = poolKeyByIdx.replaceAt(pi, String.from(poolKey.view()))
+            }
             if !forceFreshManifest {
-                for ri in 0..readStores.len() {
-                    let storeCandidate = readStores.at(ri).view()
-                    let isPublishedZpkg = isZpkgStoreSpec(storeCandidate)
-                    var loadedOpt = if isPublishedZpkg {
-                        var cand = tryLoadPackageArtifactWithVariant(
-                            storeCandidate,
-                            portableCheckKey.view(),
-                            "",
-                            portableObjKey.view(),
-                            planned.name.view(),
-                            llvmMajor.view(),
-                            pkgNeedObjects,
-                            true,
-                            true,
-                        )
-                        if cand.isNone() && portableStaticFallbackObjKey.len() > 0 {
-                            cand = tryLoadPackageArtifactWithVariant(
+                var poolFirstOpt: Option<SharedLoadedArtifact> = None
+                if allowArtPool {
+                    match artPoolOpt {
+                        Some(pool) => {
+                            match pool.get(poolKey.view()) {
+                                Some(cached) => {
+                                    let objStoreOk = !pkgNeedObjects ||
+                                        cached.artifact.objectStoreDir.len() == 0 ||
+                                        pathIsDirectory(cached.artifact.objectStoreDir.view())
+                                    if objStoreOk {
+                                        poolFirstOpt = Some(move cached)
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                let scanCount: USize = if poolFirstOpt.isSome() { 1 } else { readStores.len() }
+                for ri in 0..scanCount {
+                    var sharedOpt: Option<Shared<PackageArtifact>> = None
+                    var isPortableFlag = false
+                    var loadedBytesRead: USize = 0
+                    var fromPool = false
+                    if poolFirstOpt.isSome() {
+                        match replace(mut poolFirstOpt, None) {
+                            Some(cached) => {
+                                sharedOpt = Some(move cached.artifact)
+                                isPortableFlag = cached.isPortable
+                                fromPool = true
+                            }
+                            None => {}
+                        }
+                    } else {
+                        let storeCandidate = readStores.at(ri).view()
+                        let isPublishedZpkg = isZpkgStoreSpec(storeCandidate)
+                        let diskOpt = if isPublishedZpkg {
+                            var cand = tryLoadPackageArtifactWithVariant(
                                 storeCandidate,
                                 portableCheckKey.view(),
                                 "",
-                                portableStaticFallbackObjKey.view(),
+                                portableObjKey.view(),
                                 planned.name.view(),
                                 llvmMajor.view(),
                                 pkgNeedObjects,
                                 true,
                                 true,
                             )
-                        }
-                        move cand
-                    } else {
-                        var cand = tryLoadPackageArtifactWithVariant(
-                            storeCandidate,
-                            checkKey.view(),
-                            objKey.view(),
-                            "",
-                            planned.name.view(),
-                            llvmMajor.view(),
-                            pkgNeedObjects,
-                            false,
-                            true,
-                        )
-                        if cand.isNone() && localStaticFallbackObjKey.len() > 0 {
-                            cand = tryLoadPackageArtifactWithVariant(
+                            if cand.isNone() && portableStaticFallbackObjKey.len() > 0 {
+                                cand = tryLoadPackageArtifactWithVariant(
+                                    storeCandidate,
+                                    portableCheckKey.view(),
+                                    "",
+                                    portableStaticFallbackObjKey.view(),
+                                    planned.name.view(),
+                                    llvmMajor.view(),
+                                    pkgNeedObjects,
+                                    true,
+                                    true,
+                                )
+                            }
+                            move cand
+                        } else {
+                            var cand = tryLoadPackageArtifactWithVariant(
                                 storeCandidate,
                                 checkKey.view(),
-                                localStaticFallbackObjKey.view(),
+                                objKey.view(),
                                 "",
                                 planned.name.view(),
                                 llvmMajor.view(),
@@ -722,33 +768,70 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                                 false,
                                 true,
                             )
+                            if cand.isNone() && localStaticFallbackObjKey.len() > 0 {
+                                cand = tryLoadPackageArtifactWithVariant(
+                                    storeCandidate,
+                                    checkKey.view(),
+                                    localStaticFallbackObjKey.view(),
+                                    "",
+                                    planned.name.view(),
+                                    llvmMajor.view(),
+                                    pkgNeedObjects,
+                                    false,
+                                    true,
+                                )
+                            }
+                            move cand
                         }
-                        move cand
+                        match move diskOpt {
+                            Some(rawLoaded) => {
+                                var artifact = move rawLoaded.artifact
+                                if artifact.fileSummaries.len() > 0 {
+                                    // Diagnostic paths are logical; rebind source fallback ONCE before pooling.
+                                    var prefix = String.from("lib/zeno/")
+                                    prefix.push(planned.name.view())
+                                    prefix.push("/")
+                                    artifact.moduleFilePaths.clear()
+                                    for fi in 0..artifact.fileSummaries.len() {
+                                        let display = artifact.fileSummaries.at(fi).displayPath.view()
+                                        let rel = if display.startsWith(prefix.view()) {
+                                            display.dropFirst(prefix.len())
+                                        } else { display }
+                                        artifact.moduleFilePaths.push(pathJoin(planned.rootDir.view(), rel))
+                                    }
+                                    artifact.packageRootDir = String.from(planned.rootDir.view())
+                                }
+                                let sharedArt = Shared.new(move artifact)
+                                isPortableFlag = rawLoaded.isPortable
+                                loadedBytesRead = rawLoaded.bytesRead
+                                sharedOpt = Some(move sharedArt)
+                            }
+                            None => {}
+                        }
                     }
-                    match move loadedOpt {
-                        Some(loaded) => {
+                    match move sharedOpt {
+                        Some(sharedArt) => {
                             if compiledDep {
-                                let a = loaded.artifact
-                                if a.compilerDigest.view() != publishedPackageAbiVersion {
+                                if sharedArt.compilerDigest.view() != publishedPackageAbiVersion {
                                     continue
                                 }
-                                let actual = computePackageCheckKey(a.packageName.view(), a.targetOs,
-                                    a.targetTriple.view(), a.profileCode, a.panicStrategyCode,
-                                    a.panicStackCode, a.oomStrategyCode, a.compilerDigest.view(),
-                                    a.implementationFingerprint.view(), a.dependencyFingerprints)
+                                let actual = computePackageCheckKey(sharedArt.packageName.view(), sharedArt.targetOs,
+                                    sharedArt.targetTriple.view(), sharedArt.profileCode, sharedArt.panicStrategyCode,
+                                    sharedArt.panicStackCode, sharedArt.oomStrategyCode, sharedArt.compilerDigest.view(),
+                                    sharedArt.implementationFingerprint.view(), sharedArt.dependencyFingerprints)
                                 if actual.view() != portableCheckKey.view() || (pkgNeedObjects &&
-                                    (a.releaseMode != isReleaseProfile(options) || !loaded.isPortable)) {
+                                    (sharedArt.releaseMode != isReleaseProfile(options) || !isPortableFlag)) {
                                     continue
                                 }
                             }
                             var irHashesOk = true
                             var hitHashes = Vec::<String>.withCapacity(0)
                             if options.hasIrManifest && pkgNeedObjects {
-                                let keys = loaded.artifact.objectManifest.objectKeys
+                                let keys = sharedArt.objectManifest.objectKeys
                                 hitHashes = Vec::<String>.withCapacity(keys.len())
                                 for ki in 0..keys.len() {
                                     let irh = readObjectIrHash(
-                                        loaded.artifact.objectStoreDir.view(),
+                                        sharedArt.objectStoreDir.view(),
                                         keys.at(ki).view(),
                                     )
                                     if irh.len() != 64 {
@@ -761,8 +844,14 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                             if !irHashesOk {
                                 continue
                             }
+                            if !fromPool && allowArtPool {
+                                match artPoolOpt {
+                                    Some(pool) => pool.put(poolKey.view(), sharedArt.clone(), isPortableFlag)
+                                    None => {}
+                                }
+                            }
                             let objCount = if pkgNeedObjects {
-                                loaded.artifact.objectManifest.objectKeys.len()
+                                sharedArt.objectManifest.objectKeys.len()
                             } else {
                                 0
                             }
@@ -772,25 +861,9 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                                     unitIrHashes: move hitHashes,
                                 }))
                             }
-                            var artifact = move loaded.artifact
-                            if artifact.fileSummaries.len() > 0 {
-                                // Diagnostic paths are logical; rebind source fallback to this installation.
-                                var prefix = String.from("lib/zeno/")
-                                prefix.push(planned.name.view())
-                                prefix.push("/")
-                                artifact.moduleFilePaths.clear()
-                                for fi in 0..artifact.fileSummaries.len() {
-                                    let display = artifact.fileSummaries.at(fi).displayPath.view()
-                                    let rel = if display.startsWith(prefix.view()) {
-                                        display.dropFirst(prefix.len())
-                                    } else { display }
-                                    artifact.moduleFilePaths.push(pathJoin(planned.rootDir.view(), rel))
-                                }
-                                artifact.packageRootDir = String.from(planned.rootDir.view())
-                            }
                             result.packagesReused += 1
                             result.packageObjectsReused += objCount
-                            result.bytesRead += loaded.bytesRead
+                            result.bytesRead += loadedBytesRead
                             if options.explain {
                                 var msg = String.from("zeno package ")
                                 msg.push(planned.name.view())
@@ -799,7 +872,7 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                                 msg.push(")")
                                 let _ = explainByIdx.replaceAt(pi, move msg)
                             }
-                            let _ = artifactsByIdx.replaceAt(pi, Some(move artifact))
+                            let _ = artifactsByIdx.replaceAt(pi, Some(move sharedArt))
                             doneCount += 1
                             for ci in 0..dependents.at(pi).len() {
                                 let child = dependents.at(pi).at(ci)
@@ -970,7 +1043,16 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
             let compiledObjStore = String.from(compiled.artifact.objectStoreDir.view())
             let compiledObjKeys = compiled.artifact.objectManifest.objectKeys.clone()
             let compiledHasObjs = compiled.artifact.hasCompiledObjects
-            let _ = artifactsByIdx.replaceAt(pi, Some(move compiled.artifact))
+            let sharedCompiledInline = Shared.new(move compiled.artifact)
+            if pi < poolKeyByIdx.len() && poolKeyByIdx.at(pi).len() > 0 {
+                match artPoolOpt {
+                    Some(pool) => {
+                        pool.put(poolKeyByIdx.at(pi).view(), sharedCompiledInline.clone(), false)
+                    }
+                    None => {}
+                }
+            }
+            let _ = artifactsByIdx.replaceAt(pi, Some(move sharedCompiledInline))
             match move compiled.objectJob {
                 Some(job) => {
                     if scheduler.hasPool {
@@ -1075,7 +1157,16 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
                 let compiledObjStore = String.from(compiled.artifact.objectStoreDir.view())
                 let compiledObjKeys = compiled.artifact.objectManifest.objectKeys.clone()
                 let compiledHasObjs = compiled.artifact.hasCompiledObjects
-                let _ = artifactsByIdx.replaceAt(donePi, Some(move compiled.artifact))
+                let sharedCompiled = Shared.new(move compiled.artifact)
+                if donePi < poolKeyByIdx.len() && poolKeyByIdx.at(donePi).len() > 0 {
+                    match artPoolOpt {
+                        Some(pool) => {
+                            pool.put(poolKeyByIdx.at(donePi).view(), sharedCompiled.clone(), false)
+                        }
+                        None => {}
+                    }
+                }
+                let _ = artifactsByIdx.replaceAt(donePi, Some(move sharedCompiled))
                 match move compiled.objectJob {
                     Some(job) => {
                         if scheduler.hasPool {
@@ -1176,10 +1267,10 @@ pub fun prepareUpstreamPackageArtifactsWithDigests(
         }
     }
     if !fullMode {
-        var runtimeOnly = Vec::<PackageArtifact>.withCapacity(1)
+        var runtimeOnly = Vec::<Shared<PackageArtifact>>.withCapacity(1)
         for ai in 0..result.artifacts.len() {
             if result.artifacts.at(ai).packageName.view() == "runtime" {
-                runtimeOnly.push(clonePackageArtifact(result.artifacts.at(ai)))
+                runtimeOnly.push(result.artifacts.at(ai).clone())
             }
         }
         result.artifacts = move runtimeOnly

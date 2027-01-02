@@ -18,15 +18,17 @@ use alloc.deque.VecDeque
 use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use alloc.shared.Shared
 use core.char.parseUSize
+use core.mem.replace
 use std.buffered.BufReader
 use std.io.{Stdin, stdin, writeStdout}
-use std.sync.{Condvar, Mutex, MutexGuard}
+use std.sync.{Atomic, Channel, Condvar, Mutex, MutexGuard}
 use std.thread.{Thread, ThreadHandle}
 use compiler.cache.store.canonicalPathOrRaw
 use compiler.cli.formatCmd.formatSourcePure
 use compiler.cli.lspEngine.{
-    LspEngineState, LspRootSnapshot, ensureSnapshotIndexForFile, findModuleIndexForFile,
-    findReferencesAcrossEngine, getDocText, invalidateSnapshotsForPath,
+    LspEngineState, LspRootSnapshot, LspSnapshotSlot, SharedLspBaselinePool,
+    buildStandaloneLspSnapshot, ensureSnapshotIndexForFile, findModuleIndexForFile,
+    findProjectTargetForFile, findReferencesAcrossEngine, getDocText, invalidateSnapshotsForPath,
     isFileUnchangedInWarmSnapshot, resolveCursorTarget, resolveSpanAbsPath, spanToLspRange,
     tryFastUpdateOnDidChange,
 }
@@ -246,7 +248,7 @@ fun clientSupportsUtf8Encoding(params: JsonValue) -> Bool {
 
 fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonPath: Text) {
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath)
-    let snap = state.snapshots.at(snapIdx)
+    let sg = state.snapshots.at(snapIdx).data.lock()
     var notif = JsonTextWriter.compact(512)
     notif.beginObject()
     notif.putString("jsonrpc", "2.0")
@@ -257,14 +259,14 @@ fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonP
     notif.field("diagnostics")
     notif.beginArray()
     // If the file currently has fast mid-keystroke syntax diagnostics, publish those immediately.
-    if snap.syntaxErrorFile.view() == canonPath && snap.syntaxDiagnostics.len() > 0 {
+    if sg.snap.syntaxErrorFile.view() == canonPath && sg.snap.syntaxDiagnostics.len() > 0 {
         let docText = getDocText(state, canonPath)
-        for i in 0..snap.syntaxDiagnostics.len() {
-            let diag = snap.syntaxDiagnostics.at(i)
+        for i in 0..sg.snap.syntaxDiagnostics.len() {
+            let diag = sg.snap.syntaxDiagnostics.at(i)
             let sp = diag.primarySpan
-            let sPos = byteOffsetToLineCol(docText.view(), sp.begin.byte, snap.useUtf8)
+            let sPos = byteOffsetToLineCol(docText.view(), sp.begin.byte, sg.snap.useUtf8)
             let endByte = if sp.end.byte > sp.begin.byte { sp.end.byte } else { sp.begin.byte + 1 }
-            let ePos = byteOffsetToLineCol(docText.view(), endByte, snap.useUtf8)
+            let ePos = byteOffsetToLineCol(docText.view(), endByte, sg.snap.useUtf8)
             notif.beginObject()
             notif.field("range")
             writeLspRange(mut notif, LspRange { start: sPos, end: ePos })
@@ -275,9 +277,9 @@ fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonP
             notif.endObject()
         }
     } else {
-        for i in 0..snap.diagnostics.len() {
-            let diag = snap.diagnostics.at(i)
-            let diagAbs = resolveSpanAbsPath(snap, state.workspace.view(), diag.primarySpan.file)
+        for i in 0..sg.snap.diagnostics.len() {
+            let diag = sg.snap.diagnostics.at(i)
+            let diagAbs = resolveSpanAbsPath(sg.snap, state.workspace.view(), diag.primarySpan.file)
             if diagAbs.view() != canonPath { continue }
             let sevNum: U64 = match diag.severity {
                 .Warning => 2
@@ -286,7 +288,7 @@ fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonP
             }
             notif.beginObject()
             notif.field("range")
-            writeLspRange(mut notif, spanToLspRange(snap, state.workspace.view(), diag.primarySpan))
+            writeLspRange(mut notif, spanToLspRange(sg.snap, state.workspace.view(), diag.primarySpan))
             notif.putU64("severity", sevNum)
             notif.putString("code", diag.code.text())
             notif.putString("source", "zeno")
@@ -294,6 +296,7 @@ fun publishDiagnosticsForFile(mut state: LspEngineState, targetUri: Text, canonP
             notif.endObject()
         }
     }
+    MutexGuard.unlock(move sg)
     notif.endArray()
     notif.endObject()
     notif.endObject()
@@ -319,8 +322,9 @@ fun handleHover(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let target = resolveCursorTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let target = resolveCursorTarget(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    MutexGuard.unlock(move sg)
     let md = formatHoverMarkdown(target)
     if md.len() == 0 {
         sendNullResultSink(state.outputSink, msg)
@@ -361,8 +365,9 @@ fun handleDefinition(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let target = resolveCursorTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let target = resolveCursorTarget(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    MutexGuard.unlock(move sg)
     if target.kind == .None || target.defAbsPath.len() == 0 {
         sendNullResultSink(state.outputSink, msg)
         return
@@ -401,9 +406,10 @@ fun handleImplementation(mut state: LspEngineState, msg: JsonValue, params: Json
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let target = resolveCursorTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
-    let locs = findImplementationsForTarget(snap, ws.view(), target)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let target = resolveCursorTarget(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    let locs = findImplementationsForTarget(sg.snap, ws.view(), target)
+    MutexGuard.unlock(move sg)
     var w = JsonTextWriter.compact(384)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
@@ -468,8 +474,9 @@ fun handleReferences(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let target = resolveCursorTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let target = resolveCursorTarget(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    MutexGuard.unlock(move sg)
     let locs = findReferencesAcrossEngine(mut state, snapIdx, target, includeDecl)
     var w = JsonTextWriter.compact(512)
     w.beginObject()
@@ -501,7 +508,9 @@ fun handleDocumentSymbol(mut state: LspEngineState, msg: JsonValue, params: Json
     }
     let canonPath = uriToPath(uri.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
-    let syms = collectDocumentSymbols(state.snapshots.at(snapIdx), state.workspace.view(), canonPath.view())
+    let sg = state.snapshots.at(snapIdx).data.lock()
+    let syms = collectDocumentSymbols(sg.snap, state.workspace.view(), canonPath.view())
+    MutexGuard.unlock(move sg)
     var w = JsonTextWriter.compact(512)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
@@ -567,18 +576,18 @@ fun handleCodeAction(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     let reqRangeOpt = extractRangeField(params)
     let canonPath = uriToPath(uri.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
-    let snap = state.snapshots.at(snapIdx)
+    let sg = state.snapshots.at(snapIdx).data.lock()
     var w = JsonTextWriter.compact(512)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
     writeIdField(mut w, msg)
     w.field("result")
     w.beginArray()
-    for i in 0..snap.diagnostics.len() {
-        let diag = snap.diagnostics.at(i)
-        let diagAbs = resolveSpanAbsPath(snap, state.workspace.view(), diag.primarySpan.file)
+    for i in 0..sg.snap.diagnostics.len() {
+        let diag = sg.snap.diagnostics.at(i)
+        let diagAbs = resolveSpanAbsPath(sg.snap, state.workspace.view(), diag.primarySpan.file)
         if diagAbs.view() != canonPath.view() { continue }
-        let diagRange = spanToLspRange(snap, state.workspace.view(), diag.primarySpan)
+        let diagRange = spanToLspRange(sg.snap, state.workspace.view(), diag.primarySpan)
         match reqRangeOpt {
             Some(reqRange) => {
                 if !rangesIntersect(diagRange, reqRange) { continue }
@@ -602,7 +611,7 @@ fun handleCodeAction(mut state: LspEngineState, msg: JsonValue, params: JsonValu
                 let ed = sug.edits.at(ei)
                 w.beginObject()
                 w.field("range")
-                writeLspRange(mut w, spanToLspRange(snap, state.workspace.view(), ed.span))
+                writeLspRange(mut w, spanToLspRange(sg.snap, state.workspace.view(), ed.span))
                 w.putString("newText", ed.replacement.view())
                 w.endObject()
             }
@@ -612,6 +621,7 @@ fun handleCodeAction(mut state: LspEngineState, msg: JsonValue, params: JsonValu
             w.endObject()
         }
     }
+    MutexGuard.unlock(move sg)
     w.endArray()
     w.endObject()
     sendLspMessageSink(state.outputSink, w.finish().view())
@@ -636,8 +646,9 @@ fun handleCompletion(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let items = collectCompletions(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let items = collectCompletions(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    MutexGuard.unlock(move sg)
     var w = JsonTextWriter.compact(512)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
@@ -689,8 +700,9 @@ fun handleSignatureHelp(mut state: LspEngineState, msg: JsonValue, params: JsonV
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let info = collectSignatureHelp(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let info = collectSignatureHelp(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    MutexGuard.unlock(move sg)
     if !info.found {
         sendNullResultSink(state.outputSink, msg)
         return
@@ -738,8 +750,9 @@ fun handleInlayHint(mut state: LspEngineState, msg: JsonValue, params: JsonValue
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let hints = collectInlayHints(mut snap, ws.view(), canonPath.view(), docText.view(), hasViewport, viewport)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let hints = collectInlayHints(mut sg.snap, ws.view(), canonPath.view(), docText.view(), hasViewport, viewport)
+    MutexGuard.unlock(move sg)
     var w = JsonTextWriter.compact(512)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
@@ -860,8 +873,9 @@ fun handlePrepareRename(mut state: LspEngineState, msg: JsonValue, params: JsonV
     let docText = getDocText(state, canonPath.view())
     let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
     let ws = String.from(state.workspace.view())
-    var snap = state.snapshots.atMut(snapIdx)
-    let prep = prepareRenameTarget(mut snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    var sg = state.snapshots.at(snapIdx).data.lock()
+    let prep = prepareRenameTarget(mut sg.snap, ws.view(), canonPath.view(), docText.view(), line0, char0)
+    MutexGuard.unlock(move sg)
     if !prep.ok {
         sendErrorResultSink(state.outputSink, msg, -32602, prep.errorMessage.view())
         return
@@ -949,38 +963,75 @@ fun handleRename(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
     sendLspMessageSink(state.outputSink, w.finish().view())
 }
 
-/// Interactive `zeno/proofState` LSP request: verifies the open document (or targeted function /
-/// cursor-enclosing function) directly against the warm `LspRootSnapshot` (`OverlayIsolated`,
-/// zero disk cache writes) and returns structured proof obligations, active premises, hints,
-/// and trust dependencies.
-fun handleProofState(mut state: LspEngineState, msg: JsonValue, params: JsonValue) {
-    let uri = match extractTextDocumentUri(params) {
-        Some(u) => move u
-        None => {
-            sendNullResultSink(state.outputSink, msg)
-            return
+struct ProofStateIdSpec {
+    isInt: Bool
+    isStr: Bool
+    intVal: I64
+    strVal: String
+}
+
+fun extractIdSpec(msg: JsonValue) -> ProofStateIdSpec {
+    match msg.asObject() {
+        Some(obj) => {
+            match obj.indexOf("id") {
+                Some(idx) => {
+                    let v = obj.at(idx)
+                    match v.asI64() {
+                        Some(n) => {
+                            return ProofStateIdSpec { isInt: true, isStr: false, intVal: n, strVal: String.empty() }
+                        }
+                        None => {}
+                    }
+                    match v.asString() {
+                        Some(s) => {
+                            return ProofStateIdSpec { isInt: false, isStr: true, intVal: 0, strVal: String.from(s) }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
         }
+        None => {}
     }
-    let canonPath = uriToPath(uri.view())
-    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
-    if snapIdx >= state.snapshots.len() {
-        sendNullResultSink(state.outputSink, msg)
-        return
+    return ProofStateIdSpec { isInt: false, isStr: false, intVal: 0, strVal: String.empty() }
+}
+
+fun writeIdSpecField(mut w: JsonTextWriter, spec: ProofStateIdSpec) {
+    if spec.isInt {
+        w.putI64("id", spec.intVal)
+    } else if spec.isStr {
+        w.putString("id", spec.strVal.view())
+    } else {
+        w.putNull("id")
     }
-    let snap = state.snapshots.at(snapIdx)
+}
+
+fun buildProofStateResponseJson(
+    snap: LspRootSnapshot,
+    workspace: Text,
+    canonPath: Text,
+    fnFilter: Text,
+    idSpec: ProofStateIdSpec,
+) -> String {
     if !snap.valid {
-        sendNullResultSink(state.outputSink, msg)
-        return
+        var nw = JsonTextWriter.compact(64)
+        nw.beginObject()
+        nw.putString("jsonrpc", "2.0")
+        writeIdSpecField(mut nw, idSpec)
+        nw.putNull("result")
+        nw.endObject()
+        return nw.finish()
     }
-    let targetModIdx: USize = match findModuleIndexForFile(snap, canonPath.view()) {
+    let targetModIdx: USize = match findModuleIndexForFile(snap, canonPath) {
         Some(mi) => mi
         None => {
             var foundIdx: USize = snap.package.modules.len()
             for mi in 0..snap.package.modules.len() {
                 let m = snap.package.modules.at(mi)
                 if m.fileId < snap.files.len() {
-                    let abs = resolveSpanAbsPath(snap, state.workspace.view(), m.fileId)
-                    if abs.view() == canonPath.view() || canonicalPathOrRaw(abs.view()).view() == canonPath.view() {
+                    let abs = resolveSpanAbsPath(snap, workspace, m.fileId)
+                    if abs.view() == canonPath || canonicalPathOrRaw(abs.view()).view() == canonPath {
                         foundIdx = mi
                         break
                     }
@@ -990,27 +1041,13 @@ fun handleProofState(mut state: LspEngineState, msg: JsonValue, params: JsonValu
         }
     }
     if targetModIdx >= snap.package.modules.len() {
-        sendNullResultSink(state.outputSink, msg)
-        return
-    }
-    var fnFilter = jsonTextField(params, "function").unwrapOr(String.empty())
-    if fnFilter.len() == 0 {
-        fnFilter = jsonTextField(params, "symbol").unwrapOr(String.empty())
-    }
-    var cursorLine1: USize = 0
-    match params.asObject() {
-        Some(pObj) => {
-            match pObj.indexOf("position") {
-                Some(pi) => {
-                    match jsonU64Field(pObj.at(pi), "line") {
-                        Some(l0) => { cursorLine1 = (l0 as USize) + 1 }
-                        None => {}
-                    }
-                }
-                None => {}
-            }
-        }
-        None => {}
+        var nw = JsonTextWriter.compact(64)
+        nw.beginObject()
+        nw.putString("jsonrpc", "2.0")
+        writeIdSpecField(mut nw, idSpec)
+        nw.putNull("result")
+        nw.endObject()
+        return nw.finish()
     }
     let triple = snap.package.rootManifest.target.triple.view()
     let report = verifyResolvedModuleFiltered(
@@ -1018,12 +1055,12 @@ fun handleProofState(mut state: LspEngineState, msg: JsonValue, params: JsonValu
         targetModIdx,
         snap.state.hir,
         triple,
-        fnFilter.view(),
+        fnFilter,
     )
     var w = JsonTextWriter.compact(1024)
     w.beginObject()
     w.putString("jsonrpc", "2.0")
-    writeIdField(mut w, msg)
+    writeIdSpecField(mut w, idSpec)
     w.field("result")
     w.beginObject()
     w.putString("kind", "zeno-lsp-proof-state")
@@ -1037,10 +1074,6 @@ fun handleProofState(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     w.beginArray()
     for i in 0..report.obligations.len() {
         let ob = report.obligations.at(i)
-        if cursorLine1 > 0 && fnFilter.len() == 0 && ob.span.begin.line != cursorLine1 {
-            // If caller specified only a line and not a function name, include all obligations in the file
-            // when none match exact line; otherwise filter tightly below.
-        }
         w.beginObject()
         w.putString("function", ob.fnName.view())
         w.putString("kind", obligationKindText(ob.kind))
@@ -1061,7 +1094,205 @@ fun handleProofState(mut state: LspEngineState, msg: JsonValue, params: JsonValu
     w.endArray()
     w.endObject()
     w.endObject()
-    sendLspMessageSink(state.outputSink, w.finish().view())
+    return w.finish()
+}
+
+pub struct AsyncProofJob {
+    pub workspace: String
+    pub baseOptions: CliOptions
+    pub useUtf8: Bool
+    pub openDocs: Vec<SourceOverlay>
+    pub overlayRevision: U64
+    pub knownWorkspaceRevision: U64
+    pub memo: FileSummaryCache
+    pub modMemo: ModuleSummaryCache
+    pub canonPath: String
+    pub fnFilter: String
+    pub idSpec: ProofStateIdSpec
+    pub startGen: U64
+    pub proofStateGen: Shared<Atomic<U64>>
+    pub sink: DaemonOutputSink
+}
+
+pub struct LspProofWorkerHandle {
+    tx: Channel<AsyncProofJob>
+    thread: Option<ThreadHandle<USize>>
+}
+
+fun buildCancelledProofJson(idSpec: ProofStateIdSpec) -> String {
+    var w = JsonTextWriter.compact(128)
+    w.beginObject()
+    w.putString("jsonrpc", "2.0")
+    writeIdSpecField(mut w, idSpec)
+    w.field("error")
+    w.beginObject()
+    w.putI64("code", -32800)
+    w.putString("message", "Request cancelled")
+    w.endObject()
+    w.endObject()
+    return w.finish()
+}
+
+fun runAsyncProofWorkerLoop(rx: Channel<AsyncProofJob>) -> USize {
+    loop {
+        match rx.recv() {
+            Ok(rawJob) => {
+                var job = move rawJob
+                if job.proofStateGen.load() != job.startGen {
+                    job.sink.emitLspMessage(buildCancelledProofJson(job.idSpec).view())
+                    continue
+                }
+                let (rootKey, isSingle) = findProjectTargetForFile(job.canonPath.view())
+                let needTests = !isSingle && (job.canonPath.view().contains("/tests/") || job.canonPath.view().contains("\\tests\\"))
+                var tmpState = LspEngineState {
+                    workspace: String.from(job.workspace.view()),
+                    baseOptions: cloneCliOptions(job.baseOptions),
+                    useUtf8: job.useUtf8,
+                    openDocs: move job.openDocs,
+                    overlayRevision: job.overlayRevision,
+                    knownWorkspaceRevision: job.knownWorkspaceRevision,
+                    memo: move job.memo,
+                    modMemo: move job.modMemo,
+                    snapshots: Vec::<LspSnapshotSlot>.withCapacity(0),
+                    sharedBaselines: None,
+                    proofStateGen: job.proofStateGen.clone(),
+                    outputSink: None,
+                    shutdownRequested: false,
+                }
+                let snap = buildStandaloneLspSnapshot(mut tmpState, rootKey.view(), isSingle, needTests)
+                if job.proofStateGen.load() != job.startGen {
+                    job.sink.emitLspMessage(buildCancelledProofJson(job.idSpec).view())
+                    continue
+                }
+                let resp = buildProofStateResponseJson(
+                    snap, job.workspace.view(), job.canonPath.view(), job.fnFilter.view(), job.idSpec,
+                )
+                if job.proofStateGen.load() != job.startGen {
+                    job.sink.emitLspMessage(buildCancelledProofJson(job.idSpec).view())
+                    continue
+                }
+                job.sink.emitLspMessage(resp.view())
+            }
+            Err(_) => break
+        }
+    }
+    return 0
+}
+
+pub fun spawnLspProofWorker() -> Option<LspProofWorkerHandle> {
+    let ch = Channel::<AsyncProofJob>.withCapacity(8)
+    let rx = ch.share()
+    match Thread.spawn(|| [move rx] { runAsyncProofWorkerLoop(rx) }) {
+        Ok(th) => {
+            return Some(LspProofWorkerHandle {
+                tx: move ch,
+                thread: Some(move th),
+            })
+        }
+        Err(_) => {
+            ch.close()
+            return None
+        }
+    }
+}
+
+pub fun shutdownLspProofWorker(mut handleOpt: Option<LspProofWorkerHandle>, proofStateGen: Shared<Atomic<U64>>) {
+    let _ = proofStateGen.fetchAdd(1u64)
+    match replace(mut handleOpt, None) {
+        Some(rawH) => {
+            var h = move rawH
+            h.tx.close()
+            match replace(mut h.thread, None) {
+                Some(th) => { let _ = (move th).join() }
+                None => {}
+            }
+        }
+        None => {}
+    }
+}
+
+/// Interactive `zeno/proofState` LSP request: verifies the open document (or targeted function)
+/// asynchronously on a dedicated background worker when running inside `zeno-daemon` so
+/// `hover`/`completion`/`definition` stay non-blocking, and cancels stale runs when `didChange`
+/// or `$/cancelRequest` bumps `proofStateGen`.
+fun handleProofState(
+    mut state: LspEngineState,
+    msg: JsonValue,
+    params: JsonValue,
+    mut proofWorkerOpt: Option<LspProofWorkerHandle>,
+) {
+    let uri = match extractTextDocumentUri(params) {
+        Some(u) => move u
+        None => {
+            sendNullResultSink(state.outputSink, msg)
+            return
+        }
+    }
+    let canonPath = uriToPath(uri.view())
+    var fnFilter = jsonTextField(params, "function").unwrapOr(String.empty())
+    if fnFilter.len() == 0 {
+        fnFilter = jsonTextField(params, "symbol").unwrapOr(String.empty())
+    }
+    let idSpec = extractIdSpec(msg)
+
+    // Daemon multiplexed LSP mode: offload verification asynchronously so hover/completion never block!
+    match state.outputSink {
+        Some(sink) => {
+            if proofWorkerOpt.isNone() {
+                proofWorkerOpt = spawnLspProofWorker()
+            }
+            match proofWorkerOpt {
+                Some(worker) => {
+                    var docsCopy = Vec::<SourceOverlay>.withCapacity(state.openDocs.len())
+                    for i in 0..state.openDocs.len() {
+                        docsCopy.push(SourceOverlay {
+                            path: String.from(state.openDocs.at(i).path.view()),
+                            text: String.from(state.openDocs.at(i).text.view()),
+                        })
+                    }
+                    let job = AsyncProofJob {
+                        workspace: String.from(state.workspace.view()),
+                        baseOptions: cloneCliOptions(state.baseOptions),
+                        useUtf8: state.useUtf8,
+                        openDocs: move docsCopy,
+                        overlayRevision: state.overlayRevision,
+                        knownWorkspaceRevision: state.knownWorkspaceRevision,
+                        memo: state.memo.cloneCache(),
+                        modMemo: state.modMemo.cloneCache(),
+                        canonPath: String.from(canonPath.view()),
+                        fnFilter: String.from(fnFilter.view()),
+                        idSpec: ProofStateIdSpec {
+                            isInt: idSpec.isInt,
+                            isStr: idSpec.isStr,
+                            intVal: idSpec.intVal,
+                            strVal: String.from(idSpec.strVal.view()),
+                        },
+                        startGen: state.proofStateGen.load(),
+                        proofStateGen: state.proofStateGen.clone(),
+                        sink: sink.share(),
+                    }
+                    if worker.tx.send(move job) is Ok(_) {
+                        return
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+
+    // Synchronous fallback for standalone local stdio LSP mode.
+    let snapIdx = ensureSnapshotIndexForFile(mut state, canonPath.view())
+    if snapIdx >= state.snapshots.len() {
+        sendNullResultSink(state.outputSink, msg)
+        return
+    }
+    let sg = state.snapshots.at(snapIdx).data.lock()
+    let body = buildProofStateResponseJson(
+        sg.snap, state.workspace.view(), canonPath.view(), fnFilter.view(), move idSpec,
+    )
+    MutexGuard.unlock(move sg)
+    sendLspMessageSink(state.outputSink, body.view())
 }
 
 pub fun readLspMessage(mut reader: BufReader<Stdin>) -> Option<String> {
@@ -1262,6 +1493,18 @@ fun popNextMessage(inboxMutex: Shared<Mutex<LspInbox>>, inboxCv: Shared<Condvar>
 }
 
 pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: Bool) -> (Bool, I32) {
+    var unusedProofWorker: Option<LspProofWorkerHandle> = None
+    let res = dispatchLspMessageWithProofWorker(mut state, body, wasCancelled, mut unusedProofWorker)
+    shutdownLspProofWorker(mut unusedProofWorker, state.proofStateGen.clone())
+    return res
+}
+
+pub fun dispatchLspMessageWithProofWorker(
+    mut state: LspEngineState,
+    body: Text,
+    wasCancelled: Bool,
+    mut proofWorkerOpt: Option<LspProofWorkerHandle>,
+) -> (Bool, I32) {
     let msg = match parseJson(body) {
         Ok(v) => move v
         Err(_) => return (false, 0)
@@ -1272,6 +1515,10 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
     }
     let method = jsonTextField(msg, "method").unwrapOr(String.empty())
     let m = method.view()
+    if m == "$/cancelRequest" {
+        let _ = state.proofStateGen.fetchAdd(1u64)
+        return (false, 0)
+    }
     let obj = match msg.asObject() { Some(o) => o, None => return (false, 0) }
     let hasParams = obj.indexOf("params").isSome()
     if m == "initialize" {
@@ -1338,9 +1585,11 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
     } else if m == "initialized" {
         // Ready.
     } else if m == "shutdown" {
+        let _ = state.proofStateGen.fetchAdd(1u64)
         state.shutdownRequested = true
         sendNullResultSink(state.outputSink, msg)
     } else if m == "exit" {
+        let _ = state.proofStateGen.fetchAdd(1u64)
         return (true, if state.shutdownRequested { 0 } else { 1 })
     } else if m == "textDocument/didOpen" && hasParams {
         let p = obj.at(obj.indexOf("params").unwrapOr(0))
@@ -1381,6 +1630,7 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
                                         let text = jsonTextField(last, "text").unwrapOr(String.empty())
                                         let fp = uriToPath(uri.view())
                                         if upsertOpenDoc(mut state, fp.view(), text.view()) {
+                                            let _ = state.proofStateGen.fetchAdd(1u64)
                                             state.overlayRevision += 1
                                             let _ = tryFastUpdateOnDidChange(mut state, fp.view(), text.view())
                                         }
@@ -1401,6 +1651,7 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
         let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
         if uri.len() > 0 {
             let fp = uriToPath(uri.view())
+            let _ = state.proofStateGen.fetchAdd(1u64)
             let _ = removeOpenDoc(mut state, fp.view())
             invalidateSnapshotsForPath(mut state, fp.view())
             state.overlayRevision += 1
@@ -1411,6 +1662,7 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
         let uri = extractTextDocumentUri(p).unwrapOr(String.empty())
         if uri.len() > 0 {
             let fp = uriToPath(uri.view())
+            let _ = state.proofStateGen.fetchAdd(1u64)
             if removeOpenDoc(mut state, fp.view()) {
                 state.overlayRevision += 1
             }
@@ -1432,6 +1684,7 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
                                         None => {}
                                     }
                                 }
+                                let _ = state.proofStateGen.fetchAdd(1u64)
                                 state.overlayRevision += 1
                             }
                             None => {}
@@ -1471,7 +1724,7 @@ pub fun dispatchLspMessage(mut state: LspEngineState, body: Text, wasCancelled: 
     } else if m == "textDocument/rename" && hasParams {
         handleRename(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
     } else if m == "zeno/proofState" && hasParams {
-        handleProofState(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)))
+        handleProofState(mut state, msg, obj.at(obj.indexOf("params").unwrapOr(0)), mut proofWorkerOpt)
     } else if obj.indexOf("id").isSome() {
         sendNullResultSink(state.outputSink, msg)
     }
@@ -1486,6 +1739,20 @@ pub fun createLspEngineState(
     knownRevision: U64,
     move outputSink: Option<DaemonOutputSink>,
 ) -> LspEngineState {
+    return createLspEngineStateWithBaselines(
+        workspace, options, move memo, move modMemo, knownRevision, move outputSink, None,
+    )
+}
+
+pub fun createLspEngineStateWithBaselines(
+    workspace: Text,
+    options: CliOptions,
+    move memo: FileSummaryCache,
+    move modMemo: ModuleSummaryCache,
+    knownRevision: U64,
+    move outputSink: Option<DaemonOutputSink>,
+    move sharedBaselines: Option<SharedLspBaselinePool>,
+) -> LspEngineState {
     var baseOpts = cloneCliOptions(options)
     if baseOpts.residentQueryPool.isNone() {
         baseOpts.residentQueryPool = Some(ResidentQueryPool.new(64 * 1024 * 1024))
@@ -1499,7 +1766,9 @@ pub fun createLspEngineState(
         knownWorkspaceRevision: knownRevision,
         memo: move memo,
         modMemo: move modMemo,
-        snapshots: Vec::<LspRootSnapshot>.withCapacity(4),
+        snapshots: Vec::<LspSnapshotSlot>.withCapacity(4),
+        sharedBaselines: move sharedBaselines,
+        proofStateGen: Shared.new(Atomic::<U64>.new(0u64)),
         outputSink: move outputSink,
         shutdownRequested: false,
     }

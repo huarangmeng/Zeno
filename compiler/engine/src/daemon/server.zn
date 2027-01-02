@@ -22,6 +22,7 @@ use core.mem.replace
 use std.buffered.BufReader
 use std.fs.readToString
 use std.io.{eprint, print, println, stdin}
+use std.os.{processMemoryInfo, releaseUnusedMemory}
 use std.process.processId
 use std.signal.ShutdownSignal
 use std.sync.{Atomic, AtomicBool, AtomicUsize, Channel, Mutex, MutexGuard, SemaphorePermit}
@@ -29,17 +30,26 @@ use std.task.{
     CancellationToken, Either, Task, offload, select2, sleepNanos, spawn, withCancellation,
 }
 use std.thread.Thread
-use std.time.SystemTime
+use std.time.{Instant, SystemTime}
 use compiler.backend.workerPool.{BackendWorkerPools, resolveLlvmWorkerPath}
 use compiler.cache.store.{cachedToolContentDigestReadOnly, canonicalPathOrRaw}
 use compiler.cli.contextCmd.editorContextCaptured
 use compiler.cli.discoveryCmd.runDiscoveryCaptured
-use compiler.cli.lspCmd.{createLspEngineState, dispatchLspMessage}
-use compiler.cli.lspEngine.{LspEngineState, invalidateSnapshotsForPath}
+use compiler.cli.fixCmd.runFixCaptured
+use compiler.cli.formatCmd.runFormatCaptured
+use compiler.cli.lspCmd.{
+    LspProofWorkerHandle, createLspEngineStateWithBaselines, dispatchLspMessageWithProofWorker,
+    shutdownLspProofWorker,
+}
+use compiler.cli.lspEngine.{LspEngineState, SharedLspBaselinePool, invalidateSnapshotsForPath}
 use compiler.cli.options.{CliOptions, DiagnosticFormat, cloneCliOptions}
+use compiler.cli.packageCmd.runPackageCaptured
 use compiler.cli.parseArgs.parseCommandArgs
 use compiler.cli.previewCmd.runPreviewCaptured
 use compiler.cli.relationsCmd.runRelationsCaptured
+use compiler.daemon.artifactPool.{
+    SharedPackageArtifactPool, defaultArtifactPoolMaxBytes, defaultArtifactPoolMaxEntries,
+}
 use compiler.daemon.capability.{AccessMode, CapabilitySpec, PriorityLane, ResourceClass, lookupCapability}
 use compiler.daemon.execCtx.DaemonExecCtx
 use compiler.daemon.frame.{
@@ -100,6 +110,36 @@ pub struct DaemonVerifyResult {
 
 pub type DaemonVerifyCallback = fun(DaemonVerifyRequest) -> DaemonVerifyResult
 
+pub const maxRecentRequestTraces: USize = 64
+
+pub struct RequestTraceEntry {
+    pub method: String
+    pub lane: String
+    pub admitWaitMs: U64
+    pub execMs: U64
+    pub exitCode: I32
+    pub singleFlightHit: Bool
+    pub rssDeltaKiB: I64
+    pub tsUnixSecs: U64
+}
+
+fun priorityLaneLabel(lane: PriorityLane) -> Text {
+    match lane {
+        .L0Control => return "L0Control"
+        .L0Interactive => return "L0Interactive"
+        .L1Foreground => return "L1Foreground"
+        .L2Background => return "L2Background"
+    }
+    return "L1Foreground"
+}
+
+fun sampleCurrentRssBytes() -> U64 {
+    match processMemoryInfo() {
+        Ok(m) => return m.rssBytes
+        Err(_) => return 0u64
+    }
+}
+
 pub struct DaemonHub {
     pub compilerDigest: String
     pub endpointDir: String
@@ -109,6 +149,9 @@ pub struct DaemonHub {
     pub governor: MemoryGovernor
     pub workspaces: WorkspaceRegistry
     pub workerPools: BackendWorkerPools
+    pub artifactPool: SharedPackageArtifactPool
+    pub lspBaselines: SharedLspBaselinePool
+    pub recentRequests: Mutex<VecDeque<RequestTraceEntry>>
     pub shutdown: CancellationToken
     pub authToken: String
     pub idleSecs: U64
@@ -149,6 +192,13 @@ impl DaemonHub {
         let workerPath = resolveLlvmWorkerPath(options.programPath.view())
         let pools = BackendWorkerPools.new(workerPath.view(), sched.hostCores)
         let workspaces = WorkspaceRegistry.new(16, targetOsFromTriple(""))
+        let artifactPoolBudget = if maxMemMb >= 512u64 {
+            defaultArtifactPoolMaxBytes
+        } else {
+            (maxMemMb / 4u64) * 1024u64 * 1024u64
+        }
+        let artifactPool = SharedPackageArtifactPool.new(defaultArtifactPoolMaxEntries, artifactPoolBudget)
+        let lspBaselines = SharedLspBaselinePool.new(8)
         let now = SystemTime.now().unixSecs()
         return Ok(Shared.new(DaemonHub {
             compilerDigest: move compDig,
@@ -159,6 +209,9 @@ impl DaemonHub {
             governor: move gov,
             workspaces: move workspaces,
             workerPools: move pools,
+            artifactPool: move artifactPool,
+            lspBaselines: move lspBaselines,
+            recentRequests: Mutex.new(VecDeque::<RequestTraceEntry>.withCapacity(maxRecentRequestTraces)),
             shutdown: CancellationToken.new(),
             authToken: String.from(authToken),
             idleSecs: options.daemon.idleSecs,
@@ -175,18 +228,30 @@ impl DaemonHub {
         self.lastActivityUnixSecs.store(SystemTime.now().unixSecs())
     }
 
+    pub fun recordRequestTrace(self, move entry: RequestTraceEntry) {
+        var g = self.recentRequests.lock()
+        while g.len() >= maxRecentRequestTraces {
+            let _ = g.popFront()
+        }
+        g.pushBack(move entry)
+        MutexGuard.unlock(move g)
+    }
+
     pub fun buildStatusJson(self) -> String {
         self.governor.setWorkerRssBytes(self.workerPools.totalRssBytes())
         let _ = self.governor.sampleAndEnforce()
         let mem = self.governor.telemetry()
         let wsStats = self.workspaces.stats()
         let (crashRec, recycles) = self.workerPools.llvm.statsCounts()
+        let smtStats = self.workerPools.smt.stats()
+        let artStats = self.artifactPool.stats()
+        let (lspBaseEntries, lspBaseHits) = self.lspBaselines.stats()
         let wlText: Text = match mem.waterline {
             .Green => "green"
             .Yellow => "yellow"
             .Red => "red"
         }
-        var w = JsonTextWriter.compact(768)
+        var w = JsonTextWriter.compact(1536)
         w.beginObject()
         w.putString("status", "running")
         w.putU64("pid", processId())
@@ -196,6 +261,11 @@ impl DaemonHub {
         w.putString("llvmWorkerBinary", self.workerPools.workerPath.view())
         w.putU64("activeLlvmWorkers", self.workerPools.activeLlvmWorkers() as U64)
         w.putU64("activeJitWorkers", self.workerPools.activeJitWorkers() as U64)
+        w.putU64("activeSmtWorkers", smtStats.totalWorkers as U64)
+        w.putU64("smtPoolHits", smtStats.poolHits)
+        w.putU64("smtPoolSpawns", smtStats.poolSpawns)
+        w.putU64("smtQueriesServed", smtStats.queriesServed)
+        w.putU64("smtRssBytes", smtStats.estimatedRssBytes)
         w.putU64("llvmCrashRecoveries", crashRec)
         w.putU64("llvmRecyclesCompleted", recycles)
         w.putU64("hostCores", self.scheduler.hostCores as U64)
@@ -212,6 +282,13 @@ impl DaemonHub {
         w.putU64("singleFlightHits", wsStats.singleFlightHits)
         w.putU64("singleFlightRuns", wsStats.singleFlightRuns)
         w.putU64("watchEventsProcessed", wsStats.watchEventsProcessed)
+        w.putU64("prewarmRuns", wsStats.prewarmRuns)
+        w.putU64("artifactPoolEntries", artStats.entryCount as U64)
+        w.putU64("artifactPoolHits", artStats.hits)
+        w.putU64("artifactPoolMisses", artStats.misses)
+        w.putU64("artifactPoolBytes", artStats.estimatedBytes)
+        w.putU64("lspBaselineEntries", lspBaseEntries as U64)
+        w.putU64("lspBaselineHits", lspBaseHits)
         w.putString("waterline", wlText)
         w.putU64("memBudgetMb", mem.maxMemBytes / (1024u64 * 1024u64))
         w.putU64("daemonRssBytes", mem.daemonRssBytes)
@@ -223,6 +300,24 @@ impl DaemonHub {
         w.putU64("byteLeaseLimitBytes", mem.byteLeaseLimitBytes)
         w.putU64("byteLeaseInUseBytes", mem.byteLeaseInUseBytes)
         w.putU64("gcRuns", mem.gcRuns)
+        w.field("recentRequests")
+        w.beginArray()
+        let rg = self.recentRequests.lock()
+        for ri in 0..rg.len() {
+            let r = rg.at(ri)
+            w.beginObject()
+            w.putString("method", r.method.view())
+            w.putString("lane", r.lane.view())
+            w.putU64("admitWaitMs", r.admitWaitMs)
+            w.putU64("execMs", r.execMs)
+            w.putI64("exitCode", r.exitCode as I64)
+            w.putBool("singleFlightHit", r.singleFlightHit)
+            w.putI64("rssDeltaKiB", r.rssDeltaKiB)
+            w.putU64("ts", r.tsUnixSecs)
+            w.endObject()
+        }
+        MutexGuard.unlock(move rg)
+        w.endArray()
         w.endObject()
         return w.finish()
     }
@@ -248,8 +343,9 @@ fun applyRequestToCliOptions(
     move execCtx: DaemonExecCtx,
 ) -> (CliOptions, Vec<SourceOverlay>) {
     let rawArgs = jsonStringArrayField(value, "args")
+    let parseMethod: Text = if method == "fix" { "check" } else { method }
     var options = if rawArgs.len() > 0 {
-        let parsed = parseCommandArgs(method, rawArgs, 0)
+        let parsed = parseCommandArgs(parseMethod, rawArgs, 0)
         if parsed.ok {
             move parsed.options
         } else {
@@ -529,6 +625,12 @@ fun executeRequestBlocking(
         )
     } else if m == "preview" {
         code = runPreviewCaptured(options, captureOutput, mut outStdout, mut outStderr)
+    } else if m == "fmt" {
+        code = runFormatCaptured(options, captureOutput, mut outStdout, mut outStderr)
+    } else if m == "fix" {
+        code = runFixCaptured(options, captureOutput, mut outStdout, mut outStderr)
+    } else if m == "package" {
+        code = runPackageCaptured(options, captureOutput, mut outStdout, mut outStderr)
     } else if m == "verify" {
         match hub.verifyCallback {
             Some(cb) => {
@@ -623,6 +725,8 @@ fun handleControlFrameDirect(hub: Shared<DaemonHub>, streamId: U32, reqJson: Tex
     }
     if m == "gc" {
         let _ = hub.workspaces.enforceLifecycleAndWaterline(.Red)
+        hub.artifactPool.clear()
+        hub.lspBaselines.clear()
         hub.workerPools.drainAndRecycleLlvm()
         let tel = hub.governor.forceGc()
         var w = JsonTextWriter.compact(256)
@@ -701,8 +805,9 @@ fun sendFinalRespFrame(
 
 fun resolveWorkspaceRootFromRequest(method: Text, val: JsonValue, base: CliOptions) -> (String, String) {
     let rawArgs = jsonStringArrayField(val, "args")
+    let parseMethod: Text = if method == "fix" { "check" } else { method }
     var opts = if rawArgs.len() > 0 {
-        let parsed = parseCommandArgs(method, rawArgs, 0)
+        let parsed = parseCommandArgs(parseMethod, rawArgs, 0)
         if parsed.ok { move parsed.options } else { cloneCliOptions(base) }
     } else {
         cloneCliOptions(base)
@@ -804,6 +909,8 @@ async fun runConcurrentStreamRequest(
     }
 
     let _ = hub.requestsServed.fetchAdd(1u64)
+    let reqStart = Instant.now()
+    let rssBefore = sampleCurrentRssBytes()
     let (wsRoot, targetKey) = resolveWorkspaceRootFromRequest(method.view(), val, hub.baseOptions)
     let actor = hub.workspaces.getOrCreate(wsRoot.view())
     actor.touchActive(true)
@@ -822,7 +929,10 @@ async fun runConcurrentStreamRequest(
         let sfKey = sfD.finishHex()
         match hub.workspaces.singleFlight.joinOrStart(sfKey.view()) {
             .Waiter(entry) => {
-                match await SingleFlightTable.waitForEntry(entry.clone(), streamCancel.clone()) {
+                entry.stderrFanout.addSubscriber(streamId, writer.share())
+                let sfRes = await SingleFlightTable.waitForEntry(entry.clone(), streamCancel.clone())
+                entry.stderrFanout.removeSubscriber(streamId)
+                let waitExit: I32 = match move sfRes {
                     Some(sharedOut) => {
                         if sharedOut.stdoutText.len() > 0 {
                             let _ = writer.sendBlocking(DaemonFrame.fromText(
@@ -838,11 +948,23 @@ async fun runConcurrentStreamRequest(
                             writer, streamId, sharedOut.exitCode, sharedOut.revision,
                             sharedOut.reason.view(), true,
                         )
+                        sharedOut.exitCode
                     }
                     None => {
                         sendFinalRespFrame(writer, streamId, 130, curRev, "cancelled", false)
+                        130
                     }
                 }
+                hub.recordRequestTrace(RequestTraceEntry {
+                    method: String.from(method.view()),
+                    lane: String.from(priorityLaneLabel(spec.lane)),
+                    admitWaitMs: 0u64,
+                    execMs: reqStart.elapsed().asMillis(),
+                    exitCode: waitExit,
+                    singleFlightHit: true,
+                    rssDeltaKiB: 0i64,
+                    tsUnixSecs: SystemTime.now().unixSecs(),
+                })
                 removeActiveStream(streamsTable, streamId)
                 let _ = hub.activeStreams.fetchSub(1)
                 return
@@ -854,6 +976,7 @@ async fun runConcurrentStreamRequest(
     }
 
     // Acquire priority-lane admission permit (L0 interactive NEVER starved by L1 heavy!).
+    let admitStart = Instant.now()
     let waterline = hub.governor.waterline()
     let admitPermit = match await hub.scheduler.admitAsync(
         spec.lane,
@@ -873,6 +996,7 @@ async fun runConcurrentStreamRequest(
             return
         }
     }
+    let admitWaitMs = admitStart.elapsed().asMillis()
 
     // For workspace writes, acquire per-(workspace, targetKey) write lock (other workspaces
     // and read-only queries continue running in parallel!).
@@ -899,14 +1023,21 @@ async fun runConcurrentStreamRequest(
         admitPermit.workerQuota,
         effCancel.clone(),
     )
-    let sink = DaemonOutputSink.new(streamId, writer.share())
+    let sink = match sfLeaderEntry {
+        Some(refEntry) => DaemonOutputSink.withFanout(streamId, writer.share(), refEntry.stderrFanout.share())
+        None => DaemonOutputSink.new(streamId, writer.share())
+    }
     let execCtx = DaemonExecCtx {
         scheduler: move reqSched,
         outputSink: Some(move sink),
         queryPool: hub.governor.queryPool(),
         workerPools: Some(hub.workerPools.share()),
         cancel: move effCancel,
+        byteLeaseSem: Some(hub.governor.byteLeaseSemaphore()),
+        byteLeaseLimit: hub.governor.byteLeaseLimitBytes,
+        artifactPool: Some(hub.artifactPool.share()),
     }
+    let execStart = Instant.now()
     let methodCopy = String.from(method.view())
     let reqJsonCopy = String.from(reqJson.view())
     let hubCopy = hub.clone()
@@ -928,6 +1059,7 @@ async fun runConcurrentStreamRequest(
             shutdown: false,
         }
     }
+    let execMs = execStart.elapsed().asMillis()
 
     // Complete Single-Flight leader BEFORE sending our own response so waiters wake immediately!
     match move sfLeaderEntry {
@@ -953,11 +1085,28 @@ async fun runConcurrentStreamRequest(
         sendFinalRespFrame(writer, streamId, res.exitCode, res.revision, res.reason.view(), false)
     }
 
+    let rssAfter = sampleCurrentRssBytes()
+    let rssDeltaKiB: I64 = ((rssAfter as I64) - (rssBefore as I64)) / 1024i64
+    hub.recordRequestTrace(RequestTraceEntry {
+        method: String.from(method.view()),
+        lane: String.from(priorityLaneLabel(spec.lane)),
+        admitWaitMs: admitWaitMs,
+        execMs: execMs,
+        exitCode: res.exitCode,
+        singleFlightHit: false,
+        rssDeltaKiB: rssDeltaKiB,
+        tsUnixSecs: SystemTime.now().unixSecs(),
+    })
+
     let _ = move writePermitOpt
     let _ = move admitPermit
     hub.touchActivity()
     removeActiveStream(streamsTable, streamId)
-    let _ = hub.activeStreams.fetchSub(1)
+    let remainingStreams = hub.activeStreams.fetchSub(1)
+    if remainingStreams <= 1 &&
+        (rssAfter > (hub.governor.maxMemBytes * 65u64) / 100u64 || rssDeltaKiB > 131072i64) {
+        let _ = releaseUnusedMemory()
+    }
 }
 
 // ============================================================================
@@ -997,16 +1146,21 @@ fun runLspStreamWorkerBlocking(
         queryPool: hub.governor.queryPool(),
         workerPools: Some(hub.workerPools.share()),
         cancel: streamCancel.clone(),
+        byteLeaseSem: Some(hub.governor.byteLeaseSemaphore()),
+        byteLeaseLimit: hub.governor.byteLeaseLimitBytes,
+        artifactPool: Some(hub.artifactPool.share()),
     })
 
-    var state = createLspEngineState(
+    var state = createLspEngineStateWithBaselines(
         workspace.view(),
         lspOpts,
         snap.fileSummaries.cloneCache(),
         snap.moduleSummaries.cloneCache(),
         snap.revision,
         Some(move sink),
+        Some(hub.lspBaselines.share()),
     )
+    var proofWorkerOpt: Option<LspProofWorkerHandle> = None
 
     var exitCode: I32 = 0
     loop {
@@ -1024,8 +1178,11 @@ fun runLspStreamWorkerBlocking(
                     }
                     state.knownWorkspaceRevision = liveSnap.revision
                     state.overlayRevision += 1
+                    let _ = state.proofStateGen.fetchAdd(1u64)
                 }
-                let (shouldExit, code) = dispatchLspMessage(mut state, item.body.view(), item.cancelled)
+                let (shouldExit, code) = dispatchLspMessageWithProofWorker(
+                    mut state, item.body.view(), item.cancelled, mut proofWorkerOpt,
+                )
                 if shouldExit {
                     exitCode = code
                     break
@@ -1034,6 +1191,7 @@ fun runLspStreamWorkerBlocking(
             Err(_) => break
         }
     }
+    shutdownLspProofWorker(mut proofWorkerOpt, state.proofStateGen.clone())
 
     // Share learned summaries back into WorkspaceActor for CLI / other LSP clients!
     if state.memo.summaries.len() > 0 || state.modMemo.summaries.len() > 0 {
@@ -1456,11 +1614,23 @@ async fun runGovernorAndIdleLoop(move hub: Shared<DaemonHub>) {
         let wl = hub.governor.sampleAndEnforce()
         let l1Bytes = hub.workspaces.enforceLifecycleAndWaterline(wl)
         hub.governor.setL1EstimatedBytes(l1Bytes)
-        if wl == .Red || hub.governor.takeWorkerRecycleRequest() {
+        let recycleWorkers = hub.governor.takeWorkerRecycleRequest()
+        if recycleWorkers {
             hub.workerPools.drainAndRecycleLlvm()
         }
-        // Reap idle isolated workers (> 60s) to return 100% of libLLVM RSS to OS.
-        hub.workerPools.pruneIdle(60u64)
+        if wl == .Red {
+            hub.artifactPool.clear()
+            hub.lspBaselines.clear()
+            if !recycleWorkers {
+                hub.workerPools.pruneIdle(15u64)
+            }
+        } else if wl == .Yellow {
+            hub.artifactPool.trimToBytes(128u64 * 1024u64 * 1024u64)
+            hub.workerPools.pruneIdle(15u64)
+        } else {
+            // Green: keep warm isolated workers up to 120s for snappy repeated builds/verify.
+            hub.workerPools.pruneIdle(120u64)
+        }
 
         // Check daemon idle auto-shutdown (never exits while streams or LSP sessions are live).
         let now = SystemTime.now().unixSecs()
@@ -1480,7 +1650,12 @@ async fun runGovernorAndIdleLoop(move hub: Shared<DaemonHub>) {
 }
 
 async fun runDaemonAcceptLoop(move hub: Shared<DaemonHub>, move listener: DaemonListener) {
-    let watchTask = spawn(runFileWatcherLoop(hub.workspaces.share(), hub.shutdown.clone()))
+    let watchTask = spawn(runFileWatcherLoop(
+        hub.workspaces.share(),
+        hub.scheduler.share(),
+        hub.governor.share(),
+        hub.shutdown.clone(),
+    ))
     let sigTask = spawn(runShutdownSignalTask(hub.shutdown.clone()))
     let govTask = spawn(runGovernorAndIdleLoop(hub.clone()))
     var connTasks = Vec::<TrackedTask>.withCapacity(32)
@@ -1685,6 +1860,8 @@ pub fun runDaemonStdioWithVerify(
         }
         if m == "gc" {
             let _ = hub.workspaces.enforceLifecycleAndWaterline(.Red)
+            hub.artifactPool.clear()
+            hub.lspBaselines.clear()
             hub.workerPools.drainAndRecycleLlvm()
             let _ = hub.governor.forceGc()
             println("{{\"status\":\"ok\"}}")
@@ -1719,6 +1896,9 @@ pub fun runDaemonStdioWithVerify(
             queryPool: hub.governor.queryPool(),
             workerPools: Some(hub.workerPools.share()),
             cancel: move reqCancel,
+            byteLeaseSem: Some(hub.governor.byteLeaseSemaphore()),
+            byteLeaseLimit: hub.governor.byteLeaseLimitBytes,
+            artifactPool: Some(hub.artifactPool.share()),
         }
         let res = executeRequestBlocking(
             String.from(m),

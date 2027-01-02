@@ -5,6 +5,7 @@
 //! re-encoded or rewritten, and corrupted shards fall back locally.
 
 use alloc.map.Map
+use alloc.shared.Shared
 use std.env
 use std.fs.{canonicalize, readBytes}
 use compiler.ast.Visibility
@@ -54,8 +55,14 @@ pub struct ModuleSummaryCache {
     pub prevShardCount: USize
     pub prevShardHashes: Vec<String>
     pub prevShardCounts: Vec<USize>
-    pub summaries: Vec<ModuleSummary>
+    pub summaries: Vec<Shared<ModuleSummary>>
+    pub cachedBytes: USize
     index: Map<String, USize>
+}
+
+pub fun estimateModuleSummaryBytes(ms: ModuleSummary) -> USize {
+    return ms.modulePath.len() + ms.typeDecls.len() * 256 +
+        (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
 }
 
 pub fun emptyModuleSummaryCache() -> ModuleSummaryCache {
@@ -72,12 +79,15 @@ pub fun emptyModuleSummaryCache() -> ModuleSummaryCache {
         prevShardCount: 0,
         prevShardHashes: Vec::<String>.withCapacity(0),
         prevShardCounts: Vec::<USize>.withCapacity(0),
-        summaries: Vec::<ModuleSummary>.withCapacity(0),
+        summaries: Vec::<Shared<ModuleSummary>>.withCapacity(0),
+        cachedBytes: 0,
         index: Map::<String, USize>.withCapacity(0),
     }
 }
 
 impl ModuleSummaryCache {
+    /// Copy-on-Write shallow structural clone: O(M) atomic refcount bumps with
+    /// zero deep cloning of `ModuleSummary` strings or symbol tables.
     pub fun cloneCache(self) -> ModuleSummaryCache {
         var clonedHashes = Vec::<String>.withCapacity(self.prevShardHashes.len())
         for i in 0..self.prevShardHashes.len() {
@@ -87,13 +97,13 @@ impl ModuleSummaryCache {
         for i in 0..self.prevShardCounts.len() {
             clonedCounts.push(self.prevShardCounts.at(i))
         }
-        var clonedSummaries = Vec::<ModuleSummary>.withCapacity(self.summaries.len())
+        var clonedSummaries = Vec::<Shared<ModuleSummary>>.withCapacity(self.summaries.len())
         var idxMap = Map::<String, USize>.withCapacity(self.summaries.len() * 2 + 4)
         for i in 0..self.summaries.len() {
             let m = self.summaries.at(i)
             let key = String.from(m.modulePath.view())
             let _ = idxMap.insert(move key, i)
-            clonedSummaries.push(cloneModuleSummary(m, 0))
+            clonedSummaries.push(m.clone())
         }
         return ModuleSummaryCache {
             active: self.active,
@@ -109,6 +119,7 @@ impl ModuleSummaryCache {
             prevShardHashes: move clonedHashes,
             prevShardCounts: move clonedCounts,
             summaries: move clonedSummaries,
+            cachedBytes: self.cachedBytes,
             index: move idxMap,
         }
     }
@@ -162,24 +173,39 @@ impl ModuleSummaryCache {
         return None
     }
 
-    pub fun remember(mut self, summary: ModuleSummary) {
-        if !summary.valid || summary.modulePath.len() == 0 {
+    pub fun rememberShared(mut self, move shared: Shared<ModuleSummary>) {
+        if !shared.value.valid || shared.value.modulePath.len() == 0 {
             return
         }
-        let copied = cloneModuleSummary(summary, 0)
-        match self.index.get(copied.modulePath.view()) {
+        let newBytes = estimateModuleSummaryBytes(shared.value)
+        let key = String.from(shared.value.modulePath.view())
+        match self.index.get(key.view()) {
             Some(existing) => {
                 if existing < self.summaries.len() {
-                    let _ = self.summaries.replaceAt(existing, move copied)
+                    let oldBytes = estimateModuleSummaryBytes(self.summaries.at(existing).value)
+                    if self.cachedBytes >= oldBytes {
+                        self.cachedBytes -= oldBytes
+                    } else {
+                        self.cachedBytes = 0
+                    }
+                    self.cachedBytes += newBytes
+                    let _ = self.summaries.replaceAt(existing, move shared)
                     return
                 }
             }
             None => {}
         }
         let pos = self.summaries.len()
-        let key = String.from(copied.modulePath.view())
-        self.summaries.push(move copied)
+        self.cachedBytes += newBytes
+        self.summaries.push(move shared)
         let _ = self.index.insert(move key, pos)
+    }
+
+    pub fun remember(mut self, summary: ModuleSummary) {
+        if !summary.valid || summary.modulePath.len() == 0 {
+            return
+        }
+        self.rememberShared(Shared.new(cloneModuleSummary(summary, 0)))
     }
 }
 
@@ -1238,10 +1264,16 @@ pub fun loadModuleSummaryCache(
     cache.prevShardHashes = move validHashes
     cache.prevShardCounts = move validCounts
     cache.index = Map::<String, USize>.withCapacity(loaded.len() + 16)
-    for i in 0..loaded.len() {
-        let _ = cache.index.insert(String.from(loaded.at(i).modulePath.view()), i)
+    var sharedLoaded = Vec::<Shared<ModuleSummary>>.withCapacity(loaded.len())
+    var totalEst: USize = 0
+    for item in (move loaded).intoIter() {
+        let pos = sharedLoaded.len()
+        totalEst += estimateModuleSummaryBytes(item)
+        let _ = cache.index.insert(String.from(item.modulePath.view()), pos)
+        sharedLoaded.push(Shared.new(move item))
     }
-    cache.summaries = move loaded
+    cache.summaries = move sharedLoaded
+    cache.cachedBytes = totalEst
     return move cache
 }
 

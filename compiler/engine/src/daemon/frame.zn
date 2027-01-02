@@ -9,6 +9,7 @@
 //! - Windows (or UDS unavailable): loopback `std.net.TcpListener` / `TcpStream` (`127.0.0.1:0`,
 //!   `TCP_NODELAY`) authenticated with a 32-byte random cookie on `HELLO`.
 
+use alloc.shared.Shared
 use core.mem.replace
 use core.net.{Ipv4Addr, SocketAddr}
 use std.fs.{chmod, removeFile}
@@ -17,7 +18,7 @@ use std.net.{
     Shutdown, TcpListener, TcpReadHalf, TcpStream, TcpWriteHalf, UnixListener, UnixReadHalf,
     UnixStream, UnixWriteHalf,
 }
-use std.sync.Channel
+use std.sync.{Channel, Mutex, MutexGuard}
 use std.time.Duration
 
 pub const frameHeaderBytes: USize = 10
@@ -673,12 +674,89 @@ impl ConnWriter {
     }
 }
 
+struct StderrSubscriber {
+    streamId: U32
+    writer: ConnWriter
+}
+
+/// Thread-safe live `FRAME_STDERR` broadcast registry shared by a Single-Flight
+/// leader and its waiting subscribers so progress/timings stream in real time.
+pub struct StderrFanout {
+    subs: Shared<Mutex<Vec<StderrSubscriber>>>
+}
+
+impl StderrFanout {
+    pub fun new() -> StderrFanout {
+        return StderrFanout {
+            subs: Shared.new(Mutex.new(Vec::<StderrSubscriber>.withCapacity(4))),
+        }
+    }
+
+    pub fun share(self) -> StderrFanout {
+        return StderrFanout { subs: self.subs.clone() }
+    }
+
+    pub fun addSubscriber(self, streamId: U32, writer: ConnWriter) {
+        var g = self.subs.lock()
+        g.push(StderrSubscriber { streamId: streamId, writer: writer.share() })
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun removeSubscriber(self, streamId: U32) {
+        var g = self.subs.lock()
+        var idx: USize = 0
+        while idx < g.len() {
+            if g.at(idx).streamId == streamId {
+                let last = g.len() - 1
+                if idx != last { g.swap(idx, last) }
+                let _ = g.pop()
+                break
+            }
+            idx += 1
+        }
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun clear(self) {
+        var g = self.subs.lock()
+        g.clear()
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun broadcastStderr(self, text: Text) {
+        if text.len() == 0 {
+            return
+        }
+        var snapshot = Vec::<StderrSubscriber>.withCapacity(4)
+        let g = self.subs.lock()
+        for i in 0..g.len() {
+            snapshot.push(StderrSubscriber {
+                streamId: g.at(i).streamId,
+                writer: g.at(i).writer.share(),
+            })
+        }
+        MutexGuard.unlock(move g)
+        for i in 0..snapshot.len() {
+            let sub = snapshot.at(i)
+            let _ = sub.writer.trySend(DaemonFrame.fromText(sub.streamId, frameStderr, 0u8, text))
+        }
+    }
+}
+
+fun cloneStderrFanoutOpt(opt: Option<StderrFanout>) -> Option<StderrFanout> {
+    match opt {
+        Some(f) => return Some(f.share())
+        None => return None
+    }
+}
+
 /// Live streaming sink attached to a request's `CliOptions` / `DaemonExecCtx` so
 /// compiler diagnostics, timings, and progress stream directly over multiplexed
 /// `FRAME_STDOUT` / `FRAME_STDERR` / `FRAME_EVENT` frames with zero `.err` polling.
 pub struct DaemonOutputSink {
     pub streamId: U32
     writer: ConnWriter
+    fanout: Option<StderrFanout>
 }
 
 impl DaemonOutputSink {
@@ -686,6 +764,15 @@ impl DaemonOutputSink {
         return DaemonOutputSink {
             streamId: streamId,
             writer: writer.share(),
+            fanout: None,
+        }
+    }
+
+    pub fun withFanout(streamId: U32, writer: ConnWriter, fanout: StderrFanout) -> DaemonOutputSink {
+        return DaemonOutputSink {
+            streamId: streamId,
+            writer: writer.share(),
+            fanout: Some(fanout.share()),
         }
     }
 
@@ -693,6 +780,7 @@ impl DaemonOutputSink {
         return DaemonOutputSink {
             streamId: self.streamId,
             writer: self.writer.share(),
+            fanout: cloneStderrFanoutOpt(self.fanout),
         }
     }
 
@@ -708,6 +796,10 @@ impl DaemonOutputSink {
             return
         }
         let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameStderr, 0u8, text))
+        match self.fanout {
+            Some(f) => f.broadcastStderr(text)
+            None => {}
+        }
     }
 
     pub fun emitStderrLine(self, line: Text) {
@@ -715,6 +807,10 @@ impl DaemonOutputSink {
         buf.push(line)
         buf.pushChar('\n')
         let _ = self.writer.sendBlocking(DaemonFrame.fromText(self.streamId, frameStderr, 0u8, buf.view()))
+        match self.fanout {
+            Some(f) => f.broadcastStderr(buf.view())
+            None => {}
+        }
     }
 
     pub fun emitEvent(self, jsonText: Text) {
@@ -827,4 +923,31 @@ example frameEncodeDecodeAndLoopbackRoundTrip {
     let _ = (move server).close()
     let _ = (move client).close()
     (move listener).cleanup()
+}
+
+example stderrFanoutBroadcastToSubscribers {
+    let (leaderW, leaderRx) = ConnWriter.new()
+    let (waiterW, waiterRx) = ConnWriter.new()
+    let fanout = StderrFanout.new()
+    fanout.addSubscriber(99u32, waiterW.share())
+    let sink = DaemonOutputSink.withFanout(1u32, leaderW.share(), fanout.share())
+    sink.emitStderrLine("progress: step 1")
+
+    match leaderRx.tryRecv() {
+        Ok(f) => {
+            expect f.streamId == 1u32 && f.frameType == frameStderr
+            expect f.payloadText().view() == "progress: step 1\n"
+        }
+        Err(_) => { expect false }
+    }
+    match waiterRx.tryRecv() {
+        Ok(f) => {
+            expect f.streamId == 99u32 && f.frameType == frameStderr
+            expect f.payloadText().view() == "progress: step 1\n"
+        }
+        Err(_) => { expect false }
+    }
+    fanout.removeSubscriber(99u32)
+    sink.emitStderrLine("progress: step 2")
+    expect waiterRx.tryRecv() is Err(_)
 }

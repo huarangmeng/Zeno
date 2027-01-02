@@ -4,6 +4,7 @@
 //! on-demand AST parsing.
 
 use alloc.map.Map
+use alloc.shared.Shared
 use std.env
 use std.fs.{canonicalize, readBytes, readToString}
 use std.time.Instant
@@ -822,8 +823,13 @@ pub struct FileSummaryCache {
     pub prevShardCount: USize
     pub prevShardHashes: Vec<String>
     pub prevShardCounts: Vec<USize>
-    pub summaries: Vec<FileSummary>
+    pub summaries: Vec<Shared<FileSummary>>
+    pub cachedBytes: USize
     index: Map<String, USize>
+}
+
+pub fun estimateFileSummaryBytes(fs: FileSummary) -> USize {
+    return fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
 }
 
 pub fun emptyFileSummaryCache() -> FileSummaryCache {
@@ -840,7 +846,8 @@ pub fun emptyFileSummaryCache() -> FileSummaryCache {
         prevShardCount: 0,
         prevShardHashes: Vec::<String>.withCapacity(0),
         prevShardCounts: Vec::<USize>.withCapacity(0),
-        summaries: Vec::<FileSummary>.withCapacity(0),
+        summaries: Vec::<Shared<FileSummary>>.withCapacity(0),
+        cachedBytes: 0,
         index: Map::<String, USize>.withCapacity(0),
     }
 }
@@ -1442,10 +1449,16 @@ pub fun loadFileSummaryCache(cacheDir: Text, inputPath: Text, targetOs: U8) -> F
     cache.prevShardHashes = move validHashes
     cache.prevShardCounts = move validCounts
     cache.index = Map::<String, USize>.withCapacity(loaded.len() + 16)
-    for i in 0..loaded.len() {
-        let _ = cache.index.insert(String.from(loaded.at(i).modulePath.view()), i)
+    var sharedLoaded = Vec::<Shared<FileSummary>>.withCapacity(loaded.len())
+    var totalEst: USize = 0
+    for item in (move loaded).intoIter() {
+        let pos = sharedLoaded.len()
+        totalEst += estimateFileSummaryBytes(item)
+        let _ = cache.index.insert(String.from(item.modulePath.view()), pos)
+        sharedLoaded.push(Shared.new(move item))
     }
-    cache.summaries = move loaded
+    cache.summaries = move sharedLoaded
+    cache.cachedBytes = totalEst
     return move cache
 }
 
@@ -1541,18 +1554,32 @@ pub fun saveFileSummaryCache(
 }
 
 impl FileSummaryCache {
-    pub fun remember(mut self, summary: FileSummary) {
-        match self.index.get(summary.modulePath.view()) {
+    pub fun rememberShared(mut self, move shared: Shared<FileSummary>) {
+        let newBytes = estimateFileSummaryBytes(shared.value)
+        let modPath = String.from(shared.value.modulePath.view())
+        match self.index.get(modPath.view()) {
             Some(existingIdx) => {
                 if existingIdx < self.summaries.len() {
-                    let _ = self.summaries.replaceAt(existingIdx, cloneFileSummary(summary, 0))
+                    let oldBytes = estimateFileSummaryBytes(self.summaries.at(existingIdx).value)
+                    if self.cachedBytes >= oldBytes {
+                        self.cachedBytes -= oldBytes
+                    } else {
+                        self.cachedBytes = 0
+                    }
+                    self.cachedBytes += newBytes
+                    let _ = self.summaries.replaceAt(existingIdx, move shared)
                     return
                 }
             }
             None => {}
         }
-        let _ = self.index.insert(String.from(summary.modulePath.view()), self.summaries.len())
-        self.summaries.push(cloneFileSummary(summary, 0))
+        let pos = self.summaries.len()
+        self.cachedBytes += newBytes
+        self.summaries.push(move shared)
+        let _ = self.index.insert(move modPath, pos)
+    }
+    pub fun remember(mut self, summary: FileSummary) {
+        self.rememberShared(Shared.new(cloneFileSummary(summary, 0)))
     }
     pub fun lookupMatching(
         self,
@@ -1576,6 +1603,8 @@ impl FileSummaryCache {
         }
         return None
     }
+    /// Copy-on-Write shallow structural clone: O(M) atomic refcount bumps with
+    /// zero deep cloning of `FileSummary` strings or declaration arrays.
     pub fun cloneCache(self) -> FileSummaryCache {
         var clonedHashes = Vec::<String>.withCapacity(self.prevShardHashes.len())
         for i in 0..self.prevShardHashes.len() {
@@ -1585,13 +1614,13 @@ impl FileSummaryCache {
         for i in 0..self.prevShardCounts.len() {
             clonedCounts.push(self.prevShardCounts.at(i))
         }
-        var clonedSummaries = Vec::<FileSummary>.withCapacity(self.summaries.len())
+        var clonedSummaries = Vec::<Shared<FileSummary>>.withCapacity(self.summaries.len())
         var idxMap = Map::<String, USize>.withCapacity(self.summaries.len() * 2 + 4)
         for i in 0..self.summaries.len() {
             let s = self.summaries.at(i)
             let key = String.from(s.modulePath.view())
             let _ = idxMap.insert(move key, i)
-            clonedSummaries.push(cloneFileSummary(s, 0))
+            clonedSummaries.push(s.clone())
         }
         return FileSummaryCache {
             active: self.active,
@@ -1607,6 +1636,7 @@ impl FileSummaryCache {
             prevShardHashes: move clonedHashes,
             prevShardCounts: move clonedCounts,
             summaries: move clonedSummaries,
+            cachedBytes: self.cachedBytes,
             index: move idxMap,
         }
     }

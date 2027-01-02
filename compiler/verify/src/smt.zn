@@ -16,8 +16,9 @@ use std.fs.{createDirAll, readToString, removeFile, writeAtomic}
 use std.process.{Child, Command}
 use std.temp.TempDir
 use std.thread.{Thread, ThreadHandle}
+use compiler.backend.workerPool.{WarmSmtPool, WarmSmtWorker, cloneWarmSmtPoolOpt}
 use verify.smtPool.{
-    checkSmtWorkerRotation, configureIsolatedSolverCommand, defaultSmtWorkerLimits,
+    checkSmtWorkerRotationForPid, configureIsolatedSolverCommand, defaultSmtWorkerLimits,
     effectivePoolWorkerCount, reapSolverProcessTree,
 }
 use verify.smtProofCheck.verifyZ3ProofCertificate
@@ -1523,16 +1524,84 @@ pub fun checkSinglePropCounterexampleWithSmt(
     return (false, String.empty(), String.empty())
 }
 
-fun runSmtWorkerShard(
+fun runSmtWorkerShardWithPool(
     binary: Text,
     kind: SmtSolverChoice,
     timeoutMs: U64,
     emitCounterexamples: Bool,
     verifyProofs: Bool,
     items: Vec<SmtWorkItem>,
+    smtPoolOpt: Option<WarmSmtPool>,
 ) -> Vec<SmtWorkResult> {
     var results = Vec::<SmtWorkResult>.withCapacity(items.len())
     let limits = defaultSmtWorkerLimits()
+    let isZ3 = kind == .Z3
+
+    match smtPoolOpt {
+        Some(pool) => {
+            var pooledOpt = pool.checkout(binary, isZ3, timeoutMs, verifyProofs)
+            var queriesAdded: USize = 0
+            for i in 0..items.len() {
+                let item = items.at(i)
+                var solvedOpt: Option<SmtWorkResult> = None
+                match move pooledOpt {
+                    Some(rawW) => {
+                        let wPid = rawW.pid
+                        let wPrevQ = rawW.queriesRun
+                        let wBin = String.from(rawW.binary.view())
+                        let wLast = rawW.lastUsedUnixSecs
+                        var sess = PersistentSmtSession {
+                            child: move rawW.child,
+                            kind: kind,
+                            timeoutMs: timeoutMs,
+                            produceProofs: verifyProofs,
+                            alive: true,
+                        }
+                        solvedOpt = solveItemInPersistentSession(mut sess, item, emitCounterexamples)
+                        queriesAdded += 1
+                        let health = checkSmtWorkerRotationForPid(wPrevQ + queriesAdded, wPid, limits)
+                        let backW = WarmSmtWorker {
+                            child: move sess.child,
+                            pid: wPid,
+                            binary: move wBin,
+                            isZ3: isZ3,
+                            timeoutMs: timeoutMs,
+                            produceProofs: verifyProofs,
+                            queriesRun: wPrevQ,
+                            lastUsedUnixSecs: wLast,
+                        }
+                        if sess.alive && !health.shouldRotate {
+                            pooledOpt = Some(move backW)
+                        } else {
+                            pool.checkin(move backW, false, queriesAdded)
+                            queriesAdded = 0
+                            if i + 1 < items.len() {
+                                pooledOpt = pool.checkout(binary, isZ3, timeoutMs, verifyProofs)
+                            } else {
+                                pooledOpt = None
+                            }
+                        }
+                    }
+                    None => { pooledOpt = None }
+                }
+                match move solvedOpt {
+                    Some(r) => results.push(move r)
+                    None => {
+                        results.push(solveItemOneShotFallback(
+                            binary, kind, timeoutMs, item, emitCounterexamples, verifyProofs,
+                        ))
+                    }
+                }
+            }
+            match move pooledOpt {
+                Some(w) => pool.checkin(move w, true, queriesAdded)
+                None => {}
+            }
+            return move results
+        }
+        None => {}
+    }
+
     var queriesOnSession: USize = 0
     var sessOpt = spawnPersistentSmtSession(binary, kind, timeoutMs, verifyProofs)
     for i in 0..items.len() {
@@ -1541,9 +1610,10 @@ fun runSmtWorkerShard(
         match move sessOpt {
             Some(s) => {
                 var sess = move s
+                let childPid = sess.child.id()
                 solvedOpt = solveItemInPersistentSession(mut sess, item, emitCounterexamples)
                 queriesOnSession += 1
-                let health = checkSmtWorkerRotation(queriesOnSession, limits)
+                let health = checkSmtWorkerRotationForPid(queriesOnSession, childPid, limits)
                 if sess.alive && !health.shouldRotate {
                     sessOpt = Some(move sess)
                 } else {
@@ -1577,6 +1647,19 @@ fun runSmtWorkerShard(
         None => {}
     }
     return move results
+}
+
+fun runSmtWorkerShard(
+    binary: Text,
+    kind: SmtSolverChoice,
+    timeoutMs: U64,
+    emitCounterexamples: Bool,
+    verifyProofs: Bool,
+    items: Vec<SmtWorkItem>,
+) -> Vec<SmtWorkResult> {
+    return runSmtWorkerShardWithPool(
+        binary, kind, timeoutMs, emitCounterexamples, verifyProofs, items, None,
+    )
 }
 
 fun applySmtWorkResult(mut report: VerificationReport, res: SmtWorkResult) {
@@ -1615,6 +1698,21 @@ pub fun refineUnknownObligationsWithSmtOptions(
     cacheDir: Text,
     jobs: USize,
     verifyProofs: Bool,
+) {
+    refineUnknownObligationsWithSmtPool(
+        mut report, solver, timeoutMs, emitCounterexamples, cacheDir, jobs, verifyProofs, None,
+    )
+}
+
+pub fun refineUnknownObligationsWithSmtPool(
+    mut report: VerificationReport,
+    solver: ResolvedSolver,
+    timeoutMs: U64,
+    emitCounterexamples: Bool,
+    cacheDir: Text,
+    jobs: USize,
+    verifyProofs: Bool,
+    smtPoolOpt: Option<WarmSmtPool>,
 ) {
     if !solver.available {
         return
@@ -1688,13 +1786,14 @@ pub fun refineUnknownObligationsWithSmtOptions(
 
     var allResults = Vec::<SmtWorkResult>.withCapacity(workItems.len())
     if workerCount == 1 {
-        allResults = runSmtWorkerShard(
+        allResults = runSmtWorkerShardWithPool(
             solver.binary.view(),
             solver.kind,
             timeoutMs,
             emitCounterexamples,
             verifyProofs,
             workItems,
+            cloneWarmSmtPoolOpt(smtPoolOpt),
         )
     } else {
         var shards = Vec::<Vec<SmtWorkItem>>.withCapacity(workerCount)
@@ -1732,8 +1831,9 @@ pub fun refineUnknownObligationsWithSmtOptions(
                     let tmCopy = timeoutMs
                     let ecCopy = emitCounterexamples
                     let vpCopy = verifyProofs
-                    match Thread.spawn(|| [move binCopy, move shardItems, kCopy, tmCopy, ecCopy, vpCopy] {
-                        runSmtWorkerShard(binCopy.view(), kCopy, tmCopy, ecCopy, vpCopy, shardItems)
+                    let poolCopy = cloneWarmSmtPoolOpt(smtPoolOpt)
+                    match Thread.spawn(|| [move binCopy, move shardItems, kCopy, tmCopy, ecCopy, vpCopy, move poolCopy] {
+                        runSmtWorkerShardWithPool(binCopy.view(), kCopy, tmCopy, ecCopy, vpCopy, shardItems, cloneWarmSmtPoolOpt(poolCopy))
                     }) {
                         Ok(h) => handles.push(move h)
                         Err(_) => {}

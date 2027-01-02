@@ -4,15 +4,17 @@ use std.fs.{canonicalize, hardLink, readBytes, readToString, tryExists, writeAto
 use std.io.{eprintln, println}
 use std.path.PathBuf
 use std.temp.TempDir
-use compiler.cli.options.{CliOptions, cloneCliOptions, reportDiagnostics, usageError}
+use compiler.cli.options.{CliOptions, cloneCliOptions, reportDiagnosticsCaptured, usageError}
 use compiler.diag.{Diagnostic, FileTable, hasErrorDiagnostic}
 use compiler.driver.buildState.{discoverCheckSnapshotInputs, resolveCacheLayoutForOptions}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.hir.{ResolvedPackage, SourceOverlay, defaultSemaOptions}
 use compiler.parse.{ParseResult, parseSource}
+use compiler.resolve.fileSummary.emptyFileSummaryCache
+use compiler.resolve.moduleSummary.emptyModuleSummaryCache
 use compiler.resolve.resolvePackage
 use compiler.sema.checkAndLowerPackage
-use compiler.session.run.{checkFixOverlays, runSourceCommand}
+use compiler.session.run.{checkFixOverlays, runResidentSourceCommand, runSourceCommand}
 use compiler.session.snapshot.loadProjectRequest
 use compiler.stableId.{Digest256, fingerprintText}
 
@@ -24,9 +26,24 @@ struct PlannedEdit {
     replacement: String
 }
 
-fun refuse(message: Text) -> I32 {
-    eprintln(message)
+fun refuseCaptured(message: Text, captureOutput: Bool, mut outStderr: String) -> I32 {
+    if captureOutput {
+        outStderr.push(message)
+        outStderr.pushChar('\n')
+    } else {
+        eprintln(message)
+    }
     return 1
+}
+
+fun fixUsageCaptured(message: Text, captureOutput: Bool, mut outStderr: String) -> I32 {
+    if captureOutput {
+        outStderr.push("error: ")
+        outStderr.push(message)
+        outStderr.pushChar('\n')
+        return 2
+    }
+    return usageError(message)
 }
 
 fun inFunction(parsed: ParseResult, at: USize) -> Bool {
@@ -302,12 +319,17 @@ fun collect(
     plan: Bool,
     mut planned: Vec<PlannedEdit>,
     mut overlays: Vec<SourceOverlay>,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
 ) -> Option<String> {
     var diags = Vec::<Diagnostic>.withCapacity(2)
     var files = FileTable.new()
     let request = match loadProjectRequest(options, "check", mut diags, mut files) {
         Some(value) => move value, None => {
-            let _ = reportDiagnostics(mut diags, files, options.format)
+            let _ = reportDiagnosticsCaptured(
+                mut diags, files, options.format, captureOutput, mut outStdout, mut outStderr,
+            )
             return None
         }
     }
@@ -352,25 +374,58 @@ fun collect(
 
 // No portable compare-and-swap on a source path unless --write is explicitly requested.
 pub fun runFixCommand(options: CliOptions) -> I32 {
+    var unusedOut = String.empty()
+    var unusedErr = String.empty()
+    return runFixCaptured(options, false, mut unusedOut, mut unusedErr)
+}
+
+pub fun runFixCaptured(
+    options: CliOptions,
+    captureOutput: Bool,
+    mut outStdout: String,
+    mut outStderr: String,
+) -> I32 {
     if !options.hasInput || options.hasManifest || options.hasOverlay || options.hasEdits {
-        return usageError("expected check <file-or-package> --fix [--diff] [--write] [-o <new-file>]")
+        return fixUsageCaptured(
+            "expected check <file-or-package> --fix [--diff] [--write] [-o <new-file>]",
+            captureOutput,
+            mut outStderr,
+        )
     }
     if options.hasOutput && options.fixWrite {
-        return usageError("--write cannot be combined with -o")
+        return fixUsageCaptured("--write cannot be combined with -o", captureOutput, mut outStderr)
     }
     let original = match canonicalize(options.input.view()) {
-        Ok(path) => move path, Err(_) => return refuse("cannot resolve source"),
+        Ok(path) => move path, Err(_) => return refuseCaptured("cannot resolve source", captureOutput, mut outStderr),
     }
     var check = cloneCliOptions(options)
     check.input = String.from(original.asText())
     let single = check.input.view().endsWith(".zn")
-    if check.input.view().contains("/tests/") || check.input.view().contains("\\tests\\") { return refuse("test sources require review") }
+    if check.input.view().contains("/tests/") || check.input.view().contains("\\tests\\") {
+        return refuseCaptured("test sources require review", captureOutput, mut outStderr)
+    }
     var planned = Vec::<PlannedEdit>.withCapacity(4)
     var overlays = Vec::<SourceOverlay>.withCapacity(2)
-    let before = match collect(check, single, true, mut planned, mut overlays) {
-        Some(value) => move value, None => return refuse("edit group requires review"),
+    let before = match collect(check, single, true, mut planned, mut overlays, captureOutput, mut outStdout, mut outStderr) {
+        Some(value) => move value, None => return refuseCaptured("edit group requires review", captureOutput, mut outStderr),
     }
-    if overlays.len() == 0 { return runSourceCommand("check", check) }
+    if overlays.len() == 0 {
+        if captureOutput {
+            var fsCache = emptyFileSummaryCache()
+            var msCache = emptyModuleSummaryCache()
+            return runResidentSourceCommand(
+                "check",
+                check,
+                Vec::<SourceOverlay>.withCapacity(0),
+                mut fsCache,
+                mut msCache,
+                true,
+                mut outStdout,
+                mut outStderr,
+            )
+        }
+        return runSourceCommand("check", check)
+    }
     var edits = JsonTextWriter.compact(256)
     edits.beginObject()
     edits.field("edits")
@@ -400,36 +455,46 @@ pub fun runFixCommand(options: CliOptions) -> I32 {
     }
 
     let temp = match TempDir.create("zeno-fix") {
-        Ok(value) => move value, Err(_) => return refuse("cannot stage candidate"),
+        Ok(value) => move value, Err(_) => return refuseCaptured("cannot stage candidate", captureOutput, mut outStderr),
     }
     let staged = PathBuf.from(temp.path()).join("publication")
     if options.hasOutput {
         let content = if single { stagedOverlays.at(0).text.view() } else { document.view() }
-        if writeText(staged.asText(), content).isErr() { return refuse("cannot stage publication") }
+        if writeText(staged.asText(), content).isErr() {
+            return refuseCaptured("cannot stage publication", captureOutput, mut outStderr)
+        }
     }
     check.hasOutput = false
     check.cacheDir = String.from(temp.path())
-    if checkFixOverlays(check, move overlays) != 0 { return refuse("candidate failed semantic check") }
+    if checkFixOverlays(check, move overlays) != 0 {
+        return refuseCaptured("candidate failed semantic check", captureOutput, mut outStderr)
+    }
     var unusedPlanned = Vec::<PlannedEdit>.withCapacity(0)
     var unusedOverlays = Vec::<SourceOverlay>.withCapacity(0)
-    let after = match collect(check, single, false, mut unusedPlanned, mut unusedOverlays) {
-        Some(value) => move value, None => return refuse("cannot recheck input snapshot"),
+    let after = match collect(check, single, false, mut unusedPlanned, mut unusedOverlays, captureOutput, mut outStdout, mut outStderr) {
+        Some(value) => move value, None => return refuseCaptured("cannot recheck input snapshot", captureOutput, mut outStderr),
     }
-    if after.view() != before.view() { return refuse("source changed during preflight") }
+    if after.view() != before.view() {
+        return refuseCaptured("source changed during preflight", captureOutput, mut outStderr)
+    }
     match canonicalize(options.input.view()) {
-        Ok(current) => { if current.asText() != original.asText() { return refuse("input path changed during preflight") } }
-        Err(_) => return refuse("input path disappeared during preflight")
+        Ok(current) => {
+            if current.asText() != original.asText() {
+                return refuseCaptured("input path changed during preflight", captureOutput, mut outStderr)
+            }
+        }
+        Err(_) => return refuseCaptured("input path disappeared during preflight", captureOutput, mut outStderr)
     }
     if options.hasOutput {
         if !options.output.view().endsWith(if single { ".zn" } else { ".json" }) || hardLink(staged.asText(), options.output.view()).isErr() {
-            return refuse("cannot publish new source; destination must be absent and on the staging filesystem")
+            return refuseCaptured("cannot publish new source; destination must be absent and on the staging filesystem", captureOutput, mut outStderr)
         }
     }
     if options.fixWrite {
         for i in 0..stagedOverlays.len() {
             let ov = stagedOverlays.at(i)
             if writeAtomic(ov.path.view(), ov.text.asBytes()).isErr() {
-                return refuse("failed to write fixed source atomically")
+                return refuseCaptured("failed to write fixed source atomically", captureOutput, mut outStderr)
             }
         }
     }
@@ -445,18 +510,30 @@ pub fun runFixCommand(options: CliOptions) -> I32 {
                 diffOut.push(formatUnifiedDiff(ov.path.view(), origText.view(), ov.text.view()).view())
             }
         }
-        if diffOut.len() > 0 {
-            println(diffOut.view())
+        let body = if diffOut.len() > 0 { diffOut.view() } else { document.view() }
+        if captureOutput {
+            outStdout.push(body)
+            outStdout.pushChar('\n')
+        } else {
+            println(body)
+        }
+    } else {
+        if captureOutput {
+            outStdout.push(document.view())
+            outStdout.pushChar('\n')
         } else {
             println(document.view())
         }
-    } else {
-        println(document.view())
         if !options.fixWrite && !options.hasOutput && planned.len() > 0 {
             var notice = String.from("note: dry-run preview only (")
             notice.pushFormat(planned.len())
             notice.push(" edit(s) planned); pass --write to apply in place")
-            eprintln(notice.view())
+            if captureOutput {
+                outStderr.push(notice.view())
+                outStderr.pushChar('\n')
+            } else {
+                eprintln(notice.view())
+            }
         }
     }
     return 0

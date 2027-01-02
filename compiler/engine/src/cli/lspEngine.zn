@@ -15,10 +15,14 @@
 //!   loaded warm roots; exact HIR `.Field`/`.StructInit` & `.EnumInit` matching; comment/string-safe
 //!   declaration references)
 
+use alloc.shared.Shared
+use core.mem.replace
 use core.traits.Ordering
 use std.env
 use std.fs.{chmod, createDirAll, exists, readToString, writeAtomic}
 use std.path.PathBuf
+use std.sync.{Atomic, Mutex, MutexGuard}
+use std.thread.ThreadHandle
 use compiler.ast.{AstArena, BlockId, SourceFile, noBlock}
 use compiler.cache.packageArtifact.clonePackageArtifact
 use compiler.cache.store.{canonicalPathOrRaw, ensureParentDir}
@@ -114,6 +118,165 @@ pub struct LspRootSnapshot {
     pub baseDefFnIndex: StringIndexTable
 }
 
+pub struct LspSnapshotBox {
+    pub snap: LspRootSnapshot
+}
+
+pub struct LspSnapshotSlot {
+    pub rootKey: String
+    pub includeTests: Bool
+    pub overlayRevision: U64
+    pub isSharedClean: Bool
+    pub data: Shared<Mutex<LspSnapshotBox>>
+}
+
+struct SharedLspBaselineEntry {
+    key: String
+    rootKey: String
+    boxRef: Shared<Mutex<LspSnapshotBox>>
+    lastUsedTick: U64
+}
+
+struct SharedLspBaselineState {
+    entries: Vec<SharedLspBaselineEntry>
+    tick: U64
+    maxEntries: USize
+}
+
+/// Process-wide cross-session clean disk LSP baseline cache inside `DaemonHub`.
+/// Multiple IDE windows on the same clean workspace share one `Shared<Mutex<LspSnapshotBox>>`
+/// with zero duplicate `SemaState` RAM; sessions fork privately on their first `didChange`.
+pub struct SharedLspBaselinePool {
+    state: Shared<Mutex<SharedLspBaselineState>>
+    hits: Shared<Atomic<U64>>
+}
+
+impl SharedLspBaselinePool {
+    pub fun new(maxEntries: USize) -> SharedLspBaselinePool {
+        let cap: USize = if maxEntries < 2 { 8 } else { maxEntries }
+        return SharedLspBaselinePool {
+            state: Shared.new(Mutex.new(SharedLspBaselineState {
+                entries: Vec::<SharedLspBaselineEntry>.withCapacity(cap),
+                tick: 0u64,
+                maxEntries: cap,
+            })),
+            hits: Shared.new(Atomic::<U64>.new(0u64)),
+        }
+    }
+
+    pub fun share(self) -> SharedLspBaselinePool {
+        return SharedLspBaselinePool {
+            state: self.state.clone(),
+            hits: self.hits.clone(),
+        }
+    }
+
+    pub fun get(self, key: Text) -> Option<Shared<Mutex<LspSnapshotBox>>> {
+        var g = self.state.lock()
+        for i in 0..g.entries.len() {
+            if g.entries.at(i).key.view() == key {
+                g.tick += 1u64
+                let t = g.tick
+                let out = g.entries.at(i).boxRef.clone()
+                g.entries.atMut(i).lastUsedTick = t
+                MutexGuard.unlock(move g)
+                let _ = self.hits.fetchAdd(1u64)
+                return Some(move out)
+            }
+        }
+        MutexGuard.unlock(move g)
+        return None
+    }
+
+    pub fun put(self, key: Text, rootKey: Text, boxRef: Shared<Mutex<LspSnapshotBox>>) {
+        var g = self.state.lock()
+        g.tick += 1u64
+        let t = g.tick
+        for i in 0..g.entries.len() {
+            if g.entries.at(i).key.view() == key {
+                let _ = g.entries.replaceAt(i, SharedLspBaselineEntry {
+                    key: String.from(key),
+                    rootKey: String.from(rootKey),
+                    boxRef: boxRef.clone(),
+                    lastUsedTick: t,
+                })
+                MutexGuard.unlock(move g)
+                return
+            }
+        }
+        while g.entries.len() >= g.maxEntries && g.entries.len() > 0 {
+            var oldestIdx: USize = 0
+            var oldestTick = g.entries.at(0).lastUsedTick
+            for j in 1..g.entries.len() {
+                if g.entries.at(j).lastUsedTick < oldestTick {
+                    oldestTick = g.entries.at(j).lastUsedTick
+                    oldestIdx = j
+                }
+            }
+            let last = g.entries.len() - 1
+            if oldestIdx != last { g.entries.swap(oldestIdx, last) }
+            let _ = g.entries.pop()
+        }
+        g.entries.push(SharedLspBaselineEntry {
+            key: String.from(key),
+            rootKey: String.from(rootKey),
+            boxRef: boxRef.clone(),
+            lastUsedTick: t,
+        })
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun invalidateRoot(self, rootKey: Text) {
+        var g = self.state.lock()
+        var idx: USize = 0
+        while idx < g.entries.len() {
+            if g.entries.at(idx).rootKey.view() == rootKey {
+                let last = g.entries.len() - 1
+                if idx != last { g.entries.swap(idx, last) }
+                let _ = g.entries.pop()
+            } else {
+                idx += 1
+            }
+        }
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun clear(self) {
+        var g = self.state.lock()
+        let _ = replace(mut g.entries, Vec::<SharedLspBaselineEntry>.withCapacity(0))
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun stats(self) -> (USize, U64) {
+        let g = self.state.lock()
+        let n = g.entries.len()
+        MutexGuard.unlock(move g)
+        return (n, self.hits.load())
+    }
+}
+
+pub fun cloneSharedLspBaselinePoolOpt(opt: Option<SharedLspBaselinePool>) -> Option<SharedLspBaselinePool> {
+    match opt {
+        Some(p) => return Some(p.share())
+        None => return None
+    }
+}
+
+fun buildSharedLspBaselineKey(
+    rootKey: Text,
+    knownWsRev: U64,
+    includeTests: Bool,
+    useUtf8: Bool,
+) -> String {
+    var k = String.withCapacity(rootKey.len() + 32)
+    k.push(rootKey)
+    k.pushChar('|')
+    k.pushFormat(knownWsRev)
+    k.push(if includeTests { "|t" } else { "|n" })
+    k.push(if useUtf8 { "|u8" } else { "|u16" })
+    return move k
+}
+
 pub struct LspEngineState {
     pub workspace: String
     pub baseOptions: CliOptions
@@ -123,7 +286,9 @@ pub struct LspEngineState {
     pub knownWorkspaceRevision: U64
     pub memo: FileSummaryCache
     pub modMemo: ModuleSummaryCache
-    pub snapshots: Vec<LspRootSnapshot>
+    pub snapshots: Vec<LspSnapshotSlot>
+    pub sharedBaselines: Option<SharedLspBaselinePool>
+    pub proofStateGen: Shared<Atomic<U64>>
     pub outputSink: Option<DaemonOutputSink>
     pub shutdownRequested: Bool
 }
@@ -572,7 +737,7 @@ fun buildRootSnapshot(mut engine: LspEngineState, rootKey: Text, isSingleFile: B
             )
             if upstream.ok && upstream.artifacts.len() > 0 {
                 for ai in 0..upstream.artifacts.len() {
-                    request.preloadedArtifacts.push(clonePackageArtifact(upstream.artifacts.at(ai)))
+                    request.preloadedArtifacts.push(upstream.artifacts.at(ai).clone())
                 }
             }
             var resolved = resolveEditorRequestWithCaches(
@@ -622,17 +787,42 @@ fun buildRootSnapshot(mut engine: LspEngineState, rootKey: Text, isSingleFile: B
     }
 }
 
+pub fun buildStandaloneLspSnapshot(
+    mut engine: LspEngineState,
+    rootKey: Text,
+    isSingleFile: Bool,
+    includeTests: Bool,
+) -> LspRootSnapshot {
+    return buildRootSnapshot(mut engine, rootKey, isSingleFile, includeTests)
+}
+
 /// Invalidates any warm snapshot whose root covers `absPath` (called on `didChangeWatchedFiles`
 /// or `didSave` so disk changes like `git checkout` or manifest edits trigger a fresh reload).
 pub fun invalidateSnapshotsForPath(mut engine: LspEngineState, absPath: Text) {
     let canon = canonicalPathOrRaw(absPath)
     let (rootKey, _) = findProjectTargetForFile(canon.view())
+    let isManifest = canon.view().endsWith("/Zeno.toml") || canon.view().endsWith("\\Zeno.toml")
+    match engine.sharedBaselines {
+        Some(pool) => {
+            if isManifest {
+                pool.clear()
+            } else {
+                pool.invalidateRoot(rootKey.view())
+            }
+        }
+        None => {}
+    }
     for i in 0..engine.snapshots.len() {
-        var snap = engine.snapshots.atMut(i)
-        if snap.rootKey.view() == rootKey.view() || canon.view().endsWith("/Zeno.toml") {
-            snap.overlayRevision = 0
-            snap.syntaxErrorFile = String.empty()
-            snap.syntaxDiagnostics.clear()
+        var slot = engine.snapshots.atMut(i)
+        if slot.rootKey.view() == rootKey.view() || isManifest {
+            slot.overlayRevision = 0
+            if !slot.isSharedClean {
+                var sg = slot.data.lock()
+                sg.snap.overlayRevision = 0
+                sg.snap.syntaxErrorFile = String.empty()
+                sg.snap.syntaxDiagnostics.clear()
+                MutexGuard.unlock(move sg)
+            }
         }
     }
 }
@@ -840,10 +1030,19 @@ pub fun tryFastUpdateOnDidChange(mut engine: LspEngineState, canonFile: Text, ne
     let (rootKey, _) = findProjectTargetForFile(canonFile)
     var snapIdx: Option<USize> = None
     for i in 0..engine.snapshots.len() {
-        let s = engine.snapshots.at(i)
-        if s.rootKey.view() == rootKey.view() && s.valid {
-            snapIdx = Some(i)
-            break
+        let slot = engine.snapshots.at(i)
+        if slot.rootKey.view() == rootKey.view() {
+            // Never mutate a cross-session shared clean baseline in-place; fork privately on first edit.
+            if slot.isSharedClean {
+                return false
+            }
+            let sg = slot.data.lock()
+            let isValid = sg.snap.valid
+            MutexGuard.unlock(move sg)
+            if isValid {
+                snapIdx = Some(i)
+                break
+            }
         }
     }
     let idx = match snapIdx {
@@ -851,8 +1050,14 @@ pub fun tryFastUpdateOnDidChange(mut engine: LspEngineState, canonFile: Text, ne
         None => return false,
     }
     let rev = engine.overlayRevision
-    var snap = engine.snapshots.atMut(idx)
-    return tryFastUpdateSnapshot(mut snap, rev, canonFile, newText)
+    var slot = engine.snapshots.atMut(idx)
+    var sg = slot.data.lock()
+    let updated = tryFastUpdateSnapshot(mut sg.snap, rev, canonFile, newText)
+    MutexGuard.unlock(move sg)
+    if updated {
+        slot.overlayRevision = rev
+    }
+    return updated
 }
 
 /// Ensures a warm snapshot exists for the package root owning `filePath` and returns its index.
@@ -862,8 +1067,10 @@ pub fun ensureSnapshotIndexForFile(mut engine: LspEngineState, filePath: Text) -
     // reuse the warm consumer snapshot that indexed this exact module path.
     if canonFile.view().contains("/zpkg-sources/") || canonFile.view().contains("\\zpkg-sources\\") {
         for i in 0..engine.snapshots.len() {
-            let snap = engine.snapshots.at(i)
-            if snap.valid && findModuleIndexForFile(snap, canonFile.view()).isSome() {
+            let sg = engine.snapshots.at(i).data.lock()
+            let hit = sg.snap.valid && findModuleIndexForFile(sg.snap, canonFile.view()).isSome()
+            MutexGuard.unlock(move sg)
+            if hit {
                 return i
             }
         }
@@ -872,18 +1079,74 @@ pub fun ensureSnapshotIndexForFile(mut engine: LspEngineState, filePath: Text) -
     let needTests = !isSingle && isFileUnderTestsDir(rootKey.view(), canonFile.view())
     var keepTests = needTests
     for i in 0..engine.snapshots.len() {
-        let snap = engine.snapshots.at(i)
-        if snap.rootKey.view() == rootKey.view() {
-            if snap.includeTests { keepTests = true }
-            if snap.overlayRevision == engine.overlayRevision && (!needTests || snap.includeTests) {
+        let slot = engine.snapshots.at(i)
+        if slot.rootKey.view() == rootKey.view() {
+            if slot.includeTests { keepTests = true }
+            if slot.overlayRevision == engine.overlayRevision && (!needTests || slot.includeTests) {
                 return i
             }
         }
     }
-    let fresh = buildRootSnapshot(mut engine, rootKey.view(), isSingle, keepTests)
+
+    let modOverlays = cloneModifiedOverlaysForRoot(engine.openDocs, rootKey.view(), isSingle)
+    let isCleanDisk = modOverlays.len() == 0
+    var newSlotOpt: Option<LspSnapshotSlot> = None
+    if isCleanDisk {
+        match engine.sharedBaselines {
+            Some(pool) => {
+                let bKey = buildSharedLspBaselineKey(
+                    rootKey.view(), engine.knownWorkspaceRevision, keepTests, engine.useUtf8,
+                )
+                match pool.get(bKey.view()) {
+                    Some(hitBox) => {
+                        newSlotOpt = Some(LspSnapshotSlot {
+                            rootKey: String.from(rootKey.view()),
+                            includeTests: keepTests,
+                            overlayRevision: engine.overlayRevision,
+                            isSharedClean: true,
+                            data: move hitBox,
+                        })
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    if newSlotOpt.isNone() {
+        let fresh = buildRootSnapshot(mut engine, rootKey.view(), isSingle, keepTests)
+        let isValid = fresh.valid
+        let boxRef = Shared.new(Mutex.new(LspSnapshotBox { snap: move fresh }))
+        var sharedClean = false
+        if isCleanDisk && isValid {
+            match engine.sharedBaselines {
+                Some(pool) => {
+                    let bKey = buildSharedLspBaselineKey(
+                        rootKey.view(), engine.knownWorkspaceRevision, keepTests, engine.useUtf8,
+                    )
+                    pool.put(bKey.view(), rootKey.view(), boxRef.clone())
+                    sharedClean = true
+                }
+                None => {}
+            }
+        }
+        newSlotOpt = Some(LspSnapshotSlot {
+            rootKey: String.from(rootKey.view()),
+            includeTests: keepTests,
+            overlayRevision: engine.overlayRevision,
+            isSharedClean: sharedClean,
+            data: move boxRef,
+        })
+    }
+    let finalSlot = match move newSlotOpt {
+        Some(s) => move s
+        None => return 0
+    }
+
     for i in 0..engine.snapshots.len() {
         if engine.snapshots.at(i).rootKey.view() == rootKey.view() {
-            let _ = engine.snapshots.replaceAt(i, move fresh)
+            let _ = engine.snapshots.replaceAt(i, move finalSlot)
             return i
         }
     }
@@ -891,7 +1154,7 @@ pub fun ensureSnapshotIndexForFile(mut engine: LspEngineState, filePath: Text) -
         let _ = engine.snapshots.removeAt(0)
     }
     let idx = engine.snapshots.len()
-    engine.snapshots.push(move fresh)
+    engine.snapshots.push(move finalSlot)
     return idx
 }
 
@@ -900,25 +1163,32 @@ pub fun isFileUnchangedInWarmSnapshot(engine: LspEngineState, filePath: Text, te
     let canon = canonicalPathOrRaw(filePath)
     let (rootKey, _) = findProjectTargetForFile(canon.view())
     for i in 0..engine.snapshots.len() {
-        let snap = engine.snapshots.at(i)
-        if snap.rootKey.view() != rootKey.view() || !snap.valid || snap.overlayRevision != engine.overlayRevision {
+        let slot = engine.snapshots.at(i)
+        if slot.rootKey.view() != rootKey.view() || slot.overlayRevision != engine.overlayRevision {
             continue
         }
-        match findModuleIndexForFile(snap, canon.view()) {
-            Some(m) => {
-                let modItem = snap.package.modules.at(m)
-                if modItem.sourceText.len() > 0 && modItem.sourceText.view() == text {
-                    return true
-                }
-                match readToString(canon.view()) {
-                    Ok(disk) => {
-                        if disk.view() == text { return true }
+        let sg = slot.data.lock()
+        var unchanged = false
+        if sg.snap.valid {
+            match findModuleIndexForFile(sg.snap, canon.view()) {
+                Some(m) => {
+                    let modItem = sg.snap.package.modules.at(m)
+                    if modItem.sourceText.len() > 0 && modItem.sourceText.view() == text {
+                        unchanged = true
+                    } else {
+                        match readToString(canon.view()) {
+                            Ok(disk) => {
+                                if disk.view() == text { unchanged = true }
+                            }
+                            Err(_) => {}
+                        }
                     }
-                    Err(_) => {}
                 }
+                None => {}
             }
-            None => {}
         }
+        MutexGuard.unlock(move sg)
+        if unchanged { return true }
     }
     return false
 }
@@ -2285,7 +2555,13 @@ pub fun findReferencesAcrossEngine(
     includeDeclaration: Bool,
 ) -> Vec<LspLocation> {
     var out = Vec::<LspLocation>.withCapacity(16)
-    if snapIdx >= engine.snapshots.len() || !engine.snapshots.at(snapIdx).valid || target.kind == .None {
+    if snapIdx >= engine.snapshots.len() || target.kind == .None {
+        return move out
+    }
+    let initG = engine.snapshots.at(snapIdx).data.lock()
+    let isValid = initG.snap.valid
+    MutexGuard.unlock(move initG)
+    if !isValid {
         return move out
     }
     if includeDeclaration && target.defAbsPath.len() > 0 {
@@ -2303,44 +2579,49 @@ pub fun findReferencesAcrossEngine(
             var targetBaseDefId = String.empty()
             var targetQualName = String.from(target.label.view())
             var targetSymId = target.symbolId
-            if targetFnId != noHirFn && (targetFnId as USize) < engine.snapshots.at(snapIdx).state.fnMetas.len() {
-                let tm = engine.snapshots.at(snapIdx).state.fnMetas.at(targetFnId as USize)
+            var primaryG = engine.snapshots.at(snapIdx).data.lock()
+            if targetFnId != noHirFn && (targetFnId as USize) < primaryG.snap.state.fnMetas.len() {
+                let tm = primaryG.snap.state.fnMetas.at(targetFnId as USize)
                 targetDefId = String.from(tm.defId.view())
                 targetBaseDefId = String.from(tm.baseDefId.view())
                 if targetSymId == noSymbol { targetSymId = tm.symbolId }
             }
-            var primarySnap = engine.snapshots.atMut(snapIdx)
             collectFunctionCallRefsInSnapshot(
-                mut primarySnap, ws.view(), targetFnId, targetSymId,
+                mut primaryG.snap, ws.view(), targetFnId, targetSymId,
                 targetDefId.view(), targetBaseDefId.view(), targetQualName.view(), true, mut out,
             )
+            MutexGuard.unlock(move primaryG)
             // Cross-package references across other warm loaded workspace packages!
             for oi in 0..engine.snapshots.len() {
-                if oi == snapIdx || !engine.snapshots.at(oi).valid { continue }
-                var otherSnap = engine.snapshots.atMut(oi)
-                collectFunctionCallRefsInSnapshot(
-                    mut otherSnap, ws.view(), noHirFn, noSymbol,
-                    targetDefId.view(), targetBaseDefId.view(), targetQualName.view(), false, mut out,
-                )
+                if oi == snapIdx { continue }
+                var otherG = engine.snapshots.at(oi).data.lock()
+                if otherG.snap.valid {
+                    collectFunctionCallRefsInSnapshot(
+                        mut otherG.snap, ws.view(), noHirFn, noSymbol,
+                        targetDefId.view(), targetBaseDefId.view(), targetQualName.view(), false, mut out,
+                    )
+                }
+                MutexGuard.unlock(move otherG)
             }
         }
         .Local => {
-            var snap = engine.snapshots.atMut(snapIdx)
-            if target.fnId != noHirFn && (target.fnId as USize) < snap.state.hir.functionCount() {
-                if snap.state.hir.function(target.fnId).hasBody {
-                    let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, target.fnId)
+            var sg = engine.snapshots.at(snapIdx).data.lock()
+            if target.fnId != noHirFn && (target.fnId as USize) < sg.snap.state.hir.functionCount() {
+                if sg.snap.state.hir.function(target.fnId).hasBody {
+                    let _ = materializePendingBodyByFnId(mut sg.snap.state, mut sg.snap.package, target.fnId)
                 }
-                let bid = snap.state.hir.function(target.fnId).bodyId
+                let bid = sg.snap.state.hir.function(target.fnId).bodyId
                 if bid != noHirBody {
-                    collectLocalRefsInBody(snap, ws.view(), bid, target.localId, mut out, 0)
+                    collectLocalRefsInBody(sg.snap, ws.view(), bid, target.localId, mut out, 0)
                 }
             }
+            MutexGuard.unlock(move sg)
         }
         .Field | .Variant => {
-            var snap = engine.snapshots.atMut(snapIdx)
+            var sg = engine.snapshots.at(snapIdx).data.lock()
             var memberName = String.empty()
-            if target.declId != noHirDecl && (target.declId as USize) < snap.state.hir.declCount() {
-                let d = snap.state.hir.decl(target.declId)
+            if target.declId != noHirDecl && (target.declId as USize) < sg.snap.state.hir.declCount() {
+                let d = sg.snap.state.hir.decl(target.declId)
                 if target.kind == .Field && target.memberIndex < d.fields.len() {
                     memberName = String.from(d.fields.at(target.memberIndex).name.view())
                 } else if target.kind == .Variant && target.memberIndex < d.variants.len() {
@@ -2350,13 +2631,13 @@ pub fun findReferencesAcrossEngine(
             if memberName.len() > 0 {
                 // Fast pre-filter: only scan functions in non-builtin modules whose source contains `memberName`!
                 var candidateFns = Vec::<HirFnId>.withCapacity(16)
-                for mi in 0..snap.package.modules.len() {
-                    let modItem = snap.package.modules.at(mi)
+                for mi in 0..sg.snap.package.modules.len() {
+                    let modItem = sg.snap.package.modules.at(mi)
                     if modItem.builtin || modItem.osExcluded { continue }
-                    let src = sourceTextForFileId(snap, ws.view(), modItem.fileId)
+                    let src = sourceTextForFileId(sg.snap, ws.view(), modItem.fileId)
                     if !src.view().contains(memberName.view()) { continue }
-                    for fi in 0..snap.state.fnMetas.len() {
-                        let fm = snap.state.fnMetas.at(fi)
+                    for fi in 0..sg.snap.state.fnMetas.len() {
+                        let fm = sg.snap.state.fnMetas.at(fi)
                         if fm.moduleId == modItem.id && fm.hasBody {
                             candidateFns.push(fm.fnId)
                         }
@@ -2364,39 +2645,41 @@ pub fun findReferencesAcrossEngine(
                 }
                 for ci in 0..candidateFns.len() {
                     let fnId = candidateFns.at(ci)
-                    if (fnId as USize) >= snap.state.hir.functionCount() { continue }
-                    let _ = materializePendingBodyByFnId(mut snap.state, mut snap.package, fnId)
-                    let f = snap.state.hir.function(fnId)
+                    if (fnId as USize) >= sg.snap.state.hir.functionCount() { continue }
+                    let _ = materializePendingBodyByFnId(mut sg.snap.state, mut sg.snap.package, fnId)
+                    let f = sg.snap.state.hir.function(fnId)
                     if f.bodyId != noHirBody {
-                        let src = sourceTextForFileId(snap, ws.view(), f.span.file)
+                        let src = sourceTextForFileId(sg.snap, ws.view(), f.span.file)
                         collectMemberRefsInBody(
-                            snap, ws.view(), f.bodyId, target.kind,
+                            sg.snap, ws.view(), f.bodyId, target.kind,
                             target.declId, target.memberIndex, memberName.view(), src.view(), mut out, 0,
                         )
                     }
                 }
             }
+            MutexGuard.unlock(move sg)
         }
         .Decl => {
-            let snap = engine.snapshots.at(snapIdx)
+            let sg = engine.snapshots.at(snapIdx).data.lock()
             var shortName = String.empty()
-            if target.declId != noHirDecl && (target.declId as USize) < snap.state.hir.declCount() {
-                shortName = String.from(snap.state.hir.decl(target.declId).name.view())
+            if target.declId != noHirDecl && (target.declId as USize) < sg.snap.state.hir.declCount() {
+                shortName = String.from(sg.snap.state.hir.decl(target.declId).name.view())
             }
             if shortName.len() > 0 {
-                for mi in 0..snap.package.modules.len() {
-                    let modItem = snap.package.modules.at(mi)
+                for mi in 0..sg.snap.package.modules.len() {
+                    let modItem = sg.snap.package.modules.at(mi)
                     if modItem.builtin || modItem.osExcluded { continue }
                     if target.symbolId != noSymbol && modItem.id != target.moduleId {
-                        if resolveScopeBindingByName(snap, modItem.id, shortName.view()) != target.symbolId {
+                        if resolveScopeBindingByName(sg.snap, modItem.id, shortName.view()) != target.symbolId {
                             continue
                         }
                     }
                     let abs = canonicalPathOrRaw(modItem.filePath.view())
-                    let src = sourceTextForFileId(snap, ws.view(), modItem.fileId)
-                    findCodeIdentOccurrences(abs.view(), src.view(), shortName.view(), snap.useUtf8, mut out)
+                    let src = sourceTextForFileId(sg.snap, ws.view(), modItem.fileId)
+                    findCodeIdentOccurrences(abs.view(), src.view(), shortName.view(), sg.snap.useUtf8, mut out)
                 }
             }
+            MutexGuard.unlock(move sg)
         }
         _ => {}
     }

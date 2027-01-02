@@ -1,0 +1,290 @@
+//! Global cross-workspace read-only `SharedPackageArtifactPool` for `zeno-daemon`.
+//!
+//! Caches content-addressed immutable `PackageArtifact` payloads (stdlib `core`/
+//! `runtime`/`alloc`/`std` and precompiled `.zpkg` dependencies) as `Shared`
+//! entries across ALL workspaces, concurrent queries, LSP sessions, and `verify`
+//! runs — eliminating repeated disk reads, LZ4 decompression, and binary `.zpa`/
+//! `.zpt` decoding while staying strictly bounded under `MemoryGovernor`.
+
+use alloc.shared.Shared
+use core.mem.replace
+use std.sync.{Atomic, Mutex, MutexGuard}
+use compiler.packageArtifactTypes.{PackageArtifact, emptyPackageArtifact}
+
+pub const defaultArtifactPoolMaxEntries: USize = 64
+pub const defaultArtifactPoolMaxBytes: U64 = 256u64 * 1024u64 * 1024u64
+
+pub struct SharedLoadedArtifact {
+    pub artifact: Shared<PackageArtifact>
+    pub isPortable: Bool
+}
+
+struct CachedArtifactEntry {
+    key: String
+    artifact: Shared<PackageArtifact>
+    isPortable: Bool
+    estimatedBytes: U64
+    lastUsedTick: U64
+}
+
+struct ArtifactPoolState {
+    entries: Vec<CachedArtifactEntry>
+    totalBytes: U64
+    tick: U64
+    maxEntries: USize
+    maxBytes: U64
+}
+
+pub copy struct ArtifactPoolStats {
+    pub entryCount: USize
+    pub estimatedBytes: U64
+    pub hits: U64
+    pub misses: U64
+}
+
+pub struct SharedPackageArtifactPool {
+    state: Shared<Mutex<ArtifactPoolState>>
+    hits: Shared<Atomic<U64>>
+    misses: Shared<Atomic<U64>>
+}
+
+fun estimatePackageArtifactBytes(a: PackageArtifact) -> U64 {
+    var est: U64 = 4096u64
+    est += (a.fileSummaries.len() as U64) * 2048u64
+    est += (a.moduleSummaries.len() as U64) * 4096u64
+    est += (a.genericTemplates.len() as U64) * 512u64
+    est += (a.checkedFunctions.len() as U64) * 256u64
+    est += (a.exportedSymbols.len() as U64) * 192u64
+    est += (a.layouts.len() as U64) * 128u64
+    return est
+}
+
+impl SharedPackageArtifactPool {
+    pub fun new(maxEntries: USize, maxBytes: U64) -> SharedPackageArtifactPool {
+        let cap = if maxEntries == 0 { defaultArtifactPoolMaxEntries } else { maxEntries }
+        let lim = if maxBytes == 0u64 { defaultArtifactPoolMaxBytes } else { maxBytes }
+        return SharedPackageArtifactPool {
+            state: Shared.new(Mutex.new(ArtifactPoolState {
+                entries: Vec::<CachedArtifactEntry>.withCapacity(cap),
+                totalBytes: 0u64,
+                tick: 0u64,
+                maxEntries: cap,
+                maxBytes: lim,
+            })),
+            hits: Shared.new(Atomic::<U64>.new(0u64)),
+            misses: Shared.new(Atomic::<U64>.new(0u64)),
+        }
+    }
+
+    pub fun share(self) -> SharedPackageArtifactPool {
+        return SharedPackageArtifactPool {
+            state: self.state.clone(),
+            hits: self.hits.clone(),
+            misses: self.misses.clone(),
+        }
+    }
+
+    /// Looks up a cached immutable `Shared<PackageArtifact>` in O(1) zero-copy!
+    pub fun get(self, key: Text) -> Option<SharedLoadedArtifact> {
+        var g = self.state.lock()
+        for i in 0..g.entries.len() {
+            if g.entries.at(i).key.view() == key {
+                g.tick += 1u64
+                let t = g.tick
+                let portable = g.entries.at(i).isPortable
+                let shared = g.entries.at(i).artifact.clone()
+                g.entries.atMut(i).lastUsedTick = t
+                MutexGuard.unlock(move g)
+                let _ = self.hits.fetchAdd(1u64)
+                return Some(SharedLoadedArtifact {
+                    artifact: move shared,
+                    isPortable: portable,
+                })
+            }
+        }
+        MutexGuard.unlock(move g)
+        let _ = self.misses.fetchAdd(1u64)
+        return None
+    }
+
+    /// Inserts or refreshes a validated immutable `Shared<PackageArtifact>` zero-copy.
+    pub fun put(self, key: Text, artifact: Shared<PackageArtifact>, isPortable: Bool) {
+        let est = estimatePackageArtifactBytes(artifact.value)
+        let shared = artifact.clone()
+        var g = self.state.lock()
+        if est > g.maxBytes {
+            MutexGuard.unlock(move g)
+            return
+        }
+        g.tick += 1u64
+        let t = g.tick
+        for i in 0..g.entries.len() {
+            if g.entries.at(i).key.view() == key {
+                let oldEst = g.entries.at(i).estimatedBytes
+                if g.totalBytes >= oldEst { g.totalBytes -= oldEst } else { g.totalBytes = 0u64 }
+                g.totalBytes += est
+                let _ = g.entries.replaceAt(i, CachedArtifactEntry {
+                    key: String.from(key),
+                    artifact: move shared,
+                    isPortable: isPortable,
+                    estimatedBytes: est,
+                    lastUsedTick: t,
+                })
+                MutexGuard.unlock(move g)
+                return
+            }
+        }
+        // Evict LRU entries until within count & byte budget.
+        while g.entries.len() >= g.maxEntries || (g.totalBytes + est > g.maxBytes && g.entries.len() > 0) {
+            var oldestIdx: USize = 0
+            var oldestTick = g.entries.at(0).lastUsedTick
+            for j in 1..g.entries.len() {
+                if g.entries.at(j).lastUsedTick < oldestTick {
+                    oldestTick = g.entries.at(j).lastUsedTick
+                    oldestIdx = j
+                }
+            }
+            let dropEst = g.entries.at(oldestIdx).estimatedBytes
+            if g.totalBytes >= dropEst { g.totalBytes -= dropEst } else { g.totalBytes = 0u64 }
+            let last = g.entries.len() - 1
+            if oldestIdx != last {
+                g.entries.swap(oldestIdx, last)
+            }
+            let _ = g.entries.pop()
+        }
+        g.totalBytes += est
+        g.entries.push(CachedArtifactEntry {
+            key: String.from(key),
+            artifact: move shared,
+            isPortable: isPortable,
+            estimatedBytes: est,
+            lastUsedTick: t,
+        })
+        MutexGuard.unlock(move g)
+    }
+
+    /// Trims LRU entries down to `targetBytes` (used on Yellow memory pressure).
+    pub fun trimToBytes(self, targetBytes: U64) {
+        var g = self.state.lock()
+        while g.totalBytes > targetBytes && g.entries.len() > 0 {
+            var oldestIdx: USize = 0
+            var oldestTick = g.entries.at(0).lastUsedTick
+            for j in 1..g.entries.len() {
+                if g.entries.at(j).lastUsedTick < oldestTick {
+                    oldestTick = g.entries.at(j).lastUsedTick
+                    oldestIdx = j
+                }
+            }
+            let dropEst = g.entries.at(oldestIdx).estimatedBytes
+            if g.totalBytes >= dropEst { g.totalBytes -= dropEst } else { g.totalBytes = 0u64 }
+            let last = g.entries.len() - 1
+            if oldestIdx != last {
+                g.entries.swap(oldestIdx, last)
+            }
+            let _ = g.entries.pop()
+        }
+        MutexGuard.unlock(move g)
+    }
+
+    /// Clears all cached artifacts immediately (Red waterline / `zeno daemon gc`).
+    pub fun clear(self) {
+        var g = self.state.lock()
+        let _ = replace(mut g.entries, Vec::<CachedArtifactEntry>.withCapacity(0))
+        g.totalBytes = 0u64
+        MutexGuard.unlock(move g)
+    }
+
+    pub fun estimatedBytes(self) -> U64 {
+        let g = self.state.lock()
+        let b = g.totalBytes
+        MutexGuard.unlock(move g)
+        return b
+    }
+
+    pub fun stats(self) -> ArtifactPoolStats {
+        let g = self.state.lock()
+        let cnt = g.entries.len()
+        let b = g.totalBytes
+        MutexGuard.unlock(move g)
+        return ArtifactPoolStats {
+            entryCount: cnt,
+            estimatedBytes: b,
+            hits: self.hits.load(),
+            misses: self.misses.load(),
+        }
+    }
+}
+
+pub fun cloneArtifactPoolOpt(opt: Option<SharedPackageArtifactPool>) -> Option<SharedPackageArtifactPool> {
+    match opt {
+        Some(p) => return Some(p.share())
+        None => return None
+    }
+}
+
+pub fun buildArtifactPoolKey(
+    checkKey: Text,
+    objKey: Text,
+    portableObjKey: Text,
+    pkgName: Text,
+    llvmMajor: Text,
+    needObjects: Bool,
+) -> String {
+    var k = String.withCapacity(checkKey.len() + objKey.len() + portableObjKey.len() + pkgName.len() + 32)
+    k.push(pkgName)
+    k.pushChar('|')
+    k.push(checkKey)
+    k.pushChar('|')
+    k.push(objKey)
+    k.pushChar('|')
+    k.push(portableObjKey)
+    k.pushChar('|')
+    k.push(llvmMajor)
+    k.push(if needObjects { "|1" } else { "|0" })
+    return move k
+}
+
+example sharedPackageArtifactPoolLruAndZeroCopy {
+    let pool = SharedPackageArtifactPool.new(2, 1024u64 * 1024u64)
+    expect pool.get("missing").isNone()
+    expect pool.stats().misses == 1u64
+
+    var a1 = emptyPackageArtifact()
+    a1.packageName = String.from("core")
+    a1.valid = true
+    var a2 = emptyPackageArtifact()
+    a2.packageName = String.from("alloc")
+    a2.valid = true
+    var a3 = emptyPackageArtifact()
+    a3.packageName = String.from("std")
+    a3.valid = true
+
+    let k1 = buildArtifactPoolKey("ck1", "", "", "core", "23", false)
+    let k2 = buildArtifactPoolKey("ck2", "", "", "alloc", "23", false)
+    let k3 = buildArtifactPoolKey("ck3", "", "", "std", "23", false)
+
+    pool.put(k1.view(), Shared.new(move a1), false)
+    pool.put(k2.view(), Shared.new(move a2), true)
+    expect pool.stats().entryCount == 2
+
+    // Touch k1 so k2 becomes LRU.
+    match pool.get(k1.view()) {
+        Some(hit) => {
+            expect hit.artifact.packageName.view() == "core"
+            expect !hit.isPortable
+        }
+        None => { expect false }
+    }
+    expect pool.stats().hits == 1u64
+
+    // Inserting k3 evicts k2 (LRU), keeping k1 and k3.
+    pool.put(k3.view(), Shared.new(move a3), false)
+    expect pool.stats().entryCount == 2
+    expect pool.get(k2.view()).isNone()
+    expect pool.get(k1.view()).isSome()
+    expect pool.get(k3.view()).isSome()
+
+    pool.clear()
+    expect pool.stats().entryCount == 0
+    expect pool.estimatedBytes() == 0u64
+}

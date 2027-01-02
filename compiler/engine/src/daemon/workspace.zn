@@ -13,21 +13,23 @@ use std.sync.{
     AsyncSemaphore, Atomic, AtomicBool, AtomicUsize, Mutex, MutexGuard, SemaphorePermit,
 }
 use std.task.{
-    CancellationToken, CancelledError, Either, Executor, Task, select2, sleepNanos, spawn,
+    CancellationToken, CancelledError, Either, Executor, Task, offload, select2, sleepNanos, spawn,
     withCancellation,
 }
 use std.time.SystemTime
 use compiler.cache.store.canonicalPathOrRaw
-use compiler.daemon.governor.MemoryWaterline
+use compiler.daemon.frame.StderrFanout
+use compiler.daemon.governor.{DaemonScheduler, MemoryGovernor, MemoryWaterline}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.hir.LoadedModule
+use compiler.manifest.parseManifestFile
 use compiler.parse.parseSource
 use compiler.resolve.fileSummary.{
     FileSummaryCache, emptyFileSummaryCache, extractFileSummary,
 }
 use compiler.resolve.loader.computeModulePath
 use compiler.resolve.moduleSummary.{ModuleSummaryCache, emptyModuleSummaryCache}
-use compiler.resolve.types.pathIsDirectory
+use compiler.resolve.types.{pathIsDirectory, pathIsFile}
 use compiler.stableId.fingerprintText
 use compiler.summaryTypes.{FileSummary, emptyFileSummary, emptyModuleSummary}
 
@@ -57,17 +59,7 @@ pub struct WorkspaceSnapshot {
 }
 
 pub fun estimateSummaryCachesBytes(fsCache: FileSummaryCache, msCache: ModuleSummaryCache) -> USize {
-    var total: USize = 0
-    for i in 0..fsCache.summaries.len() {
-        let fs = fsCache.summaries.at(i)
-        total += fs.fileSpan.end.byte + fs.modulePath.len() + fs.decls.len() * 192 + 256
-    }
-    for i in 0..msCache.summaries.len() {
-        let ms = msCache.summaries.at(i)
-        total += ms.modulePath.len() + ms.typeDecls.len() * 256 +
-            (ms.exportedSymbols.len() + ms.privateSymbols.len()) * 192 + 512
-    }
-    return total
+    return fsCache.cachedBytes + msCache.cachedBytes
 }
 
 pub fun emptyWorkspaceSnapshot(wsRoot: Text, cacheDir: Text, rev: U64, commitSeq: U64) -> Shared<WorkspaceSnapshot> {
@@ -97,6 +89,7 @@ struct WorkspaceActorMeta {
     watchRegistered: Bool
     watchId: U64
     prewarmRuns: U64
+    lastPrewarmedRev: U64
     requestsServed: U64
 }
 
@@ -133,6 +126,7 @@ impl WorkspaceActor {
                 watchRegistered: false,
                 watchId: 0u64,
                 prewarmRuns: 0u64,
+                lastPrewarmedRev: 0u64,
                 requestsServed: 0u64,
             }),
         })
@@ -329,6 +323,94 @@ impl WorkspaceActor {
         return (f, m)
     }
 
+    /// Merges a background-prewarmed `FileSummary` into the actor's CoW `FileSummaryCache`
+    /// iff no newer edit or commit changed the snapshot revision, preserving `dirtyPaths`
+    /// and `revision` for LSP/FileWatcher observers.
+    pub fun applyPrewarmedSummary(self, expectedRev: U64, move summary: FileSummary) -> Bool {
+        let now = SystemTime.now().unixSecs()
+        var g = self.snapshot.lock()
+        let prev = g.current.clone()
+        if prev.revision != expectedRev {
+            MutexGuard.unlock(move g)
+            return false
+        }
+        var nextFs = prev.fileSummaries.cloneCache()
+        nextFs.remember(move summary)
+        let nextMs = prev.moduleSummaries.cloneCache()
+        let est = estimateSummaryCachesBytes(nextFs, nextMs)
+        var keptDirty = Vec::<String>.withCapacity(prev.dirtyPaths.len())
+        for i in 0..prev.dirtyPaths.len() {
+            keptDirty.push(String.from(prev.dirtyPaths.at(i).view()))
+        }
+        g.current = Shared.new(WorkspaceSnapshot {
+            revision: prev.revision,
+            commitSeq: prev.commitSeq,
+            workspaceRoot: String.from(self.workspaceRoot.view()),
+            cacheDir: String.from(prev.cacheDir.view()),
+            fileSummaries: move nextFs,
+            moduleSummaries: move nextMs,
+            dirtyPaths: move keptDirty,
+            needsRescan: prev.needsRescan,
+            estimatedBytes: est,
+            createdUnixSecs: now,
+        })
+        MutexGuard.unlock(move g)
+        var mg = self.meta.lock()
+        mg.prewarmRuns += 1u64
+        MutexGuard.unlock(move mg)
+        return true
+    }
+
+    /// Collects up to 4 unique dirty `.zn` paths for L2 background prewarm if this
+    /// workspace already holds warm summaries and has unprocessed file changes.
+    pub fun takePrewarmTargets(self) -> (U64, Vec<String>) {
+        var targets = Vec::<String>.withCapacity(4)
+        let sg = self.snapshot.lock()
+        let curRev = sg.current.revision
+        let hasWarm = sg.current.fileSummaries.summaries.len() > 0
+        if hasWarm && sg.current.dirtyPaths.len() > 0 {
+            for i in 0..sg.current.dirtyPaths.len() {
+                if targets.len() >= 4 {
+                    break
+                }
+                let p = sg.current.dirtyPaths.at(i).view()
+                if !p.endsWith(".zn") {
+                    continue
+                }
+                var dup = false
+                for j in 0..targets.len() {
+                    if targets.at(j).view() == p {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    targets.push(String.from(p))
+                }
+            }
+        }
+        MutexGuard.unlock(move sg)
+        if targets.len() == 0 {
+            return (curRev, move targets)
+        }
+        var mg = self.meta.lock()
+        if curRev <= mg.lastPrewarmedRev {
+            MutexGuard.unlock(move mg)
+            targets.clear()
+            return (curRev, move targets)
+        }
+        mg.lastPrewarmedRev = curRev
+        MutexGuard.unlock(move mg)
+        return (curRev, move targets)
+    }
+
+    pub fun prewarmCount(self) -> U64 {
+        let mg = self.meta.lock()
+        let n = mg.prewarmRuns
+        MutexGuard.unlock(move mg)
+        return n
+    }
+
     pub fun lifecycleState(self) -> WorkspaceLifecycleState {
         let g = self.meta.lock()
         let s = g.lifecycle
@@ -359,6 +441,7 @@ pub struct SingleFlightEntry {
     pub key: String
     pub leaderCancel: CancellationToken
     pub doneToken: CancellationToken
+    pub stderrFanout: StderrFanout
     activeCallers: AtomicUsize
     state: Mutex<SingleFlightEntryState>
 }
@@ -415,6 +498,7 @@ impl SingleFlightTable {
             key: String.from(key),
             leaderCancel: CancellationToken.new(),
             doneToken: CancellationToken.new(),
+            stderrFanout: StderrFanout.new(),
             activeCallers: AtomicUsize.new(1),
             state: Mutex.new(SingleFlightEntryState {
                 completed: false,
@@ -479,6 +563,7 @@ impl SingleFlightTable {
         eg.completed = true
         eg.result = Some(move sharedOut)
         MutexGuard.unlock(move eg)
+        entry.stderrFanout.clear()
         entry.doneToken.cancel()
     }
 
@@ -499,6 +584,7 @@ impl SingleFlightTable {
         var eg = entry.state.lock()
         eg.aborted = true
         MutexGuard.unlock(move eg)
+        entry.stderrFanout.clear()
         entry.doneToken.cancel()
     }
 }
@@ -540,6 +626,7 @@ pub struct WorkspaceRegistryStats {
     pub singleFlightHits: U64
     pub singleFlightRuns: U64
     pub watchEventsProcessed: U64
+    pub prewarmRuns: U64
 }
 
 pub struct WorkspaceRegistry {
@@ -839,12 +926,40 @@ impl WorkspaceRegistry {
         MutexGuard.unlock(move wg)
     }
 
+    /// Executes one silent L2 background prewarm pass across all warm workspaces
+    /// that received file-watcher changes since the last prewarm.
+    pub fun runBackgroundPrewarmPass(self) -> USize {
+        let keySnapshot = snapshotKeyList(self.keys.clone())
+        var prewarmed: USize = 0
+        for i in 0..keySnapshot.len() {
+            let root = keySnapshot.at(i).view()
+            match self.actors.withValue(root, |a| { a.clone() }) {
+                Some(actor) => {
+                    let (expectedRev, targets) = actor.takePrewarmTargets()
+                    for ti in 0..targets.len() {
+                        match prewarmFileSummaryForPath(root, targets.at(ti).view(), self.targetOs) {
+                            Some(summary) => {
+                                if actor.applyPrewarmedSummary(expectedRev, move summary) {
+                                    prewarmed += 1
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        return prewarmed
+    }
+
     pub fun stats(self) -> WorkspaceRegistryStats {
         let keySnapshot = snapshotKeyList(self.keys.clone())
         var activeCount: USize = 0
         var totalFs: USize = 0
         var totalMs: USize = 0
         var totalBytes: U64 = 0u64
+        var totalPrewarms: U64 = 0u64
         for i in 0..keySnapshot.len() {
             match self.actors.withValue(keySnapshot.at(i).view(), |a| { a.clone() }) {
                 Some(actor) => {
@@ -853,6 +968,7 @@ impl WorkspaceRegistry {
                     totalFs += f
                     totalMs += m
                     totalBytes += actor.estimatedBytes() as U64
+                    totalPrewarms += actor.prewarmCount()
                 }
                 None => {}
             }
@@ -869,12 +985,19 @@ impl WorkspaceRegistry {
             singleFlightHits: self.singleFlight.hits.load(),
             singleFlightRuns: self.singleFlight.runs.load(),
             watchEventsProcessed: self.watchEventsProcessed.load(),
+            prewarmRuns: totalPrewarms,
         }
     }
 }
 
-/// Zero-polling native OS `FileWatcher` async loop with 30ms event debounce.
-pub async fun runFileWatcherLoop(move registry: WorkspaceRegistry, move shutdown: CancellationToken) {
+/// Zero-polling native OS `FileWatcher` async loop with 30ms event debounce and
+/// silent L2 background `FileSummary` prewarm when `Green` and foreground idle.
+pub async fun runFileWatcherLoop(
+    move registry: WorkspaceRegistry,
+    move scheduler: DaemonScheduler,
+    move governor: MemoryGovernor,
+    move shutdown: CancellationToken,
+) {
     loop {
         if shutdown.isCancelled() {
             break
@@ -889,6 +1012,23 @@ pub async fun runFileWatcherLoop(move registry: WorkspaceRegistry, move shutdown
                         match await select2(sleepNanos(30000000u64), shutdown.cancelled()) {
                             .Left(_) => {
                                 let _ = registry.pollWatchEventsOnce()
+                                // L2Background silent prewarm: ONLY when Green & foreground idle!
+                                if governor.waterline() == .Green && scheduler.activeForegroundCount() == 0 {
+                                    let prewarmCancel = shutdown.child()
+                                    match await scheduler.admitAsync(.L2Background, .Light, .Green, prewarmCancel.clone()) {
+                                        Ok(permit) => {
+                                            if governor.waterline() == .Green && scheduler.activeForegroundCount() == 0 {
+                                                let regCopy = registry.share()
+                                                let prewarmTask = offload(|| [move regCopy] {
+                                                    regCopy.runBackgroundPrewarmPass()
+                                                })
+                                                let _ = await prewarmTask
+                                            }
+                                            let _ = move permit
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                             }
                             .Right(_) => break
                         }
@@ -905,11 +1045,29 @@ pub async fun runFileWatcherLoop(move registry: WorkspaceRegistry, move shutdown
     }
 }
 
+/// Resolves the actual `[package].name` from `<workspaceRoot>/Zeno.toml` so
+/// background-prewarmed `FileSummary` entries carry exact canonical `modulePath`s.
+fun resolveWorkspacePackageNameForPrewarm(workspaceRoot: Text) -> Option<String> {
+    let manifestPath = pathJoin(workspaceRoot, "Zeno.toml")
+    if !pathIsFile(manifestPath.view()) {
+        return None
+    }
+    let parsed = parseManifestFile(0, manifestPath.view())
+    if parsed.hasManifest && parsed.manifest.package.name.len() > 0 {
+        return Some(String.from(parsed.manifest.package.name.view()))
+    }
+    return None
+}
+
 /// Extracts a standalone `FileSummary` for a single changed `.zn` file during
 /// low-priority background prewarm (only when Green & foreground idle).
 pub fun prewarmFileSummaryForPath(workspaceRoot: Text, fullPath: Text, targetOs: U8) -> Option<FileSummary> {
     if !fullPath.endsWith(".zn") {
         return None
+    }
+    let pkgName = match resolveWorkspacePackageNameForPrewarm(workspaceRoot) {
+        Some(n) => move n
+        None => return None
     }
     let srcPrefix = pathJoin(workspaceRoot, "src")
     var relPath = String.empty()
@@ -924,14 +1082,18 @@ pub fun prewarmFileSummaryForPath(workspaceRoot: Text, fullPath: Text, targetOs:
     }
     let hash = fingerprintText(source.view())
     let parsed = parseSource(0, source.view())
-    let modPath = computeModulePath("prewarm", relPath.view())
+    if !parsed.accepted() {
+        return None
+    }
+    let modPath = computeModulePath(pkgName.view(), relPath.view())
+    let displayPath = pathJoin("src", relPath.view())
     let loaded = LoadedModule {
         id: 0,
         fileId: 0,
-        packageName: String.empty(),
+        packageName: move pkgName,
         modulePath: move modPath,
         filePath: String.from(fullPath),
-        displayPath: String.from(fullPath),
+        displayPath: move displayPath,
         sourceText: move source,
         sourceHash: move hash,
         builtin: false,
@@ -1040,4 +1202,40 @@ example workspaceMvccAndSingleFlightDeduplication {
         }
     }
     expect exec.run(runSingleFlightDeduplicationTest()) == Ok(true)
+}
+
+example workspacePrewarmAndCowCacheBytes {
+    let actor = WorkspaceActor.new("/tmp/demo-ws-prewarm")
+    var fs = emptyFileSummaryCache()
+    var baseSum = emptyFileSummary()
+    baseSum.modulePath = String.from("demo.main")
+    baseSum.contentHash = String.from("hash0")
+    baseSum.valid = true
+    fs.remember(move baseSum)
+    expect fs.cachedBytes > 0
+
+    let snap0 = actor.currentSnapshot()
+    let _ = actor.commitSummaryCaches(snap0.revision, snap0.commitSeq, "/tmp/c", move fs, emptyModuleSummaryCache())
+    expect actor.estimatedBytes() > 0
+
+    var changed = Vec::<String>.withCapacity(1)
+    changed.push(String.from("/tmp/demo-ws-prewarm/src/main.zn"))
+    let rev2 = actor.recordFileChange(move changed, false)
+    let (targetRev, targets) = actor.takePrewarmTargets()
+    expect targetRev == rev2
+    expect targets.len() == 1
+    // Second call for the same revision must not re-prewarm redundantly.
+    let (_, targetsAgain) = actor.takePrewarmTargets()
+    expect targetsAgain.len() == 0
+
+    var warmed = emptyFileSummary()
+    warmed.modulePath = String.from("demo.main")
+    warmed.contentHash = String.from("hash1")
+    warmed.valid = true
+    expect actor.applyPrewarmedSummary(rev2, move warmed)
+    expect actor.prewarmCount() == 1u64
+    // Stale revision must be rejected cleanly.
+    var stale = emptyFileSummary()
+    stale.valid = true
+    expect !actor.applyPrewarmedSummary(rev2 - 1u64, move stale)
 }

@@ -14,8 +14,8 @@ use std.env
 use std.fs.{createDirAll, removeFile, writeAtomic}
 use std.io.eprintln
 use std.path.PathBuf
-use std.sync.{AtomicBool, Channel, Mutex, MutexGuard}
-use std.task.{Task, TaskError, offload}
+use std.sync.{AsyncSemaphore, AtomicBool, Channel, Mutex, MutexGuard}
+use std.task.{CancellationToken, Task, TaskError, offload}
 use std.thread.{Thread, ThreadHandle}
 use std.temp.TempDir
 use std.time.Instant
@@ -45,8 +45,10 @@ use compiler.cache.store.{
 }
 use compiler.cli.options.{
     CliOptions, appendDiagnostics, emitToolStderr, ensureParentDirectory, isReleaseProfile,
-    optionsLlvmWorkerPath, optionsShouldUseLlvmWorker, optionsWorkerPools,
+    optionsAcquireByteLease, optionsByteLease, optionsLlvmWorkerPath, optionsShouldUseLlvmWorker,
+    optionsWorkerPools,
 }
+use compiler.daemon.execCtx.{acquireByteLeaseOpt, cloneAsyncSemaphoreOpt}
 use compiler.diag.{Diagnostic, hasErrorDiagnostic}
 use compiler.driver.dependencyGraph.pathJoin
 use compiler.emitLlvm.{
@@ -466,6 +468,7 @@ struct ParallelFileEmitContext {
     emitOutPaths: Bool
     objOffset: USize
     emitBitcode: Bool
+    cancel: CancellationToken
     state: Shared<Mutex<ParallelFileEmitState>>
 }
 
@@ -474,6 +477,12 @@ fun runParallelFileEmitterWorker(ctx: Shared<ParallelFileEmitContext>) -> U64 {
     var cguArena = CodegenUnitArena.new(16384)
     var localNs: U64 = 0
     loop {
+        if ctx.cancel.isCancelled() {
+            var fg = ctx.state.lock()
+            fg.failed = true
+            MutexGuard.unlock(move fg)
+            break
+        }
         var g = ctx.state.lock()
         if g.failed || g.nextIdx >= ctx.scheduledOrder.len() {
             MutexGuard.unlock(move g)
@@ -544,7 +553,36 @@ fun runParallelFileEmitterWorker(ctx: Shared<ParallelFileEmitContext>) -> U64 {
     return localNs
 }
 
+async fun runParallelFileEmitBatchOnPool(
+    move pCtx: Shared<ParallelFileEmitContext>,
+    emitWorkers: USize,
+) -> U64 {
+    var tasks = Vec::<Option<Task<U64>>>.withCapacity(emitWorkers)
+    for _ in 0..emitWorkers {
+        let wCtx = pCtx.clone()
+        let t = offload(|| [move wCtx] {
+            runParallelFileEmitterWorker(wCtx)
+        })
+        tasks.push(Some(move t))
+    }
+    var sum: U64 = 0u64
+    for i in 0..tasks.len() {
+        match tasks.replaceAt(i, None) {
+            Some(rawT) => {
+                var t = move rawT
+                match await t {
+                    Ok(v) => { sum +%= v }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+    return sum
+}
+
 fun emitUnitsToWorkerFilesParallel(
+    scheduler: BuildScheduler,
     move rawSess: UnitLlvmSession,
     scheduledOrder: Vec<USize>,
     objectKeys: Vec<String>,
@@ -593,24 +631,17 @@ fun emitUnitsToWorkerFilesParallel(
         emitOutPaths: emitOutPaths,
         objOffset: objOffset,
         emitBitcode: emitBitcode,
+        cancel: scheduler.cancelToken(),
         state: pState.clone(),
     })
-    var emitWorkers = workers
+    var emitWorkers = scheduler.stageWorkers(8, scheduledOrder.len(), 1)
+    if workers > 0 && emitWorkers > workers { emitWorkers = workers }
     if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
-    if emitWorkers > 10 { emitWorkers = 10 }
-    if emitWorkers < 2 { emitWorkers = 2 }
-    var handles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
-    for _ in 0..emitWorkers {
-        let wCtx = pCtx.clone()
-        match Thread.spawn(|| [move wCtx] {
-            runParallelFileEmitterWorker(wCtx)
-        }) {
-            Ok(h) => handles.push(move h)
-            Err(_) => {}
-        }
-    }
-    for h in (move handles).intoIter() {
-        let _ = h.join()
+    if emitWorkers == 0 { emitWorkers = 1 }
+    if scheduler.hasPool && emitWorkers > 1 {
+        let _ = scheduler.runAsync(runParallelFileEmitBatchOnPool(pCtx.clone(), emitWorkers))
+    } else {
+        let _ = runParallelFileEmitterWorker(pCtx.clone())
     }
     let emitWallNs = emitStart.elapsed().nanos
     var sg = pState.lock()
@@ -730,7 +761,7 @@ async fun runProducerConsumerCodegen(
                 })
                 var emitWorkers = effWorkers
                 if emitWorkers > scheduledDirtyOrder.len() { emitWorkers = scheduledDirtyOrder.len() }
-                if emitWorkers > 10 { emitWorkers = 10 }
+                if emitWorkers > 4 { emitWorkers = 4 }
                 if emitWorkers < 2 { emitWorkers = 2 }
                 var emitHandles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
                 for _ in 0..emitWorkers {
@@ -981,8 +1012,39 @@ struct ParallelEmitContext {
     emitBitcode: Bool
     pic: Bool
     allowDirectSsa: Bool
+    cancel: CancellationToken
+    byteLeaseSem: Option<AsyncSemaphore>
+    byteLeaseLimit: U64
     stream: MemIrStream
     state: Shared<Mutex<ParallelEmitState>>
+}
+
+async fun runParallelMemEmitBatchOnPool(
+    move pCtx: Shared<ParallelEmitContext>,
+    emitWorkers: USize,
+) -> U64 {
+    var tasks = Vec::<Option<Task<U64>>>.withCapacity(emitWorkers)
+    for _ in 0..emitWorkers {
+        let wCtx = pCtx.clone()
+        let t = offload(|| [move wCtx] {
+            runParallelMemIrEmitterWorker(wCtx)
+        })
+        tasks.push(Some(move t))
+    }
+    var sum: U64 = 0u64
+    for i in 0..tasks.len() {
+        match tasks.replaceAt(i, None) {
+            Some(rawT) => {
+                var t = move rawT
+                match await t {
+                    Ok(v) => { sum +%= v }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+    return sum
 }
 
 fun runParallelMemIrEmitterWorker(ctx: Shared<ParallelEmitContext>) -> U64 {
@@ -990,6 +1052,12 @@ fun runParallelMemIrEmitterWorker(ctx: Shared<ParallelEmitContext>) -> U64 {
     var cguArena = CodegenUnitArena.new(16384)
     var localEmitNs: U64 = 0
     loop {
+        if ctx.cancel.isCancelled() {
+            var fg = ctx.state.lock()
+            fg.failed = true
+            MutexGuard.unlock(move fg)
+            break
+        }
         var g = ctx.state.lock()
         if g.failed || g.nextIdx >= ctx.scheduledOrder.len() {
             MutexGuard.unlock(move g)
@@ -1024,6 +1092,7 @@ fun runParallelMemIrEmitterWorker(ctx: Shared<ParallelEmitContext>) -> U64 {
                         thinLto: false,
                         pic: ctx.pic,
                         emitBitcode: false,
+                        lease: None,
                     }
                     if !submitMemIrItem(ctx.stream, si, move mJob) {
                         var fg = ctx.state.lock()
@@ -1053,6 +1122,11 @@ fun runParallelMemIrEmitterWorker(ctx: Shared<ParallelEmitContext>) -> U64 {
         }
         let rawLen = cguArena.unitIrBuf.len()
         if rawLen > 0 && rawLen <= defaultMemIrBudgetBytes {
+            let lease = acquireByteLeaseOpt(
+                cloneAsyncSemaphoreOpt(ctx.byteLeaseSem),
+                ctx.byteLeaseLimit,
+                rawLen as U64,
+            )
             var irBuf = Buffer.withCapacity(rawLen)
             irBuf.extendFromSlice(cguArena.unitIrBuf.asBytes())
             cguArena.resetForNextUnit()
@@ -1068,6 +1142,7 @@ fun runParallelMemIrEmitterWorker(ctx: Shared<ParallelEmitContext>) -> U64 {
                 thinLto: ctx.emitBitcode,
                 pic: ctx.pic,
                 emitBitcode: ctx.emitBitcode,
+                lease: move lease,
             }
             if !submitMemIrItem(ctx.stream, si, move mJob) {
                 var fg = ctx.state.lock()
@@ -1396,6 +1471,7 @@ pub fun runOverlappedUnitCodegen(
                                             diagnostics: Vec::<Diagnostic>.withCapacity(0),
                                             failed: false,
                                         }))
+                                        let (blSem, blLim) = optionsByteLease(options)
                                         let pCtx = Shared.new(ParallelEmitContext {
                                             tables: move sharedTables,
                                             scheduledOrder: move schedCopy,
@@ -1409,12 +1485,15 @@ pub fun runOverlappedUnitCodegen(
                                             emitBitcode: emitBc,
                                             pic: pic,
                                             allowDirectSsa: !options.hasIrManifest && options.emitKind.view() == "bin",
+                                            cancel: scheduler.cancelToken(),
+                                            byteLeaseSem: move blSem,
+                                            byteLeaseLimit: blLim,
                                             stream: stream.share(),
                                             state: pState.clone(),
                                         })
-                                        var emitWorkers = workers
+                                        var emitWorkers = scheduler.stageWorkers(6, scheduledOrder.len(), 1)
+                                        if workers > 0 && emitWorkers > workers { emitWorkers = workers }
                                         if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
-                                        if emitWorkers > 10 { emitWorkers = 10 }
                                         if emitWorkers < 2 { emitWorkers = 2 }
                                         for _ in 0..emitWorkers {
                                             let wCtx = pCtx.clone()
@@ -1435,6 +1514,7 @@ pub fun runOverlappedUnitCodegen(
                         }
                     } else if !useInprocMem && scheduledOrder.len() >= 2 && workers > 1 {
                         let parRes = emitUnitsToWorkerFilesParallel(
+                            scheduler.share(),
                             move rawSess,
                             scheduledOrder,
                             objectKeys,
@@ -1528,6 +1608,7 @@ pub fun runOverlappedUnitCodegen(
                             }
                             match move irBytesOpt {
                                 Some(sharedIr) => {
+                                    let lease = optionsAcquireByteLease(options, sharedIr.len() as U64)
                                     let mJob = MemIrJob {
                                         unitId: uid as U64,
                                         irBytes: move sharedIr,
@@ -1540,6 +1621,7 @@ pub fun runOverlappedUnitCodegen(
                                         thinLto: emitBc,
                                         pic: pic,
                                         emitBitcode: emitBc,
+                                        lease: move lease,
                                     }
                                     if si == 0 && overlapFirstInproc {
                                         match cloneWorkerPoolsOpt(poolsOpt) {
@@ -2435,6 +2517,7 @@ pub fun compilePackageUnitsOverlapped(
                                     diagnostics: Vec::<Diagnostic>.withCapacity(0),
                                     failed: false,
                                 }))
+                                let (blSem, blLim) = optionsByteLease(options)
                                 let pCtx = Shared.new(ParallelEmitContext {
                                     tables: move sharedTables,
                                     scheduledOrder: move schedCopy,
@@ -2448,25 +2531,20 @@ pub fun compilePackageUnitsOverlapped(
                                     emitBitcode: emitBc,
                                     pic: pic,
                                     allowDirectSsa: !options.hasIrManifest,
+                                    cancel: scheduler.cancelToken(),
+                                    byteLeaseSem: move blSem,
+                                    byteLeaseLimit: blLim,
                                     stream: stream.share(),
                                     state: pState.clone(),
                                 })
-                                var emitWorkers = workers
+                                var emitWorkers = scheduler.stageWorkers(8, scheduledOrder.len(), 1)
+                                if workers > 0 && emitWorkers > workers { emitWorkers = workers }
                                 if emitWorkers > scheduledOrder.len() { emitWorkers = scheduledOrder.len() }
-                                if emitWorkers > 10 { emitWorkers = 10 }
-                                if emitWorkers < 2 { emitWorkers = 2 }
-                                var handles = Vec::<ThreadHandle<U64>>.withCapacity(emitWorkers)
-                                for _ in 0..emitWorkers {
-                                    let wCtx = pCtx.clone()
-                                    match Thread.spawn(|| [move wCtx] {
-                                        runParallelMemIrEmitterWorker(wCtx)
-                                    }) {
-                                        Ok(h) => handles.push(move h)
-                                        Err(_) => {}
-                                    }
-                                }
-                                for h in (move handles).intoIter() {
-                                    let _ = h.join()
+                                if emitWorkers == 0 { emitWorkers = 1 }
+                                if scheduler.hasPool && emitWorkers > 1 {
+                                    let _ = scheduler.runAsync(runParallelMemEmitBatchOnPool(pCtx.clone(), emitWorkers))
+                                } else {
+                                    let _ = runParallelMemIrEmitterWorker(pCtx.clone())
                                 }
                                 llvmNs +%= emitWallStart.elapsed().nanos
                                 var emitFailed = false
@@ -2522,6 +2600,7 @@ pub fun compilePackageUnitsOverlapped(
                 }
             } else if !useInprocMem && scheduledOrder.len() >= 2 && workers > 1 {
                 let parRes = emitUnitsToWorkerFilesParallel(
+                    scheduler.share(),
                     move sess,
                     scheduledOrder,
                     objectKeys,
@@ -2560,6 +2639,7 @@ pub fun compilePackageUnitsOverlapped(
                         }
                         let rawSlice = irBuf.asBytes()
                         if rawSlice.len() > 0 && rawSlice.len() + memQueuedBytes <= defaultMemIrBudgetBytes {
+                            let lease = optionsAcquireByteLease(options, rawSlice.len() as U64)
                             var ownedIr = Buffer.withCapacity(rawSlice.len())
                             ownedIr.extendFromSlice(rawSlice)
                             memQueuedBytes += rawSlice.len()
@@ -2575,6 +2655,7 @@ pub fun compilePackageUnitsOverlapped(
                                 thinLto: emitBc,
                                 pic: pic,
                                 emitBitcode: emitBc,
+                                lease: move lease,
                             })
                         } else {
                             var irName = String.from("unit")

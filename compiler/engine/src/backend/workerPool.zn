@@ -19,15 +19,15 @@ use alloc.json.{JsonTextWriter, JsonValue, parseJson}
 use alloc.shared.Shared
 use core.mem.replace
 use std.env
-use std.fs.{FileKind, chmod, metadata, readBytes, removeFile, writeAtomic}
+use std.fs.{FileKind, chmod, metadata, readBytes, readToString, removeFile, writeAtomic}
 use std.io.IoError
 use std.net.Shutdown
 use std.os.{SharedMemory, availableParallelism}
 use std.path.PathBuf
-use std.process.{Child, Command, processId}
+use std.process.{Child, Command, isAlive, processId}
 use std.sync.{
     AsyncSemaphore, Atomic, AtomicBool, AtomicU32, AtomicUsize, Channel, Condvar, Mutex,
-    MutexGuard,
+    MutexGuard, SemaphorePermit,
 }
 use std.thread.{Thread, ThreadHandle}
 use std.time.{Duration, Instant, SystemTime, sleep}
@@ -198,6 +198,7 @@ pub struct MemIrJob {
     pub thinLto: Bool
     pub pic: Bool
     pub emitBitcode: Bool
+    pub lease: Option<SemaphorePermit>
 }
 
 pub struct MemIrResult {
@@ -1062,7 +1063,9 @@ impl LlvmWorkerPool {
 
     /// Compiles a single `MemIrJob` preserving its optional `ZMirWireBatch` on attempt 0
     /// and falling back to text IR on crash recovery attempt 1.
-    pub fun compileMemIrJobOwned(self, move job: MemIrJob) -> MemIrResult {
+    pub fun compileMemIrJobOwned(self, move rawJob: MemIrJob) -> MemIrResult {
+        var job = move rawJob
+        let heldLease = replace(mut job.lease, None)
         let backupIr = job.irBytes.clone()
         let unitId = job.unitId
         let outPath = String.from(job.outPath.view())
@@ -1129,8 +1132,10 @@ impl LlvmWorkerPool {
             thinLto: thinLto,
             pic: pic,
             emitBitcode: emitBitcode,
+            lease: None,
         }
         let (res1, crashed1) = executeOnWorkerInstance(w1.clone(), move retryJob)
+        let _ = move heldLease
         if crashed1 {
             var g2 = self.state.lock()
             var kept2 = Vec::<Shared<LlvmWorkerInstance>>.withCapacity(g2.workers.len())
@@ -1800,6 +1805,375 @@ impl JitWorkerPool {
 }
 
 // ============================================================================
+// Persistent Cross-Request `WarmSmtPool` (D0 Process-Group + `(reset)` Reuse)
+// ============================================================================
+
+pub const defaultSmtPoolMaxWorkers: USize = 8
+pub const defaultSmtPoolMaxQueries: USize = 256
+pub const defaultSmtPoolMaxRssBytes: U64 = 256u64 * 1024u64 * 1024u64
+
+pub struct WarmSmtWorker {
+    pub child: Child
+    pub pid: U64
+    pub binary: String
+    pub isZ3: Bool
+    pub timeoutMs: U64
+    pub produceProofs: Bool
+    pub queriesRun: USize
+    pub lastUsedUnixSecs: U64
+}
+
+pub copy struct WarmSmtPoolStats {
+    pub idleWorkers: USize
+    pub activeWorkers: USize
+    pub totalWorkers: USize
+    pub poolHits: U64
+    pub poolSpawns: U64
+    pub queriesServed: U64
+    pub estimatedRssBytes: U64
+}
+
+struct WarmSmtPoolState {
+    idle: Vec<WarmSmtWorker>
+    maxWorkers: USize
+    draining: Bool
+}
+
+pub struct WarmSmtPool {
+    state: Shared<Mutex<WarmSmtPoolState>>
+    activeCount: Shared<AtomicUsize>
+    poolHits: Shared<Atomic<U64>>
+    poolSpawns: Shared<Atomic<U64>>
+    queriesServed: Shared<Atomic<U64>>
+}
+
+fun parseFirstUnsignedInText(text: Text, startIdx: USize) -> (U64, USize) {
+    var i = startIdx
+    while i < text.len() && (text.byteAt(i) == b' ' || text.byteAt(i) == b'\t') {
+        i += 1
+    }
+    var val: U64 = 0u64
+    while i < text.len() {
+        let b = text.byteAt(i)
+        if b >= b'0' && b <= b'9' {
+            val = val * 10u64 + ((b - b'0') as U64)
+            i += 1
+        } else {
+            break
+        }
+    }
+    return (val, i)
+}
+
+/// Reads real OS child RSS via `/proc/<pid>/statm` on Linux, or returns a conservative
+/// per-worker estimate (`16 MiB`) on Darwin/Windows where `/proc` is absent.
+pub fun estimateChildProcessRssBytes(pid: U64) -> U64 {
+    if pid == 0u64 {
+        return 0u64
+    }
+    var procPath = String.from("/proc/")
+    procPath.pushFormat(pid)
+    procPath.push("/statm")
+    match readToString(procPath.view()) {
+        Ok(text) => {
+            let (_, afterSize) = parseFirstUnsignedInText(text.view(), 0)
+            let (residentPages, _) = parseFirstUnsignedInText(text.view(), afterSize)
+            if residentPages > 0u64 {
+                return residentPages * 4096u64
+            }
+        }
+        Err(_) => {}
+    }
+    return 16u64 * 1024u64 * 1024u64
+}
+
+fun buildSmtPreamble(isZ3: Bool, timeoutMs: U64, produceProofs: Bool, includeReset: Bool) -> String {
+    var preamble = String.withCapacity(160)
+    if includeReset {
+        preamble.push("(reset)\n")
+    }
+    if isZ3 && produceProofs {
+        preamble.push("(set-option :produce-proofs true)\n")
+    }
+    preamble.push("(set-option :produce-models true)\n(set-logic ALL)\n")
+    if isZ3 {
+        preamble.push("(set-option :timeout ")
+        preamble.pushFormat(timeoutMs)
+        preamble.push(")\n")
+    }
+    return move preamble
+}
+
+fun killAndReapSmtWorker(mut w: WarmSmtWorker) {
+    match w.child.killGroup() {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = w.child.kill(9)
+        }
+    }
+    let _ = w.child.wait()
+}
+
+fun spawnFreshWarmSmtWorker(
+    binary: Text,
+    isZ3: Bool,
+    timeoutMs: U64,
+    produceProofs: Bool,
+) -> Option<WarmSmtWorker> {
+    var cmd = Command.new(binary)
+    cmd.newProcessGroup()
+    if isZ3 {
+        cmd.arg("-in")
+        cmd.arg("-smt2")
+    } else {
+        cmd.arg("--incremental")
+        cmd.arg("--lang=smt2")
+        cmd.arg("--produce-models")
+        var tFlag = String.from("--tlimit-per=")
+        tFlag.pushFormat(timeoutMs)
+        cmd.arg(tFlag.view())
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => move c
+        Err(_) => return None
+    }
+    let pid = child.id()
+    var w = WarmSmtWorker {
+        child: move child,
+        pid: pid,
+        binary: String.from(binary),
+        isZ3: isZ3,
+        timeoutMs: timeoutMs,
+        produceProofs: produceProofs,
+        queriesRun: 0,
+        lastUsedUnixSecs: SystemTime.now().unixSecs(),
+    }
+    let preamble = buildSmtPreamble(isZ3, timeoutMs, produceProofs, false)
+    match w.child.writeStdinAll(preamble.asBytes()) {
+        Ok(_) => return Some(move w)
+        Err(_) => {
+            killAndReapSmtWorker(mut w)
+            return None
+        }
+    }
+}
+
+impl WarmSmtPool {
+    pub fun new(hostCores: USize) -> WarmSmtPool {
+        var maxW = hostCores
+        if maxW < 2 { maxW = 2 }
+        if maxW > defaultSmtPoolMaxWorkers { maxW = defaultSmtPoolMaxWorkers }
+        return WarmSmtPool {
+            state: Shared.new(Mutex.new(WarmSmtPoolState {
+                idle: Vec::<WarmSmtWorker>.withCapacity(maxW),
+                maxWorkers: maxW,
+                draining: false,
+            })),
+            activeCount: Shared.new(AtomicUsize.new(0)),
+            poolHits: Shared.new(Atomic::<U64>.new(0u64)),
+            poolSpawns: Shared.new(Atomic::<U64>.new(0u64)),
+            queriesServed: Shared.new(Atomic::<U64>.new(0u64)),
+        }
+    }
+
+    pub fun share(self) -> WarmSmtPool {
+        return WarmSmtPool {
+            state: self.state.clone(),
+            activeCount: self.activeCount.clone(),
+            poolHits: self.poolHits.clone(),
+            poolSpawns: self.poolSpawns.clone(),
+            queriesServed: self.queriesServed.clone(),
+        }
+    }
+
+    /// Checks out a pre-warmed SMT solver worker matching `(binary, isZ3)` (sending `(reset)` +
+    /// fresh preamble in ~0.05ms), or spawns a fresh isolated process-group worker on miss.
+    pub fun checkout(
+        self,
+        binary: Text,
+        isZ3: Bool,
+        timeoutMs: U64,
+        produceProofs: Bool,
+    ) -> Option<WarmSmtWorker> {
+        var reusedOpt: Option<WarmSmtWorker> = None
+        var deadList = Vec::<WarmSmtWorker>.withCapacity(0)
+        var g = self.state.lock()
+        var idx: USize = 0
+        while idx < g.idle.len() {
+            let cand = g.idle.at(idx)
+            let matchesBin = cand.binary.view() == binary && cand.isZ3 == isZ3 &&
+                (isZ3 || cand.timeoutMs == timeoutMs)
+            if matchesBin {
+                let last = g.idle.len() - 1
+                if idx != last { g.idle.swap(idx, last) }
+                match g.idle.pop() {
+                    Some(w) => {
+                        if w.queriesRun < defaultSmtPoolMaxQueries && isAlive(w.pid) {
+                            reusedOpt = Some(move w)
+                            break
+                        } else {
+                            deadList.push(move w)
+                        }
+                    }
+                    None => break
+                }
+            } else {
+                idx += 1
+            }
+        }
+        MutexGuard.unlock(move g)
+
+        for d in (move deadList).intoIter() {
+            var md = move d
+            killAndReapSmtWorker(mut md)
+        }
+
+        match move reusedOpt {
+            Some(rawW) => {
+                var w = move rawW
+                let preamble = buildSmtPreamble(isZ3, timeoutMs, produceProofs, true)
+                match w.child.writeStdinAll(preamble.asBytes()) {
+                    Ok(_) => {
+                        w.timeoutMs = timeoutMs
+                        w.produceProofs = produceProofs
+                        w.lastUsedUnixSecs = SystemTime.now().unixSecs()
+                        let _ = self.poolHits.fetchAdd(1u64)
+                        let _ = self.activeCount.fetchAdd(1)
+                        return Some(move w)
+                    }
+                    Err(_) => {
+                        killAndReapSmtWorker(mut w)
+                    }
+                }
+            }
+            None => {}
+        }
+
+        match spawnFreshWarmSmtWorker(binary, isZ3, timeoutMs, produceProofs) {
+            Some(fresh) => {
+                let _ = self.poolSpawns.fetchAdd(1u64)
+                let _ = self.activeCount.fetchAdd(1)
+                return Some(move fresh)
+            }
+            None => return None
+        }
+    }
+
+    /// Returns a solver worker to the warm pool if healthy and within query/RSS budgets;
+    /// otherwise reaps its entire OS process group immediately.
+    pub fun checkin(self, move rawW: WarmSmtWorker, healthy: Bool, queriesAdded: USize) {
+        var w = move rawW
+        w.queriesRun += queriesAdded
+        w.lastUsedUnixSecs = SystemTime.now().unixSecs()
+        let _ = self.queriesServed.fetchAdd(queriesAdded as U64)
+        let _ = self.activeCount.fetchSub(1)
+
+        let childRss = estimateChildProcessRssBytes(w.pid)
+        let keep = healthy &&
+            w.queriesRun < defaultSmtPoolMaxQueries &&
+            childRss <= defaultSmtPoolMaxRssBytes &&
+            isAlive(w.pid)
+        if !keep {
+            killAndReapSmtWorker(mut w)
+            return
+        }
+
+        var g = self.state.lock()
+        let canPark = !g.draining && g.idle.len() < g.maxWorkers
+        if canPark {
+            g.idle.push(move w)
+            MutexGuard.unlock(move g)
+            return
+        }
+        MutexGuard.unlock(move g)
+        killAndReapSmtWorker(mut w)
+    }
+
+    pub fun pruneIdle(self, idleSecs: U64) {
+        let now = SystemTime.now().unixSecs()
+        var toKill = Vec::<WarmSmtWorker>.withCapacity(0)
+        var g = self.state.lock()
+        let prev = replace(mut g.idle, Vec::<WarmSmtWorker>.withCapacity(g.maxWorkers))
+        for w in (move prev).intoIter() {
+            let idleFor = if now >= w.lastUsedUnixSecs { now - w.lastUsedUnixSecs } else { 0u64 }
+            if !isAlive(w.pid) || (idleSecs > 0u64 && idleFor >= idleSecs) {
+                toKill.push(move w)
+            } else {
+                g.idle.push(move w)
+            }
+        }
+        MutexGuard.unlock(move g)
+        for w in (move toKill).intoIter() {
+            var mw = move w
+            killAndReapSmtWorker(mut mw)
+        }
+    }
+
+    pub fun drainAndRecycle(self) {
+        var toKill = Vec::<WarmSmtWorker>.withCapacity(4)
+        var g = self.state.lock()
+        let prev = replace(mut g.idle, Vec::<WarmSmtWorker>.withCapacity(g.maxWorkers))
+        for w in (move prev).intoIter() {
+            toKill.push(move w)
+        }
+        MutexGuard.unlock(move g)
+        for w in (move toKill).intoIter() {
+            var mw = move w
+            killAndReapSmtWorker(mut mw)
+        }
+    }
+
+    pub fun shutdownAll(self) {
+        var toKill = Vec::<WarmSmtWorker>.withCapacity(4)
+        var g = self.state.lock()
+        g.draining = true
+        let prev = replace(mut g.idle, Vec::<WarmSmtWorker>.withCapacity(0))
+        for w in (move prev).intoIter() {
+            toKill.push(move w)
+        }
+        MutexGuard.unlock(move g)
+        for w in (move toKill).intoIter() {
+            var mw = move w
+            killAndReapSmtWorker(mut mw)
+        }
+    }
+
+    pub fun totalRssBytes(self) -> U64 {
+        var sum: U64 = 0u64
+        let g = self.state.lock()
+        for i in 0..g.idle.len() {
+            sum += estimateChildProcessRssBytes(g.idle.at(i).pid)
+        }
+        MutexGuard.unlock(move g)
+        sum += (self.activeCount.load() as U64) * (16u64 * 1024u64 * 1024u64)
+        return sum
+    }
+
+    pub fun stats(self) -> WarmSmtPoolStats {
+        let g = self.state.lock()
+        let idleLen = g.idle.len()
+        MutexGuard.unlock(move g)
+        let activeLen = self.activeCount.load()
+        return WarmSmtPoolStats {
+            idleWorkers: idleLen,
+            activeWorkers: activeLen,
+            totalWorkers: idleLen + activeLen,
+            poolHits: self.poolHits.load(),
+            poolSpawns: self.poolSpawns.load(),
+            queriesServed: self.queriesServed.load(),
+            estimatedRssBytes: self.totalRssBytes(),
+        }
+    }
+}
+
+pub fun cloneWarmSmtPoolOpt(opt: Option<WarmSmtPool>) -> Option<WarmSmtPool> {
+    match opt {
+        Some(p) => return Some(p.share())
+        None => return None
+    }
+}
+
+// ============================================================================
 // Unified `BackendWorkerPools` Handle & High-Level Compiler Entry Points
 // ============================================================================
 
@@ -1807,6 +2181,7 @@ pub struct BackendWorkerPools {
     pub workerPath: String
     pub llvm: LlvmWorkerPool
     pub jit: JitWorkerPool
+    pub smt: WarmSmtPool
 }
 
 impl BackendWorkerPools {
@@ -1815,6 +2190,7 @@ impl BackendWorkerPools {
             workerPath: String.from(workerPath),
             llvm: LlvmWorkerPool.new(workerPath, hostCores),
             jit: JitWorkerPool.new(workerPath, hostCores),
+            smt: WarmSmtPool.new(hostCores),
         }
     }
 
@@ -1823,6 +2199,7 @@ impl BackendWorkerPools {
             workerPath: String.from(self.workerPath.view()),
             llvm: self.llvm.share(),
             jit: self.jit.share(),
+            smt: self.smt.share(),
         }
     }
 
@@ -1831,7 +2208,7 @@ impl BackendWorkerPools {
     }
 
     pub fun totalRssBytes(self) -> U64 {
-        return self.llvm.totalRssBytes() + self.jit.totalRssBytes()
+        return self.llvm.totalRssBytes() + self.jit.totalRssBytes() + self.smt.totalRssBytes()
     }
 
     pub fun activeLlvmWorkers(self) -> USize {
@@ -1842,18 +2219,25 @@ impl BackendWorkerPools {
         return self.jit.activeWorkerCount()
     }
 
+    pub fun activeSmtWorkers(self) -> USize {
+        return self.smt.stats().totalWorkers
+    }
+
     pub fun pruneIdle(self, idleSecs: U64) {
         self.llvm.pruneIdle(idleSecs)
         self.jit.pruneIdle(idleSecs)
+        self.smt.pruneIdle(idleSecs)
     }
 
     pub fun drainAndRecycleLlvm(self) {
         self.llvm.drainAndRecycle()
+        self.smt.drainAndRecycle()
     }
 
     pub fun shutdownAll(self) {
         self.llvm.shutdownAll()
         self.jit.shutdownAll()
+        self.smt.shutdownAll()
     }
 }
 
@@ -1918,6 +2302,7 @@ pub fun compileIrBatchViaPool(
             thinLto: thinLto,
             pic: pic,
             emitBitcode: j.emitBitcode,
+            lease: None,
         })
     }
 
